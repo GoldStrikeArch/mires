@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -987,7 +987,7 @@ fn try_arrow_to_function_and_reassignment_edge_cases() {
     assert!(try_arrow_to_function("str_this", " (o) => o.this + \"arguments\";").is_some());
 
     // Reassignment detection distinguishes assignments/updates from comparisons/properties.
-    let mut reassigned = HashSet::new();
+    let mut reassigned = BTreeSet::new();
     collect_reassigned_rt_bindings(
         r#"
         const $rt_init = 0;
@@ -1021,7 +1021,7 @@ fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node(
         "alloc",
         "dealloc",
     ]);
-    let forbidden: HashSet<String> = ["$_a", "$_b", "$_c", "_bconst_empty"]
+    let forbidden: BTreeSet<String> = ["$_a", "$_b", "$_c", "_bconst_empty"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1141,7 +1141,7 @@ fn top_level_let_elimination_and_dead_capability_flag_folding() {
             "bstr_bytes_const",
             "nstr_ascii_lower",
         ]),
-        &HashSet::new(),
+        &BTreeSet::new(),
     )
     .expect("emit direct prelude");
     assert_eq!(
@@ -1992,7 +1992,7 @@ fn wave_1a_box_sym_mode_pruning_and_node_execution() {
 
     let direct_fast = emit_inline_direct_prelude_with_box_sym(
         &set(&["box", "note_prefix"]),
-        &HashSet::new(),
+        &BTreeSet::new(),
         BoxSymMode::FastDirect,
     )
     .expect("emit direct inline FastDirect");

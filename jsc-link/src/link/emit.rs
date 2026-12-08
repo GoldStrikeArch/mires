@@ -1,7 +1,7 @@
 //! Program and chunk emission: unit printing, item & allocator-shim minification, inline runtime
 //! injection, artifact manifests, source maps, `.d.ts` sidecars, export clauses, and stubs.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -718,7 +718,7 @@ fn prepare_inline_runtime(
                 .iter()
                 .any(|tail| has_bare_rt_ref(tail, &direct));
         if !has_bare {
-            let mut program_idents: HashSet<String> = HashSet::new();
+            let mut program_idents: BTreeSet<String> = BTreeSet::new();
             for item in renamed.iter() {
                 collect_idents_into(&item.js, &mut program_idents);
             }
@@ -777,7 +777,7 @@ fn prepend_prelude(prelude: &str, text: &mut String, starts: &mut [u32]) {
     *text = combined;
 }
 
-fn collect_idents_into(source: &str, out: &mut HashSet<String>) {
+fn collect_idents_into(source: &str, out: &mut BTreeSet<String>) {
     crate::jslex::for_each_non_trivia_token(source, |tok, text| {
         if tok.kind == TokenKind::Ident && !out.contains(text) {
             out.insert(text.to_owned());

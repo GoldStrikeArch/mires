@@ -2250,7 +2250,10 @@ fn if_and_while_regions_spell_tests_and_loops() {
         items: super::host::EMPTY_ITEMS,
         drop_glue: super::host::EMPTY_DROP_GLUE,
         vtables: &super::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::Final {
+            abi: None,
+            bigints: None,
+        },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,

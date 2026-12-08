@@ -1,0 +1,8 @@
+{
+  "name": "metrics-kit",
+  "version": "2.4.0",
+  "private": true,
+  "type": "module",
+  "main": "./metrics-kit.mjs",
+  "types": "./metrics-kit.d.ts"
+}

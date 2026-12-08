@@ -1761,6 +1761,21 @@ impl TypeTable {
         true
     }
 
+    /// Truncates the type table to `len` entries, removing popped descriptors from the `by_id`
+    /// index and `specialized_enum_reprs` overlay, and clearing `sentinel_none` when
+    /// `clear_sentinel` is set.
+    pub fn truncate(&mut self, len: usize, clear_sentinel: bool) {
+        if len < self.entries.len() {
+            for descriptor in self.entries.drain(len..) {
+                self.by_id.remove(&descriptor.id);
+                self.specialized_enum_reprs.remove(&descriptor.id);
+            }
+        }
+        if clear_sentinel {
+            self.sentinel_none = None;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -2814,5 +2829,54 @@ mod tests {
         let encoded = postcard::to_allocvec(&call_sig).expect("encode sig");
         let decoded: SigDescriptor = postcard::from_bytes(&encoded).expect("decode sig");
         assert_eq!(decoded, call_sig);
+    }
+
+    #[test]
+    fn type_table_truncate_restores_entries_index_overlays_and_sentinel() {
+        let mut table = TypeTable::new();
+        table.insert(descriptor(1, TypeKind::Bool, 1));
+        table.insert(descriptor(2, TypeKind::Char, 2));
+        table.set_specialized_enum_repr(TypeId(2), SpecializedEnumRepr::IntTag { fieldless: true });
+
+        let expected = table.clone();
+        let mark = table.len();
+
+        table.insert(descriptor(3, TypeKind::Never, 3));
+        table.insert(descriptor(4, TypeKind::Str, 4));
+        table.set_specialized_enum_repr(
+            TypeId(4),
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: 0,
+                some_variant: 1,
+                some_field: 0,
+            },
+        );
+        table.set_sentinel_none(Some("$sn".to_owned()));
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.sentinel_none(), Some("$sn"));
+
+        table.truncate(mark, true);
+        assert_eq!(table, expected);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.get(TypeId(3)), None);
+        assert_eq!(table.get(TypeId(4)), None);
+        assert_eq!(table.specialized_enum_repr(TypeId(4)), None);
+        assert_eq!(
+            table.specialized_enum_repr(TypeId(2)),
+            Some(SpecializedEnumRepr::IntTag { fieldless: true })
+        );
+        assert_eq!(table.sentinel_none(), None);
+        table.verify().expect("truncated type table verifies");
+
+        // When sentinel_none was already set before the checkpoint, `clear_sentinel = false` preserves it.
+        table.set_sentinel_none(Some("$existing".to_owned()));
+        let expected_with_sentinel = table.clone();
+        table.insert(descriptor(5, TypeKind::Opaque, 5));
+        table.truncate(mark, false);
+        assert_eq!(table, expected_with_sentinel);
+        assert_eq!(table.sentinel_none(), Some("$existing"));
+        table
+            .verify()
+            .expect("truncated type table with preserved sentinel verifies");
     }
 }

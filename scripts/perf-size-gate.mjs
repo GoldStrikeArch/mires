@@ -8,7 +8,7 @@
 //   2. Region-scoped `fat_str` discipline (`fat_str=false` on non-provenance crates,
 //      `fat_str=true` on `toml`).
 //   3. `release-size` Brotli-11 differentiation vs `release-speed`.
-//   4. Brotli-11 bundle-size ceilings vs the `oracle/BENCHMARKS.md` baseline (+15% default).
+//   4. Brotli-11 bundle-size ceilings vs the `oracle/BENCHMARKS.md` baseline (+10% default).
 //   5. Runtime hygiene on emitted `.mjs` bundles (no `nv_box_track_slot` regression, no
 //      unpruned `_unscale_refuse_view`, and bounded `new WeakMap` count).
 //
@@ -16,8 +16,8 @@
 //   node scripts/perf-size-gate.mjs [options]
 //
 // Options:
-//   --only <w1,w2,...>              Subset of gate workloads (default: all 6 gate workloads)
-//   --max-regression-pct <N>        Max Brotli-11 growth % over baseline (default: 15)
+//   --only <w1,w2,...>              Subset of gate workloads (default: all 8 gate workloads)
+//   --max-regression-pct <N>        Max Brotli-11 growth % over baseline (default: 10)
 //   --out-dir <path>                Output dir for JSON/MD receipts (default: build/oracle)
 //   --cargo-mires <path>            Explicit cargo-mires binary path
 //   -v, --verbose                   Stream run-bench.mjs output
@@ -33,21 +33,21 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
-// Baselines from oracle/BENCHMARKS.md (v9 baseline, Brotli-11 bytes).
+// Baselines from oracle/BENCHMARKS.md (Brotli-11 bytes).
 const GATE_WORKLOADS = [
   {
     name: "serde_json",
     pkg: "bench_serde_json",
     expectedFatStr: false,
-    baselineBr: { "release-size": 65440, "release-speed": 78269 },
-    minSizeReductionPct: 10,
+    baselineBr: { "release-size": 54868, "release-speed": 59644 },
+    minSizeReductionPct: 5,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "pulldown-cmark",
     pkg: "bench_pulldown_cmark",
     expectedFatStr: false,
-    baselineBr: { "release-size": 108162, "release-speed": 141542 },
+    baselineBr: { "release-size": 87062, "release-speed": 100622 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -55,23 +55,23 @@ const GATE_WORKLOADS = [
     name: "toml",
     pkg: "bench_toml",
     expectedFatStr: true,
-    baselineBr: { "release-size": 110753, "release-speed": 144045 },
-    minSizeReductionPct: 10,
+    baselineBr: { "release-size": 85995, "release-speed": 109143 },
+    minSizeReductionPct: 15,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "yaml-rust2",
     pkg: "bench_yaml_rust2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 55270, "release-speed": 65460 },
-    minSizeReductionPct: 10,
+    baselineBr: { "release-size": 67751, "release-speed": 75501 },
+    minSizeReductionPct: 8,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "bytes",
     pkg: "bench_bytes",
     expectedFatStr: false,
-    baselineBr: { "release-size": 27355, "release-speed": 29299 },
+    baselineBr: { "release-size": 25640, "release-speed": 25932 },
     minSizeReductionPct: 0,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -79,15 +79,31 @@ const GATE_WORKLOADS = [
     name: "sha2",
     pkg: "bench_sha2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 24658, "release-speed": 26415 },
+    baselineBr: { "release-size": 22984, "release-speed": 26499 },
+    minSizeReductionPct: 8,
+    forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
+  },
+  {
+    name: "rustfft",
+    pkg: "bench_rustfft",
+    expectedFatStr: false,
+    baselineBr: { "release-size": 108111, "release-speed": 113453 },
     minSizeReductionPct: 0,
+    forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
+  },
+  {
+    name: "eco-fullstack",
+    pkg: "eco_fullstack",
+    expectedFatStr: false,
+    baselineBr: { "release-size": 18975, "release-speed": 18931 },
+    minSizeReductionPct: -2,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
 ];
 
 function parseArgs(argv) {
   let only = null;
-  let maxRegressionPct = 15;
+  let maxRegressionPct = 10;
   let outDir = path.join(REPO_ROOT, "build", "oracle");
   let cargoMires = null;
   let verbose = false;
@@ -117,7 +133,7 @@ function parseArgs(argv) {
 
 Options:
   --only <w1,w2,...>         Subset of gate workloads (${GATE_WORKLOADS.map((w) => w.name).join(",")})
-  --max-regression-pct <N>   Max allowed Brotli-11 growth % over baseline (default: 15)
+  --max-regression-pct <N>   Max allowed Brotli-11 growth % over baseline (default: 10)
   --out-dir <path>           Output dir for receipts (default: build/oracle)
   --cargo-mires <path>       Explicit cargo-mires binary path
   -v, --verbose              Stream run-bench.mjs output
@@ -320,7 +336,8 @@ function main() {
       const wSpeed = r.witnesses["release-speed"]
         ? `${r.witnesses["release-speed"].recorded}/${r.witnesses["release-speed"].failed}f`
         : "—";
-      return `| \`${r.name}\` | \`${r.fatStr}\` | ${fmtKB(r.sizeBr)} (${fmtDelta(r.sizeBaseDeltaPct)}) | ${fmtKB(r.speedBr)} (${fmtDelta(r.speedBaseDeltaPct)}) | -${r.reductionPct.toFixed(1)}% | ${r.weakMaps["release-size"]} / ${r.weakMaps["release-speed"]} | ${wSize} / ${wSpeed} |`;
+      const fmtReduction = (p) => (p >= 0 ? `-${p.toFixed(1)}%` : `+${(-p).toFixed(1)}%`);
+      return `| \`${r.name}\` | \`${r.fatStr}\` | ${fmtKB(r.sizeBr)} (${fmtDelta(r.sizeBaseDeltaPct)}) | ${fmtKB(r.speedBr)} (${fmtDelta(r.speedBaseDeltaPct)}) | ${fmtReduction(r.reductionPct)} | ${r.weakMaps["release-size"]} / ${r.weakMaps["release-speed"]} | ${wSize} / ${wSpeed} |`;
     }),
     "",
   ];

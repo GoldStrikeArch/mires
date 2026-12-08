@@ -12,11 +12,184 @@ mod slot_fold;
 
 use std::collections::HashSet;
 
-use mires_jsast::jsast::{Expr, Stmt};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{walk_expr, walk_stmt, AssignTarget, BinOp, Expr, Stmt, Visit};
+use mires_jsast::ptr;
+
+use super::ast_util;
 
 #[cfg(test)]
 pub(super) use misc::fuse_local_bytes_str;
 pub(crate) use misc::{fold_bstr_in_bytes_decl, fold_bstr_in_bytes_stmts};
+
+/// Zero-allocation bitflag summary of AST constructs relevant to `fn_opt` passes.
+///
+/// Skipping a pass when its required flags are clear is guaranteed output-identical to running it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct FnOptPresence(u16);
+
+impl FnOptPresence {
+    const RT_BOX: u16 = 1 << 0;
+    const RT_BYTES_STR: u16 = 1 << 1;
+    const RT_STR_VIEW: u16 = 1 << 2;
+    const RT_SFP: u16 = 1 << 3;
+    const RT_BSTR_IN: u16 = 1 << 4;
+    const ZERO_ADD: u16 = 1 << 5;
+    const SLOT_OBJ: u16 = 1 << 6;
+    const SLOT_PROP_READ: u16 = 1 << 7;
+    const EXPR_STMT: u16 = 1 << 8;
+    const DEAD_WRITE_CANDIDATE: u16 = 1 << 9;
+    const LEADING_UNINIT_LOCAL: u16 = 1 << 10;
+    const LEADING_SINGLE_SLOT_ARRAY_INIT: u16 = 1 << 11;
+
+    #[inline]
+    fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+fn expr_is_dead_write_candidate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Assign(AssignTarget::Ident(_), _) => true,
+        Expr::Seq(items) => items.len() <= 1 || items.iter().any(expr_is_dead_write_candidate),
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_)
+        | Expr::Arrow(..)
+        | Expr::Unary(..)
+        | Expr::Binary(..)
+        | Expr::Cond(..)
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::New(..) => true,
+        Expr::Call(callee, _) => matches!(callee.as_ref(), Expr::Member(_, m) if m == "fill"),
+        Expr::Assign(..)
+        | Expr::CompoundAssign(..)
+        | Expr::Member(..)
+        | Expr::Index(..)
+        | Expr::Raw(_) => false,
+    }
+}
+
+fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
+    let mut flags = FnOptPresence::default();
+    for stmt in body {
+        match stmt {
+            Stmt::Let(_, None) => flags.set(FnOptPresence::LEADING_UNINIT_LOCAL),
+            Stmt::Let(_, Some(init)) => {
+                if misc::is_single_slot_array_init(init) {
+                    flags.set(FnOptPresence::LEADING_SINGLE_SLOT_ARRAY_INIT);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    match init {
+                        None => flags.set(FnOptPresence::LEADING_UNINIT_LOCAL),
+                        Some(expr) if misc::is_single_slot_array_init(expr) => {
+                            flags.set(FnOptPresence::LEADING_SINGLE_SLOT_ARRAY_INIT);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            Stmt::Const(_, _) => {}
+            _ => break,
+        }
+    }
+
+    struct Scanner {
+        flags: FnOptPresence,
+        in_closure: bool,
+    }
+    impl Visit for Scanner {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::ExprStmt(e) => {
+                    if !self.in_closure {
+                        self.flags.set(FnOptPresence::EXPR_STMT);
+                        if !self.flags.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
+                            && expr_is_dead_write_candidate(e)
+                        {
+                            self.flags.set(FnOptPresence::DEAD_WRITE_CANDIDATE);
+                        }
+                    }
+                    self.visit_expr(e);
+                }
+                Stmt::FunctionDecl { body, .. } => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    self.visit_stmts(body);
+                    self.in_closure = prev;
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Call(callee, _) => {
+                    if let Some(helper) = ast_util::rt_shim_member(callee) {
+                        match helper {
+                            ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
+                            ShimHelper::BytesStr => self.flags.set(FnOptPresence::RT_BYTES_STR),
+                            ShimHelper::StrBytes | ShimHelper::StrLen => {
+                                self.flags.set(FnOptPresence::RT_STR_VIEW);
+                            }
+                            ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
+                            ShimHelper::BstrIn => self.flags.set(FnOptPresence::RT_BSTR_IN),
+                            _ => {}
+                        }
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Binary(BinOp::Add, l, r) => {
+                    if ast_util::is_pos_zero(l) || ast_util::is_pos_zero(r) {
+                        self.flags.set(FnOptPresence::ZERO_ADD);
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Object(entries) => {
+                    if entries.len() == 2 && entries[0].0 == ptr::BUF && entries[1].0 == ptr::OFF {
+                        self.flags.set(FnOptPresence::SLOT_OBJ);
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Member(obj, prop) => {
+                    if matches!(obj.as_ref(), Expr::Ident(_))
+                        && (prop == ptr::BUF || prop == ptr::OFF)
+                    {
+                        self.flags.set(FnOptPresence::SLOT_PROP_READ);
+                    }
+                    self.visit_expr(obj);
+                }
+                Expr::Arrow(_, _) => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    walk_expr(self, expr);
+                    self.in_closure = prev;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        flags,
+        in_closure: false,
+    };
+    scanner.visit_stmts(body);
+    scanner.flags
+}
 
 /// Configuration flags controlling which local post-lowering AST passes run in
 /// [`super::function::lower_with_ascii`].
@@ -34,35 +207,73 @@ pub(super) fn run_local_passes(
     cfg: LocalOptConfig,
 ) {
     let _scope = crate::profile::scope("fn_opt.local_total");
-    if cfg.ast_dce {
-        let uninit_locals: HashSet<String> = declarations
-            .iter()
-            .filter(|(_, init)| init.is_none())
-            .map(|(name, _)| name.clone())
-            .collect();
-        crate::profile::time("fn_opt.ephemeral_box", || {
-            misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals);
-        });
-        crate::profile::time("fn_opt.fuse_bytes_str", || {
-            misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref);
-        });
-        crate::profile::time("fn_opt.zero_offset", || {
-            slot_fold::fold_zero_offset_arith(body);
-        });
-        crate::profile::time("fn_opt.slot_derefs", || {
-            slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
-        });
-        crate::profile::time("fn_opt.sfp_deref", || {
-            slot_fold::fold_sfp_deref_only(body, &uninit_locals);
-        });
-        crate::profile::time("fn_opt.dead_writes", || {
-            misc::eliminate_dead_local_writes(body, local_names);
-        });
-        crate::profile::time("fn_opt.unbox_slot_arr", || {
-            misc::unbox_single_slot_array_locals(body, declarations);
-        });
+    if !cfg.ast_dce && !cfg.bstr_enabled {
+        return;
     }
-    if cfg.bstr_enabled {
+    let presence = scan_fn_opt_presence(body);
+    if cfg.ast_dce {
+        let has_uninit = declarations.iter().any(|(_, init)| init.is_none());
+        let need_box = has_uninit && presence.has(FnOptPresence::RT_BOX);
+        let need_bytes_str = has_uninit
+            && presence.has(FnOptPresence::RT_BYTES_STR)
+            && presence.has(FnOptPresence::RT_STR_VIEW);
+        let need_slot_derefs = has_uninit
+            && presence.has(FnOptPresence::SLOT_OBJ)
+            && presence.has(FnOptPresence::SLOT_PROP_READ);
+        let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
+        if need_box || need_bytes_str || need_slot_derefs || need_sfp {
+            let uninit_locals: HashSet<String> = declarations
+                .iter()
+                .filter(|(_, init)| init.is_none())
+                .map(|(name, _)| name.clone())
+                .collect();
+            if need_box {
+                crate::profile::time("fn_opt.ephemeral_box", || {
+                    misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals);
+                });
+            }
+            if need_bytes_str {
+                crate::profile::time("fn_opt.fuse_bytes_str", || {
+                    misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref);
+                });
+            }
+            if presence.has(FnOptPresence::ZERO_ADD) {
+                crate::profile::time("fn_opt.zero_offset", || {
+                    slot_fold::fold_zero_offset_arith(body);
+                });
+            }
+            if need_slot_derefs {
+                crate::profile::time("fn_opt.slot_derefs", || {
+                    slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
+                });
+            }
+            if need_sfp {
+                crate::profile::time("fn_opt.sfp_deref", || {
+                    slot_fold::fold_sfp_deref_only(body, &uninit_locals);
+                });
+            }
+        } else if presence.has(FnOptPresence::ZERO_ADD) {
+            crate::profile::time("fn_opt.zero_offset", || {
+                slot_fold::fold_zero_offset_arith(body);
+            });
+        }
+        let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
+            || ((need_bytes_str || need_slot_derefs) && presence.has(FnOptPresence::EXPR_STMT));
+        if need_dead_writes {
+            crate::profile::time("fn_opt.dead_writes", || {
+                misc::eliminate_dead_local_writes(body, local_names);
+            });
+        }
+        if declarations
+            .iter()
+            .any(|(_, init)| init.as_ref().is_some_and(misc::is_single_slot_array_init))
+        {
+            crate::profile::time("fn_opt.unbox_slot_arr", || {
+                misc::unbox_single_slot_array_locals(body, declarations);
+            });
+        }
+    }
+    if cfg.bstr_enabled && presence.has(FnOptPresence::RT_BSTR_IN) {
         crate::profile::time("fn_opt.fold_bstr_in", || {
             misc::fold_bstr_in_bytes_stmts(body);
         });
@@ -73,25 +284,125 @@ pub(super) fn run_local_passes(
 /// [`super::function::finish`].
 pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     let _scope = crate::profile::scope("fn_opt.post_sroa_total");
-    let (local_names, uninit_locals) = super::ast_util::collect_fn_locals(params, body);
-    crate::profile::time("fn_opt.zero_offset", || {
-        slot_fold::fold_zero_offset_arith(body);
-    });
-    crate::profile::time("fn_opt.slot_derefs", || {
-        slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
-    });
-    crate::profile::time("fn_opt.sfp_deref", || {
-        slot_fold::fold_sfp_deref_only(body, &uninit_locals);
-    });
-    crate::profile::time("fn_opt.dead_writes", || {
-        misc::eliminate_dead_local_writes(body, &local_names);
-    });
-    crate::profile::time("fn_opt.unbox_slot_arr", || {
-        misc::unbox_single_slot_array_locals_in_body(body, params);
-    });
+    let presence = scan_fn_opt_presence(body);
+    if presence.has(FnOptPresence::ZERO_ADD) {
+        crate::profile::time("fn_opt.zero_offset", || {
+            slot_fold::fold_zero_offset_arith(body);
+        });
+    }
+    let has_uninit = presence.has(FnOptPresence::LEADING_UNINIT_LOCAL);
+    let need_slot_derefs = has_uninit
+        && presence.has(FnOptPresence::SLOT_OBJ)
+        && presence.has(FnOptPresence::SLOT_PROP_READ);
+    let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
+    let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
+        || (need_slot_derefs && presence.has(FnOptPresence::EXPR_STMT));
+    if need_slot_derefs || need_sfp || need_dead_writes {
+        let (local_names, uninit_locals) = ast_util::collect_fn_locals(params, body);
+        if need_slot_derefs {
+            crate::profile::time("fn_opt.slot_derefs", || {
+                slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
+            });
+        }
+        if need_sfp {
+            crate::profile::time("fn_opt.sfp_deref", || {
+                slot_fold::fold_sfp_deref_only(body, &uninit_locals);
+            });
+        }
+        if need_dead_writes {
+            crate::profile::time("fn_opt.dead_writes", || {
+                misc::eliminate_dead_local_writes(body, &local_names);
+            });
+        }
+    }
+    if presence.has(FnOptPresence::LEADING_SINGLE_SLOT_ARRAY_INIT) {
+        crate::profile::time("fn_opt.unbox_slot_arr", || {
+            misc::unbox_single_slot_array_locals_in_body(body, params);
+        });
+    }
 }
 
 /// Runs final post-speed cleanup inside [`super::function::finish`].
 pub(super) fn run_post_speed_cleanup(params: &[String], body: &mut Vec<Stmt>) {
     run_post_sroa_passes(params, body);
+}
+
+#[cfg(test)]
+mod tests {
+    use mires_jsast::jsast;
+
+    use super::*;
+
+    #[test]
+    fn presence_scan_tracks_exact_triggers_and_preserves_pipeline_output() {
+        // Pure scalar body with void call: zero `fn_opt` flags set except `EXPR_STMT`.
+        let plain = vec![
+            Stmt::ExprStmt(jsast::call(jsast::id("side_effect"), vec![jsast::id("x")])),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::id("x"),
+                jsast::num(1.0),
+            ))),
+        ];
+        let p_plain = scan_fn_opt_presence(&plain);
+        assert!(p_plain.has(FnOptPresence::EXPR_STMT));
+        assert!(!p_plain.has(FnOptPresence::DEAD_WRITE_CANDIDATE));
+        assert!(!p_plain.has(FnOptPresence::RT_BOX));
+        assert!(!p_plain.has(FnOptPresence::SLOT_OBJ));
+        assert!(!p_plain.has(FnOptPresence::RT_SFP));
+        assert!(!p_plain.has(FnOptPresence::ZERO_ADD));
+
+        // Combined post-SROA body exercising zero-offset, slot-deref, sfp, dead write, and unbox.
+        let mut body = vec![
+            jsast::lets(vec![
+                ("slot".to_owned(), None),
+                ("s".to_owned(), None),
+                ("dead".to_owned(), None),
+                ("cell".to_owned(), Some(jsast::array(Vec::new()))),
+            ]),
+            jsast::assign_stmt(
+                AssignTarget::ident("slot"),
+                ptr::slot(
+                    jsast::id("buf"),
+                    jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("i")),
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("dead"), jsast::num(99.0)),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("cell"), jsast::num(0.0)),
+                jsast::binary(
+                    BinOp::Add,
+                    ptr::slot_element(jsast::id("slot")),
+                    ptr::slot_element(jsast::id("s")),
+                ),
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("cell"), jsast::num(0.0)))),
+        ];
+        let p = scan_fn_opt_presence(&body);
+        assert!(p.has(FnOptPresence::LEADING_UNINIT_LOCAL));
+        assert!(p.has(FnOptPresence::LEADING_SINGLE_SLOT_ARRAY_INIT));
+        assert!(p.has(FnOptPresence::ZERO_ADD));
+        assert!(p.has(FnOptPresence::SLOT_OBJ));
+        assert!(p.has(FnOptPresence::SLOT_PROP_READ));
+        assert!(p.has(FnOptPresence::RT_SFP));
+        assert!(p.has(FnOptPresence::DEAD_WRITE_CANDIDATE));
+
+        run_post_sroa_passes(
+            &["buf".to_owned(), "i".to_owned(), "p".to_owned()],
+            &mut body,
+        );
+        let js = jsast::stmt_to_string(&Stmt::Block(body));
+        assert!(
+            js.contains("buf[i]")
+                && !js.contains("slot =")
+                && !js.contains("__rt.sfp")
+                && !js.contains("dead =")
+                && !js.contains("cell[0]"),
+            "expected all gated post-SROA passes to run:\n{js}"
+        );
+    }
 }

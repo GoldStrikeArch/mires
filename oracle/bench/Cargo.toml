@@ -11,6 +11,9 @@ members = [
     "bench_flate2",
     "bench_url",
     "bench_sha2",
+    "bench_rustfft",
+    "bench_sqlparser",
+    "bench_chacha20poly1305",
     "bench_native",
 ]
 

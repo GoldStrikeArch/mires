@@ -14,12 +14,15 @@ use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, VerifiedFunc};
 
 use super::super::cfg::Cfg;
-use super::super::observed_carriers;
 use super::cost::{CostModel, CostPolicy};
 use super::eligibility::{
     count_direct_sites, has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
 };
-use super::remap::{InternsPool, Metadata, PreImportedCallee, UniverseKey};
+use super::remap::{
+    DenseScratch, InternsDelta, InternsPool, InternsView, Metadata, SameUnivGraphCache,
+    ScratchBackend, UniverseKey,
+};
+use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
 use super::sites::SiteCollector;
 use super::worker::CallerWorker;
 use super::{
@@ -44,6 +47,7 @@ const SIZE_WAVE_CHUNK: usize = 256;
 pub(super) struct LookupOverlay<'m> {
     pub(super) funcs: BTreeMap<JsName, Arc<VerifiedFunc<PreAbi>>>,
     pub(super) metadata: BTreeMap<JsName, Metadata<'m>>,
+    pub(super) deltas: BTreeMap<JsName, Arc<InternsDelta>>,
     pub(super) sizes: BTreeMap<JsName, u64>,
 }
 
@@ -87,6 +91,11 @@ impl<'a, 'm> SiteLookup<'a, 'm> {
 
     pub(super) fn orig_universe(&self, name: &JsName) -> Option<&'m Interns> {
         self.metadata.get(name).map(|meta| meta.universe)
+    }
+
+    pub(super) fn delta(&self, name: &JsName) -> Option<&'a InternsDelta> {
+        self.overlay
+            .and_then(|overlay| overlay.deltas.get(name).map(Arc::as_ref))
     }
 
     pub(super) fn size(&self, base_sizes: &BTreeMap<JsName, u64>, name: &JsName) -> Option<u64> {
@@ -215,26 +224,103 @@ pub(super) struct InlinedBatch<'m> {
     pub(super) used_pool_interns: bool,
 }
 
-pub(super) struct ImportBackend<'p>(pub(super) &'p mut InternsPool);
+/// Read-only interns lookup strategy shared by [`SiteCollector`] across sequential pool runs and
+/// parallel DAG/wave workers.
+#[derive(Clone, Copy)]
+pub(super) enum InternsResolver<'a> {
+    Pool(&'a InternsPool),
+    Direct { caller: &'a Interns },
+}
 
-impl ImportBackend<'_> {
-    pub(super) fn pool(&self) -> &InternsPool {
-        self.0
+impl<'a> InternsResolver<'a> {
+    pub(super) fn caller_interns<'b>(self, meta: &'b Metadata<'_>) -> &'b Interns
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Pool(pool) => pool.interns_of(meta),
+            Self::Direct { caller } => caller,
+        }
     }
 
-    pub(super) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
-        self.0.interns_of(meta)
+    pub(super) fn callee_view<'b>(
+        self,
+        provider: &'b Metadata<'_>,
+        delta: Option<&'b InternsDelta>,
+    ) -> InternsView<'b>
+    where
+        'a: 'b,
+    {
+        if let Some(delta) = delta {
+            return InternsView::Delta {
+                base: provider.interns.as_ref(),
+                delta,
+            };
+        }
+        match self {
+            Self::Pool(pool) => InternsView::Full(pool.interns_of(provider)),
+            Self::Direct { .. } => InternsView::Full(provider.interns.as_ref()),
+        }
+    }
+}
+
+pub(super) enum ImportBackend<'a, 'w, 'p> {
+    Pool(&'p mut InternsPool),
+    Scratch(ScratchBackend<'a, 'w, 'p>),
+}
+
+impl ImportBackend<'_, '_, '_> {
+    pub(super) fn resolver<'b>(&'b self, caller_meta: &'b Metadata<'_>) -> InternsResolver<'b> {
+        match self {
+            Self::Pool(pool) => InternsResolver::Pool(pool),
+            Self::Scratch(scratch) => InternsResolver::Direct {
+                caller: scratch.caller_interns(caller_meta),
+            },
+        }
+    }
+
+    pub(super) fn caller_interns<'b>(&'b self, meta: &'b Metadata<'_>) -> &'b Interns {
+        match self {
+            Self::Pool(pool) => pool.interns_of(meta),
+            Self::Scratch(scratch) => scratch.caller_interns(meta),
+        }
+    }
+
+    pub(super) fn callee_view<'b>(
+        &'b self,
+        provider: &'b Metadata<'_>,
+        delta: Option<&'b InternsDelta>,
+    ) -> InternsView<'b> {
+        if let Some(delta) = delta {
+            return InternsView::Delta {
+                base: provider.interns.as_ref(),
+                delta,
+            };
+        }
+        match self {
+            Self::Pool(pool) => InternsView::Full(pool.interns_of(provider)),
+            Self::Scratch(_) => InternsView::Full(provider.interns.as_ref()),
+        }
     }
 
     pub(super) fn import<'m>(
         &mut self,
         caller: &Metadata<'m>,
-        provider: &Metadata<'m>,
-        _callee: &JsName,
+        provider: &Metadata<'_>,
+        provider_delta: Option<&InternsDelta>,
         body: &Func,
         call: OriginId,
     ) -> Result<(Func, Metadata<'m>, bool), InlineDecline> {
-        self.0.import_into(caller, provider, body, call)
+        match self {
+            Self::Pool(pool) => {
+                debug_assert!(
+                    provider_delta.is_none(),
+                    "sequential pool backend never reads overlay deltas"
+                );
+                pool.import_into(caller, provider, body, call)
+            }
+            Self::Scratch(scratch) => scratch.import(caller, provider, provider_delta, body, call),
+        }
     }
 }
 
@@ -263,9 +349,9 @@ pub(super) struct CallerWorkResult<'m> {
 struct ModifiedSnapshot<'m> {
     func: Arc<VerifiedFunc<PreAbi>>,
     metadata: Metadata<'m>,
-    /// `Some` iff the callee accepted a cross-universe inline and its `Func` indexes into this
-    /// worker-built `Interns` table rather than its original object universe.
-    interns: Option<Arc<Interns>>,
+    /// `Some` iff the callee accepted a cross-universe inline that appended entries beyond its
+    /// base `Interns` table; `None` when its `Func` indexes strictly into its base `Interns`.
+    delta: Option<Arc<InternsDelta>>,
     bytes: u64,
 }
 
@@ -279,7 +365,7 @@ struct CompletedSnapshot<'m> {
 struct MemberOutcome<'m> {
     node_i: usize,
     work_res: CallerWorkResult<'m>,
-    worker_interns: Option<Arc<Interns>>,
+    worker_delta: Option<Arc<InternsDelta>>,
 }
 
 struct SccOutcome<'m> {
@@ -338,6 +424,8 @@ struct DagSharedCx<'a, 'w, 'm> {
     metadata: &'a BTreeMap<JsName, Metadata<'w>>,
     orig_metadata: &'a BTreeMap<JsName, Metadata<'m>>,
     dag: &'a InlineDag,
+    scratch_pool: &'a UniverseScratchPool,
+    graph_cache: &'a SameUnivGraphCache,
 }
 
 /// Shared execution context across callers for one inliner pass.
@@ -447,7 +535,7 @@ impl<'a> InlineCx<'a> {
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
-            pool: &self.pool,
+            resolver: InternsResolver::Pool(&self.pool),
             recursive: &self.recursive,
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
@@ -465,7 +553,7 @@ impl<'a> InlineCx<'a> {
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
-            pool: &self.pool,
+            resolver: InternsResolver::Pool(&self.pool),
             recursive: &self.recursive,
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
@@ -503,7 +591,7 @@ impl<'a> InlineCx<'a> {
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
-            pool: &self.pool,
+            resolver: InternsResolver::Pool(&self.pool),
             recursive: &self.recursive,
             base_mutual_callees: &self.inlined_mutual_callees,
             local_mutual_callees: &[],
@@ -589,7 +677,7 @@ impl<'a> InlineCx<'a> {
                 {
                     continue;
                 }
-                let callee_interns = self.pool.interns_of(callee_meta);
+                let callee_interns = InternsView::Full(self.pool.interns_of(callee_meta));
                 if collector.is_protected_callee(callee, callee_func, callee_interns)
                     || collector.is_protected_const_encode_utf8_site(
                         func,
@@ -945,6 +1033,9 @@ impl<'a> InlineCx<'a> {
             .then(|| wave_metadata_view(metadata, &self.pool, &self.committed_universes));
         let active_metadata: &BTreeMap<JsName, Metadata<'_>> =
             wave_meta_storage.as_ref().unwrap_or(metadata);
+        let worker_count = workers.min(chunk.len()).max(1);
+        let scratch_pool = UniverseScratchPool::new(worker_count);
+        let graph_cache = SameUnivGraphCache::default();
         let shared = DagSharedCx {
             config: &self.config,
             policy: self.cost.policy,
@@ -958,13 +1049,14 @@ impl<'a> InlineCx<'a> {
             metadata: active_metadata,
             orig_metadata: metadata,
             dag,
+            scratch_pool: &scratch_pool,
+            graph_cache: &graph_cache,
         };
         let mut exec_order: Vec<usize> = (0..chunk.len()).collect();
         exec_order.sort_by(|&a, &b| dag.scc_priority[chunk[b]].cmp(&dag.scc_priority[chunk[a]]));
-        let worker_count = workers.min(chunk.len()).max(1);
         let mut outcomes: Vec<Option<SccOutcome<'m>>> = (0..chunk.len()).map(|_| None).collect();
         if worker_count <= 1 {
-            let mut worker_pool = InternsPool::new();
+            let mut dense_scratch = DenseScratch::default();
             let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
             for &slot in &exec_order {
                 let (_, outcome) = execute_dag_scc(
@@ -972,7 +1064,7 @@ impl<'a> InlineCx<'a> {
                     &[],
                     &shared,
                     &empty_committed,
-                    &mut worker_pool,
+                    &mut dense_scratch,
                     false,
                 );
                 outcomes[slot] = Some(outcome);
@@ -985,7 +1077,7 @@ impl<'a> InlineCx<'a> {
                         std::thread::Builder::new()
                             .stack_size(WORKER_STACK_SIZE)
                             .spawn_scoped(scope, || {
-                                let mut worker_pool = InternsPool::new();
+                                let mut dense_scratch = DenseScratch::default();
                                 let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
                                 let mut local = Vec::new();
                                 loop {
@@ -999,7 +1091,7 @@ impl<'a> InlineCx<'a> {
                                         &[],
                                         &shared,
                                         &empty_committed,
-                                        &mut worker_pool,
+                                        &mut dense_scratch,
                                         false,
                                     );
                                     local.push((slot, outcome));
@@ -1052,6 +1144,9 @@ impl<'a> InlineCx<'a> {
                 unfinished_sccs: dag.sccs.len(),
             });
             let cvar = Condvar::new();
+            let worker_count = workers.min(dag.sccs.len()).max(1);
+            let scratch_pool = UniverseScratchPool::new(worker_count);
+            let graph_cache = SameUnivGraphCache::default();
             let shared = DagSharedCx {
                 config: &self.config,
                 policy: self.cost.policy,
@@ -1065,8 +1160,9 @@ impl<'a> InlineCx<'a> {
                 metadata: &*metadata,
                 orig_metadata: &*metadata,
                 dag,
+                scratch_pool: &scratch_pool,
+                graph_cache: &graph_cache,
             };
-            let worker_count = workers.min(dag.sccs.len()).max(1);
             if worker_count <= 1 {
                 dag_worker_loop(&state_lock, &cvar, &shared);
             } else {
@@ -1141,7 +1237,7 @@ impl<'a> InlineCx<'a> {
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) -> bool {
         for member in &mut outcome.members {
-            member.worker_interns = None;
+            member.worker_delta = None;
         }
         if dag.dependents[scc_idx].is_empty() {
             drop(outcome);
@@ -1189,11 +1285,11 @@ impl<'a> InlineCx<'a> {
             {
                 self.stats.hit_program_budget = true;
             }
-            let remap_failed = if let (Some(acc), Some(worker_interns)) =
-                (work_res.accepted.as_mut(), member.worker_interns)
+            let remap_failed = if let (Some(acc), Some(worker_delta)) =
+                (work_res.accepted.as_mut(), member.worker_delta)
             {
                 if acc.used_pool_interns {
-                    !self.remap_worker_accepted_into_pool(caller, acc, worker_interns, metadata)
+                    !self.remap_worker_accepted_into_pool(caller, acc, &worker_delta, metadata)
                 } else {
                     false
                 }
@@ -1215,50 +1311,33 @@ impl<'a> InlineCx<'a> {
         false
     }
 
-    /// Remaps an accepted worker `Func` and its `OriginTable` from the worker's private `Interns`
-    /// into canonical `self.pool` in deterministic commit order. Returns `false` if remapping or
-    /// re-verification declines, signalling the caller to fall back to sequential execution.
+    /// Merges an accepted worker's compact [`InternsDelta`] into canonical `self.pool` in O(|delta|)
+    /// time in deterministic commit order. Returns `false` if merging or remapping declines,
+    /// signalling the caller to fall back to sequential execution.
     fn remap_worker_accepted_into_pool<'m>(
         &mut self,
         caller: &JsName,
         acc: &mut AcceptedCaller<'m>,
-        worker_interns: Arc<Interns>,
+        worker_delta: &InternsDelta,
         metadata: &BTreeMap<JsName, Metadata<'m>>,
     ) -> bool {
         let Some(base_meta) = metadata.get(caller) else {
             return false;
         };
-        let owned_interns = Arc::try_unwrap(worker_interns).unwrap_or_else(|arc| (*arc).clone());
-        let provider_meta = Metadata {
-            universe: base_meta.universe,
-            interns: Cow::Owned(owned_interns),
-            origins: acc.metadata.origins.as_deref().map(Cow::Borrowed),
-            header: base_meta.header,
-            summary: acc.metadata.summary.as_deref().map(Cow::Borrowed),
-        };
-        let import_res = self
+        if self
             .pool
-            .pre_import_callee(base_meta, &provider_meta, acc.func.as_func());
-        // Evict source-pointer cache entries BEFORE `provider_meta` drops so glibc tcache address
-        // reuse cannot trigger ABA while keeping peak RSS bounded to one worker `Interns` at once.
-        self.pool
-            .evict_source_interns(provider_meta.interns.as_ref());
-        drop(provider_meta);
-        match import_res {
-            Ok(Some(PreImportedCallee { func, origins })) => {
-                let carriers = observed_carriers(&func);
-                let table = &self.pool.interns_of(base_meta).types;
-                let Ok(verified) = func.into_verified_carriers::<PreAbi>(table, carriers) else {
-                    return false;
-                };
-                acc.func = verified;
-                acc.metadata.interns = Cow::Borrowed(base_meta.universe);
-                acc.metadata.origins = origins.map(Cow::Owned);
-                true
-            }
-            Ok(None) => true,
-            Err(_) => false,
+            .apply_delta(
+                base_meta,
+                worker_delta,
+                &mut acc.func,
+                &mut acc.metadata.origins,
+            )
+            .is_err()
+        {
+            return false;
         }
+        acc.metadata.interns = Cow::Borrowed(base_meta.universe);
+        true
     }
 
     fn run_caller_sequential<'m>(
@@ -1303,7 +1382,7 @@ impl<'a> InlineCx<'a> {
             return SeqCommitSummary::default();
         };
         let lookup = SiteLookup::plain(funcs, metadata);
-        let backend = ImportBackend(&mut self.pool);
+        let backend = ImportBackend::Pool(&mut self.pool);
         let worker = CallerWorker {
             config: &self.config,
             sizes: &self.sizes,
@@ -1453,10 +1532,7 @@ fn wave_metadata_view<'w>(
                 } else {
                     Metadata {
                         universe: orig.universe,
-                        interns: match &orig.interns {
-                            Cow::Borrowed(b) => Cow::Borrowed(*b),
-                            Cow::Owned(o) => Cow::Owned(o.clone()),
-                        },
+                        interns: Cow::Borrowed(orig.interns.as_ref()),
                         origins: orig.origins.as_deref().map(Cow::Borrowed),
                         header: orig.header,
                         summary: orig.summary.as_deref().map(Cow::Borrowed),
@@ -1518,7 +1594,7 @@ fn dag_worker_loop<'m>(
     cvar: &Condvar,
     shared: &DagSharedCx<'_, 'm, 'm>,
 ) {
-    let mut worker_pool = InternsPool::new();
+    let mut dense_scratch = DenseScratch::default();
     let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
     loop {
         let (scc_idx, dep_snapshots) = {
@@ -1549,7 +1625,7 @@ fn dag_worker_loop<'m>(
             &dep_snapshots,
             shared,
             &empty_committed,
-            &mut worker_pool,
+            &mut dense_scratch,
             true,
         );
         drop(dep_snapshots);
@@ -1613,31 +1689,16 @@ fn take_external_dep_snapshots<'m>(
     snaps
 }
 
-fn overlay_metadata_for<'w, 'm: 'w>(
-    orig_meta: &Metadata<'w>,
+fn overlay_metadata_for<'a, 'w: 'a, 'm: 'w>(
+    orig_meta: &'a Metadata<'w>,
     modified: &ModifiedSnapshot<'m>,
-) -> (Metadata<'w>, bool) {
-    match &modified.interns {
-        Some(arc) => (
-            Metadata {
-                universe: orig_meta.universe,
-                interns: Cow::Owned((**arc).clone()),
-                origins: modified.metadata.origins.clone(),
-                header: orig_meta.header,
-                summary: modified.metadata.summary.clone(),
-            },
-            true,
-        ),
-        None => (
-            Metadata {
-                universe: orig_meta.universe,
-                interns: Cow::Borrowed(orig_meta.universe),
-                origins: modified.metadata.origins.clone(),
-                header: orig_meta.header,
-                summary: modified.metadata.summary.clone(),
-            },
-            false,
-        ),
+) -> Metadata<'a> {
+    Metadata {
+        universe: orig_meta.universe,
+        interns: Cow::Borrowed(orig_meta.interns.as_ref()),
+        origins: modified.metadata.origins.clone(),
+        header: orig_meta.header,
+        summary: modified.metadata.summary.clone(),
     }
 }
 
@@ -1653,19 +1714,18 @@ fn empty_work_result<'m>() -> CallerWorkResult<'m> {
     }
 }
 
-fn execute_dag_scc<'w, 'm: 'w>(
+fn execute_dag_scc<'a, 'w: 'a, 'm: 'w>(
     scc_idx: usize,
     dep_snapshots: &[(usize, CompletedSnapshot<'m>)],
-    shared: &DagSharedCx<'_, 'w, 'm>,
+    shared: &DagSharedCx<'a, 'w, 'm>,
     empty_committed: &BTreeSet<UniverseKey>,
-    worker_pool: &mut InternsPool,
+    dense_scratch: &mut DenseScratch,
     track_snapshots: bool,
 ) -> (Vec<(usize, CompletedSnapshot<'m>)>, SccOutcome<'m>) {
     let members = &shared.dag.sccs[scc_idx];
     let is_cyclic = members.len() > 1;
 
-    let mut overlay: LookupOverlay<'w> = LookupOverlay::default();
-    let mut overlay_has_owned_interns = false;
+    let mut overlay: LookupOverlay<'a> = LookupOverlay::default();
     let mut any_dep_modified = false;
     let mut local_mutual = shared.base_mutual_callees.clone();
     for (callee_i, snap) in dep_snapshots {
@@ -1674,12 +1734,16 @@ fn execute_dag_scc<'w, 'm: 'w>(
         if let Some(modified) = &snap.modified {
             let callee_name = &shared.dag.nodes[*callee_i];
             if let Some(orig_meta) = shared.metadata.get(callee_name) {
-                let (ov_meta, is_owned) = overlay_metadata_for(orig_meta, modified);
-                overlay_has_owned_interns |= is_owned;
+                let ov_meta = overlay_metadata_for(orig_meta, modified);
                 overlay
                     .funcs
                     .insert(callee_name.clone(), Arc::clone(&modified.func));
                 overlay.metadata.insert(callee_name.clone(), ov_meta);
+                if let Some(delta) = &modified.delta {
+                    overlay
+                        .deltas
+                        .insert(callee_name.clone(), Arc::clone(delta));
+                }
                 overlay.sizes.insert(callee_name.clone(), modified.bytes);
             }
         }
@@ -1713,7 +1777,7 @@ fn execute_dag_scc<'w, 'm: 'w>(
             member_outcomes.push(MemberOutcome {
                 node_i,
                 work_res: empty_work_result(),
-                worker_interns: None,
+                worker_delta: None,
             });
             continue;
         }
@@ -1735,7 +1799,7 @@ fn execute_dag_scc<'w, 'm: 'w>(
             member_outcomes.push(MemberOutcome {
                 node_i,
                 work_res: empty_work_result(),
-                worker_interns: None,
+                worker_delta: None,
             });
             continue;
         };
@@ -1745,23 +1809,16 @@ fn execute_dag_scc<'w, 'm: 'w>(
             metadata: shared.metadata,
             overlay: (!overlay.funcs.is_empty()).then_some(&overlay),
         };
-        let caller_uk = InternsPool::universe_key(current_metadata);
-
-        // When `overlay` contains transient `Cow::Owned` worker `Interns`, run this caller on a
-        // fresh `InternsPool` so its `cross_univ_verified` cache never outlives `overlay` (zero
-        // ABA address-reuse hazard). Otherwise reuse the worker thread's `same_univ_cache` and
-        // unconditionally `finalize_universe(caller_uk)` after the caller finishes so callers
-        // never share cross-universe `Interns` state across worker invocations.
-        let mut isolated_pool: Option<InternsPool> =
-            overlay_has_owned_interns.then(InternsPool::new);
-        let active_pool: &mut InternsPool = isolated_pool.as_mut().unwrap_or(worker_pool);
+        let caller_base = current_metadata.interns.as_ref();
 
         let mut collect_stats = InlineStats::default();
         let sites = {
             let collector = SiteCollector {
                 config: shared.config,
                 policy: shared.policy,
-                pool: active_pool,
+                resolver: InternsResolver::Direct {
+                    caller: caller_base,
+                },
                 recursive: shared.recursive,
                 base_mutual_callees: &local_mutual,
                 local_mutual_callees: &[],
@@ -1775,11 +1832,21 @@ fn execute_dag_scc<'w, 'm: 'w>(
             )
         };
 
-        let (work_res, worker_interns) = if sites.is_empty() {
+        let (work_res, worker_delta) = if sites.is_empty() {
             let mut empty = empty_work_result();
             empty.stats = collect_stats;
             (empty, None)
         } else {
+            let caller_meta_view = Metadata {
+                universe: current_metadata.universe,
+                interns: Cow::Borrowed(caller_base),
+                origins: current_metadata.origins.as_deref().map(Cow::Borrowed),
+                header: current_metadata.header,
+                summary: current_metadata.summary.as_deref().map(Cow::Borrowed),
+            };
+            let mut checked_out: Option<CheckedOutUniverse<'_>> = None;
+            let mut cross_verified = BTreeMap::new();
+            let caller_base_key = UniverseKey::of_interns(caller_base);
             let worker = CallerWorker {
                 config: shared.config,
                 sizes: shared.sizes,
@@ -1791,23 +1858,45 @@ fn execute_dag_scc<'w, 'm: 'w>(
                     budget: shared.budget,
                     growth: running_growth,
                 },
-                backend: ImportBackend(active_pool),
+                backend: ImportBackend::Scratch(ScratchBackend {
+                    scratch_pool: shared.scratch_pool,
+                    graph_cache: shared.graph_cache,
+                    dense_scratch,
+                    caller_base_key,
+                    caller_base,
+                    checked_out: &mut checked_out,
+                    cross_verified: &mut cross_verified,
+                }),
                 stats: collect_stats,
                 mutual_inlined: Vec::new(),
             };
-            let res = worker.process_caller(caller, func, current_metadata.clone(), &sites, lookup);
-            let extracted = active_pool.finalize_universe(caller_uk);
-            let interns_arc = if res
-                .accepted
-                .as_ref()
-                .is_some_and(|acc| acc.used_pool_interns)
-            {
-                extracted.map(Arc::new)
+            let mut res = worker.process_caller(caller, func, caller_meta_view, &sites, lookup);
+            let delta_arc = if let Some(acc) = res.accepted.as_mut() {
+                if acc.used_pool_interns {
+                    if let Some(co) = checked_out.as_ref() {
+                        let delta = co.extract_delta();
+                        if delta.is_empty() {
+                            // Every referenced entry already lived in `caller_base`: suppress the
+                            // empty delta so upward same-universe callers stay on the zero-copy
+                            // fast path and `dag_commit` skips remapping/re-verification.
+                            acc.used_pool_interns = false;
+                            None
+                        } else {
+                            Some(Arc::new(delta))
+                        }
+                    } else {
+                        acc.used_pool_interns = false;
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                drop(extracted);
                 None
             };
-            (rebind_work_result(res, orig_metadata), interns_arc)
+            // Drop guard immediately rolls back in O(delta) and returns the pristine table.
+            drop(checked_out);
+            (rebind_work_result(res, orig_metadata), delta_arc)
         };
 
         if let Some(peak) = work_res.peak_budget_checked_delta {
@@ -1829,14 +1918,18 @@ fn execute_dag_scc<'w, 'm: 'w>(
                         header: orig_metadata.header,
                         summary: acc.metadata.summary.clone(),
                     },
-                    interns: worker_interns.clone(),
+                    delta: worker_delta.clone(),
                     bytes: acc.bytes,
                 };
                 if is_cyclic {
-                    let (ov_meta, is_owned) = overlay_metadata_for(current_metadata, &m);
-                    overlay_has_owned_interns |= is_owned;
+                    let ov_meta = overlay_metadata_for(current_metadata, &m);
                     overlay.funcs.insert(caller.clone(), Arc::clone(&m.func));
                     overlay.metadata.insert(caller.clone(), ov_meta);
+                    if let Some(delta) = &m.delta {
+                        overlay.deltas.insert(caller.clone(), Arc::clone(delta));
+                    } else {
+                        overlay.deltas.remove(caller);
+                    }
                     overlay.sizes.insert(caller.clone(), m.bytes);
                 }
                 if has_ext_consumers {
@@ -1864,7 +1957,7 @@ fn execute_dag_scc<'w, 'm: 'w>(
         member_outcomes.push(MemberOutcome {
             node_i,
             work_res,
-            worker_interns,
+            worker_delta,
         });
     }
 
@@ -2185,7 +2278,7 @@ mod tests {
         let unmod_spec = MemberOutcome {
             node_i: 0,
             work_res: empty_work_result(),
-            worker_interns: None,
+            worker_delta: None,
         };
         assert!(sequential_matches_speculative(
             &caller,
@@ -2210,7 +2303,7 @@ mod tests {
                 }),
                 ..empty_work_result()
             },
-            worker_interns: None,
+            worker_delta: None,
         };
         let same_seq = SeqCommitSummary {
             modified: true,
@@ -2322,5 +2415,220 @@ mod tests {
         assert_eq!(count_of("mid_a"), 1);
         assert_eq!(count_of("mid_b"), 1);
         assert_eq!(count_of("root"), 0, "top-level root has zero consumers");
+    }
+
+    #[test]
+    fn empty_delta_cross_universe_inline_skips_pool_promotion_and_non_empty_delta_is_deterministic()
+    {
+        let header_a = make_header("crate_a");
+        let header_b = make_header("crate_b");
+
+        let make_intrinsic_leaf = |interns: &mut Interns, id: u64, intr_name: &str| -> Func {
+            let intr = interns.intern_str(intr_name);
+            let mut b = FuncBuilder::new(make_item(id), make_sig(1));
+            let p = b.param(I32, O);
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: intr,
+                    types: vec![I32],
+                    fallback: None,
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let run_case = |speed: bool, with_extra_str: bool, workers: usize| {
+            let mut interns_a = make_i32_interns();
+            let mut interns_b = make_i32_interns();
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+                BTreeMap::new();
+            let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+            let mut is_a: BTreeSet<JsName> = BTreeSet::new();
+
+            let mut raw_a: Vec<(String, Func)> = Vec::new();
+            let mut raw_b: Vec<(String, Func)> = Vec::new();
+            for i in 0..3u64 {
+                let leaf = if with_extra_str {
+                    make_intrinsic_leaf(&mut interns_b, 200 + i, &format!("black_box_{i}"))
+                } else {
+                    make_leaf(200 + i, i + 1)
+                };
+                raw_b.push((format!("b_{i}"), leaf));
+            }
+            for i in 0..6u64 {
+                let target = format!("b_{}", i % 3);
+                raw_a.push((
+                    format!("a_mid_{i}"),
+                    make_caller(&mut interns_a, 100 + i, &[(200 + (i % 3), &target)]),
+                ));
+            }
+            for i in 0..4u64 {
+                let m1 = format!("a_mid_{i}");
+                let m2 = format!("a_mid_{}", (i + 1) % 6);
+                raw_a.push((
+                    format!("a_top_{i}"),
+                    make_caller(
+                        &mut interns_a,
+                        150 + i,
+                        &[(100 + i, &m1), (100 + ((i + 1) % 6), &m2)],
+                    ),
+                ));
+            }
+
+            for (name, f) in raw_a {
+                let jn = JsName::new(name);
+                let v = f.into_verified::<PreAbi>(&interns_a.types).expect("a ok");
+                sizes.insert(jn.clone(), 160);
+                funcs.insert(jn.clone(), Ok(v));
+                is_a.insert(jn);
+            }
+            for (name, f) in raw_b {
+                let jn = JsName::new(name);
+                let v = f.into_verified::<PreAbi>(&interns_b.types).expect("b ok");
+                sizes.insert(jn.clone(), 80);
+                funcs.insert(jn, Ok(v));
+            }
+
+            let interns_map: BTreeMap<JsName, &Interns> = funcs
+                .keys()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        if is_a.contains(n) {
+                            &interns_a
+                        } else {
+                            &interns_b
+                        },
+                    )
+                })
+                .collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|n| {
+                    let (u, h) = if is_a.contains(n) {
+                        (&interns_a, &header_a)
+                    } else {
+                        (&interns_b, &header_b)
+                    };
+                    (
+                        n.clone(),
+                        Metadata {
+                            universe: u,
+                            interns: Cow::Borrowed(u),
+                            origins: None,
+                            header: Some(h),
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+
+            let (stats, shared_interns) = InlineCx::new(
+                InlineConfig {
+                    graph: &graph,
+                    items: &ItemIndex::new(),
+                    measure: &|_, func, meta| {
+                        let calls = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                            .count() as u64;
+                        let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+                        let refs = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter_map(|op| match op.kind {
+                                OpKind::Call {
+                                    callee: RCallee::Direct { link_name, .. },
+                                    ..
+                                } => meta
+                                    .interns
+                                    .str(link_name)
+                                    .map(|s| JsName::new(s.to_owned())),
+                                _ => None,
+                            })
+                            .collect();
+                        Some((80 + ops * 6 + calls * 60, refs))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: if speed { 100_000 } else { 2_000 },
+                    sizes: &sizes,
+                    allow_std_post_repr: speed,
+                    profile: speed.then_some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
+                },
+                true,
+                None,
+            )
+            .run_with_workers(&mut funcs, &mut metadata, workers);
+
+            let a_uk = UniverseKey::of_interns(&interns_a).as_raw();
+            if !with_extra_str {
+                // Empty deltas must suppress pool promotion completely!
+                assert!(
+                    shared_interns.is_empty(),
+                    "empty-delta cross-universe inlines should not promote caller universe"
+                );
+            } else {
+                let committed = shared_interns
+                    .get(&a_uk)
+                    .expect("non-empty delta promotes caller universe");
+                for name in &is_a {
+                    let f = funcs[name].as_ref().expect("ok");
+                    f.verify(&committed.types)
+                        .expect("func verifies against committed interns");
+                    for block in &f.blocks {
+                        for op in block.all_ops() {
+                            if let OpKind::Intrinsic { name: intr_id, .. } = op.kind {
+                                let resolved = committed
+                                    .str(intr_id)
+                                    .expect("remapped intrinsic StrId exists");
+                                assert!(resolved.starts_with("black_box_"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let out: BTreeMap<JsName, Func> = funcs
+                .into_iter()
+                .map(|(k, v)| (k, v.expect("ok").as_func().clone()))
+                .collect();
+            (stats, out, shared_interns.get(&a_uk).cloned())
+        };
+
+        for speed in [false, true] {
+            for with_extra_str in [false, true] {
+                let (s1, f1, i1) = run_case(speed, with_extra_str, 1);
+                let (s8, f8, i8) = run_case(speed, with_extra_str, 8);
+                assert!(s1.applied > 0);
+                assert!(s1.cross_object_applied > 0);
+                assert_eq!(
+                    s1, s8,
+                    "stats mismatch (speed={speed}, extra={with_extra_str})"
+                );
+                assert_eq!(
+                    f1, f8,
+                    "funcs mismatch (speed={speed}, extra={with_extra_str})"
+                );
+                assert_eq!(
+                    i1.as_deref(),
+                    i8.as_deref(),
+                    "interns mismatch (speed={speed}, extra={with_extra_str})"
+                );
+            }
+        }
     }
 }

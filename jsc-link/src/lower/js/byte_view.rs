@@ -463,6 +463,20 @@ fn classify_ty(table: &TypeTable, ty: TypeId) -> Option<ByteKind> {
     }
 }
 
+fn is_const_u8_slice(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::SliceAddress { length: 0, .. } => true,
+        ConstTree::Reference(inner) => match inner.as_ref() {
+            ConstTree::Aggregate(elems) | ConstTree::Slice(elems) => elems
+                .iter()
+                .all(|elem| matches!(elem, ConstTree::Scalar { bits, bytes: 1 } if *bits <= 255)),
+            ConstTree::SliceAddress { length: 0, .. } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(super) fn const_u8_slice_str(tree: &ConstTree) -> Option<String> {
     match tree {
         ConstTree::SliceAddress { length: 0, .. } => Some(String::new()),
@@ -537,7 +551,7 @@ fn is_reusable_base_str(func: &Func, plan: Option<&Plan>, mut base: ValueId) -> 
                     } if func.blocks.iter().any(|b| {
                         b.all_ops().any(|o| {
                             o.result == Some(*src)
-                                && matches!(&o.kind, OpKind::Const(t) if const_u8_slice_str(t).is_some())
+                                && matches!(&o.kind, OpKind::Const(t) if is_const_u8_slice(t))
                         })
                     }) =>
                     {
@@ -645,6 +659,7 @@ pub(super) fn analyze(
 fn func_may_have_byte_view_seed(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
     param_roots: &[(usize, ByteStrParam)],
 ) -> bool {
     if !param_roots.is_empty()
@@ -657,26 +672,74 @@ fn func_may_have_byte_view_seed(
     {
         return true;
     }
-    if func.values.iter().any(|v| {
-        is_immutable_str_ref(table, v.ty)
-            || is_immutable_byte_slice(table, v.ty)
-            || is_const_str_raw(table, v.ty)
-    }) {
-        return true;
+    let mut has_const_u8_arr = false;
+    let mut has_byte_arr_to_slice_coercion = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            match &op.kind {
+                OpKind::Const(tree) if is_const_u8_slice(tree) => {
+                    if func
+                        .ty(res)
+                        .is_some_and(|ty| is_immutable_byte_slice(table, ty))
+                    {
+                        return true;
+                    }
+                    has_const_u8_arr = true;
+                    if has_byte_arr_to_slice_coercion {
+                        return true;
+                    }
+                }
+                OpKind::Cast {
+                    kind:
+                        kind @ (CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion),
+                    from,
+                    to,
+                    ..
+                } => {
+                    if is_immutable_str_ref(table, *from) && classify_ty(table, *to).is_some() {
+                        return true;
+                    }
+                    if matches!(kind, CastKind::PointerCoercion)
+                        && is_immutable_byte_array_ptr(table, *from).is_some()
+                        && is_immutable_byte_slice(table, *to)
+                    {
+                        has_byte_arr_to_slice_coercion = true;
+                        if has_const_u8_arr {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.as_slice() == [Proj::Deref]
+                    && func
+                        .ty(*src)
+                        .is_some_and(|ty| is_immutable_str_ref(table, ty))
+                    && func.ty(res).is_some_and(|ty| is_const_str_raw(table, ty)) =>
+                {
+                    return true;
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } if types.len() == 2
+                    && args.len() == 1
+                    && matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    )
+                    && is_immutable_str_ref(table, types[0])
+                    && classify_ty(table, types[1]).is_some() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
     }
-    func.blocks.iter().any(|block| {
-        block.all_ops().any(|op| match &op.kind {
-            OpKind::Cast {
-                kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
-                from,
-                ..
-            } => is_immutable_str_ref(table, *from),
-            OpKind::Intrinsic { types, .. } => types
-                .first()
-                .is_some_and(|from| is_immutable_str_ref(table, *from)),
-            _ => false,
-        })
-    })
+    false
 }
 
 pub(crate) fn analyze_with(
@@ -688,7 +751,7 @@ pub(crate) fn analyze_with(
     treat_slice_phi_as_var_slice: bool,
     call_accepts: &dyn Fn(&Op, usize) -> Option<ByteStrParam>,
 ) -> BTreeMap<ValueId, ByteView> {
-    if func.values.is_empty() || !func_may_have_byte_view_seed(func, table, param_roots) {
+    if func.values.is_empty() || !func_may_have_byte_view_seed(func, table, interns, param_roots) {
         return BTreeMap::new();
     }
     ByteViewAnalyzer::new(
@@ -802,7 +865,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 if let (Some(res), OpKind::Const(tree)) = (op.result, &op.kind) {
-                    if const_u8_slice_str(tree).is_some() {
+                    if is_const_u8_slice(tree) {
                         self.const_u8_arr[res.0 as usize] = true;
                     }
                 }
@@ -1533,7 +1596,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             OpKind::Aggregate { .. } => self.union_aggregate_op(op, r, res_kind),
             OpKind::Field { .. } => self.union_field_op(op, res, res_kind),
             OpKind::Const(tree)
-                if const_u8_slice_str(tree).is_some()
+                if is_const_u8_slice(tree)
                     && self
                         .func
                         .ty(res)

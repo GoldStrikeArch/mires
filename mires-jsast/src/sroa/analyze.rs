@@ -26,6 +26,13 @@ impl RawShape {
             Self::Array(len) => *len == 0,
         }
     }
+
+    pub(super) fn lane_count(&self) -> usize {
+        match self {
+            Self::Object(fields) => fields.len(),
+            Self::Array(len) => *len,
+        }
+    }
 }
 
 /// Source expression written to a pointer record's `$b` lane.

@@ -343,7 +343,7 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | [`mires-js/`](mires-js/) | Host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), bindings, collections, and Promise interop |
 | `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_extern]` bindings, and inline `js!{}` blocks |
 | [`ecosystem/`](ecosystem/Cargo.toml) | Dedicated sub-workspace decoupled from the core compiler workspace (`mires-web`, `mires-bindgen`, `mires-react`, `mires-react-macro`) |
-| `runtime/` | Canonical runtime shim (`runtime/shim.js`), trimmed per build |
+| `runtime/` | Modular runtime shim sources (`runtime/shim/*.js`) assembled into `runtime/shim.js` via `scripts/build-shim.mjs`, trimmed per build |
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
 | [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
 | `scripts/`, `examples/` | Build drivers, test suites, differential AST/CFG fuzzers + structural shrinker (`scripts/fuzz/`), pass bisector (`scripts/bisect-pass.mjs`), standalone examples, and 4 multi-crate composed stress apps (`examples/apps/`) |
@@ -375,7 +375,7 @@ bash scripts/apps-e2e.sh
 - [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 31`), body normalization, and duplicate/alias merging
 - [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
 - [`AGENTS.md`](AGENTS.md) — Compiler architecture boundaries, Rust invariant patterns, and build/test workflows
-- [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
+- [`oracle/README.md`](oracle/README.md), [`oracle/BENCHMARKS.md`](oracle/BENCHMARKS.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, 15-workload real-crate & ecosystem benchmark baseline, coverage ledger, and documented boundaries
 - [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` / native `rustc` output against `mires`
 - [`experiments/COMPARATORS.md`](experiments/COMPARATORS.md) — Running the eight other-language comparator builds
 

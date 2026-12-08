@@ -122,18 +122,6 @@ pub(super) fn run_speed_post_opts_with_mode(
     }
 }
 
-/// Minimal post-SROA constant folding for throwaway inline-sizing probes when JS SROA changed
-/// the declaration.
-pub(super) fn run_inline_probe_fold_const(decl: &mut Stmt) {
-    let Stmt::FunctionDecl { params, body, .. } = decl else {
-        return;
-    };
-    let (local_names, uninit_locals) = collect_fn_locals(params, body);
-    crate::profile::time("post_opt.fold_const", || {
-        dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
-    });
-}
-
 /// Parallel version of [`recursive_function_names`] for link-time commit preparation.
 pub(crate) fn recursive_function_names_par(decls: &[&Stmt]) -> HashSet<String> {
     let mut fn_decls: Vec<(&str, &[Stmt])> = Vec::new();

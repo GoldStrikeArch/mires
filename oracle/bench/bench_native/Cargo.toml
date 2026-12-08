@@ -15,4 +15,7 @@ bench_bytes = { path = "../bench_bytes" }
 bench_flate2 = { path = "../bench_flate2" }
 bench_url = { path = "../bench_url" }
 bench_sha2 = { path = "../bench_sha2" }
+bench_rustfft = { path = "../bench_rustfft" }
+bench_sqlparser = { path = "../bench_sqlparser" }
+bench_chacha20poly1305 = { path = "../bench_chacha20poly1305" }
 ffi_core = { path = "../../js-ffi/ffi-core" }

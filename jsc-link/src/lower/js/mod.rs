@@ -664,6 +664,9 @@ pub struct LowerEnv<'a> {
     /// `__rt.unwind_exit` (`mires-std` unwinding panic tracking).
     pub track_panic_unwind: bool,
     track_alloc_origins: bool,
+    /// Whether `Stmt::Loc` source-map markers should be emitted (only during final emission or
+    /// direct phase-less unit tests with `opts.link.source_map`).
+    pub(super) emit_locs: bool,
     /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
     /// [`ValueId`].
     pub(super) defs: IndexVec<ValueId, Option<(u32, u32)>>,
@@ -673,7 +676,7 @@ pub struct LowerEnv<'a> {
     /// Unsigned 32-bit (`u32`/`usize`) SSA values whose uses all depend only on their low 32 bits
     /// (bitwise, shifts, 32-bit wrapping arithmetic, narrow casts), so they may stay in signed
     /// `Int32` without a trailing `>>> 0`.
-    int32_only: BTreeSet<ValueId>,
+    int32_only: IndexVec<ValueId, bool>,
     /// Unsigned 32-bit (`u32`/`usize`) SSA values statically proven to lie in `[0, i32::MAX]`
     /// under optimization (`opts.is_optimized()`), where `| 0` is bit-identical to `>>> 0`.
     smi_i31_u32: BTreeSet<ValueId>,
@@ -682,7 +685,7 @@ pub struct LowerEnv<'a> {
     ptr_to_int: ptr::PtrToIntAnalysis,
     /// `u32` SSA values read from `heap.smi_u32_fields` whose consumers all accept strictly
     /// normalized signed `Int32` (`-2^31..=2^31-1`), computed at construction from `plans.heap`.
-    strict_i32_u32: BTreeSet<ValueId>,
+    strict_i32_u32: IndexVec<ValueId, bool>,
     /// `js-str=bytes`: the `as_bytes()` views this body holds as the string itself
     /// ([`LowerEnv::byte_view`]), precomputed when `bstr_enabled()` holds.
     byte_string_views: BTreeMap<ValueId, ByteView>,
@@ -743,6 +746,14 @@ pub(super) struct EmitState {
     /// Precomputed `(lo, hi)` partner expressions for the second op of a fused same-block
     /// `i64`/`u64` `Div`+`Rem` pair when the partner was not eagerly assigned at the first op.
     pub(super) fused_divrem_pairs: BTreeMap<ValueId, (Expr, Expr)>,
+    /// Cached `panic_location` field keys `(file, file_is_mut_str, line, col)` for this function.
+    pub(super) location_field_keys: Option<Res<(String, bool, String, String)>>,
+    /// Lazily-built table of whether each `ValueId`'s first op use in block/op order reads a
+    /// pointer record more than once (`emit/places.rs::reads_pointer_twice`).
+    pub(super) first_use_reads_ptr_twice: Option<IndexVec<ValueId, bool>>,
+    /// Lazily-built table of whether each `CellId` preserves object identity across stores
+    /// (`emit/places.rs::cell_preserves_identity`).
+    pub(super) cell_preserves_identity: Option<IndexVec<CellId, bool>>,
 }
 
 impl EmitState {
@@ -902,7 +913,36 @@ fn compute_unboxed_map_keys(
     use rcgjs_object::jir::semantic::{DropGlue, HostPayload};
     let mut cells_out = BTreeSet::new();
     let mut views_out = BTreeMap::new();
-    if !opts.is_optimized() || func.cells.is_empty() {
+    if !opts.is_optimized() || !func.cells.iter().any(|c| c.boxed) {
+        return (cells_out, views_out);
+    }
+    let map_key_idx = |op: &Op| -> Option<usize> {
+        let OpKind::Call {
+            callee, semantic, ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        let marker = match semantic.host_payload() {
+            Some(HostPayload::Map { marker }) => interns.str(*marker),
+            None => match callee {
+                RCallee::Direct { link_name, .. } => interns
+                    .str(*link_name)
+                    .and_then(|s| s.strip_prefix("rcgjs.map.")),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        match marker {
+            "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
+            _ => None,
+        }
+    };
+    let has_map_call = func
+        .blocks
+        .iter()
+        .any(|block| block.all_ops().any(|op| map_key_idx(op).is_some()));
+    if !has_map_call {
         return (cells_out, views_out);
     }
     let mut store_counts = vec![0usize; func.cells.len()];
@@ -912,16 +952,16 @@ fn compute_unboxed_map_keys(
     let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
 
     for (bi, block) in func.blocks.iter_enumerated() {
-        for v in block.term.uses() {
+        block.term.for_each_use(|v| {
             term_uses.insert(v);
-        }
+        });
         for (oi, op) in block.all_ops().enumerate() {
-            for v in op.kind.uses() {
+            op.kind.for_each_use(|v| {
                 let list = value_uses.entry(v).or_default();
                 if list.last().copied() != Some((bi, oi)) {
                     list.push((bi, oi));
                 }
-            }
+            });
             match &op.kind {
                 OpKind::CellStore { cell, .. } => {
                     if let Some(slot) = store_counts.get_mut(cell.0 as usize) {
@@ -966,29 +1006,6 @@ fn compute_unboxed_map_keys(
             }
         }
     }
-
-    let map_key_idx = |op: &Op| -> Option<usize> {
-        let OpKind::Call {
-            callee, semantic, ..
-        } = &op.kind
-        else {
-            return None;
-        };
-        let marker = match semantic.host_payload() {
-            Some(HostPayload::Map { marker }) => interns.str(*marker),
-            None => match callee {
-                RCallee::Direct { link_name, .. } => interns
-                    .str(*link_name)
-                    .and_then(|s| s.strip_prefix("rcgjs.map.")),
-                _ => None,
-            },
-            _ => None,
-        }?;
-        match marker {
-            "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
-            _ => None,
-        }
-    };
 
     for (ci, cell_def) in func.cells.iter().enumerate() {
         let cell = CellId(ci as u32);
@@ -1172,7 +1189,7 @@ impl<'a> LowerEnv<'a> {
     }
 
     pub fn is_strict_i32_u32(&self, v: ValueId) -> bool {
-        self.strict_i32_u32.contains(&v)
+        self.strict_i32_u32.get(v).copied().unwrap_or(false)
     }
 
     pub fn const_u32_bits(&self, v: ValueId) -> Option<u128> {
@@ -1203,7 +1220,7 @@ impl<'a> LowerEnv<'a> {
 
     /// Whether `value` is a 32-bit unsigned SSA value whose consumers all accept signed `Int32`.
     pub(super) fn is_int32_only(&self, value: ValueId) -> bool {
-        self.int32_only.contains(&value)
+        self.int32_only.get(value).copied().unwrap_or(false)
     }
 
     /// Whether `value` is a 32-bit unsigned SSA value proven in `[0, i32::MAX]` under optimization.
@@ -1307,7 +1324,11 @@ impl<'a> LowerEnv<'a> {
     /// Whether `v` is a 64-bit integer SSA value kept as canonical JS `BigInt` end-to-end
     /// because both its producer and every consumer are BigInt-native.
     pub(super) fn is_bigint_native(&self, v: ValueId) -> bool {
-        self.i64_analysis.bigint_native.contains(&v)
+        self.i64_analysis
+            .bigint_native
+            .get(v)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether `v` is a 64-bit integer SSA value lowered to signed-`Int32` `(lo, hi)` lanes
@@ -1534,7 +1555,13 @@ impl<'a> LowerEnv<'a> {
             });
         for block in &self.func.blocks {
             for op in block.all_ops() {
-                if !op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+                let mut uses_alias = false;
+                op.kind.for_each_use(|u| {
+                    if aliases.contains(&u) {
+                        uses_alias = true;
+                    }
+                });
+                if !uses_alias {
                     continue;
                 }
                 let ok = match &op.kind {
@@ -1627,7 +1654,13 @@ impl<'a> LowerEnv<'a> {
                     }
                 }
                 _ => {
-                    if block.term.uses().into_iter().any(|u| aliases.contains(&u)) {
+                    let mut term_uses_alias = false;
+                    block.term.for_each_use(|u| {
+                        if aliases.contains(&u) {
+                            term_uses_alias = true;
+                        }
+                    });
+                    if term_uses_alias {
                         return false;
                     }
                 }
@@ -1644,13 +1677,16 @@ impl<'a> LowerEnv<'a> {
 
     /// The `Loc` of an origin, or `None` without a fact or with source maps off.
     pub fn loc_of(&self, origin: Option<OriginId>) -> Option<Loc> {
+        if !self.emit_locs {
+            return None;
+        }
         let origin = self.origins?.origin(origin?)?;
         self.loc_of_fact(origin.source?)
     }
 
     /// The `Loc` of an explicit source fact carried by a semantic payload.
     pub fn loc_of_fact(&self, source: SourceFactId) -> Option<Loc> {
-        if !self.opts.link.source_map {
+        if !self.emit_locs {
             return None;
         }
         let fact = self.interns.source_fact(source)?;
@@ -1912,9 +1948,9 @@ impl<'a> LowerEnv<'a> {
             let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
             for block in &self.func.blocks {
                 for op in block.all_ops() {
-                    for u in op.kind.uses() {
+                    op.kind.for_each_use(|u| {
                         let Some((shape, kind)) = cands.get(&u) else {
-                            continue;
+                            return;
                         };
                         if !self.virtual_carrier_op_use_allowed(
                             op,
@@ -1926,7 +1962,7 @@ impl<'a> LowerEnv<'a> {
                         ) {
                             remove.insert(u);
                         }
-                    }
+                    });
                 }
                 match &block.term {
                     RTerm::Return(Some(u)) => {
@@ -2119,7 +2155,13 @@ impl<'a> LowerEnv<'a> {
                     });
                 for b in &self.func.blocks {
                     for use_op in b.all_ops() {
-                        if !use_op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+                        let mut uses_alias = false;
+                        use_op.kind.for_each_use(|u| {
+                            if aliases.contains(&u) {
+                                uses_alias = true;
+                            }
+                        });
+                        if !uses_alias {
                             continue;
                         }
                         let allowed = match &use_op.kind {
@@ -2228,7 +2270,13 @@ impl<'a> LowerEnv<'a> {
                             }
                         }
                         _ => {
-                            if b.term.uses().into_iter().any(|u| aliases.contains(&u)) {
+                            let mut term_uses_alias = false;
+                            b.term.for_each_use(|u| {
+                                if aliases.contains(&u) {
+                                    term_uses_alias = true;
+                                }
+                            });
+                            if term_uses_alias {
                                 ok = false;
                                 break;
                             }
@@ -2255,12 +2303,13 @@ impl<'a> JsCx<'a> {
         summary: &'a ItemSummary,
         plans: ProgramPlans<'a>,
     ) -> Self {
-        Self::with_plans_inner(func, plan, table, interns, opts, summary, plans, false)
+        Self::with_plans_inner(func, plan, table, interns, opts, summary, plans, None)
     }
 
     /// Constructs a lowering context for an explicit [`crate::lower::LoweringPhase`], skipping
-    /// `opt::range::nonneg_i31_u32_values` during throwaway
-    /// [`crate::lower::LoweringPhase::InlineSizingProbe`] measurements.
+    /// `opt::range::nonneg_i31_u32_values` and `strict_i32_u32_values` during throwaway
+    /// [`crate::lower::LoweringPhase::InlineSizingProbe`] measurements, and disabling `Stmt::Loc`
+    /// markers outside [`crate::lower::LoweringPhase::Final`].
     #[expect(
         clippy::too_many_arguments,
         reason = "phase-aware wrapper around with_plans until phase moves into ProgramPlans"
@@ -2283,7 +2332,7 @@ impl<'a> JsCx<'a> {
             opts,
             summary,
             plans,
-            matches!(phase, crate::lower::LoweringPhase::InlineSizingProbe),
+            Some(phase),
         )
     }
 
@@ -2299,8 +2348,12 @@ impl<'a> JsCx<'a> {
         opts: &'a Opts,
         summary: &'a ItemSummary,
         plans: ProgramPlans<'a>,
-        skip_smi_i31_u32: bool,
+        phase: Option<crate::lower::LoweringPhase<'_>>,
     ) -> Self {
+        let skip_smi_i31_u32 =
+            phase.is_some_and(crate::lower::LoweringPhase::is_inline_sizing_probe);
+        let emit_locs =
+            opts.link.source_map && phase.is_none_or(crate::lower::LoweringPhase::is_final);
         let mut defs = IndexVec::from_elem(None, func.values.len());
         for (b, block) in func.blocks.iter().enumerate() {
             for (i, op) in block.all_ops().enumerate() {
@@ -2329,14 +2382,18 @@ impl<'a> JsCx<'a> {
         if effective_heap.native_vec_enabled {
             nested_clone.native_vec = true;
         }
-        let strict_i32_u32 = rvalue::strict_i32_u32_values(
-            func,
-            table,
-            interns,
-            &defs,
-            &carried_pairs,
-            &effective_heap.smi_u32_fields,
-        );
+        let strict_i32_u32 = if !skip_smi_i31_u32 {
+            rvalue::strict_i32_u32_values(
+                func,
+                table,
+                interns,
+                &defs,
+                &carried_pairs,
+                &effective_heap.smi_u32_fields,
+            )
+        } else {
+            IndexVec::new()
+        };
         debug_assert!(
             plans.str_repr == crate::lower::StrWireRepr::FatSlice
                 || plans.str_repr == crate::lower::StrWireRepr::from_opts(opts),
@@ -2395,6 +2452,7 @@ impl<'a> JsCx<'a> {
                 str_repr: plans.str_repr,
                 track_alloc_origins: plans.track_alloc_origins,
                 track_panic_unwind: plans.track_panic_unwind,
+                emit_locs,
                 defs,
                 carried_pairs,
                 int32_only,
@@ -3084,5 +3142,114 @@ mod phase_tests {
             final_cx.is_smi_i31_u32(sum),
             "Final lowering must still compute nonneg_i31_u32_values"
         );
+    }
+
+    #[test]
+    fn with_plans_for_phase_disables_loc_emission_outside_final() {
+        const U32: TypeId = TypeId(1);
+        const O: OriginId = OriginId(0);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let file = interns.intern_str("probe.rs");
+        let fact = interns.intern_source_fact(SourceFact {
+            file,
+            line: 7,
+            col: 2,
+        });
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 43,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let x = b.param(U32, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        let func = b.finish();
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            source_map: true,
+            ..crate::opts::LinkOpts::default()
+        });
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+
+        let probe_cx = JsCx::with_plans_for_phase(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::for_opts(&opts),
+            LoweringPhase::InlineSizingProbe,
+        );
+        assert!(probe_cx.loc_of_fact(fact).is_none());
+
+        let trial_cx = JsCx::with_plans_for_phase(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::for_opts(&opts),
+            LoweringPhase::CostTrial { abi: None },
+        );
+        assert!(trial_cx.loc_of_fact(fact).is_none());
+
+        let final_cx = JsCx::with_plans_for_phase(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::for_opts(&opts),
+            LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+        );
+        let loc = final_cx
+            .loc_of_fact(fact)
+            .expect("Final phase with source_map=true must emit locs");
+        assert_eq!(loc.file, "probe.rs");
+        assert_eq!(loc.line, 7);
+        assert_eq!(loc.col, 2);
     }
 }

@@ -276,12 +276,20 @@ fi
 
 echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem) crates=($crates_label)"
 
-# 1. Always: formatting + workspace clippy + shell syntax check on touched scripts.
+# 1. Always: shim sync check + formatting + workspace clippy + shell syntax check on touched scripts.
+step "node scripts/build-shim.mjs --check"
+node scripts/build-shim.mjs --check
+
 step "cargo fmt --all --check"
 cargo fmt --all --check
 
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
+
+if [ "$touch_compiler" -eq 1 ] || [ "$touch_cli" -eq 1 ]; then
+	step "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked"
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+fi
 
 if [ "$touch_ecosystem" -eq 1 ]; then
 	step "cargo fmt --manifest-path ecosystem/Cargo.toml --all --check"
@@ -289,6 +297,9 @@ if [ "$touch_ecosystem" -eq 1 ]; then
 
 	step "cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings"
 	cargo clippy --manifest-path ecosystem/Cargo.toml --workspace --all-targets -- -D warnings
+
+	step "RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path ecosystem/Cargo.toml --workspace --no-deps"
+	RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path ecosystem/Cargo.toml --workspace --no-deps
 fi
 
 if [ "${#touch_scripts[@]}" -gt 0 ]; then
@@ -320,10 +331,11 @@ if [ "$touch_ecosystem" -eq 1 ]; then
 	cargo test --manifest-path ecosystem/Cargo.toml --workspace
 fi
 
-# 3. Runtime / JS harness tests if runtime/shim.js or scripts/*.mjs changed.
+# 3. Runtime / JS harness tests if runtime/shim* or scripts/*.mjs changed.
 if [ "$touch_runtime" -eq 1 ]; then
 	step "Node runtime & shim unit tests"
 	node --test \
+		runtime/test.mjs \
 		scripts/native-values.test.mjs \
 		scripts/host-future-driver.test.mjs \
 		scripts/minimal-shim.test.mjs \

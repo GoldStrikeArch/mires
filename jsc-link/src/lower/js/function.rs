@@ -849,7 +849,11 @@ fn build_function_decl(
     finish(
         input,
         decl,
-        plan.source_names.clone(),
+        if input.phase.is_final() {
+            plan.source_names.clone()
+        } else {
+            Vec::new()
+        },
         cx.take_zombies(),
         allocation_origins,
         input.phase.bigints(),
@@ -1656,31 +1660,39 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let (decl, sroa_changed) =
-        if input.opts.applies(OptimizerPass::Sroa) && !PassGroup::Sroa.is_disabled() {
-            let speed_priority =
-                input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
-            crate::profile::time("finish.sroa", || match input.phase {
-                LoweringPhase::Final { .. } => mires_jsast::sroa::optimize_jir_for_speed_tracked(
+    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa)
+        && !PassGroup::Sroa.is_disabled()
+    {
+        let speed_priority =
+            input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
+        crate::profile::time("finish.sroa", || match input.phase {
+            LoweringPhase::Final { .. } => mires_jsast::sroa::optimize_jir_for_speed_tracked(
+                decl,
+                input.opts.optimizer_mode(),
+                input.opts.link.ecma_target,
+                input.opts.link.str_repr,
+                speed_priority,
+            ),
+            LoweringPhase::CostTrial { .. } => mires_jsast::sroa::optimize_jir_for_probe_tracked(
+                decl,
+                input.opts.optimizer_mode(),
+                input.opts.link.ecma_target,
+                input.opts.link.str_repr,
+                speed_priority,
+            ),
+            LoweringPhase::InlineSizingProbe => {
+                mires_jsast::sroa::optimize_jir_for_inline_probe_tracked(
                     decl,
                     input.opts.optimizer_mode(),
                     input.opts.link.ecma_target,
                     input.opts.link.str_repr,
                     speed_priority,
-                ),
-                LoweringPhase::CostTrial { .. } | LoweringPhase::InlineSizingProbe => {
-                    mires_jsast::sroa::optimize_jir_for_probe_tracked(
-                        decl,
-                        input.opts.optimizer_mode(),
-                        input.opts.link.ecma_target,
-                        input.opts.link.str_repr,
-                        speed_priority,
-                    )
-                }
-            })
-        } else {
-            (decl, false)
-        };
+                )
+            }
+        })
+    } else {
+        (decl, false)
+    };
     let (mut decl, ast_opt_changed) = if input.opts.applies(OptimizerPass::AstDce) {
         crate::profile::time("finish.ast_opt", || {
             mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode())
@@ -1694,7 +1706,7 @@ fn finish(
         let run_post_sroa_fn_opt = match input.phase {
             LoweringPhase::Final { .. } => true,
             LoweringPhase::CostTrial { .. } => sroa_changed || ast_opt_changed,
-            LoweringPhase::InlineSizingProbe => sroa_changed,
+            LoweringPhase::InlineSizingProbe => false,
         };
         if run_fn_opt && run_post_sroa_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
@@ -1718,11 +1730,7 @@ fn finish(
                         immutable_slices,
                     );
                 }
-                LoweringPhase::InlineSizingProbe => {
-                    if sroa_changed {
-                        super::post_opt::run_inline_probe_fold_const(&mut decl);
-                    }
-                }
+                LoweringPhase::InlineSizingProbe => {}
                 LoweringPhase::CostTrial { .. } => {
                     super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
@@ -1747,7 +1755,7 @@ fn finish(
             });
         }
     }
-    if crate::opt::witness::enabled() {
+    if crate::opt::witness::enabled() && !input.phase.is_inline_sizing_probe() {
         let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
         let spills = input.phase.spills();
         for spill in spills {
@@ -1802,31 +1810,36 @@ fn finish(
             refs.insert(JsName::new(ident.to_owned()));
         }
     });
-    let debug_path = input
-        .origins
-        .and_then(|origins| input.interns.str(origins.item_path))
-        .unwrap_or("")
-        .to_owned();
-    let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
-    names.extend(originals);
-    let loc = if input.opts.link.source_map {
-        input
+    let (names, loc) = if input.phase.is_final() {
+        let debug_path = input
             .origins
-            .and_then(|origins| origins.root)
-            .and_then(|fact| input.interns.source_fact(fact))
-            .and_then(|fact| {
-                let file = input.interns.str(fact.file)?;
-                if file.is_empty() {
-                    return None;
-                }
-                Some(jsast::Loc {
-                    file: file.to_owned(),
-                    line: fact.line,
-                    col: fact.col,
+            .and_then(|origins| input.interns.str(origins.item_path))
+            .unwrap_or("")
+            .to_owned();
+        let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
+        names.extend(originals);
+        let loc = if input.opts.link.source_map {
+            input
+                .origins
+                .and_then(|origins| origins.root)
+                .and_then(|fact| input.interns.source_fact(fact))
+                .and_then(|fact| {
+                    let file = input.interns.str(fact.file)?;
+                    if file.is_empty() {
+                        return None;
+                    }
+                    Some(jsast::Loc {
+                        file: file.to_owned(),
+                        line: fact.line,
+                        col: fact.col,
+                    })
                 })
-            })
+        } else {
+            None
+        };
+        (names, loc)
     } else {
-        None
+        (Vec::new(), None)
     };
     Ok(LoweredItem {
         decl,

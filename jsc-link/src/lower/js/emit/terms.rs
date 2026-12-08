@@ -365,6 +365,9 @@ impl Emitter<'_, '_> {
     /// A fused condition has no statement at its definition. Attribute the
     /// emitted test (or its saved temporary) to that expression's origin.
     pub(super) fn scrutinee_loc(&self, scrut: &Scrut<RScrut>) -> Option<Loc> {
+        if !self.cx.emit_locs {
+            return None;
+        }
         let Scrut::Payload(scrut) = scrut else {
             return None;
         };

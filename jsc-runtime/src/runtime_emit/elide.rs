@@ -1,6 +1,6 @@
 //! Dead-feature elision planning, capability-flag folding, and dead-branch pruning.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::jslex::{self, TokenKind};
 
@@ -300,7 +300,7 @@ pub(super) fn collect_dead_false_flags<'a>(
         return candidates;
     }
 
-    let mut live: HashSet<String> = HashSet::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
     for (src, tokens) in &tokenized {
         for (idx, tok) in tokens.iter().enumerate() {
             if tok.token.kind != TokenKind::Ident {

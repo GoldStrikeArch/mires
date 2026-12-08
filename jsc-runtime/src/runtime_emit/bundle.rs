@@ -1,7 +1,7 @@
 //! Runtime shim rendering (Script / ESM / Inline prelude), manifest verification, and emission
 //! orchestration.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -423,7 +423,7 @@ fn finalize_shim(raw_source: String, mode: ShimMode, minify: bool) -> String {
 pub(super) fn emit_inline_direct_prelude_from_with_box_sym(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
-    forbidden_idents: &HashSet<String>,
+    forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     if direct.is_empty() {
@@ -577,7 +577,7 @@ fn render_lexical_shim(
         prepared.push(entry);
     }
 
-    let mut reassigned: HashSet<String> = HashSet::new();
+    let mut reassigned: BTreeSet<String> = BTreeSet::new();
     for entry in &prepared {
         match entry {
             PreparedMember::Direct(src) | PreparedMember::Verbatim(src) => {
@@ -686,7 +686,7 @@ fn split_leading_assignment(stmt: &str) -> Option<(&str, &str)> {
 
 /// Records every `<name>` whose `$rt_<name>` binding is reassigned or updated (`=`, compound
 /// assignment, prefix/postfix `++`/`--`) anywhere in `source`.
-pub(super) fn collect_reassigned_rt_bindings(source: &str, reassigned: &mut HashSet<String>) {
+pub(super) fn collect_reassigned_rt_bindings(source: &str, reassigned: &mut BTreeSet<String>) {
     if !source.contains("$rt_") {
         return;
     }

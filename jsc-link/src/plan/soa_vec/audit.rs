@@ -1,11 +1,10 @@
 //! Fail-closed intra-function and constant-tree SoA escape/operation auditor.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::analysis::reach::{self, InterceptedOpPolicy};
-use crate::analysis::type_escape::{body_mentioned_types, func_referenced_types};
+use crate::analysis::type_escape::body_mentioned_types;
 use crate::item::{JsName, LinkItem};
-use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
@@ -17,33 +16,49 @@ use crate::jir::types::{
 use crate::lower::js::value;
 
 use super::discover::{
-    call_vec_ty, collect_any_soa_mentions, collect_soa_container_or_ptr_mentions, is_soa_elem,
-    is_soa_elem_ptr, is_soa_slice, is_soa_slice_ptr, is_soa_vec, place_final_ty,
+    call_vec_ty, collect_any_soa_mentions, collect_soa_container_or_ptr_mentions,
+    for_each_func_referenced_type, is_soa_elem, is_soa_elem_ptr, is_soa_slice, is_soa_slice_ptr,
+    is_soa_vec, place_final_ty,
 };
-use super::{soa_debug, CandidateSet, CandidateShape, SoaChildKind};
+use super::{soa_debug, CandidateShape, SoaChildKind};
 
 /// Fail-closed intra-function SoA auditor for one JIR-R [`Func`].
-pub(super) struct SoaFuncAuditor<'a, F, V> {
+pub(super) struct SoaFuncAuditor<'a> {
     pub(super) fn_name: &'a JsName,
     pub(super) func: &'a Func,
     pub(super) types: &'a TypeTable,
     pub(super) interns: &'a Interns,
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
-    pub(super) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
-    pub(super) repr_bodies: &'a BTreeMap<JsName, V>,
+    pub(super) direct_ok_fns: &'a HashSet<&'a str>,
     pub(super) op_policy: InterceptedOpPolicy,
-    pub(super) state: &'a mut CandidateSet,
+    pub(super) candidates: &'a BTreeMap<TypeId, CandidateShape>,
+    pub(super) touching_types: &'a HashSet<TypeId>,
 }
 
-impl<F, V> SoaFuncAuditor<'_, F, V> {
-    pub(super) fn audit(&mut self) {
-        self.audit_forbidden_containers();
-        if self.state.candidates.is_empty() {
-            return;
+impl SoaFuncAuditor<'_> {
+    #[inline]
+    fn collect_any_mentions(&self, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        if self.touching_types.contains(&ty) {
+            collect_any_soa_mentions(self.types, ty, self.candidates, out);
         }
-        self.audit_non_baseline_carriers();
-        if self.state.candidates.is_empty() {
-            return;
+    }
+
+    #[inline]
+    fn collect_container_or_ptr_mentions(&self, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        if self.touching_types.contains(&ty) {
+            collect_soa_container_or_ptr_mentions(self.types, ty, self.candidates, out);
+        }
+    }
+
+    pub(super) fn audit(&self) -> BTreeSet<TypeId> {
+        let mut to_disqualify: BTreeSet<TypeId> = BTreeSet::new();
+        self.audit_forbidden_containers(&mut to_disqualify);
+        if to_disqualify.len() == self.candidates.len() {
+            return to_disqualify;
+        }
+        self.audit_non_baseline_carriers(&mut to_disqualify);
+        if to_disqualify.len() == self.candidates.len() {
+            return to_disqualify;
         }
 
         // Pre-index value uses and terminator uses in dense Vecs indexed by `ValueId.0`.
@@ -81,13 +96,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
 
         // 3b. Audit every op in every block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
-        let mut to_disqualify: BTreeSet<TypeId> = BTreeSet::new();
         let debug = soa_debug();
 
         for block in &self.func.blocks {
             for op in block.all_ops() {
-                if self.state.candidates.is_empty() {
-                    return;
+                if to_disqualify.len() == self.candidates.len() {
+                    return to_disqualify;
                 }
                 let before_len = to_disqualify.len();
                 match &op.kind {
@@ -105,7 +119,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                         if *field == 0 {
                             if let Some(base_def) = self.func.values.get(*base) {
                                 if let Some(t) =
-                                    is_soa_vec(self.types, base_def.ty, &self.state.candidates)
+                                    is_soa_vec(self.types, base_def.ty, self.candidates)
                                 {
                                     to_disqualify.insert(t);
                                 }
@@ -113,7 +127,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                         }
                     }
                     OpKind::Aggregate { ty, .. } => {
-                        if let Some(t) = is_soa_vec(self.types, *ty, &self.state.candidates) {
+                        if let Some(t) = is_soa_vec(self.types, *ty, self.candidates) {
                             to_disqualify.insert(t);
                         }
                     }
@@ -128,10 +142,10 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                         if let Some(res) = op.result {
                             if let Some(res_def) = self.func.values.get(res) {
                                 if let Some(t) =
-                                    is_soa_slice_ptr(self.types, res_def.ty, &self.state.candidates)
+                                    is_soa_slice_ptr(self.types, res_def.ty, self.candidates)
                                 {
                                     let ptr_ok = self.func.values.get(*ptr).and_then(|d| {
-                                        is_soa_elem_ptr(self.types, d.ty, &self.state.candidates)
+                                        is_soa_elem_ptr(self.types, d.ty, self.candidates)
                                     }) == Some(t);
                                     if !ptr_ok {
                                         to_disqualify.insert(t);
@@ -162,22 +176,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     OpKind::Host { args, .. } => {
                         for &arg in args {
                             if let Some(d) = self.func.values.get(arg) {
-                                collect_any_soa_mentions(
-                                    self.types,
-                                    d.ty,
-                                    &self.state.candidates,
-                                    &mut to_disqualify,
-                                );
+                                self.collect_any_mentions(d.ty, &mut to_disqualify);
                             }
                         }
                         if let Some(res) = op.result {
                             if let Some(d) = self.func.values.get(res) {
-                                collect_any_soa_mentions(
-                                    self.types,
-                                    d.ty,
-                                    &self.state.candidates,
-                                    &mut to_disqualify,
-                                );
+                                self.collect_any_mentions(d.ty, &mut to_disqualify);
                             }
                         }
                     }
@@ -187,12 +191,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                         glue: DropGlue::Dynamic,
                     } => {
                         if let Some(final_ty) = place_final_ty(self.func, self.types, *root, path) {
-                            collect_soa_container_or_ptr_mentions(
-                                self.types,
-                                final_ty,
-                                &self.state.candidates,
-                                &mut to_disqualify,
-                            );
+                            self.collect_container_or_ptr_mentions(final_ty, &mut to_disqualify);
                         }
                     }
                     _ => {}
@@ -243,9 +242,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             &mut to_disqualify,
         );
 
-        for t in to_disqualify {
-            self.state.disqualify(t);
-        }
+        to_disqualify
     }
 
     pub(super) fn validate_bool_views(
@@ -358,18 +355,21 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         }
     }
 
-    pub(super) fn audit_forbidden_containers(&mut self) {
+    pub(super) fn audit_forbidden_containers(&self, to_disqualify: &mut BTreeSet<TypeId>) {
         let mut bad_types = BTreeSet::new();
-        for ty in func_referenced_types(self.func) {
+        for_each_func_referenced_type(self.func, |ty| {
+            if !self.touching_types.contains(&ty) {
+                return;
+            }
             let Some(desc) = self.types.get(ty) else {
-                continue;
+                return;
             };
             if desc.candidate() == RepresentationCandidate::Vec
                 && desc.allocator() != AllocatorIdentity::Global
             {
                 if let TypeKind::Adt { args, .. } = &desc.kind {
                     if let Some(&elem) = args.first() {
-                        if let Some(t) = is_soa_elem(self.types, elem, &self.state.candidates) {
+                        if let Some(t) = is_soa_elem(self.types, elem, self.candidates) {
                             bad_types.insert(t);
                         }
                     }
@@ -378,8 +378,8 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             if desc.candidate() == RepresentationCandidate::Box {
                 if let TypeKind::Adt { args, .. } = &desc.kind {
                     if let Some(&inner) = args.first() {
-                        if let Some(t) = is_soa_elem(self.types, inner, &self.state.candidates)
-                            .or_else(|| is_soa_slice(self.types, inner, &self.state.candidates))
+                        if let Some(t) = is_soa_elem(self.types, inner, self.candidates)
+                            .or_else(|| is_soa_slice(self.types, inner, self.candidates))
                         {
                             bad_types.insert(t);
                         }
@@ -387,11 +387,11 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 }
             }
             if let Some(tail) = desc.js.unsized_tail {
-                if let Some(t) = is_soa_slice(self.types, tail.ty, &self.state.candidates) {
+                if let Some(t) = is_soa_slice(self.types, tail.ty, self.candidates) {
                     bad_types.insert(t);
                 }
             }
-        }
+        });
         for t in bad_types {
             if soa_debug() {
                 eprintln!(
@@ -399,20 +399,15 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     t, self.fn_name
                 );
             }
-            self.state.disqualify(t);
+            to_disqualify.insert(t);
         }
     }
 
-    pub(super) fn audit_non_baseline_carriers(&mut self) {
+    pub(super) fn audit_non_baseline_carriers(&self, to_disqualify: &mut BTreeSet<TypeId>) {
         let mut non_baseline = BTreeSet::new();
         for v in &self.func.values {
             if v.carrier != Carrier::Baseline {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    v.ty,
-                    &self.state.candidates,
-                    &mut non_baseline,
-                );
+                self.collect_container_or_ptr_mentions(v.ty, &mut non_baseline);
             }
         }
         for t in non_baseline {
@@ -422,7 +417,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     t, self.fn_name
                 );
             }
-            self.state.disqualify(t);
+            to_disqualify.insert(t);
         }
     }
 
@@ -433,7 +428,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         value_uses: &[Vec<(RBlockId, usize)>],
     ) -> BTreeMap<ValueId, (TypeId, Vec<u32>)> {
         let mut sub_views: BTreeMap<ValueId, (TypeId, Vec<u32>)> = BTreeMap::new();
-        let has_any_nested = self.state.candidates.values().any(|s| {
+        let has_any_nested = self.candidates.values().any(|s| {
             s.root
                 .children
                 .iter()
@@ -512,7 +507,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             match step {
                 Proj::Deref => {
                     let pointee = value::pointee_of(self.types, cur_ty)?;
-                    if let Some(t) = is_soa_elem(self.types, pointee, &self.state.candidates) {
+                    if let Some(t) = is_soa_elem(self.types, pointee, self.candidates) {
                         from_soa_elem = Some((t, Vec::new()));
                     } else {
                         from_soa_elem = None;
@@ -520,7 +515,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                    if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
+                    if let Some(t) = is_soa_slice(self.types, cur_ty, self.candidates) {
                         from_soa_elem = Some((t, Vec::new()));
                         cur_ty = t;
                     } else {
@@ -540,7 +535,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 } => {
                     if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
                         if !self.types.is_zst(*field_ty) {
-                            if let Some(shape) = self.state.candidates.get(&elem_t) {
+                            if let Some(shape) = self.candidates.get(&elem_t) {
                                 if let Some(child) = shape
                                     .root
                                     .aggregate_at(&sub_path)
@@ -595,12 +590,10 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     let Some(pointee) = value::pointee_of(self.types, cur_ty) else {
                         return;
                     };
-                    if let Some(t) = is_soa_elem(self.types, pointee, &self.state.candidates) {
+                    if let Some(t) = is_soa_elem(self.types, pointee, self.candidates) {
                         from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
-                    } else if let Some(t) =
-                        is_soa_slice(self.types, pointee, &self.state.candidates)
-                    {
+                    } else if let Some(t) = is_soa_slice(self.types, pointee, self.candidates) {
                         from_soa_slice = Some(t);
                         from_soa_elem = None;
                     } else {
@@ -610,7 +603,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
-                    if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
+                    if let Some(t) = is_soa_slice(self.types, cur_ty, self.candidates) {
                         from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
                         cur_ty = t;
@@ -631,13 +624,13 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     ty: field_ty,
                 } => {
                     if *field == 0 {
-                        if let Some(t) = is_soa_vec(self.types, cur_ty, &self.state.candidates) {
+                        if let Some(t) = is_soa_vec(self.types, cur_ty, self.candidates) {
                             to_disqualify.insert(t);
                         }
                     }
                     if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
                         if !self.types.is_zst(*field_ty) {
-                            if let Some(shape) = self.state.candidates.get(&elem_t) {
+                            if let Some(shape) = self.candidates.get(&elem_t) {
                                 match shape
                                     .root
                                     .aggregate_at(&sub_path)
@@ -667,13 +660,13 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             }
         }
 
-        if let Some(t) = is_soa_elem(self.types, cur_ty, &self.state.candidates) {
+        if let Some(t) = is_soa_elem(self.types, cur_ty, self.candidates) {
             let exact_root = matches!(&from_soa_elem, Some((et, p)) if *et == t && p.is_empty());
             if !exact_root {
                 to_disqualify.insert(t);
             }
         }
-        if let Some(t) = is_soa_slice(self.types, cur_ty, &self.state.candidates) {
+        if let Some(t) = is_soa_slice(self.types, cur_ty, self.candidates) {
             if from_soa_slice != Some(t) {
                 to_disqualify.insert(t);
             }
@@ -697,8 +690,9 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 table: self.table,
                 types: self.types,
                 interns: self.interns,
-                candidates: &self.state.candidates,
+                candidates: self.candidates,
                 op_policy: self.op_policy,
+                touching_types: Some(self.touching_types),
             },
             tree,
             ty,
@@ -716,15 +710,13 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         const_scalars: &[bool],
         to_disqualify: &mut BTreeSet<TypeId>,
     ) {
+        if !self.touching_types.contains(&from) && !self.touching_types.contains(&to) {
+            return;
+        }
         let mut from_m = BTreeSet::new();
         let mut to_m = BTreeSet::new();
-        collect_soa_container_or_ptr_mentions(
-            self.types,
-            from,
-            &self.state.candidates,
-            &mut from_m,
-        );
-        collect_soa_container_or_ptr_mentions(self.types, to, &self.state.candidates, &mut to_m);
+        self.collect_container_or_ptr_mentions(from, &mut from_m);
+        self.collect_container_or_ptr_mentions(to, &mut to_m);
         if from_m.is_empty() && to_m.is_empty() {
             return;
         }
@@ -768,7 +760,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                         value::kind(self.types, self.types.peeled(*dst_pt)),
                     ) {
                         if self.types.peeled(*src_el) == self.types.peeled(*dst_el)
-                            && is_soa_elem(self.types, *src_el, &self.state.candidates).is_some()
+                            && is_soa_elem(self.types, *src_el, self.candidates).is_some()
                         {
                             return;
                         }
@@ -808,7 +800,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             }
             CastKind::PointerWithExposedProvenance => {
                 if from_m.is_empty()
-                    && is_soa_elem_ptr(self.types, to, &self.state.candidates).is_some()
+                    && is_soa_elem_ptr(self.types, to, self.candidates).is_some()
                     && value::is_raw(self.types, to)
                     && const_scalars.get(v.0 as usize).copied().unwrap_or(false)
                 {
@@ -818,9 +810,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 to_disqualify.extend(to_m);
             }
             CastKind::PointerExposeProvenance => {
-                if to_m.is_empty()
-                    && is_soa_elem_ptr(self.types, from, &self.state.candidates).is_some()
-                {
+                if to_m.is_empty() && is_soa_elem_ptr(self.types, from, self.candidates).is_some() {
                     return;
                 }
                 to_disqualify.extend(from_m);
@@ -851,22 +841,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         if semantic.is_host() {
             for &arg in args {
                 if let Some(d) = self.func.values.get(arg) {
-                    collect_any_soa_mentions(
-                        self.types,
-                        d.ty,
-                        &self.state.candidates,
-                        to_disqualify,
-                    );
+                    self.collect_any_mentions(d.ty, to_disqualify);
                 }
             }
             if let Some(res) = op.result {
                 if let Some(d) = self.func.values.get(res) {
-                    collect_any_soa_mentions(
-                        self.types,
-                        d.ty,
-                        &self.state.candidates,
-                        to_disqualify,
-                    );
+                    self.collect_any_mentions(d.ty, to_disqualify);
                 }
             }
             return;
@@ -896,7 +876,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 | StandardOperation::VecAsSlice
                 | StandardOperation::VecResize => {
                     if let Some(vt) = call_vec_ty(self.func, self.types, op, *std_op, args) {
-                        if is_soa_vec(self.types, vt, &self.state.candidates).is_some() {
+                        if is_soa_vec(self.types, vt, self.candidates).is_some() {
                             return;
                         }
                     }
@@ -918,29 +898,18 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                                     .types
                                     .get(peeled)
                                     .is_some_and(|d| d.layout.size().is_some())
-                                    || is_soa_elem(self.types, pt, &self.state.candidates).is_some()
-                                    || is_soa_slice(self.types, pt, &self.state.candidates)
-                                        .is_some()
+                                    || is_soa_elem(self.types, pt, self.candidates).is_some()
+                                    || is_soa_slice(self.types, pt, self.candidates).is_some()
                             });
                     if direct_target_bad {
                         for &arg in args {
                             if let Some(d) = self.func.values.get(arg) {
-                                collect_any_soa_mentions(
-                                    self.types,
-                                    d.ty,
-                                    &self.state.candidates,
-                                    to_disqualify,
-                                );
+                                self.collect_any_mentions(d.ty, to_disqualify);
                             }
                         }
                         if let Some(res) = op.result {
                             if let Some(d) = self.func.values.get(res) {
-                                collect_any_soa_mentions(
-                                    self.types,
-                                    d.ty,
-                                    &self.state.candidates,
-                                    to_disqualify,
-                                );
+                                self.collect_any_mentions(d.ty, to_disqualify);
                             }
                         }
                     }
@@ -959,22 +928,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                 | StandardOperation::ArcAllocSlice => {
                     for &arg in args {
                         if let Some(d) = self.func.values.get(arg) {
-                            collect_any_soa_mentions(
-                                self.types,
-                                d.ty,
-                                &self.state.candidates,
-                                to_disqualify,
-                            );
+                            self.collect_any_mentions(d.ty, to_disqualify);
                         }
                     }
                     if let Some(res) = op.result {
                         if let Some(d) = self.func.values.get(res) {
-                            collect_any_soa_mentions(
-                                self.types,
-                                d.ty,
-                                &self.state.candidates,
-                                to_disqualify,
-                            );
+                            self.collect_any_mentions(d.ty, to_disqualify);
                         }
                     }
                     return;
@@ -983,22 +942,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     let mut touched = BTreeSet::new();
                     for &arg in args {
                         if let Some(d) = self.func.values.get(arg) {
-                            collect_soa_container_or_ptr_mentions(
-                                self.types,
-                                d.ty,
-                                &self.state.candidates,
-                                &mut touched,
-                            );
+                            self.collect_container_or_ptr_mentions(d.ty, &mut touched);
                         }
                     }
                     if let Some(res) = op.result {
                         if let Some(d) = self.func.values.get(res) {
-                            collect_soa_container_or_ptr_mentions(
-                                self.types,
-                                d.ty,
-                                &self.state.candidates,
-                                &mut touched,
-                            );
+                            self.collect_container_or_ptr_mentions(d.ty, &mut touched);
                         }
                     }
                     if !touched.is_empty() {
@@ -1012,22 +961,12 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         let mut touched = BTreeSet::new();
         for &arg in args {
             if let Some(d) = self.func.values.get(arg) {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    d.ty,
-                    &self.state.candidates,
-                    &mut touched,
-                );
+                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
             }
         }
         if let Some(res) = op.result {
             if let Some(d) = self.func.values.get(res) {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    d.ty,
-                    &self.state.candidates,
-                    &mut touched,
-                );
+                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
             }
         }
         if touched.is_empty() {
@@ -1040,10 +979,7 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     to_disqualify.extend(touched);
                     return;
                 };
-                if self.repr_bodies.contains_key(name_str)
-                    || !self.table.contains_key(name_str)
-                    || !matches!(self.funcs.get(name_str), Some(Ok(_)))
-                {
+                if !self.direct_ok_fns.contains(name_str) {
                     to_disqualify.extend(touched);
                 }
             }
@@ -1068,32 +1004,17 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
         let mut touched = BTreeSet::new();
         for &arg in args {
             if let Some(d) = self.func.values.get(arg) {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    d.ty,
-                    &self.state.candidates,
-                    &mut touched,
-                );
+                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
             }
         }
         if let Some(res) = op.result {
             if let Some(d) = self.func.values.get(res) {
-                collect_soa_container_or_ptr_mentions(
-                    self.types,
-                    d.ty,
-                    &self.state.candidates,
-                    &mut touched,
-                );
+                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
             }
         }
         for &ty in inst_tys {
-            collect_soa_container_or_ptr_mentions(
-                self.types,
-                ty,
-                &self.state.candidates,
-                &mut touched,
-            );
-            if let Some(t) = is_soa_elem(self.types, ty, &self.state.candidates) {
+            self.collect_container_or_ptr_mentions(ty, &mut touched);
+            if let Some(t) = is_soa_elem(self.types, ty, self.candidates) {
                 touched.insert(t);
             }
         }
@@ -1154,15 +1075,11 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
             "aggregate_raw_ptr" => {
                 if let Some(res) = op.result {
                     if let Some(res_def) = self.func.values.get(res) {
-                        if let Some(t) =
-                            is_soa_slice_ptr(self.types, res_def.ty, &self.state.candidates)
-                        {
+                        if let Some(t) = is_soa_slice_ptr(self.types, res_def.ty, self.candidates) {
                             let data_ok = args
                                 .first()
                                 .and_then(|a| self.func.values.get(*a))
-                                .and_then(|d| {
-                                    is_soa_elem_ptr(self.types, d.ty, &self.state.candidates)
-                                })
+                                .and_then(|d| is_soa_elem_ptr(self.types, d.ty, self.candidates))
                                 == Some(t);
                             if !data_ok {
                                 to_disqualify.insert(t);
@@ -1184,15 +1101,15 @@ impl<F, V> SoaFuncAuditor<'_, F, V> {
                     (Some(f), Some(t)) => {
                         let same_elem_ptr = matches!(
                             (
-                                is_soa_elem_ptr(self.types, f, &self.state.candidates),
-                                is_soa_elem_ptr(self.types, t, &self.state.candidates),
+                                is_soa_elem_ptr(self.types, f, self.candidates),
+                                is_soa_elem_ptr(self.types, t, self.candidates),
                             ),
                             (Some(a), Some(b)) if a == b
                         );
                         let same_slice_ptr = matches!(
                             (
-                                is_soa_slice_ptr(self.types, f, &self.state.candidates),
-                                is_soa_slice_ptr(self.types, t, &self.state.candidates),
+                                is_soa_slice_ptr(self.types, f, self.candidates),
+                                is_soa_slice_ptr(self.types, t, self.candidates),
                             ),
                             (Some(a), Some(b)) if a == b
                         );
@@ -1218,6 +1135,16 @@ pub(super) struct ConstTreeAuditCx<'a> {
     pub(super) interns: &'a Interns,
     pub(super) candidates: &'a BTreeMap<TypeId, CandidateShape>,
     pub(super) op_policy: InterceptedOpPolicy,
+    pub(super) touching_types: Option<&'a HashSet<TypeId>>,
+}
+
+impl ConstTreeAuditCx<'_> {
+    #[inline]
+    fn collect_container_or_ptr_mentions(self, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+        if self.touching_types.is_none_or(|set| set.contains(&ty)) {
+            collect_soa_container_or_ptr_mentions(self.types, ty, self.candidates, out);
+        }
+    }
 }
 
 pub(super) fn audit_const_tree_with(
@@ -1233,9 +1160,10 @@ pub(super) fn audit_const_tree_with(
         interns,
         candidates,
         op_policy,
+        touching_types: _,
     } = cx;
     if depth > 64 {
-        collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+        cx.collect_container_or_ptr_mentions(ty, to_disqualify);
         return;
     }
     if matches!(tree, ConstTree::Unit) && types.crosses_transparent_union(ty) {
@@ -1308,7 +1236,7 @@ pub(super) fn audit_const_tree_with(
                 }
             }
             _ => {
-                collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+                cx.collect_container_or_ptr_mentions(ty, to_disqualify);
             }
         },
         ConstTree::ConstSlot { elements, .. } => {
@@ -1364,10 +1292,10 @@ pub(super) fn audit_const_tree_with(
                     }
                 }
             }
-            collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+            cx.collect_container_or_ptr_mentions(ty, to_disqualify);
         }
         ConstTree::StaticField { .. } | ConstTree::StaticSlice { .. } | ConstTree::Dyn { .. } => {
-            collect_soa_container_or_ptr_mentions(types, ty, candidates, to_disqualify);
+            cx.collect_container_or_ptr_mentions(ty, to_disqualify);
         }
         ConstTree::Unit
         | ConstTree::Scalar { .. }

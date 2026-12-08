@@ -5,6 +5,7 @@ use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{CellId, Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
 use rcgjs_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind};
@@ -43,6 +44,50 @@ fn path_stays_on_root(
         }
     }
     true
+}
+
+fn op_reads_pointer_twice(kind: &OpKind, v: ValueId) -> bool {
+    match kind {
+        OpKind::Deref(pointer) | OpKind::StoreThrough { ptr: pointer, .. } => *pointer == v,
+        OpKind::BorrowView {
+            root: Root::Value(root),
+            ..
+        }
+        | OpKind::RawView {
+            root: Root::Value(root),
+            ..
+        }
+        | OpKind::Drop {
+            root: Root::Value(root),
+            ..
+        } => *root == v,
+        OpKind::SliceView { ptr: pointer, .. } => *pointer == v,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l,
+            ..
+        } => *l == v,
+        _ => false,
+    }
+}
+
+fn cell_type_eligible_for_identity(
+    table: &rcgjs_object::jir::types::TypeTable,
+    cell_ty: TypeId,
+) -> bool {
+    table.is_indirect(cell_ty)
+        && !table.is_zst(cell_ty)
+        && !table.crosses_transparent_union(cell_ty)
+        && matches!(
+            table.get(table.peeled(cell_ty)).map(|d| &d.kind),
+            Some(
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+            )
+        )
 }
 
 impl<'a> JsCx<'a> {
@@ -955,7 +1000,7 @@ impl<'a> JsCx<'a> {
     /// as `p.ptr`/`p.meta`, so a *call* spelled there would run once per field. Such a value is
     /// bound to a temporary at its definition instead. Everything else — an argument, a field read,
     /// an operand of an operator — spells its operand once and keeps the call inline.
-    pub(super) fn reads_pointer_twice(&self, v: ValueId) -> Res<bool> {
+    pub(super) fn reads_pointer_twice(&mut self, v: ValueId) -> Res<bool> {
         let v_ty = self.ty_of(v)?;
         let repeatable = matches!(
             self.table.pointer_form(v_ty),
@@ -970,38 +1015,26 @@ impl<'a> JsCx<'a> {
         if !repeatable {
             return Ok(false);
         }
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                if !op.kind.uses().contains(&v) {
-                    continue;
+        let env = &self.env;
+        let table = self.state.first_use_reads_ptr_twice.get_or_insert_with(|| {
+            let n = env.func.values.len();
+            let mut seen = IndexVec::from_elem(false, n);
+            let mut reads_twice = IndexVec::from_elem(false, n);
+            for block in &env.func.blocks {
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        if let Some(s) = seen.get_mut(u) {
+                            if !*s {
+                                *s = true;
+                                reads_twice[u] = op_reads_pointer_twice(&op.kind, u);
+                            }
+                        }
+                    });
                 }
-                return Ok(match &op.kind {
-                    OpKind::Deref(pointer) | OpKind::StoreThrough { ptr: pointer, .. } => {
-                        *pointer == v
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(root),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(root),
-                        ..
-                    }
-                    | OpKind::Drop {
-                        root: Root::Value(root),
-                        ..
-                    } => *root == v,
-                    OpKind::SliceView { ptr: pointer, .. } => *pointer == v,
-                    OpKind::Binary {
-                        op: BinaryOp::Offset,
-                        l,
-                        ..
-                    } => *l == v,
-                    _ => false,
-                });
             }
-        }
-        Ok(false)
+            reads_twice
+        });
+        Ok(table.get(v).copied().unwrap_or(false))
     }
 
     /// Whether `v` is the value `Deref` of `pointer` produced, carried by renames and by copies
@@ -1037,46 +1070,57 @@ impl<'a> JsCx<'a> {
     /// overwritten multiple times, so subsequent stores must overwrite the existing JS object in
     /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
     /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
-    pub(super) fn cell_preserves_identity(&self, cell: CellId, cell_ty: TypeId) -> bool {
-        if !self.table.is_indirect(cell_ty)
-            || self.table.is_zst(cell_ty)
-            || self.table.crosses_transparent_union(cell_ty)
-            || !matches!(
-                self.table.get(self.table.peeled(cell_ty)).map(|d| &d.kind),
-                Some(
-                    TypeKind::Adt {
-                        kind: AdtKind::Struct { .. },
-                        ..
-                    } | TypeKind::Tuple(_)
-                        | TypeKind::Array { .. }
-                )
-            )
-        {
+    pub(super) fn cell_preserves_identity(&mut self, cell: CellId, cell_ty: TypeId) -> bool {
+        if !cell_type_eligible_for_identity(self.env.table, cell_ty) {
             return false;
         }
-        let mut stores = 0usize;
-        let mut bare_borrowed = false;
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::CellStore { cell: c, .. } if *c == cell => stores += 1,
-                    OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        path,
-                        ..
+        debug_assert_eq!(self.env.func.cells.get(cell).map(|c| c.ty), Some(cell_ty));
+        let env = &self.env;
+        let preserved = self.state.cell_preserves_identity.get_or_insert_with(|| {
+            let n = env.func.cells.len();
+            let eligible: IndexVec<CellId, bool> = env
+                .func
+                .cells
+                .iter()
+                .map(|c| cell_type_eligible_for_identity(env.table, c.ty))
+                .collect();
+            let mut stores = IndexVec::from_elem(0u32, n);
+            let mut bare_borrowed = IndexVec::from_elem(false, n);
+            for block in &env.func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::CellStore { cell: c, .. }
+                            if eligible.get(*c).copied().unwrap_or(false) =>
+                        {
+                            stores[*c] = stores[*c].saturating_add(1);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } if eligible.get(*c).copied().unwrap_or(false)
+                            && !bare_borrowed[*c]
+                            && path_stays_on_root(env.table, env.func.cells[*c].ty, path) =>
+                        {
+                            bare_borrowed[*c] = true;
+                        }
+                        _ => {}
                     }
-                    | OpKind::RawView {
-                        root: Root::Cell(c),
-                        path,
-                        ..
-                    } if *c == cell && path_stays_on_root(self.table, cell_ty, path) => {
-                        bare_borrowed = true;
-                    }
-                    _ => {}
                 }
             }
-        }
-        stores > 1 && bare_borrowed
+            (0..n)
+                .map(|i| {
+                    let c = CellId(i as u32);
+                    stores[c] > 1 && bare_borrowed[c]
+                })
+                .collect()
+        });
+        preserved.get(cell).copied().unwrap_or(false)
     }
 
     fn value_has_set_field(&self, v: ValueId) -> bool {

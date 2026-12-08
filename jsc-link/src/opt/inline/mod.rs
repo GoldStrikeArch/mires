@@ -26,6 +26,7 @@ mod cost;
 mod driver;
 mod eligibility;
 mod remap;
+mod scratch;
 mod sites;
 mod splice;
 #[cfg(test)]

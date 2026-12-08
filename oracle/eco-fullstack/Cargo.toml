@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "eco_fullstack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mires = { path = "../../mires" }
+mires-react = { path = "../../ecosystem/mires-react" }
+mires-web = { path = "../../ecosystem/mires-web" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

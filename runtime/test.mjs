@@ -826,3 +826,100 @@ test("Wave 1A: _fast_sym toggle in _boxes and note_prefix preserves frozen/proto
   assert.deepEqual(rtFast._offset0_of.get(parent), ["p"]);
   assert.deepEqual(rtFast._offset0_of.get(child), ["c"]);
 });
+
+test("POD DAG compact _dag_sig, lazy Proxy _dag_alias, phase-keyed pod_unbyte_view, and compiled byte/elem path tables", () => {
+  const rt = makeRuntime();
+  // Binary-tree 4-byte POD struct: Tree4 { l: { a: u8, b: i8 }, r: { a: u8, b: i8 } } with a ZST field.
+  const dag1 = [
+    0,
+    1,
+    ["s", ["z"], [0, "a", 0, 1], [1, "b", 1, 1]],
+    ["s", [], [0, "l", 2, 2], [2, "r", 2, 2]],
+  ];
+  const dag1Clone = JSON.parse(JSON.stringify(dag1));
+  const id1 = rt._dag_sig(dag1);
+  assert.equal(typeof id1, "number");
+  assert.equal(rt._dag_sig(dag1Clone), id1);
+
+  // Phase-keyed pod_unbyte_view shares one view Proxy across aligned chunk offsets.
+  const raw = new Uint8Array([10, 250, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+  const uv0 = rt.pod_unbyte_view({ $b: raw, $o: 0 }, 4, dag1);
+  const uv1 = rt.pod_unbyte_view({ $b: raw, $o: 4 }, 4, dag1);
+  assert.equal(uv0.$b, uv1.$b);
+  assert.equal(uv0.$o, 0);
+  assert.equal(uv1.$o, 1);
+
+  // Lazy _dag_alias preserves own-property semantics, child identity, overwrite, and Object.assign.
+  const el0 = uv0.$b[uv0.$o];
+  const el1 = uv1.$b[uv1.$o];
+  assert.equal(el0.l, el0.l);
+  assert.equal(el0.l.a, 10);
+  assert.equal(el0.l.b, -6);
+  assert.equal(el0.r.a, 30);
+  assert.equal(el0.r.b, 40);
+  assert.equal(Object.prototype.hasOwnProperty.call(el0, "l"), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(el0.l, "z"), true);
+  assert.equal(Object.keys(el0).join(","), "l,r");
+  assert.equal(Object.keys(el0.l).join(","), "z,a,b");
+  const assigned = Object.assign({}, el0.l);
+  assert.equal(assigned.a, 10);
+  assert.equal(assigned.b, -6);
+  assert.equal(Object.prototype.hasOwnProperty.call(assigned, "z"), true);
+  assert.equal(assigned.z, undefined);
+  const cloned = rt._dag_clone(dag1, 3, el0);
+  assert.equal(cloned.l.a, 10);
+  assert.equal(cloned.l.b, -6);
+  assert.equal(cloned.r.a, 30);
+  assert.equal(cloned.r.b, 40);
+  assert.equal(Object.prototype.hasOwnProperty.call(cloned.l, "z"), true);
+
+  // O(1) pod_byte_view unwrap through _boxes + Symbol-backed _unbyte_elem_of.
+  const bvUnwrap = rt.pod_byte_view(rt.box(el1), 4, dag1, false);
+  assert.equal(bvUnwrap.$b, raw);
+  assert.equal(bvUnwrap.$o, 4);
+
+  // Fast alias-to-alias copy (non-overlapping AND overlapping) + plain struct _dag_write_sub copy.
+  uv0.$b[2] = el0;
+  assert.deepEqual(Array.from(raw.slice(8, 12)), [10, 250, 30, 40]);
+  const uvShift = rt.pod_unbyte_view({ $b: raw, $o: 2 }, 4, dag1);
+  uvShift.$b[0] = el0; // overlapping write [0..4] -> [2..6]
+  assert.deepEqual(Array.from(raw.slice(2, 6)), [10, 250, 30, 40]);
+
+  uv0.$b[0] = { l: { z: undefined, a: 1, b: -2 }, r: { z: undefined, a: 3, b: 4 } };
+  assert.deepEqual(Array.from(raw.slice(0, 4)), [1, 254, 3, 4]);
+
+  // overwrite(plain, alias) and overwrite(alias, plain) both preserve all fields.
+  const plainTarget = { l: { z: undefined, a: 0, b: 0 }, r: { z: undefined, a: 0, b: 0 } };
+  rt.overwrite(plainTarget, el0);
+  assert.equal(plainTarget.l.a, 1);
+  assert.equal(plainTarget.l.b, -2);
+  rt.overwrite(el0, { l: { z: undefined, a: 7, b: -8 }, r: { z: undefined, a: 9, b: 11 } });
+  assert.deepEqual(Array.from(raw.slice(0, 4)), [7, 248, 9, 11]);
+
+  // Compiled byte-path table on plain JS struct + MaybeUninit lazy init fallback + i8 signedness.
+  const arr = [undefined];
+  const bvPlain = rt.pod_byte_view({ $b: arr, $o: 0 }, 4, dag1, false);
+  assert.equal(bvPlain.$b[0], undefined);
+  bvPlain.$b[0] = 0xab;
+  bvPlain.$b[1] = 0xff;
+  assert.equal(arr[0].l.a, 0xab);
+  assert.equal(arr[0].l.b, -1);
+  assert.equal(bvPlain.$b[0], 0xab);
+  assert.equal(bvPlain.$b[1], 0xff);
+  const bvSigned = rt.pod_byte_view({ $b: arr, $o: 0 }, 4, dag1, true);
+  assert.equal(bvSigned.$b[0], -85);
+  assert.equal(bvSigned.$b[1], -1);
+
+  // Symmetric pod_unelem_view + pod_elem_view compiled path table and alias-to-alias copy.
+  const elemDag = [0, ["s", [], [0, "x", 0, 1], [1, "y", 0, 1]]];
+  const fBuf = new Float64Array([1.5, 2.5, 3.5, 4.5, 0, 0]);
+  const ue0 = rt.pod_unelem_view({ $b: fBuf, $o: 0 }, 2, elemDag);
+  assert.equal(ue0.$b[0].x, 1.5);
+  assert.equal(ue0.$b[0].y, 2.5);
+  assert.equal(Object.prototype.hasOwnProperty.call(ue0.$b[0], "x"), true);
+  ue0.$b[2] = ue0.$b[0];
+  assert.deepEqual(Array.from(fBuf.slice(4, 6)), [1.5, 2.5]);
+  const peUnwrap = rt.pod_elem_view(rt.box(ue0.$b[1]), 2, elemDag);
+  assert.equal(peUnwrap.$b, fBuf);
+  assert.equal(peUnwrap.$o, 2);
+});

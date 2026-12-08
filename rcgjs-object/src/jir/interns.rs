@@ -86,6 +86,26 @@ impl Bucket {
             Self::Many(many) => many.as_slice(),
         }
     }
+
+    /// Removes `index` from the bucket. Returns `true` iff the bucket is now empty.
+    fn remove(&mut self, index: u32) -> bool {
+        match self {
+            Self::One(one) => *one == index,
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().rposition(|&i| i == index) {
+                    list.swap_remove(pos);
+                }
+                match list.as_slice() {
+                    [] => true,
+                    &[only] => {
+                        *self = Self::One(only);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 /// Compact hash-bucket index mapping a deterministic 64-bit hash to table indices without owning a
@@ -115,6 +135,14 @@ impl HashIndex {
             .entry(hash)
             .and_modify(|bucket| bucket.push(index))
             .or_insert(Bucket::One(index));
+    }
+
+    fn remove(&mut self, hash: u64, index: u32) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.buckets.entry(hash) {
+            if entry.get_mut().remove(index) {
+                entry.remove();
+            }
+        }
     }
 }
 
@@ -249,9 +277,23 @@ impl<Id: Idx, T: Eq + Hash> InternPool<Id, T> {
         Id::new(idx as usize)
     }
 
-    /// Truncates the pool to `len` entries, rebuilding its lookup index if shortened.
+    /// Truncates the pool to `len` entries, keeping its lookup index in sync.
+    ///
+    /// Removes truncated tail entries directly from the hash index in O(delta) when fewer than a
+    /// quarter of the pool is dropped, and rebuilds the index otherwise.
     pub fn truncate(&mut self, len: usize) {
-        if len < self.entries.len() {
+        let old_len = self.entries.len();
+        if len >= old_len {
+            return;
+        }
+        if old_len - len < old_len / 4 {
+            for idx in (len..old_len).rev() {
+                let hash = hash_key(&self.entries[idx]);
+                self.index
+                    .remove(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+            }
+            self.entries.truncate(len);
+        } else {
             self.entries.truncate(len);
             self.rebuild_index();
         }
@@ -370,6 +412,50 @@ pub struct InternsCheckpoint {
     source_facts: usize,
 }
 
+/// Full snapshot of all append-only [`Interns`] tables, [`TypeTable`] tail length, and
+/// `sentinel_none` presence for O(delta) transactional rollback and delta extraction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FullInternsCheckpoint {
+    strings: usize,
+    bytes: usize,
+    sigs: usize,
+    source_facts: usize,
+    types: usize,
+    sentinel_was_none: bool,
+}
+
+impl FullInternsCheckpoint {
+    #[must_use]
+    pub const fn strings(self) -> usize {
+        self.strings
+    }
+
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        self.bytes
+    }
+
+    #[must_use]
+    pub const fn sigs(self) -> usize {
+        self.sigs
+    }
+
+    #[must_use]
+    pub const fn source_facts(self) -> usize {
+        self.source_facts
+    }
+
+    #[must_use]
+    pub const fn types(self) -> usize {
+        self.types
+    }
+
+    #[must_use]
+    pub const fn sentinel_was_none(self) -> bool {
+        self.sentinel_was_none
+    }
+}
+
 /// The crate-scope tables every body of one object refers into.
 ///
 /// Built once per codegen unit by the encoder and written as object section S1. Read accessors
@@ -406,13 +492,40 @@ impl Interns {
         }
     }
 
-    /// Rolls back all append-only pools to `checkpoint`, rebuilding lookup indices only for pools
+    /// Rolls back all append-only pools to `checkpoint`, updating lookup indices only for pools
     /// that actually grew.
     pub fn rollback(&mut self, checkpoint: InternsCheckpoint) {
         self.strings.truncate(checkpoint.strings);
         self.bytes.truncate(checkpoint.bytes);
         self.sigs.truncate(checkpoint.sigs);
         self.source_facts.truncate(checkpoint.source_facts);
+    }
+
+    /// Captures all append-only pool lengths, the [`TypeTable`] tail length, and `sentinel_none`
+    /// presence for O(delta) rollback and delta extraction.
+    #[must_use]
+    pub fn checkpoint_full(&self) -> FullInternsCheckpoint {
+        FullInternsCheckpoint {
+            strings: self.strings.len(),
+            bytes: self.bytes.len(),
+            sigs: self.sigs.len(),
+            source_facts: self.source_facts.len(),
+            types: self.types.len(),
+            sentinel_was_none: self.types.sentinel_none().is_none(),
+        }
+    }
+
+    /// Rolls back all pools, appended [`TypeTable`] entries and specialized enum overlays,
+    /// `sentinel_none`, and `added_export_schemas` to `mark` in O(delta) time.
+    pub fn rollback_full(&mut self, mark: FullInternsCheckpoint, added_export_schemas: &[TypeId]) {
+        self.strings.truncate(mark.strings);
+        self.bytes.truncate(mark.bytes);
+        self.sigs.truncate(mark.sigs);
+        self.source_facts.truncate(mark.source_facts);
+        self.types.truncate(mark.types, mark.sentinel_was_none);
+        for id in added_export_schemas {
+            self.export_schemas.remove(id);
+        }
     }
 
     /// The id of `value`, interning it on first use.
@@ -787,5 +900,218 @@ mod tests {
         assert_eq!(interns.intern_bytes(&[1, 2]), BytesId(0));
         assert_eq!(interns.intern_sig(sig), SigId(0));
         assert_eq!(interns.intern_source_fact(fact), SourceFactId(0));
+    }
+
+    #[test]
+    fn hash_index_remove_handles_one_and_many_collisions() {
+        let mut index = super::HashIndex::default();
+        let values = ["alpha", "beta", "gamma"];
+        for (i, _) in values.iter().enumerate() {
+            index.insert(42, i as u32);
+        }
+        // Removing a missing index is a no-op.
+        index.remove(42, 99);
+        index.remove(77, 0);
+        assert_eq!(
+            index.find(42, |idx| values[idx as usize] == "gamma"),
+            Some(2)
+        );
+
+        // Remove tail, then head (transitioning Many -> One), then the last entry (emptying bucket).
+        index.remove(42, 2);
+        assert_eq!(index.find(42, |idx| values[idx as usize] == "gamma"), None);
+        assert_eq!(
+            index.find(42, |idx| values[idx as usize] == "alpha"),
+            Some(0)
+        );
+        assert_eq!(
+            index.find(42, |idx| values[idx as usize] == "beta"),
+            Some(1)
+        );
+
+        index.remove(42, 0);
+        assert_eq!(index.find(42, |idx| values[idx as usize] == "alpha"), None);
+        assert_eq!(
+            index.find(42, |idx| values[idx as usize] == "beta"),
+            Some(1)
+        );
+
+        index.remove(42, 1);
+        assert_eq!(index.find(42, |_| true), None);
+    }
+
+    #[test]
+    fn intern_pool_truncate_delta_and_rebuild_match_fresh_pool() {
+        let mut pool: InternPool<StrId, String> = InternPool::new();
+        for i in 0..24 {
+            assert_eq!(pool.intern(format!("sym_{i}")), StrId(i));
+        }
+
+        // Small tail truncation (< len / 4): takes O(delta) direct removal path.
+        pool.truncate(20);
+        let expected_20: InternPool<StrId, String> =
+            InternPool::from_entries((0..20).map(|i| format!("sym_{i}")).collect());
+        assert_eq!(pool, expected_20);
+        for i in 0..20 {
+            let s = format!("sym_{i}");
+            assert_eq!(pool.find(s.as_str()), Some(StrId(i)));
+        }
+        for i in 20..24 {
+            let s = format!("sym_{i}");
+            assert_eq!(pool.find(s.as_str()), None);
+        }
+        // Re-interning a truncated entry allocates at the new tail and deduplicates afterward.
+        assert_eq!(pool.intern_borrowed("sym_22"), StrId(20));
+        assert_eq!(pool.intern_borrowed("sym_22"), StrId(20));
+        assert_eq!(pool.find("sym_22"), Some(StrId(20)));
+
+        // Large truncation (>= len / 4): takes rebuild_index path.
+        pool.truncate(5);
+        for i in 0..5 {
+            assert_eq!(pool.find(format!("sym_{i}").as_str()), Some(StrId(i)));
+        }
+        assert_eq!(pool.find("sym_5"), None);
+        assert_eq!(pool.find("sym_22"), None);
+
+        // Duplicate entries in `from_entries`: truncating a duplicate tail preserves the earlier id.
+        let mut entries: Vec<String> = (0..10).map(|i| format!("k_{i}")).collect();
+        entries.push("k_0".to_owned());
+        let mut dup_pool: InternPool<StrId, String> = InternPool::from_entries(entries);
+        dup_pool.truncate(10); // delta = 1 < 11 / 4 = 2 (direct removal path)
+        assert_eq!(dup_pool.find("k_0"), Some(StrId(0)));
+        assert_eq!(dup_pool.intern_borrowed("k_0"), StrId(0));
+    }
+
+    #[test]
+    fn interns_checkpoint_full_and_rollback_full_restore_bit_for_bit() {
+        use crate::jir::semantic::DefinitionId;
+        use crate::jir::types::{
+            AdtKind, AdtMeta, EnumTagLayout, ExportSchema, SpecializedEnumRepr, VariantDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        for i in 0..12 {
+            interns.intern_str(&format!("base_s_{i}"));
+        }
+        let base_file = interns.intern_str("base.rs");
+        let base_blob = interns.intern_bytes(b"base");
+        interns.intern_type(scalar_descriptor(1, TypeKind::Bool));
+        let base_enum = TypeId(2);
+        interns.intern_type(TypeDescriptor {
+            id: base_enum,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    }],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: base_enum,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let base_sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![TypeId(1)],
+            output: TypeId(1),
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let base_fact = interns.intern_source_fact(SourceFact {
+            file: base_file,
+            line: 1,
+            col: 1,
+        });
+
+        let expected = interns.clone();
+        let mark = interns.checkpoint_full();
+
+        // Append delta across every table + specialized enum repr + sentinel + export schemas.
+        let extra_s = interns.intern_str("extra_sym");
+        let _extra_b = interns.intern_bytes(b"extra_blob");
+        let _extra_sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![TypeId(1), TypeId(2)],
+            output: TypeId(1),
+            abi: SigAbi::C,
+            track_caller: false,
+            unwind: true,
+        });
+        let _extra_fact = interns.intern_source_fact(SourceFact {
+            file: extra_s,
+            line: 99,
+            col: 3,
+        });
+        let extra_enum = TypeId(99);
+        interns.intern_type(scalar_descriptor(99, TypeKind::Char));
+        interns.types.set_specialized_enum_repr(
+            extra_enum,
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: 0,
+                some_variant: 1,
+                some_field: 0,
+            },
+        );
+        interns.types.set_sentinel_none(Some("$sn".to_owned()));
+        let added_schema = ExportSchema {
+            variant_names: vec![(0, extra_s)],
+            fields: Vec::new(),
+        };
+        interns.intern_export_schema(base_enum, added_schema);
+        assert_ne!(interns, expected);
+
+        interns.rollback_full(mark, &[base_enum]);
+        assert_eq!(interns, expected);
+        assert_eq!(interns.str_id("extra_sym"), None);
+        assert_eq!(interns.str_id("base.rs"), Some(base_file));
+        assert_eq!(interns.intern_bytes(b"base"), base_blob);
+        assert_eq!(
+            interns.intern_sig(SigDescriptor {
+                inputs: vec![TypeId(1)],
+                output: TypeId(1),
+                abi: SigAbi::Rust,
+                track_caller: false,
+                unwind: false,
+            }),
+            base_sig
+        );
+        assert_eq!(
+            interns.intern_source_fact(SourceFact {
+                file: base_file,
+                line: 1,
+                col: 1,
+            }),
+            base_fact
+        );
+        assert_eq!(interns.ty(extra_enum), None);
+        assert_eq!(interns.types.specialized_enum_repr(extra_enum), None);
+        assert_eq!(interns.types.sentinel_none(), None);
+        assert_eq!(interns.export_schema(base_enum), None);
+        interns.types.verify().expect("types verify after rollback");
+        interns
+            .verify_export_schemas()
+            .expect("export schemas verify after rollback");
     }
 }

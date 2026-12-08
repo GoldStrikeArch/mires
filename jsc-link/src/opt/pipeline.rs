@@ -87,6 +87,7 @@ enum JirPass {
     SliceForward = 8,
     Gvn = 9,
     InlineProbe = 10,
+    CostProbe = 11,
 }
 
 impl JirPass {
@@ -116,7 +117,7 @@ impl JirPass {
             Self::Inline => Some("inline"),
             Self::Devirt => Some("devirt"),
             Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe => None,
+            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::CostProbe => None,
         }
     }
 
@@ -133,6 +134,7 @@ impl JirPass {
             Self::SliceForward => "slice-forward",
             Self::Gvn => "gvn",
             Self::InlineProbe => "inline-probe",
+            Self::CostProbe => "cost-probe",
         }
     }
 }
@@ -220,19 +222,29 @@ pub(crate) enum ProbePreClean {
 /// Operating mode of one per-function optimizer pipeline invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PipelineMode {
-    /// Full optimization pass: verifies after each mutating step and validates witnesses.
+    /// Full optimization pass: verifies after each mutating step, runs pure-op sinking once at the
+    /// end, and validates witnesses.
     Full {
         inject_fault: bool,
         max_pea_rounds: usize,
     },
-    /// Throwaway sizing probe: single PEA round, skips GVN and range, defers final verification to
-    /// the caller.
+    /// Physical-ABI cost-trial probe (`CostTrial`): runs GVN and range for exact allocation and
+    /// size pricing, omits pure-op sinking (zero size/alloc impact), checks witnesses when
+    /// enabled, and verifies the final post-probe IR once in release builds.
+    CostProbe { max_pea_rounds: usize },
+    /// Throwaway sizing probe: single PEA round, skips GVN, range, and pure-op sinking, and defers
+    /// final verification to the caller.
     InlineProbe { pre_clean: ProbePreClean },
 }
 
 impl PipelineMode {
     const fn verifies_steps(self) -> bool {
         matches!(self, Self::Full { .. })
+            || (matches!(self, Self::CostProbe { .. }) && cfg!(debug_assertions))
+    }
+
+    const fn checks_witnesses(self) -> bool {
+        matches!(self, Self::Full { .. } | Self::CostProbe { .. })
     }
 
     const fn injects_fault(self) -> bool {
@@ -247,7 +259,9 @@ impl PipelineMode {
 
     const fn max_pea_rounds(self) -> usize {
         match self {
-            Self::Full { max_pea_rounds, .. } => max_pea_rounds,
+            Self::Full { max_pea_rounds, .. } | Self::CostProbe { max_pea_rounds } => {
+                max_pea_rounds
+            }
             Self::InlineProbe { .. } => 1,
         }
     }
@@ -262,6 +276,10 @@ impl PipelineMode {
     }
 
     const fn runs_gvn_and_range(self) -> bool {
+        matches!(self, Self::Full { .. } | Self::CostProbe { .. })
+    }
+
+    const fn sinks_pure_ops(self) -> bool {
         matches!(self, Self::Full { .. })
     }
 }
@@ -564,13 +582,19 @@ pub fn optimize_verified_for_probe<S>(
         opts,
         facts: None,
         effects: None,
-        mode: PipelineMode::Full {
-            inject_fault: false,
-            max_pea_rounds: 3,
-        },
+        mode: PipelineMode::CostProbe { max_pea_rounds: 3 },
     };
-    let (target, _) = run(VerifiedTarget(func), &cx, stats)?;
-    Ok(target.into_verified())
+    let (func, ()) = func.try_pass_with_interns(
+        interns,
+        observed_carriers,
+        |raw| match run(RawTarget { func: raw }, &cx, stats) {
+            Ok((_, true)) => PassResult::Changed(()),
+            Ok((_, false)) => PassResult::Unchanged(()),
+            Err(decline) => PassResult::Abort(decline),
+        },
+        |err| verify_decline(JirPass::CostProbe, err),
+    )?;
+    Ok(func)
 }
 
 /// Lightweight optimizer for throwaway inliner byte-sizing probes (`measure_inline_item`).
@@ -749,7 +773,12 @@ fn run<T: PipelineTarget>(
             let (next, (pea, changed)) =
                 target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
                     let pea = crate::profile::time("opt.pea", || {
-                        super::partial_escape::run_with_interns(func, table, Some(interns))
+                        super::partial_escape::run_with_options(
+                            func,
+                            table,
+                            Some(interns),
+                            super::partial_escape::SinkPureMode::Disabled,
+                        )
                     });
                     let changed = pea.changed()
                         || (!func.cells.is_empty()
@@ -889,6 +918,23 @@ fn run<T: PipelineTarget>(
         target =
             run_post_cell_cleanup(target, cx, runs_dce, &dce_options, stats, &mut any_changed)?;
     }
+    if runs_pea && cx.mode.sinks_pure_ops() {
+        let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
+            let sunk = crate::profile::time("opt.sink_pure", || {
+                super::partial_escape::sink_pure_ops(func, table)
+            });
+            if sunk {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        target = next;
+        if sunk {
+            stats.pea.aux_changed = true;
+            stats.sroa_changed = true;
+        }
+    }
     Ok((target, any_changed))
 }
 
@@ -984,7 +1030,7 @@ fn checked(
     stats: &mut OptStats,
 ) -> Result<(), Decline> {
     stats.witnesses_recorded += witnesses.len() as u32;
-    if !cx.mode.verifies_steps() || !witness::enabled() || witnesses.is_empty() {
+    if !cx.mode.checks_witnesses() || !witness::enabled() || witnesses.is_empty() {
         return Ok(());
     }
     if cx.mode.injects_fault() {
@@ -1438,7 +1484,10 @@ mod tests {
         assert_eq!(count_asserts(&probe_out), 1);
         assert_eq!(count_adds(&probe_out), 3);
 
-        let full_in = func.into_verified::<PreAbi>(&table).expect("verifies");
+        let full_in = func
+            .clone()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
         let mut full_stats = OptStats::default();
         let full_out = optimize_verified_with_facts_and_effects(
             full_in,
@@ -1453,5 +1502,199 @@ mod tests {
         assert_eq!(full_stats.asserts_removed, 1);
         assert_eq!(count_asserts(&full_out), 0);
         assert_eq!(count_adds(&full_out), 2);
+
+        // `CostProbe` (`optimize_verified_for_probe`) preserves GVN and range for exact ABI cost
+        // pricing.
+        let cost_in = func.into_verified::<PreAbi>(&table).expect("verifies");
+        let mut cost_stats = OptStats::default();
+        let cost_out =
+            optimize_verified_for_probe(cost_in, &table, &interns, &opts, &mut cost_stats)
+                .expect("cost probe ok");
+        assert_eq!(cost_stats.asserts_removed, 1);
+        assert_eq!(count_asserts(&cost_out), 0);
+        assert_eq!(count_adds(&cost_out), 2);
+    }
+
+    #[test]
+    fn full_pipeline_sinks_pure_ops_once_while_probes_skip_sinking() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, PreAbi, RTerm, SwitchCase};
+        use crate::jir::semantic::{
+            AbiSignature, BinaryOp, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        };
+        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        use crate::jir::OriginId;
+
+        const U32: TypeId = TypeId(1);
+        const BOOL: TypeId = TypeId(2);
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        let width = rcgjs_object::jir::types::IntWidth::W32;
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: BOOL,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let interns = Interns {
+            types: table.clone(),
+            ..Interns::default()
+        };
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+
+        // Entry computes `cold_add = x + 1` used only in the `cold` arm.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 3,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![BOOL, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let hot = b.block();
+        let cold = b.block();
+        let cond = b.param(BOOL, O);
+        let x = b.param(U32, O);
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let cold_add = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(cold, Vec::new()),
+                }],
+                default: BlockTarget::new(hot, Vec::new()),
+            },
+        );
+        b.terminate(hot, RTerm::Return(Some(x)));
+        b.terminate(cold, RTerm::Return(Some(cold_add)));
+        let func = b.finish();
+
+        let has_add = |blk: &crate::jir::repr::RBlock| {
+            blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        ..
+                    }
+                )
+            })
+        };
+
+        let inline_in = func
+            .clone()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
+        let mut inline_stats = OptStats::default();
+        let inline_out = optimize_verified_for_inline_probe(
+            inline_in,
+            &table,
+            &interns,
+            &opts,
+            &mut inline_stats,
+        )
+        .expect("inline probe ok");
+        assert!(!inline_stats.sroa_changed);
+        assert!(has_add(&inline_out.blocks[entry]));
+        assert!(!has_add(&inline_out.blocks[cold]));
+
+        let cost_in = func
+            .clone()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
+        let mut cost_stats = OptStats::default();
+        let cost_out =
+            optimize_verified_for_probe(cost_in, &table, &interns, &opts, &mut cost_stats)
+                .expect("cost probe ok");
+        assert!(!cost_stats.sroa_changed);
+        assert!(has_add(&cost_out.blocks[entry]));
+        assert!(!has_add(&cost_out.blocks[cold]));
+
+        let full_in = func.into_verified::<PreAbi>(&table).expect("verifies");
+        let mut full_stats = OptStats::default();
+        let full_out = optimize_verified_with_facts_and_effects(
+            full_in,
+            &table,
+            &interns,
+            &opts,
+            None,
+            None,
+            &mut full_stats,
+        )
+        .expect("full ok");
+        assert!(full_stats.sroa_changed);
+        assert!(full_stats.pea.aux_changed);
+        assert!(!has_add(&full_out.blocks[entry]));
+        assert!(has_add(&full_out.blocks[cold]));
     }
 }

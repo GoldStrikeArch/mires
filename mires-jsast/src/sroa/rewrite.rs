@@ -29,6 +29,7 @@ pub(super) fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
     split_locals_in_place(
         &mut decl,
         allow_extended,
+        None,
         &mut try_cache,
         &mut SnapshotSink::Skip,
     );
@@ -38,6 +39,7 @@ pub(super) fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
 pub(super) fn split_locals_in_place(
     decl: &mut Stmt,
     allow_extended: bool,
+    max_lanes: Option<usize>,
     try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
 ) -> bool {
@@ -55,14 +57,17 @@ pub(super) fn split_locals_in_place(
     collect_stmts_with_try_opaque(body, &mut uses, try_cache.get(body));
 
     let shapes = split_shapes(body, &uses, allow_extended);
-    if shapes.values().all(RawShape::is_empty) {
+    let shape_allowed = |shape: &RawShape| {
+        !shape.is_empty() && max_lanes.is_none_or(|limit| shape.lane_count() <= limit)
+    };
+    if !shapes.values().any(shape_allowed) {
         return false;
     }
     let mut allocated = identifiers(body);
     allocated.extend(params.iter().cloned());
     let mut split: Split = BTreeMap::new();
     for (local, shape) in shapes {
-        if shape.is_empty() {
+        if !shape_allowed(&shape) {
             continue;
         }
         match shape {

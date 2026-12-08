@@ -367,22 +367,65 @@ fn is_deref_zero_field_path(path: &[Proj]) -> bool {
             .all(|p| matches!(p, Proj::Field { field: 0, .. }))
 }
 
-fn has_ptr_roundtrip_cast(func: &Func) -> bool {
+/// Fast O(Ops) check for whether `func` contains at least one thin-indirect `ref -> raw` seed
+/// (`Cast` or `RawView`) that [`seed_roundtrip_lattice`] can seed, avoiding [`Cfg::of`] on
+/// functions with unrelated casts or primitive raw views.
+fn has_thin_indirect_ref_to_raw_seed(func: &Func, table: &TypeTable) -> bool {
     func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
-            op.result.is_some()
-                && match &op.kind {
-                    OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
-                        ..
-                    } => true,
-                    OpKind::RawView {
-                        root: Root::Value(_),
-                        path,
-                        ..
-                    } => is_deref_zero_field_path(path),
-                    _ => false,
+            let Some(res) = op.result else {
+                return false;
+            };
+            let res_def = func.values[res];
+            if res_def.carrier != Carrier::Baseline {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    let src_def = func.values[*src];
+                    if src_def.carrier != Carrier::Baseline
+                        || src_def.ty != *from
+                        || res_def.ty != *to
+                    {
+                        return false;
+                    }
+                    let (Some((from_pt, _, false)), Some((to_pt, _, true))) =
+                        (table.ptr_info(*from), table.ptr_info(*to))
+                    else {
+                        return false;
+                    };
+                    table.peeled(from_pt) == table.peeled(to_pt)
+                        && is_thin_indirect_pointee(table, from_pt)
                 }
+                OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    mutable,
+                } if is_deref_zero_field_path(path) => {
+                    let src_def = func.values[*src];
+                    if src_def.carrier != Carrier::Baseline {
+                        return false;
+                    }
+                    let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) =
+                        (table.ptr_info(src_def.ty), table.ptr_info(res_def.ty))
+                    else {
+                        return false;
+                    };
+                    if (*mutable && !src_mut)
+                        || table.peeled(from_pt) != table.peeled(to_pt)
+                        || !is_thin_indirect_pointee(table, from_pt)
+                    {
+                        return false;
+                    }
+                    u8::try_from(path.len().saturating_sub(1)).is_ok_and(|d| d <= 8)
+                }
+                _ => false,
+            }
         })
     })
 }
@@ -929,9 +972,9 @@ fn collect_untainted_consumers(
             }
             _ => {}
         }
-        for (target, args) in block.term.edges() {
-            let target_params = &func.blocks[target].params;
-            for (pos, &arg) in args.iter().enumerate() {
+        block.term.for_each_target(|target| {
+            let target_params = &func.blocks[target.block].params;
+            for (pos, &arg) in target.args.iter().enumerate() {
                 let Some(arg_prov) = prov[arg.0 as usize] else {
                     continue;
                 };
@@ -942,7 +985,7 @@ fn collect_untainted_consumers(
                     tainted.insert(arg_prov.root_raw());
                 }
             }
-        }
+        });
     }
 
     consumers
@@ -957,7 +1000,7 @@ pub(super) fn elide_ref_raw_roundtrips(
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
-    if func.blocks.is_empty() || !has_ptr_roundtrip_cast(func) {
+    if func.blocks.is_empty() || !has_thin_indirect_ref_to_raw_seed(func, table) {
         return false;
     }
     let cfg_ref = cfg.get(func);
@@ -1462,6 +1505,91 @@ mod tests {
             ),
             "expected BorrowView(raw) to rewrite to transparent-peeled BorrowView(&Cell): {:?}",
             f_cell.blocks[RBlockId(0)].plain_ops[2].kind
+        );
+    }
+
+    #[test]
+    fn elide_ref_raw_roundtrips_skips_cfg_when_no_thin_indirect_seed() {
+        let t_u32 = TypeId(1);
+        let t_raw_const = TypeId(2);
+        let t_raw_mut = TypeId(3);
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_desc(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        tbl.insert(mk_desc(
+            t_raw_const,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: false,
+            },
+            8,
+            false,
+        ));
+        tbl.insert(mk_desc(
+            t_raw_mut,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: true,
+            },
+            8,
+            false,
+        ));
+        let mut func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_raw_const],
+                result: t_raw_mut,
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: t_raw_const,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_raw_mut,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_raw_const,
+                        to: t_raw_mut,
+                    },
+                }],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let mut cfg = CfgCache::new();
+        assert!(!elide_ref_raw_roundtrips(&mut func, &tbl, &mut cfg));
+        assert!(
+            cfg.get_cached().is_none(),
+            "Cfg::of must not be constructed when no thin-indirect ref->raw seed exists"
         );
     }
 }

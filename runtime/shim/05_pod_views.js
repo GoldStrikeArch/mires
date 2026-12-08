@@ -615,17 +615,25 @@ globalThis.__rt.pod_field_byte = (p, len) => {
   return p;
 };
 
-// Memoized JSON signatures for POD DAG descriptors, keyed by DAG array identity.
+// Memoized structural integer IDs for POD DAG descriptors, keyed by DAG array identity.
 globalThis.__rt._dag_sigs = null;
 globalThis.__rt._dag_sig = (dag) => {
   if (globalThis.__rt._dag_sigs === null) globalThis.__rt._dag_sigs = new WeakMap();
-  let sig = globalThis.__rt._dag_sigs.get(dag);
-  if (sig === undefined) {
-    sig = JSON.stringify(dag);
-    globalThis.__rt._dag_sigs.set(dag, sig);
+  let id = globalThis.__rt._dag_sigs.get(dag);
+  if (id === undefined) {
+    if (_dag_sig_ids === null) _dag_sig_ids = new Map();
+    const json = JSON.stringify(dag);
+    id = _dag_sig_ids.get(json);
+    if (id === undefined) {
+      id = ++_dag_sig_seq;
+      _dag_sig_ids.set(json, id);
+    }
+    globalThis.__rt._dag_sigs.set(dag, id);
   }
-  return sig;
+  return id;
 };
+let _dag_sig_ids = null;
+let _dag_sig_seq = 0;
 
 // DAG-driven aliasing byte views for zero-padding byte-oriented POD aggregates
 // (e.g. `generic_array::GenericArray<u8, N>` and `semver::Identifier`).
@@ -739,6 +747,55 @@ globalThis.__rt._dag_read_byte = (dag, nid, val, off, signed) => {
   }
 };
 let _dag_fbuf = null;
+let _dag_bpaths = null;
+function _dag_byte_paths(dag, size) {
+  if (size <= 0 || size > 256) return null;
+  if (_dag_bpaths === null) _dag_bpaths = new WeakMap();
+  let cached = _dag_bpaths.get(dag);
+  if (cached !== undefined) return cached;
+  const root = dag.length - 1;
+  const rootNode = dag[root];
+  if (typeof rootNode === "number" || typeof rootNode === "string") {
+    _dag_bpaths.set(dag, null);
+    return null;
+  }
+  const paths = new Array(size);
+  const stack = [];
+  let filled = 0;
+  const walk = (nid, baseOff) => {
+    const n = dag[nid];
+    if (typeof n === "number") {
+      if (n !== 0 && n !== 1) return false;
+      if (baseOff >= size) return false;
+      const entry = stack.slice();
+      entry.push(n === 1);
+      paths[baseOff] = entry;
+      filled++;
+      return true;
+    }
+    if (typeof n === "string") return false;
+    if (n[0] === "a") {
+      const elemId = n[1], esz = n[2], len = n[3];
+      for (let i = 0; i < len; i++) {
+        stack.push(i);
+        if (!walk(elemId, baseOff + i * esz)) return false;
+        stack.pop();
+      }
+      return true;
+    }
+    for (let i = 2; i < n.length; i++) {
+      const f = n[i];
+      if (f[1] === "__proto__") return false;
+      stack.push(f[1]);
+      if (!walk(f[2], baseOff + f[0])) return false;
+      stack.pop();
+    }
+    return true;
+  };
+  cached = walk(root, 0) && filled === size ? paths : null;
+  _dag_bpaths.set(dag, cached);
+  return cached;
+}
 
 globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
   while (true) {
@@ -793,13 +850,22 @@ globalThis.__rt._dag_write_byte = (dag, nid, container, prop, off, byte) => {
 globalThis.__rt._dag_write_sub = (dag, nid, buf, baseOff, val) => {
   const n = dag[nid];
   if (typeof n === "number") {
-    buf[baseOff] = val & 255;
+    if (n === 2) {
+      const a = typeof val === "number" ? (val >>> 0) : (val === undefined ? 0 : globalThis.__rt.addr(val, 1) >>> 0);
+      buf[baseOff] = a & 255;
+      buf[baseOff + 1] = (a >>> 8) & 255;
+      buf[baseOff + 2] = (a >>> 16) & 255;
+      buf[baseOff + 3] = (a >>> 24) & 255;
+    } else {
+      buf[baseOff] = val === undefined ? undefined : val & 255;
+    }
     return;
   }
   if (typeof n === "string") {
     globalThis.__rt._scalar_store(buf, baseOff, globalThis.__rt._scalar_parts(n), val);
     return;
   }
+  if (val === undefined || val === null) return;
   const tag = n[0];
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
@@ -823,101 +889,236 @@ globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
   if (typeof n === "string") {
     return globalThis.__rt._scalar_load(buf, baseOff, globalThis.__rt._scalar_parts(n));
   }
+  const spec = _dag_alias_spec(dag, nid);
+  const t = spec.a >= 0 ? new Array(spec.a) : {};
+  t[_dag_sb] = buf;
+  t[_dag_so] = baseOff;
+  return new Proxy(t, spec.h);
+};
+const _dag_sb = Symbol();
+const _dag_so = Symbol();
+const _dag_sc = Symbol();
+let _dag_specs = null;
+function _dag_alias_spec(dag, nid) {
+  if (_dag_specs === null) _dag_specs = new WeakMap();
+  let byNid = _dag_specs.get(dag);
+  if (byNid === undefined) {
+    byNid = new Array(dag.length);
+    _dag_specs.set(dag, byNid);
+  }
+  let spec = byNid[nid];
+  if (spec !== undefined) return spec;
+  const n = dag[nid];
   const tag = n[0];
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
-    const out = new Array(len);
-    if (typeof dag[elemId] === "number") {
-      const isSigned = dag[elemId] === 1;
-      for (let i = 0; i < len; i++) {
-        const at = baseOff + i;
-        Object.defineProperty(out, i, {
-          get: () => {
-            const b = buf[at] & 255;
-            return isSigned && b > 127 ? b - 256 : b;
-          },
-          set: (v) => {
-            buf[at] = v & 255;
-          },
-          enumerable: true,
-          configurable: true,
-        });
+    const elemNode = dag[elemId];
+    const etype = typeof elemNode === "number" ? 0 : typeof elemNode === "string" ? 1 : 2;
+    const isSigned = etype === 0 && elemNode === 1;
+    const parts = etype === 1 ? globalThis.__rt._scalar_parts(elemNode) : null;
+    const parseIdx = globalThis.__rt._parse_idx;
+    const allKeys = new Array(len + 1);
+    for (let i = 0; i < len; i++) allKeys[i] = String(i);
+    allKeys[len] = "length";
+    const readElem = (t, i) => {
+      const off = t[_dag_so] + i * esz;
+      if (etype === 0) {
+        const b = t[_dag_sb][off] & 255;
+        return isSigned && b > 127 ? b - 256 : b;
       }
-    } else if (typeof dag[elemId] === "string") {
-      const parts = globalThis.__rt._scalar_parts(dag[elemId]);
-      for (let i = 0; i < len; i++) {
-        const at = baseOff + i * esz;
-        Object.defineProperty(out, i, {
-          get: () => globalThis.__rt._scalar_load(buf, at, parts),
-          set: (v) => {
-            globalThis.__rt._scalar_store(buf, at, parts, v);
-          },
-          enumerable: true,
-          configurable: true,
-        });
+      if (etype === 1) return globalThis.__rt._scalar_load(t[_dag_sb], off, parts);
+      let ch = t[_dag_sc];
+      if (ch === undefined) {
+        ch = new Array(len);
+        t[_dag_sc] = ch;
       }
-    } else {
-      for (let i = 0; i < len; i++) {
-        const childOff = baseOff + i * esz;
-        const child = globalThis.__rt._dag_alias(dag, elemId, buf, childOff);
-        Object.defineProperty(out, i, {
-          get: () => child,
-          set: (v) => {
-            globalThis.__rt._dag_write_sub(dag, elemId, buf, childOff, v);
-          },
-          enumerable: true,
-          configurable: true,
-        });
+      let v = ch[i];
+      if (v === undefined) {
+        v = globalThis.__rt._dag_alias(dag, elemId, t[_dag_sb], off);
+        ch[i] = v;
+      }
+      return v;
+    };
+    const writeElem = (t, i, v) => {
+      const off = t[_dag_so] + i * esz;
+      if (etype === 0) t[_dag_sb][off] = v & 255;
+      else if (etype === 1) globalThis.__rt._scalar_store(t[_dag_sb], off, parts, v);
+      else globalThis.__rt._dag_write_sub(dag, elemId, t[_dag_sb], off, v);
+    };
+    spec = {
+      a: len,
+      h: {
+        get(t, prop, r) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) return readElem(t, i);
+          }
+          return Reflect.get(t, prop, r);
+        },
+        set(t, prop, v) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              writeElem(t, i, v);
+              return true;
+            }
+          }
+          t[prop] = v;
+          return true;
+        },
+        has(t, prop) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) return true;
+          }
+          if (prop === _dag_sb || prop === _dag_so || prop === _dag_sc) return false;
+          return prop in t;
+        },
+        ownKeys() {
+          return allKeys;
+        },
+        getOwnPropertyDescriptor(t, prop) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              return { value: readElem(t, i), writable: true, enumerable: true, configurable: true };
+            }
+          }
+          if (prop === _dag_sb || prop === _dag_so || prop === _dag_sc) return undefined;
+          return Object.getOwnPropertyDescriptor(t, prop);
+        },
+        defineProperty(t, prop, desc) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              if ("value" in desc) writeElem(t, i, desc.value);
+              return true;
+            }
+          }
+          return Reflect.defineProperty(t, prop, desc);
+        },
+      },
+    };
+    byNid[nid] = spec;
+    return spec;
+  }
+  const isTuple = tag === "t";
+  const fields = Object.create(null);
+  let zstSet = null;
+  const allKeys = [];
+  if (!isTuple) {
+    const zsts = n[1];
+    if (zsts.length > 0) {
+      zstSet = Object.create(null);
+      for (let i = 0; i < zsts.length; i++) {
+        zstSet[zsts[i]] = 1;
+        allKeys.push(zsts[i]);
       }
     }
-    return out;
-  }
-  const out = tag === "t" ? new Array(n[1]) : {};
-  if (tag === "s") {
-    const zsts = n[1];
-    for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
   }
   for (let i = 2; i < n.length; i++) {
     const f = n[i];
+    const key = isTuple ? String(f[1]) : f[1];
     const childId = f[2];
-    const childOff = baseOff + f[0];
-    if (typeof dag[childId] === "number") {
-      const isSigned = dag[childId] === 1;
-      Object.defineProperty(out, f[1], {
-        get: () => {
-          const b = buf[childOff] & 255;
-          return isSigned && b > 127 ? b - 256 : b;
-        },
-        set: (v) => {
-          buf[childOff] = v & 255;
-        },
-        enumerable: true,
-        configurable: true,
-      });
-    } else if (typeof dag[childId] === "string") {
-      const parts = globalThis.__rt._scalar_parts(dag[childId]);
-      Object.defineProperty(out, f[1], {
-        get: () => globalThis.__rt._scalar_load(buf, childOff, parts),
-        set: (v) => {
-          globalThis.__rt._scalar_store(buf, childOff, parts, v);
-        },
-        enumerable: true,
-        configurable: true,
-      });
+    const childNode = dag[childId];
+    if (typeof childNode === "number") {
+      fields[key] = { t: 0, o: f[0], s: childNode === 1 };
+    } else if (typeof childNode === "string") {
+      fields[key] = { t: 1, o: f[0], p: globalThis.__rt._scalar_parts(childNode) };
     } else {
-      const child = globalThis.__rt._dag_alias(dag, childId, buf, childOff);
-      Object.defineProperty(out, f[1], {
-        get: () => child,
-        set: (v) => {
-          globalThis.__rt._dag_write_sub(dag, childId, buf, childOff, v);
-        },
-        enumerable: true,
-        configurable: true,
-      });
+      fields[key] = { t: 2, o: f[0], c: childId };
     }
+    allKeys.push(key);
   }
-  return out;
-};
+  if (isTuple) allKeys.push("length");
+  const readField = (t, f, prop) => {
+    const off = t[_dag_so] + f.o;
+    if (f.t === 0) {
+      const b = t[_dag_sb][off] & 255;
+      return f.s && b > 127 ? b - 256 : b;
+    }
+    if (f.t === 1) return globalThis.__rt._scalar_load(t[_dag_sb], off, f.p);
+    let ch = t[_dag_sc];
+    if (ch === undefined) {
+      ch = Object.create(null);
+      t[_dag_sc] = ch;
+    }
+    let v = ch[prop];
+    if (v === undefined) {
+      v = globalThis.__rt._dag_alias(dag, f.c, t[_dag_sb], off);
+      ch[prop] = v;
+    }
+    return v;
+  };
+  const writeField = (t, f, v) => {
+    const off = t[_dag_so] + f.o;
+    if (f.t === 0) t[_dag_sb][off] = v & 255;
+    else if (f.t === 1) globalThis.__rt._scalar_store(t[_dag_sb], off, f.p, v);
+    else globalThis.__rt._dag_write_sub(dag, f.c, t[_dag_sb], off, v);
+  };
+  spec = {
+    a: isTuple ? n[1] : -1,
+    h: {
+      get(t, prop, r) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) return readField(t, f, prop);
+          if (zstSet !== null && zstSet[prop] === 1) return undefined;
+        }
+        return isTuple ? Reflect.get(t, prop, r) : t[prop];
+      },
+      set(t, prop, v) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            writeField(t, f, v);
+            return true;
+          }
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        t[prop] = v;
+        return true;
+      },
+      has(t, prop) {
+        if (typeof prop === "string") {
+          if (fields[prop] !== undefined) return true;
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        if (prop === _dag_sb || prop === _dag_so || prop === _dag_sc) return false;
+        return prop in t;
+      },
+      ownKeys() {
+        return allKeys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            return { value: readField(t, f, prop), writable: true, enumerable: true, configurable: true };
+          }
+          if (zstSet !== null && zstSet[prop] === 1) {
+            return { value: undefined, writable: true, enumerable: true, configurable: true };
+          }
+        }
+        if (prop === _dag_sb || prop === _dag_so || prop === _dag_sc) return undefined;
+        return Object.getOwnPropertyDescriptor(t, prop);
+      },
+      defineProperty(t, prop, desc) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            if ("value" in desc) writeField(t, f, desc.value);
+            return true;
+          }
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        return Reflect.defineProperty(t, prop, desc);
+      },
+    },
+  };
+  byNid[nid] = spec;
+  return spec;
+}
 
 globalThis.__rt.pod_init_ref = (p, dag) => {
   const v = typeof p.$o === "string" && !Object.prototype.hasOwnProperty.call(p.$b, p.$o) ? undefined : p.$b[p.$o];
@@ -949,9 +1150,12 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
   let view = views.get(cacheKey);
   if (view !== undefined) return view;
   const single = key !== undefined;
+  const singleIsStr = typeof key === "string";
   const root = dag.length - 1;
   const readB = globalThis.__rt._dag_read_byte;
   const writeB = globalThis.__rt._dag_write_byte;
+  const paths = _dag_byte_paths(dag, size);
+  const parseIdx = globalThis.__rt._parse_idx;
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
   view = new Proxy([], {
@@ -959,8 +1163,8 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
       if (prop === vs) return 1;
       if (typeof prop === "string") {
         if (prop === "length") return single ? size : buf.length * size;
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
               "rustc_codegen_js: this pointer names a heap block that has been freed",
@@ -972,17 +1176,36 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
               "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
-          if (single) return readB(dag, root, buf[key], idx, signed);
-          const elem = Math.floor(idx / size);
-          return readB(dag, root, buf[elem], idx - elem * size, signed);
+          let elemVal, off;
+          if (single) {
+            elemVal = buf[key];
+            off = idx;
+          } else {
+            const elem = Math.floor(idx / size);
+            elemVal = buf[elem];
+            off = idx - elem * size;
+          }
+          if (paths !== null) {
+            if (elemVal === undefined) return undefined;
+            const path = paths[off];
+            let cur = elemVal;
+            const last = path.length - 1;
+            for (let i = 0; i < last; i++) {
+              cur = cur[path[i]];
+              if (cur === undefined) return undefined;
+            }
+            const b = cur & 255;
+            return signed && b > 127 ? b - 256 : b;
+          }
+          return readB(dag, root, elemVal, off, signed);
         }
       }
       return Reflect.get(target, prop, receiver);
     },
     set(target, prop, value, receiver) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           if (!single && buf[globalThis.__rt._freed] === true) {
             throw __rt.abort_error(new Error(
               "rustc_codegen_js: this pointer names a heap block that has been freed",
@@ -994,12 +1217,35 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
               "rustc_codegen_js: byte index " + idx + " is out of bounds of " + cap + "-byte scalar storage",
             ));
           }
+          let elemProp, off;
           if (single) {
-            writeB(dag, root, buf, key, idx, value);
-            return true;
+            elemProp = key;
+            off = idx;
+          } else {
+            elemProp = Math.floor(idx / size);
+            off = idx - elemProp * size;
           }
-          const elem = Math.floor(idx / size);
-          writeB(dag, root, buf, elem, idx - elem * size, value);
+          if (paths !== null) {
+            let cur = single && singleIsStr && !Object.prototype.hasOwnProperty.call(buf, elemProp) ? undefined : buf[elemProp];
+            if (cur !== undefined && cur !== null && typeof cur === "object") {
+              const path = paths[off];
+              const leafIdx = path.length - 2;
+              let ok = true;
+              for (let i = 0; i < leafIdx; i++) {
+                cur = cur[path[i]];
+                if (cur === undefined || cur === null || typeof cur !== "object") {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                const b = value & 255;
+                cur[path[leafIdx]] = path[leafIdx + 1] && b > 127 ? b - 256 : b;
+                return true;
+              }
+            }
+          }
+          writeB(dag, root, buf, elemProp, off, value);
           return true;
         }
       }
@@ -1007,8 +1253,8 @@ globalThis.__rt._pod_byte_view = (buf, size, dag, signed, key) => {
     },
     has(target, prop) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           return idx < (single ? size : buf.length * size);
         }
       }
@@ -1060,13 +1306,13 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     return addr > 0 && addr < 4096 ? globalThis.__rt._dangling(addr) : addr;
   }
   const root = dag.length - 1;
-  const mk = () => globalThis.__rt._dag_init(dag, root);
-  const cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
-  if (p !== null && typeof p === "object" && p.$s !== undefined) {
-    return globalThis.__rt.unscale(p, size, mk, cl);
-  }
-  if (p === null || typeof p !== "object" || p.$b === undefined) {
-    return globalThis.__rt.unscale(p, size, mk, cl);
+  if (p === null || typeof p !== "object" || p.$s !== undefined || p.$b === undefined) {
+    return globalThis.__rt.unscale(
+      p,
+      size,
+      () => globalThis.__rt._dag_init(dag, root),
+      (v) => globalThis.__rt._dag_clone(dag, root, v),
+    );
   }
   const dagSig = globalThis.__rt._dag_sig(dag);
   const bv = _has_byte_views ? globalThis.__rt._byte_view_of.get(p.$b) : undefined;
@@ -1075,35 +1321,54 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
   }
   const block = globalThis.__rt._heap_block(p.$b);
   if (block !== undefined && (block.fresh || block.es !== 1)) {
-    return globalThis.__rt._retype(p, block, size, mk, undefined, cl);
+    return globalThis.__rt._retype(
+      p,
+      block,
+      size,
+      () => globalThis.__rt._dag_init(dag, root),
+      undefined,
+      (v) => globalThis.__rt._dag_clone(dag, root, v),
+    );
   }
   const buf = p.$b;
   const baseOff = typeof p.$o === "number" ? p.$o : 0;
   if (globalThis.__rt._pod_unbytes === null) globalThis.__rt._pod_unbytes = new WeakMap();
   if (globalThis.__rt._pod_unbyte_of === null) globalThis.__rt._pod_unbyte_of = new WeakMap();
-  if (globalThis.__rt._unbyte_elem_of === null) globalThis.__rt._unbyte_elem_of = new WeakMap();
+  if (globalThis.__rt._unbyte_elem_of === null) {
+    const _ue = Symbol();
+    globalThis.__rt._unbyte_elem_of = {
+      get: (k) => (k !== null && typeof k === "object" ? k[_ue] : undefined),
+      set: (k, v) => {
+        if (k !== null && typeof k === "object") k[_ue] = v;
+      },
+    };
+  }
   let views = globalThis.__rt._pod_unbytes.get(buf);
   if (views === undefined) {
     views = new Map();
     globalThis.__rt._pod_unbytes.set(buf, views);
   }
-  const cacheKey = baseOff + ":" + size + ":" + dagSig;
+  const phase = baseOff >= 0 ? baseOff % size : baseOff;
+  const elemOff = baseOff >= 0 ? (baseOff - phase) / size : 0;
+  const cacheKey = phase + ":" + size + ":" + dagSig;
   let view = views.get(cacheKey);
-  if (view !== undefined) return { $b: view, $o: 0 };
+  if (view !== undefined) return { $b: view, $o: elemOff };
   const elemCache = new Map();
+  const parseIdx = globalThis.__rt._parse_idx;
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
   view = new Proxy([], {
     get(target, prop, receiver) {
       if (prop === vs) return 1;
       if (typeof prop === "string") {
-        if (prop === "length") return Math.floor(Math.max(0, buf.length - baseOff) / size);
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        if (prop === "length") return Math.floor(Math.max(0, buf.length - phase) / size);
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           let el = elemCache.get(idx);
           if (el === undefined) {
-            el = globalThis.__rt._dag_alias(dag, root, buf, baseOff + idx * size);
-            globalThis.__rt._unbyte_elem_of.set(el, { buf, off: baseOff + idx * size, size });
+            const at = phase + idx * size;
+            el = globalThis.__rt._dag_alias(dag, root, buf, at);
+            globalThis.__rt._unbyte_elem_of.set(el, { buf, off: at, size, dagSig });
             elemCache.set(idx, el);
           }
           return el;
@@ -1113,12 +1378,21 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     },
     set(target, prop, value, receiver) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
-          const at = baseOff + idx * size;
-          for (let k = 0; k < size; k++) {
-            buf[at + k] = globalThis.__rt._dag_read_byte(dag, root, value, k, false);
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
+          const at = phase + idx * size;
+          const ue = globalThis.__rt._unbyte_elem_of.get(value);
+          if (ue !== undefined && ue.dagSig === dagSig && ue.size === size) {
+            const srcBuf = ue.buf;
+            const srcOff = ue.off;
+            if (srcBuf === buf && at > srcOff && at < srcOff + size) {
+              for (let k = size - 1; k >= 0; k--) buf[at + k] = srcBuf[srcOff + k];
+            } else if (srcBuf !== buf || at !== srcOff) {
+              for (let k = 0; k < size; k++) buf[at + k] = srcBuf[srcOff + k];
+            }
+            return true;
           }
+          globalThis.__rt._dag_write_sub(dag, root, buf, at, value);
           return true;
         }
       }
@@ -1126,17 +1400,17 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     },
     has(target, prop) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
-          return baseOff + (idx + 1) * size <= buf.length;
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
+          return phase + (idx + 1) * size <= buf.length;
         }
       }
       return Reflect.has(target, prop);
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_unbyte_of.set(view, { buf, off: baseOff, size });
-  return { $b: view, $o: 0 };
+  globalThis.__rt._pod_unbyte_of.set(view, { buf, off: phase, size });
+  return { $b: view, $o: elemOff };
 };
 
 globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
@@ -1156,6 +1430,8 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
   if (view !== undefined) return { $b: view, $o: p.$o };
   const ub = globalThis.__rt._pod_unbyte_of !== null ? globalThis.__rt._pod_unbyte_of.get(srcBuf) : undefined;
   const root = dag.length - 1;
+  const paths = ub === undefined ? _dag_byte_paths(dag, size) : null;
+  const parseIdx = globalThis.__rt._parse_idx;
   const elemCache = new Map();
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
@@ -1171,8 +1447,20 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
           if (prop === vs) return 1;
           if (prop === "length") return size;
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < size && String(k) === prop) {
+            const k = parseIdx(prop);
+            if (k >= 0 && k < size) {
+              if (paths !== null) {
+                let cur = srcBuf[idx];
+                if (cur === undefined) return undefined;
+                const path = paths[k];
+                const last = path.length - 1;
+                for (let i = 0; i < last; i++) {
+                  cur = cur[path[i]];
+                  if (cur === undefined) return undefined;
+                }
+                const b = cur & 255;
+                return wantSigned && b > 127 ? b - 256 : b;
+              }
               return globalThis.__rt._dag_read_byte(dag, root, srcBuf[idx], k, wantSigned);
             }
           }
@@ -1180,8 +1468,28 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
         },
         set(t, prop, v, r) {
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < size && String(k) === prop) {
+            const k = parseIdx(prop);
+            if (k >= 0 && k < size) {
+              if (paths !== null) {
+                let cur = srcBuf[idx];
+                if (cur !== undefined && cur !== null && typeof cur === "object") {
+                  const path = paths[k];
+                  const leafIdx = path.length - 2;
+                  let ok = true;
+                  for (let i = 0; i < leafIdx; i++) {
+                    cur = cur[path[i]];
+                    if (cur === undefined || cur === null || typeof cur !== "object") {
+                      ok = false;
+                      break;
+                    }
+                  }
+                  if (ok) {
+                    const b = v & 255;
+                    cur[path[leafIdx]] = path[leafIdx + 1] && b > 127 ? b - 256 : b;
+                    return true;
+                  }
+                }
+              }
               globalThis.__rt._dag_write_byte(dag, root, srcBuf, idx, k, v);
               return true;
             }
@@ -1190,8 +1498,8 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
         },
         has(t, prop) {
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < size && String(k) === prop) return true;
+            const k = parseIdx(prop);
+            if (k >= 0 && k < size) return true;
           }
           return Reflect.has(t, prop);
         },
@@ -1205,8 +1513,8 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
       if (prop === vs) return 1;
       if (prop === "length") return srcBuf.length;
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           return makeElem(idx);
         }
       }
@@ -1214,8 +1522,8 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     },
     set(_t, prop, value, receiver) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           if (ub !== undefined) {
             const at = ub.off + idx * size;
             for (let k = 0; k < size; k++) ub.buf[at + k] = value[k] & 255;
@@ -1231,8 +1539,8 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     },
     has(_t, prop) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           return idx < srcBuf.length;
         }
       }
@@ -1265,7 +1573,7 @@ globalThis.__rt.pod_byte_array_ref = (obj, size, dag, signed) => {
 globalThis.__rt.pod_unbyte_ref = (arr, size, dag) => {
   if (arr === null || arr === undefined || typeof arr !== "object") return arr;
   const slot = globalThis.__rt.pod_unbyte_view({ $b: arr, $o: 0 }, size, dag);
-  return slot.$b[0];
+  return slot.$b[slot.$o];
 };
 
 // DAG-driven aliasing element views for homogeneous-element zero-padding aggregates
@@ -1350,6 +1658,50 @@ globalThis.__rt._dag_read_elem = (dag, nid, val, off) => {
     if (!found) return undefined;
   }
 };
+let _dag_epaths = null;
+function _dag_elem_paths(dag, count) {
+  if (count <= 0 || count > 256) return null;
+  if (_dag_epaths === null) _dag_epaths = new WeakMap();
+  let cached = _dag_epaths.get(dag);
+  if (cached !== undefined) return cached;
+  const root = dag.length - 1;
+  if (typeof dag[root] === "number") {
+    _dag_epaths.set(dag, null);
+    return null;
+  }
+  const paths = new Array(count);
+  const stack = [];
+  let filled = 0;
+  const walk = (nid, baseOff) => {
+    const n = dag[nid];
+    if (typeof n === "number") {
+      if (baseOff >= count) return false;
+      paths[baseOff] = stack.slice();
+      filled++;
+      return true;
+    }
+    if (n[0] === "a") {
+      const elemId = n[1], ecnt = n[2], len = n[3];
+      for (let i = 0; i < len; i++) {
+        stack.push(i);
+        if (!walk(elemId, baseOff + i * ecnt)) return false;
+        stack.pop();
+      }
+      return true;
+    }
+    for (let i = 2; i < n.length; i++) {
+      const f = n[i];
+      if (f[1] === "__proto__") return false;
+      stack.push(f[1]);
+      if (!walk(f[2], baseOff + f[0])) return false;
+      stack.pop();
+    }
+    return true;
+  };
+  cached = walk(root, 0) && filled === count ? paths : null;
+  _dag_epaths.set(dag, cached);
+  return cached;
+}
 
 globalThis.__rt._dag_write_elem = (dag, nid, container, prop, off, value) => {
   while (true) {
@@ -1409,62 +1761,220 @@ globalThis.__rt._dag_write_sub_elem = (dag, nid, buf, baseOff, val) => {
 globalThis.__rt._dag_alias_elem = (dag, nid, buf, baseOff) => {
   const n = dag[nid];
   if (typeof n === "number") return buf[baseOff];
+  const spec = _dag_alias_elem_spec(dag, nid);
+  const t = spec.a >= 0 ? new Array(spec.a) : {};
+  t[_dag_esb] = buf;
+  t[_dag_eso] = baseOff;
+  return new Proxy(t, spec.h);
+};
+const _dag_esb = Symbol();
+const _dag_eso = Symbol();
+const _dag_esc = Symbol();
+let _dag_especs = null;
+function _dag_alias_elem_spec(dag, nid) {
+  if (_dag_especs === null) _dag_especs = new WeakMap();
+  let byNid = _dag_especs.get(dag);
+  if (byNid === undefined) {
+    byNid = new Array(dag.length);
+    _dag_especs.set(dag, byNid);
+  }
+  let spec = byNid[nid];
+  if (spec !== undefined) return spec;
+  const n = dag[nid];
   const tag = n[0];
   if (tag === "a") {
     const elemId = n[1], ecnt = n[2], len = n[3];
-    const out = new Array(len);
-    if (typeof dag[elemId] === "number") {
-      for (let i = 0; i < len; i++) {
-        const at = baseOff + i;
-        Object.defineProperty(out, i, {
-          get: () => buf[at],
-          set: (v) => { buf[at] = v; },
-          enumerable: true,
-          configurable: true,
-        });
+    const isLeaf = typeof dag[elemId] === "number";
+    const parseIdx = globalThis.__rt._parse_idx;
+    const allKeys = new Array(len + 1);
+    for (let i = 0; i < len; i++) allKeys[i] = String(i);
+    allKeys[len] = "length";
+    const readElem = (t, i) => {
+      const off = t[_dag_eso] + i * ecnt;
+      if (isLeaf) return t[_dag_esb][off];
+      let ch = t[_dag_esc];
+      if (ch === undefined) {
+        ch = new Array(len);
+        t[_dag_esc] = ch;
       }
-    } else {
-      for (let i = 0; i < len; i++) {
-        const childOff = baseOff + i * ecnt;
-        const child = globalThis.__rt._dag_alias_elem(dag, elemId, buf, childOff);
-        Object.defineProperty(out, i, {
-          get: () => child,
-          set: (v) => { globalThis.__rt._dag_write_sub_elem(dag, elemId, buf, childOff, v); },
-          enumerable: true,
-          configurable: true,
-        });
+      let v = ch[i];
+      if (v === undefined) {
+        v = globalThis.__rt._dag_alias_elem(dag, elemId, t[_dag_esb], off);
+        ch[i] = v;
+      }
+      return v;
+    };
+    const writeElem = (t, i, v) => {
+      const off = t[_dag_eso] + i * ecnt;
+      if (isLeaf) t[_dag_esb][off] = v;
+      else globalThis.__rt._dag_write_sub_elem(dag, elemId, t[_dag_esb], off, v);
+    };
+    spec = {
+      a: len,
+      h: {
+        get(t, prop, r) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) return readElem(t, i);
+          }
+          return Reflect.get(t, prop, r);
+        },
+        set(t, prop, v) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              writeElem(t, i, v);
+              return true;
+            }
+          }
+          t[prop] = v;
+          return true;
+        },
+        has(t, prop) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) return true;
+          }
+          if (prop === _dag_esb || prop === _dag_eso || prop === _dag_esc) return false;
+          return prop in t;
+        },
+        ownKeys() {
+          return allKeys;
+        },
+        getOwnPropertyDescriptor(t, prop) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              return { value: readElem(t, i), writable: true, enumerable: true, configurable: true };
+            }
+          }
+          if (prop === _dag_esb || prop === _dag_eso || prop === _dag_esc) return undefined;
+          return Object.getOwnPropertyDescriptor(t, prop);
+        },
+        defineProperty(t, prop, desc) {
+          if (typeof prop === "string") {
+            const i = parseIdx(prop);
+            if (i >= 0 && i < len) {
+              if ("value" in desc) writeElem(t, i, desc.value);
+              return true;
+            }
+          }
+          return Reflect.defineProperty(t, prop, desc);
+        },
+      },
+    };
+    byNid[nid] = spec;
+    return spec;
+  }
+  const isTuple = tag === "t";
+  const fields = Object.create(null);
+  let zstSet = null;
+  const allKeys = [];
+  if (!isTuple) {
+    const zsts = n[1];
+    if (zsts.length > 0) {
+      zstSet = Object.create(null);
+      for (let i = 0; i < zsts.length; i++) {
+        zstSet[zsts[i]] = 1;
+        allKeys.push(zsts[i]);
       }
     }
-    return out;
-  }
-  const out = tag === "t" ? new Array(n[1]) : {};
-  if (tag === "s") {
-    const zsts = n[1];
-    for (let i = 0; i < zsts.length; i++) globalThis.__rt._set_prop(out, zsts[i], undefined);
   }
   for (let i = 2; i < n.length; i++) {
     const f = n[i];
+    const key = isTuple ? String(f[1]) : f[1];
     const childId = f[2];
-    const childOff = baseOff + f[0];
     if (typeof dag[childId] === "number") {
-      Object.defineProperty(out, f[1], {
-        get: () => buf[childOff],
-        set: (v) => { buf[childOff] = v; },
-        enumerable: true,
-        configurable: true,
-      });
+      fields[key] = { t: 0, o: f[0] };
     } else {
-      const child = globalThis.__rt._dag_alias_elem(dag, childId, buf, childOff);
-      Object.defineProperty(out, f[1], {
-        get: () => child,
-        set: (v) => { globalThis.__rt._dag_write_sub_elem(dag, childId, buf, childOff, v); },
-        enumerable: true,
-        configurable: true,
-      });
+      fields[key] = { t: 1, o: f[0], c: childId };
     }
+    allKeys.push(key);
   }
-  return out;
-};
+  if (isTuple) allKeys.push("length");
+  const readField = (t, f, prop) => {
+    const off = t[_dag_eso] + f.o;
+    if (f.t === 0) return t[_dag_esb][off];
+    let ch = t[_dag_esc];
+    if (ch === undefined) {
+      ch = Object.create(null);
+      t[_dag_esc] = ch;
+    }
+    let v = ch[prop];
+    if (v === undefined) {
+      v = globalThis.__rt._dag_alias_elem(dag, f.c, t[_dag_esb], off);
+      ch[prop] = v;
+    }
+    return v;
+  };
+  const writeField = (t, f, v) => {
+    const off = t[_dag_eso] + f.o;
+    if (f.t === 0) t[_dag_esb][off] = v;
+    else globalThis.__rt._dag_write_sub_elem(dag, f.c, t[_dag_esb], off, v);
+  };
+  spec = {
+    a: isTuple ? n[1] : -1,
+    h: {
+      get(t, prop, r) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) return readField(t, f, prop);
+          if (zstSet !== null && zstSet[prop] === 1) return undefined;
+        }
+        return isTuple ? Reflect.get(t, prop, r) : t[prop];
+      },
+      set(t, prop, v) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            writeField(t, f, v);
+            return true;
+          }
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        t[prop] = v;
+        return true;
+      },
+      has(t, prop) {
+        if (typeof prop === "string") {
+          if (fields[prop] !== undefined) return true;
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        if (prop === _dag_esb || prop === _dag_eso || prop === _dag_esc) return false;
+        return prop in t;
+      },
+      ownKeys() {
+        return allKeys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            return { value: readField(t, f, prop), writable: true, enumerable: true, configurable: true };
+          }
+          if (zstSet !== null && zstSet[prop] === 1) {
+            return { value: undefined, writable: true, enumerable: true, configurable: true };
+          }
+        }
+        if (prop === _dag_esb || prop === _dag_eso || prop === _dag_esc) return undefined;
+        return Object.getOwnPropertyDescriptor(t, prop);
+      },
+      defineProperty(t, prop, desc) {
+        if (typeof prop === "string") {
+          const f = fields[prop];
+          if (f !== undefined) {
+            if ("value" in desc) writeField(t, f, desc.value);
+            return true;
+          }
+          if (zstSet !== null && zstSet[prop] === 1) return true;
+        }
+        return Reflect.defineProperty(t, prop, desc);
+      },
+    },
+  };
+  byNid[nid] = spec;
+  return spec;
+}
 
 globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
   if (globalThis.__rt._pod_elem_views === null) globalThis.__rt._pod_elem_views = new WeakMap();
@@ -1479,9 +1989,11 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
   let view = views.get(cacheKey);
   if (view !== undefined) return view;
   const single = key !== undefined;
+  const singleIsStr = typeof key === "string";
   const root = dag.length - 1;
   const readE = globalThis.__rt._dag_read_elem;
   const writeE = globalThis.__rt._dag_write_elem;
+  const paths = _dag_elem_paths(dag, count);
   const parseIdx = globalThis.__rt._parse_idx;
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
@@ -1499,9 +2011,26 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
           }
           const cap = single ? count : buf.length * count;
           if (idx >= cap) return undefined;
-          if (single) return readE(dag, root, buf[key], idx);
-          const elem = Math.floor(idx / count);
-          return readE(dag, root, buf[elem], idx - elem * count);
+          let elemVal, off;
+          if (single) {
+            elemVal = buf[key];
+            off = idx;
+          } else {
+            const elem = Math.floor(idx / count);
+            elemVal = buf[elem];
+            off = idx - elem * count;
+          }
+          if (paths !== null) {
+            if (elemVal === undefined) return undefined;
+            const path = paths[off];
+            let cur = elemVal;
+            for (let i = 0; i < path.length; i++) {
+              cur = cur[path[i]];
+              if (cur === undefined) return undefined;
+            }
+            return cur;
+          }
+          return readE(dag, root, elemVal, off);
         }
       }
       return Reflect.get(target, prop, receiver);
@@ -1515,12 +2044,34 @@ globalThis.__rt._pod_elem_view = (buf, count, dag, key) => {
               "rustc_codegen_js: this pointer names a heap block that has been freed",
             ));
           }
+          let elemProp, off;
           if (single) {
-            writeE(dag, root, buf, key, idx, value);
-            return true;
+            elemProp = key;
+            off = idx;
+          } else {
+            elemProp = Math.floor(idx / count);
+            off = idx - elemProp * count;
           }
-          const elem = Math.floor(idx / count);
-          writeE(dag, root, buf, elem, idx - elem * count, value);
+          if (paths !== null) {
+            let cur = single && singleIsStr && !Object.prototype.hasOwnProperty.call(buf, elemProp) ? undefined : buf[elemProp];
+            if (cur !== undefined && cur !== null && typeof cur === "object") {
+              const path = paths[off];
+              const leafIdx = path.length - 1;
+              let ok = true;
+              for (let i = 0; i < leafIdx; i++) {
+                cur = cur[path[i]];
+                if (cur === undefined || cur === null || typeof cur !== "object") {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                cur[path[leafIdx]] = value;
+                return true;
+              }
+            }
+          }
+          writeE(dag, root, buf, elemProp, off, value);
           return true;
         }
       }
@@ -1678,7 +2229,15 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
   }
   if (globalThis.__rt._pod_unelems === null) globalThis.__rt._pod_unelems = new WeakMap();
   if (globalThis.__rt._pod_unelem_of === null) globalThis.__rt._pod_unelem_of = new WeakMap();
-  if (globalThis.__rt._unelem_elem_of === null) globalThis.__rt._unelem_elem_of = new WeakMap();
+  if (globalThis.__rt._unelem_elem_of === null) {
+    const _uee = Symbol();
+    globalThis.__rt._unelem_elem_of = {
+      get: (k) => (k !== null && typeof k === "object" ? k[_uee] : undefined),
+      set: (k, v) => {
+        if (k !== null && typeof k === "object") k[_uee] = v;
+      },
+    };
+  }
   let views = globalThis.__rt._pod_unelems.get(buf);
   if (views === undefined) {
     views = new Map();
@@ -1703,8 +2262,9 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
         if (idx >= 0) {
           let el = elemCache.get(idx);
           if (el === undefined) {
-            el = globalThis.__rt._dag_alias_elem(dag, root, buf, phase + idx * count);
-            globalThis.__rt._unelem_elem_of.set(el, { buf, off: phase + idx * count, count });
+            const at = phase + idx * count;
+            el = globalThis.__rt._dag_alias_elem(dag, root, buf, at);
+            globalThis.__rt._unelem_elem_of.set(el, { buf, off: at, count, dagSig });
             elemCache.set(idx, el);
           }
           return el;
@@ -1716,7 +2276,19 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
       if (typeof prop === "string") {
         const idx = parseIdx(prop);
         if (idx >= 0) {
-          globalThis.__rt._dag_write_sub_elem(dag, root, buf, phase + idx * count, value);
+          const at = phase + idx * count;
+          const ue = globalThis.__rt._unelem_elem_of.get(value);
+          if (ue !== undefined && ue.dagSig === dagSig && ue.count === count) {
+            const srcBuf = ue.buf;
+            const srcOff = ue.off;
+            if (srcBuf === buf && at > srcOff && at < srcOff + count) {
+              for (let k = count - 1; k >= 0; k--) buf[at + k] = srcBuf[srcOff + k];
+            } else if (srcBuf !== buf || at !== srcOff) {
+              for (let k = 0; k < count; k++) buf[at + k] = srcBuf[srcOff + k];
+            }
+            return true;
+          }
+          globalThis.__rt._dag_write_sub_elem(dag, root, buf, at, value);
           return true;
         }
       }
@@ -1752,6 +2324,8 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
   if (view !== undefined) return { $b: view, $o: p.$o };
   const ub = globalThis.__rt._pod_unelem_of !== null ? globalThis.__rt._pod_unelem_of.get(srcBuf) : undefined;
   const root = dag.length - 1;
+  const paths = ub === undefined ? _dag_elem_paths(dag, count) : null;
+  const parseIdx = globalThis.__rt._parse_idx;
   const elemCache = new Map();
   const vs = globalThis.__rt._view_sym;
   _has_views = true;
@@ -1766,8 +2340,18 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
           if (prop === vs) return 1;
           if (prop === "length") return count;
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < count && String(k) === prop) {
+            const k = parseIdx(prop);
+            if (k >= 0 && k < count) {
+              if (paths !== null) {
+                let cur = srcBuf[idx];
+                if (cur === undefined) return undefined;
+                const path = paths[k];
+                for (let i = 0; i < path.length; i++) {
+                  cur = cur[path[i]];
+                  if (cur === undefined) return undefined;
+                }
+                return cur;
+              }
               return globalThis.__rt._dag_read_elem(dag, root, srcBuf[idx], k);
             }
           }
@@ -1775,8 +2359,27 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
         },
         set(t, prop, v, r) {
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < count && String(k) === prop) {
+            const k = parseIdx(prop);
+            if (k >= 0 && k < count) {
+              if (paths !== null) {
+                let cur = srcBuf[idx];
+                if (cur !== undefined && cur !== null && typeof cur === "object") {
+                  const path = paths[k];
+                  const leafIdx = path.length - 1;
+                  let ok = true;
+                  for (let i = 0; i < leafIdx; i++) {
+                    cur = cur[path[i]];
+                    if (cur === undefined || cur === null || typeof cur !== "object") {
+                      ok = false;
+                      break;
+                    }
+                  }
+                  if (ok) {
+                    cur[path[leafIdx]] = v;
+                    return true;
+                  }
+                }
+              }
               globalThis.__rt._dag_write_elem(dag, root, srcBuf, idx, k, v);
               return true;
             }
@@ -1785,8 +2388,8 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
         },
         has(t, prop) {
           if (typeof prop === "string") {
-            const k = Number(prop);
-            if (Number.isInteger(k) && k >= 0 && k < count && String(k) === prop) return true;
+            const k = parseIdx(prop);
+            if (k >= 0 && k < count) return true;
           }
           return Reflect.has(t, prop);
         },
@@ -1800,8 +2403,8 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
       if (prop === vs) return 1;
       if (prop === "length") return srcBuf.length;
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           return makeElem(idx);
         }
       }
@@ -1809,8 +2412,8 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     },
     set(_t, prop, value, receiver) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           if (ub !== undefined) {
             const at = ub.off + idx * count;
             for (let k = 0; k < count; k++) ub.buf[at + k] = value[k];
@@ -1826,8 +2429,8 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     },
     has(_t, prop) {
       if (typeof prop === "string") {
-        const idx = Number(prop);
-        if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+        const idx = parseIdx(prop);
+        if (idx >= 0) {
           return idx < srcBuf.length;
         }
       }

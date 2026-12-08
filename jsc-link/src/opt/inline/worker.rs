@@ -24,7 +24,7 @@ use super::eligibility::{
     strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
     unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
 };
-use super::remap::{InternsPool, Metadata, UniverseKey};
+use super::remap::{InternsDelta, InternsPool, Metadata, UniverseKey};
 use super::sites::SiteCollector;
 use super::splice::splice;
 use super::{
@@ -38,19 +38,19 @@ use super::{
 };
 
 /// Per-caller execution context shared by sequential runs and parallel wavefront workers.
-pub(super) struct CallerWorker<'a, 'p> {
+pub(super) struct CallerWorker<'a, 'w, 'p> {
     pub(super) config: &'a InlineConfig<'a>,
     pub(super) sizes: &'a BTreeMap<JsName, u64>,
     pub(super) committed_universes: &'a BTreeSet<UniverseKey>,
     pub(super) recursive: &'a HashSet<JsName>,
     pub(super) base_mutual_callees: &'a BTreeSet<JsName>,
     pub(super) cost: CostModel,
-    pub(super) backend: ImportBackend<'p>,
+    pub(super) backend: ImportBackend<'a, 'w, 'p>,
     pub(super) stats: InlineStats,
     pub(super) mutual_inlined: Vec<JsName>,
 }
 
-impl CallerWorker<'_, '_> {
+impl CallerWorker<'_, '_, '_> {
     #[inline]
     fn size_of(&self, lookup: SiteLookup<'_, '_>, name: &JsName) -> Option<u64> {
         lookup.size(self.sizes, name)
@@ -93,7 +93,7 @@ impl CallerWorker<'_, '_> {
     ) -> Option<Measurement> {
         let view = Metadata {
             universe: meta.universe,
-            interns: Cow::Borrowed(self.backend.interns_of(meta)),
+            interns: Cow::Borrowed(self.backend.caller_interns(meta)),
             origins: meta.origins.as_deref().map(Cow::Borrowed),
             header: meta.header,
             summary: meta.summary.as_deref().map(Cow::Borrowed),
@@ -111,7 +111,7 @@ impl CallerWorker<'_, '_> {
         let collector = SiteCollector {
             config: self.config,
             policy: self.cost.policy,
-            pool: self.backend.pool(),
+            resolver: self.backend.resolver(caller_metadata),
             recursive: self.recursive,
             base_mutual_callees: self.base_mutual_callees,
             local_mutual_callees: &self.mutual_inlined,
@@ -225,7 +225,7 @@ impl CallerWorker<'_, '_> {
             None => {
                 // Ensure the baseline probe candidate is post-`clean_candidate` before calling
                 // `measure`, matching all post-splice calls (`measure_inline_item_precleaned`).
-                let table = &self.backend.interns_of(&current_metadata).types;
+                let table = &self.backend.caller_interns(&current_metadata).types;
                 let cleaned = clean_candidate(func.as_func().clone(), table, None).ok();
                 let probe_func = cleaned.as_ref().unwrap_or(func);
                 match self.measure_with_pool(caller, probe_func, &current_metadata) {
@@ -465,7 +465,7 @@ impl CallerWorker<'_, '_> {
                 || remaining.iter().any(|site| site.host_boundary)
                 || count_item_refs(
                     &state.current,
-                    self.backend.interns_of(state.metadata()),
+                    self.backend.caller_interns(state.metadata()),
                     callee.as_str(),
                 ) != remaining.len()
             {
@@ -1121,7 +1121,7 @@ impl CallerWorker<'_, '_> {
                     self.prepare_callee_for_site(
                         &trial_meta,
                         provider,
-                        &site.callee,
+                        lookup.delta(&site.callee),
                         callee_func,
                         origin,
                         site_abi,
@@ -1159,7 +1159,7 @@ impl CallerWorker<'_, '_> {
             state.limit
         };
 
-        let table = &self.backend.interns_of(&trial_meta).types;
+        let table = &self.backend.caller_interns(&trial_meta).types;
         if crate::profile::time("inline.splice_verify", || {
             trial_spliced
                 .verify_carriers(table, observed_carriers(&trial_spliced))
@@ -1349,7 +1349,7 @@ impl CallerWorker<'_, '_> {
                     self.prepare_callee_for_site(
                         &trial_meta,
                         provider,
-                        callee,
+                        lookup.delta(callee),
                         callee_func,
                         origin,
                         site_abi,
@@ -1366,7 +1366,7 @@ impl CallerWorker<'_, '_> {
             splice(&mut trial_spliced, site.block, site.op, &prepared);
             trial_meta = next_meta;
         }
-        let table = &self.backend.interns_of(&trial_meta).types;
+        let table = &self.backend.caller_interns(&trial_meta).types;
         let splice_ok = crate::profile::time("inline.splice_verify", || {
             trial_spliced
                 .verify_carriers(table, observed_carriers(&trial_spliced))
@@ -1491,7 +1491,7 @@ impl CallerWorker<'_, '_> {
                 || after > current_bytes.saturating_add(callee_bytes))
             && count_item_refs(
                 &state.current,
-                self.backend.interns_of(state.metadata()),
+                self.backend.caller_interns(state.metadata()),
                 callee.as_str(),
             ) == batch_indices.len()
         {
@@ -1564,12 +1564,16 @@ impl CallerWorker<'_, '_> {
         else {
             return false;
         };
-        is_repr_unlocking_sole_leaf(callee_func, &self.backend.interns_of(provider).types)
-            && count_item_refs(
-                &state.current,
-                self.backend.interns_of(state.metadata()),
-                site.callee.as_str(),
-            ) == 1
+        is_repr_unlocking_sole_leaf(
+            callee_func,
+            self.backend
+                .callee_view(provider, lookup.delta(&site.callee))
+                .base_types(),
+        ) && count_item_refs(
+            &state.current,
+            self.backend.caller_interns(state.metadata()),
+            site.callee.as_str(),
+        ) == 1
     }
 
     /// Exact pre-splice size-cap check matching [`CostModel::evaluate_site`], rejecting oversized
@@ -1637,7 +1641,7 @@ impl CallerWorker<'_, '_> {
         if site.host_boundary
             && count_item_refs(
                 &state.current,
-                self.backend.interns_of(state.metadata()),
+                self.backend.caller_interns(state.metadata()),
                 site.callee.as_str(),
             ) != 1
         {
@@ -1677,7 +1681,12 @@ impl CallerWorker<'_, '_> {
             return false;
         }
         let iterator_step = lookup.metadata(&site.callee).is_some_and(|meta| {
-            bounded_iterator_step(callee_func, &self.backend.interns_of(meta).types)
+            bounded_iterator_step(
+                callee_func,
+                self.backend
+                    .callee_view(meta, lookup.delta(&site.callee))
+                    .base_types(),
+            )
         });
         let Some(provider) = lookup.metadata(&site.callee) else {
             return false;
@@ -1702,7 +1711,7 @@ impl CallerWorker<'_, '_> {
                 self.prepare_callee_for_site(
                     state.metadata(),
                     provider,
-                    &site.callee,
+                    lookup.delta(&site.callee),
                     callee_func,
                     origin,
                     site_abi,
@@ -1714,7 +1723,7 @@ impl CallerWorker<'_, '_> {
                     return false;
                 }
             };
-        let table = &self.backend.interns_of(&imported).types;
+        let table = &self.backend.caller_interns(&imported).types;
         let mut spliced = state.current.clone();
         let splice_ok = crate::profile::time("inline.splice_verify", || {
             splice(&mut spliced, site.block, site.op, &callee_func);
@@ -1854,7 +1863,7 @@ impl CallerWorker<'_, '_> {
             let (prepared, next_meta, site_sentinel, site_cross) = self.prepare_callee_for_site(
                 &trial_meta,
                 provider,
-                callee,
+                lookup.delta(callee),
                 callee_func,
                 origin,
                 site_abi,
@@ -1868,7 +1877,7 @@ impl CallerWorker<'_, '_> {
         }
         if trial_func
             .verify_carriers(
-                &self.backend.interns_of(&trial_meta).types,
+                &self.backend.caller_interns(&trial_meta).types,
                 observed_carriers(&trial_func),
             )
             .is_err()
@@ -1878,7 +1887,7 @@ impl CallerWorker<'_, '_> {
 
         let candidate = clean_candidate(
             trial_func,
-            &self.backend.interns_of(&trial_meta).types,
+            &self.backend.caller_interns(&trial_meta).types,
             sentinel_origin,
         )?;
         state.probes = state.probes.saturating_add(1);
@@ -1928,15 +1937,19 @@ impl CallerWorker<'_, '_> {
     pub(super) fn prepare_callee_for_site<'m>(
         &mut self,
         current_metadata: &Metadata<'m>,
-        provider: &Metadata<'m>,
-        callee: &JsName,
+        provider: &Metadata<'_>,
+        provider_delta: Option<&InternsDelta>,
         callee_func: &Func,
         origin: OriginId,
         site_abi: CallSiteAbi,
     ) -> Result<(Func, Metadata<'m>, Option<OriginId>, bool), InlineDecline> {
-        let (mut callee_func, mut imported, cross_universe) =
-            self.backend
-                .import(current_metadata, provider, callee, callee_func, origin)?;
+        let (mut callee_func, mut imported, cross_universe) = self.backend.import(
+            current_metadata,
+            provider,
+            provider_delta,
+            callee_func,
+            origin,
+        )?;
         let mut sentinel_assert_origin = None;
         if callee_func.sig.abi.caller_location
             && callee_func.params().len() == site_abi.args_len + 1
@@ -1956,7 +1969,7 @@ impl CallerWorker<'_, '_> {
                 }
             }
             if let Some(site_fact) = site_abi.track_caller.site() {
-                let imported_interns = self.backend.interns_of(&imported);
+                let imported_interns = self.backend.caller_interns(&imported);
                 rewrite_forwarded_track_caller(
                     &mut callee_func,
                     site_fact,
@@ -2005,7 +2018,7 @@ impl CallerWorker<'_, '_> {
         lookup: SiteLookup<'_, '_>,
     ) -> Option<Criterion> {
         let callee = &site.callee;
-        let table = &self.backend.interns_of(metadata).types;
+        let table = &self.backend.caller_interns(metadata).types;
         let speed = self.cost.is_speed();
         if site.host_boundary {
             return (self.config.sole_referrer)(callee, caller).then_some(Criterion::SoleCaller);

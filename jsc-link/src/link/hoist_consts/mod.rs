@@ -21,6 +21,8 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jsast::{
@@ -218,6 +220,45 @@ enum HoistKey {
     Loc(String),
     Bstr(String),
     U8Lut(String),
+    PodDag(String),
+}
+
+/// Returns the argument index of an immutable POD DAG descriptor array literal for canonical
+/// `__rt.*` POD helpers, or `None` for any other helper.
+fn pod_dag_arg_index(helper: &str) -> Option<usize> {
+    match ShimHelper::from_name(helper)? {
+        ShimHelper::PodInitRef | ShimHelper::PodInitSlot => Some(1),
+        ShimHelper::PodByteView
+        | ShimHelper::PodUnbyteView
+        | ShimHelper::PodByteArrayView
+        | ShimHelper::PodByteArraySlice
+        | ShimHelper::PodByteArrayRef
+        | ShimHelper::PodUnbyteRef
+        | ShimHelper::PodElemView
+        | ShimHelper::PodUnelemView
+        | ShimHelper::PodElemArrayView
+        | ShimHelper::PodElemArraySlice
+        | ShimHelper::PodElemArrayRef
+        | ShimHelper::PodUnelemRef => Some(2),
+        ShimHelper::UnscalePodScalar => Some(4),
+        _ => None,
+    }
+}
+
+/// Matches a non-empty pure immutable POD DAG descriptor array literal (nested arrays of numbers
+/// and string literals with bounded nesting depth).
+fn is_pod_dag_lit(expr: &Expr) -> bool {
+    fn is_pod_dag_atom(expr: &Expr, depth: usize) -> bool {
+        match expr {
+            Expr::Num(_) | Expr::RawNum(_) | Expr::Str(_) => true,
+            Expr::Array(elems) if depth < 6 => elems.iter().all(|elem| {
+                elem.as_value()
+                    .is_some_and(|v| is_pod_dag_atom(v, depth + 1))
+            }),
+            _ => false,
+        }
+    }
+    matches!(expr, Expr::Array(elems) if !elems.is_empty() && is_pod_dag_atom(expr, 0))
 }
 
 fn is_pure_factory_expr(expr: &Expr, allow_bigint: bool) -> bool {
@@ -392,6 +433,25 @@ impl Visit for HoistCollector {
                 return;
             }
         }
+        if let Some((helper, args)) = ast_util::rt_call(expr) {
+            if let Some(dag_idx) = pod_dag_arg_index(helper) {
+                if let Some(ArgOrElem::Value(dag_expr)) = args.get(dag_idx) {
+                    if is_pod_dag_lit(dag_expr) {
+                        self.record(HoistKey::PodDag(dag_expr.to_string()), dag_expr);
+                        for (idx, arg) in args.iter().enumerate() {
+                            if idx != dag_idx {
+                                match arg {
+                                    ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                                        self.visit_expr(e);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if self.bstr_strings {
             if let Expr::Str(s) = expr {
                 if is_hoistable_bstr(s) {
@@ -482,6 +542,39 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                 if let Some(hoisted) = self.resolve(&key) {
                     *expr = Expr::Ident(hoisted.as_str().to_owned());
                     self.changed = true;
+                    return;
+                }
+            }
+        }
+        if let Expr::Call(callee, args) = expr {
+            let dag_idx = match callee.as_ref() {
+                Expr::Member(obj, member) if matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt") => {
+                    pod_dag_arg_index(member)
+                }
+                _ => None,
+            };
+            if let Some(dag_idx) = dag_idx {
+                let mut hoisted_dag = false;
+                if let Some(ArgOrElem::Value(dag_expr)) = args.get_mut(dag_idx) {
+                    if is_pod_dag_lit(dag_expr) {
+                        let key = HoistKey::PodDag(dag_expr.to_string());
+                        if let Some(hoisted) = self.resolve(&key) {
+                            *dag_expr = Expr::Ident(hoisted.as_str().to_owned());
+                            self.changed = true;
+                            hoisted_dag = true;
+                        }
+                    }
+                }
+                if hoisted_dag {
+                    for (idx, arg) in args.iter_mut().enumerate() {
+                        if idx != dag_idx {
+                            match arg {
+                                ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                                    jsast::VisitMut::visit_expr_mut(self, e);
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -1481,7 +1574,10 @@ pub(crate) fn run(
 
     for (key, (expr, usage)) in &counts {
         let qualify = match key {
-            HoistKey::U8Lut(_) | HoistKey::Loc(_) | HoistKey::PureFactory(_) => true,
+            HoistKey::U8Lut(_)
+            | HoistKey::Loc(_)
+            | HoistKey::PureFactory(_)
+            | HoistKey::PodDag(_) => true,
             HoistKey::Bstr(_) => usage.in_loop || usage.count >= 2,
             HoistKey::ScalarArr(_) => {
                 let len = match expr {
@@ -1547,7 +1643,7 @@ pub(crate) fn run(
             defined.insert(new_name.clone());
             live.insert(new_name.clone());
             let mut decl = jsast::const_(new_name.as_str(), init_expr);
-            if bstr_strings {
+            if bstr_strings && !matches!(key, HoistKey::PodDag(_)) {
                 crate::lower::bstr::rewrite(&mut decl, opts);
             }
             pending_const_synth.push((new_name.clone(), decl));

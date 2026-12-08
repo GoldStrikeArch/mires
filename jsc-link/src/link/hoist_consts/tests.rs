@@ -4080,3 +4080,150 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
         "chunked builds must NOT pool slice backing arrays across chunk boundaries"
     );
 }
+
+#[test]
+fn hoists_and_deduplicates_pod_dag_literals_across_helpers_and_functions() {
+    let dag_a = jsast::array(vec![
+        jsast::num(0.0),
+        jsast::array(vec![
+            jsast::string("s"),
+            jsast::array(vec![]),
+            jsast::array(vec![
+                jsast::num(0.0),
+                jsast::string("a"),
+                jsast::num(0.0),
+                jsast::num(1.0),
+            ]),
+            jsast::array(vec![
+                jsast::num(1.0),
+                jsast::string("b"),
+                jsast::num(0.0),
+                jsast::num(1.0),
+            ]),
+        ]),
+    ]);
+    let dag_b = jsast::array(vec![
+        jsast::string("u32"),
+        jsast::array(vec![
+            jsast::string("s"),
+            jsast::array(vec![]),
+            jsast::array(vec![
+                jsast::num(0.0),
+                jsast::string("x"),
+                jsast::num(0.0),
+                jsast::num(4.0),
+            ]),
+        ]),
+    ]);
+
+    // Function 1: nested `pod_unbyte_view(pod_byte_view(..., dag_a, false), 2, dag_b)` + `pod_init_ref`
+    let fn1 = jsast::function(
+        "f1",
+        vec!["p".to_owned()],
+        vec![
+            Stmt::ExprStmt(jsast::rt_call(
+                "pod_init_ref",
+                vec![jsast::id("p"), dag_a.clone()],
+            )),
+            Stmt::Return(Some(jsast::rt_call(
+                "pod_unbyte_view",
+                vec![
+                    jsast::rt_call(
+                        "pod_byte_view",
+                        vec![
+                            jsast::id("p"),
+                            jsast::num(2.0),
+                            dag_a.clone(),
+                            Expr::Bool(false),
+                        ],
+                    ),
+                    jsast::num(4.0),
+                    dag_b,
+                ],
+            ))),
+        ],
+    );
+    // Function 2: reuses `dag_a` via `unscale_pod_scalar` (arg 4) and `pod_byte_array_ref` (arg 2)
+    let fn2 = jsast::function(
+        "f2",
+        vec!["q".to_owned()],
+        vec![
+            Stmt::ExprStmt(jsast::rt_call(
+                "unscale_pod_scalar",
+                vec![
+                    jsast::id("q"),
+                    jsast::num(1.0),
+                    jsast::num(2.0),
+                    jsast::string("u8"),
+                    dag_a.clone(),
+                ],
+            )),
+            Stmt::Return(Some(jsast::rt_call(
+                "pod_byte_array_ref",
+                vec![jsast::id("q"), jsast::num(2.0), dag_a, Expr::Bool(false)],
+            ))),
+        ],
+    );
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+    for (name, decl) in [("f1", fn1), ("f2", fn2)] {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, ItemKind::Fn, "");
+        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(added, "POD DAG literals must be hoisted to module consts");
+
+    let hoisted_dags: Vec<(&JsName, &LinkItem)> = table
+        .iter()
+        .filter(|(n, it)| it.kind == ItemKind::Const && n.as_str().starts_with("$hc_"))
+        .collect();
+    assert_eq!(
+        hoisted_dags.len(),
+        2,
+        "expected exactly 2 deduplicated hoisted POD DAG consts, got: {:?}",
+        hoisted_dags
+            .iter()
+            .map(|(n, it)| (n.as_str(), it.js.as_str()))
+            .collect::<Vec<_>>()
+    );
+
+    let f1_item = lowered[0].1.as_ref().expect("f1 ok");
+    let f2_item = lowered[1].1.as_ref().expect("f2 ok");
+    let f1_js = jsast::stmt_to_string(&f1_item.decl);
+    let f2_js = jsast::stmt_to_string(&f2_item.decl);
+    assert!(
+        !f1_js.contains("[\"s\"") && !f2_js.contains("[\"s\""),
+        "no inline POD DAG literals may remain after hoisting:\nf1:\n{f1_js}\nf2:\n{f2_js}"
+    );
+    assert!(
+        f1_js.contains("$hc_0") && f1_js.contains("$hc_1") && f2_js.contains("$hc_1"),
+        "expected hoisted `$hc_*` refs across both functions:\nf1:\n{f1_js}\nf2:\n{f2_js}"
+    );
+    assert!(
+        f1_item.refs.contains("$hc_0")
+            && f1_item.refs.contains("$hc_1")
+            && f2_item.refs.contains("$hc_1"),
+        "lowered item refs must record hoisted POD DAG consts"
+    );
+}

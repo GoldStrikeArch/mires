@@ -10,7 +10,7 @@
 //!   dead-feature elisions, ending in `const __rt = { <direct>: $rt_<direct>, ... };` so a
 //!   self-contained module resolves `__rt.<name>` lexically with zero global mutation.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -313,7 +313,7 @@ pub fn emit_minimal_shim_with_options(
 /// Typed variant of [`emit_inline_direct_prelude`] returning [`RuntimeEmitError`].
 pub fn try_emit_inline_direct_prelude(
     direct: &BTreeSet<String>,
-    forbidden_idents: &HashSet<String>,
+    forbidden_idents: &BTreeSet<String>,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, BoxSymMode::NonEnumerable)
 }
@@ -321,7 +321,7 @@ pub fn try_emit_inline_direct_prelude(
 /// Typed variant of [`emit_inline_direct_prelude_with_box_sym`] returning [`RuntimeEmitError`].
 pub fn try_emit_inline_direct_prelude_with_box_sym(
     direct: &BTreeSet<String>,
-    forbidden_idents: &HashSet<String>,
+    forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     bundle::emit_inline_direct_prelude_from_with_box_sym(
@@ -337,7 +337,7 @@ pub fn try_emit_inline_direct_prelude_with_box_sym(
 /// collision-free identifier avoiding every name in `forbidden_idents`.
 pub fn emit_inline_direct_prelude(
     direct: &BTreeSet<String>,
-    forbidden_idents: &HashSet<String>,
+    forbidden_idents: &BTreeSet<String>,
 ) -> Result<DirectInlinePrelude, String> {
     try_emit_inline_direct_prelude(direct, forbidden_idents).map_err(|err| err.to_string())
 }
@@ -346,7 +346,7 @@ pub fn emit_inline_direct_prelude(
 /// `_offset0_of`.
 pub fn emit_inline_direct_prelude_with_box_sym(
     direct: &BTreeSet<String>,
-    forbidden_idents: &HashSet<String>,
+    forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
 ) -> Result<DirectInlinePrelude, String> {
     try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, box_sym_mode)

@@ -17,7 +17,7 @@ use crate::lower::js::host::ItemIndex;
 
 use super::super::cfg::collapse_forwarders;
 use super::super::{candidates, observed_carriers, partial_escape};
-use super::remap::Metadata;
+use super::remap::{InternsView, Metadata};
 use super::{InlineDecline, Site};
 
 /// Counts direct non-host call sites per callee link name inside `func`.
@@ -559,7 +559,8 @@ pub(super) fn callee_has_only_noop_invokes(callee: &Func) -> bool {
 /// `Option::get_or_insert_with` / `Option::map` / `Option::and_then`), and any inner `Invoke`
 /// unwinds only through a no-op cleanup pad (`DropGlue::None` + `Throw(None)`) that can redirect
 /// straight to the caller's unwind edge.
-pub(super) fn callee_invoke_safe(callee: &Func, interns: &Interns) -> bool {
+pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsView<'a>>) -> bool {
+    let interns = interns.into();
     if !callee_has_only_noop_invokes(callee) {
         return false;
     }
@@ -641,7 +642,12 @@ pub(super) fn callee_invoke_safe(callee: &Func, interns: &Interns) -> bool {
     true
 }
 
-pub(super) fn directly_calls_self(func: &Func, interns: &Interns, self_name: &JsName) -> bool {
+pub(super) fn directly_calls_self<'a>(
+    func: &Func,
+    interns: impl Into<InternsView<'a>>,
+    self_name: &JsName,
+) -> bool {
+    let interns = interns.into();
     func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
             matches!(
@@ -1123,7 +1129,12 @@ pub(super) fn count_item_refs(func: &Func, interns: &Interns, target: &str) -> u
         .sum()
 }
 
-pub(super) fn is_host_boundary_op(kind: &OpKind, interns: &Interns, speed: bool) -> bool {
+pub(super) fn is_host_boundary_op<'a>(
+    kind: &OpKind,
+    interns: impl Into<InternsView<'a>>,
+    speed: bool,
+) -> bool {
+    let interns = interns.into();
     match kind {
         OpKind::Host { payload, .. }
         | OpKind::Call {
@@ -1134,7 +1145,12 @@ pub(super) fn is_host_boundary_op(kind: &OpKind, interns: &Interns, speed: bool)
     }
 }
 
-pub(super) fn callee_has_host_boundary(callee: &Func, interns: &Interns, speed: bool) -> bool {
+pub(super) fn callee_has_host_boundary<'a>(
+    callee: &Func,
+    interns: impl Into<InternsView<'a>>,
+    speed: bool,
+) -> bool {
+    let interns = interns.into();
     callee
         .blocks
         .iter()
@@ -1194,7 +1210,11 @@ pub(super) fn cold_diverging_blocks(
 /// Whether `callee` invokes the raw allocator directly (`__rust_alloc`/`__rust_realloc`/
 /// `__rust_dealloc`, `__rt.{alloc,alloc_zeroed,realloc,dealloc}`, or
 /// `alloc::alloc::{alloc,alloc_zeroed,realloc,dealloc,Global::*}`).
-pub(super) fn is_direct_alloc_call(callee: &RCallee, interns: &Interns) -> bool {
+pub(super) fn is_direct_alloc_call<'a>(
+    callee: &RCallee,
+    interns: impl Into<InternsView<'a>>,
+) -> bool {
+    let interns = interns.into();
     match callee {
         RCallee::Runtime { member, .. } => matches!(
             interns.str(*member).unwrap_or(""),
@@ -1226,7 +1246,12 @@ pub(super) fn is_direct_alloc_call(callee: &RCallee, interns: &Interns) -> bool 
 }
 
 /// These dynamic markers have no item-owned template, helper bindings, or scheduling state.
-pub(super) fn independent_host(payload: &HostPayload, interns: &Interns, speed: bool) -> bool {
+pub(super) fn independent_host<'a>(
+    payload: &HostPayload,
+    interns: impl Into<InternsView<'a>>,
+    speed: bool,
+) -> bool {
+    let interns = interns.into();
     match payload {
         HostPayload::Marker {
             section, helpers, ..

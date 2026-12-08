@@ -1303,83 +1303,113 @@ impl<'a> JsCx<'a> {
     /// uses the mutable `FatSlice` representation, i.e. real `core`'s `NonNull<str>`): prefer the
     /// exact result type of any `caller_location` intrinsic in this body, then
     /// `core::panic::Location`'s qualified path or authentic `core` crate provenance, then an
-    /// unambiguous `Location` struct.
-    fn location_field_keys(&self) -> Res<(String, bool, String, String)> {
-        let mut exact_tys = BTreeSet::new();
-        let mut global_loc_defs = BTreeSet::new();
-        let mut std_core_crates = BTreeSet::new();
-        let mut named_core_crates = BTreeSet::new();
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                match &op.kind {
-                    mires_jir_ssa::repr::OpKind::Intrinsic { name, .. }
-                        if self.interns.str(*name) == Some("caller_location") =>
-                    {
-                        if let Some(res_val) = op.result {
-                            if let Some(info) = self.func.values.get(res_val) {
-                                let loc_ty =
-                                    value::pointee_of(self.table, info.ty).unwrap_or(info.ty);
-                                exact_tys.insert(self.table.peeled(loc_ty));
-                            }
+    /// unambiguous `Location` struct. Cached per lowered function in [`super::EmitState`].
+    fn location_field_keys(&mut self) -> Res<(String, bool, String, String)> {
+        let env = &self.env;
+        self.state
+            .location_field_keys
+            .get_or_insert_with(|| compute_location_field_keys(env))
+            .clone()
+    }
+}
+
+fn compute_location_field_keys(env: &super::LowerEnv<'_>) -> Res<(String, bool, String, String)> {
+    let candidates = collect_location_candidates(env.table, env.interns, true)?;
+    if candidates.is_empty() {
+        return Err(decline(
+            OpClass::Constant,
+            "a caller location is needed, but the type table describes no `Location` struct",
+        ));
+    }
+    // When every candidate struct in the type table agrees on field keys (the common case),
+    // every filter tier in `select_location_field_keys` resolves to that unique tuple without
+    // scanning the body or the whole-program `ItemIndex`.
+    if let Some(keys) = unanimous_location_keys(candidates.iter()) {
+        return Ok(keys);
+    }
+
+    let mut exact_tys = BTreeSet::new();
+    let mut std_core_crates = BTreeSet::new();
+    for block in &env.func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                mires_jir_ssa::repr::OpKind::Intrinsic { name, .. }
+                    if env.interns.str(*name) == Some("caller_location") =>
+                {
+                    if let Some(res_val) = op.result {
+                        if let Some(info) = env.func.values.get(res_val) {
+                            let loc_ty = value::pointee_of(env.table, info.ty).unwrap_or(info.ty);
+                            exact_tys.insert(env.table.peeled(loc_ty));
                         }
                     }
-                    mires_jir_ssa::repr::OpKind::Call {
-                        callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
-                        semantic: CallSemantic::Standard(std_op),
-                        ..
-                    } if std_op.is_str()
-                        || matches!(
-                            std_op,
-                            rcgjs_object::jir::semantic::StandardOperation::SliceSwap
-                        ) =>
-                    {
-                        std_core_crates.insert(item.definition.crate_id);
-                    }
-                    _ => {}
                 }
-            }
-        }
-        for (item_id, entry) in self.items {
-            if let Some(def) = entry.caller_location_def {
-                global_loc_defs.insert(def);
-            }
-            if entry.is_core {
-                named_core_crates.insert(item_id.definition.crate_id);
-            }
-            if entry.standard.is_some_and(|std_op| {
-                std_op.is_str()
+                mires_jir_ssa::repr::OpKind::Call {
+                    callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if std_op.is_str()
                     || matches!(
                         std_op,
                         rcgjs_object::jir::semantic::StandardOperation::SliceSwap
-                    )
-            }) {
-                std_core_crates.insert(item_id.definition.crate_id);
+                    ) =>
+                {
+                    std_core_crates.insert(item.definition.crate_id);
+                }
+                _ => {}
             }
         }
-        let core_crate_ids = if !std_core_crates.is_empty() {
-            std_core_crates
-        } else {
-            named_core_crates
-        };
-        match resolve_location_field_keys(
-            self.table,
-            self.interns,
-            &exact_tys,
-            &global_loc_defs,
-            &core_crate_ids,
-            Some(self.func.item.definition.crate_id),
-            true,
-        )? {
-            LocationKeysOutcome::Found(keys) => Ok(keys),
-            LocationKeysOutcome::Missing => Err(decline(
-                OpClass::Constant,
-                "a caller location is needed, but the type table describes no `Location` struct",
-            )),
-            LocationKeysOutcome::Ambiguous => Err(decline(
-                OpClass::Constant,
-                "the caller `Location` type is ambiguous in the type table",
-            )),
+    }
+    if !exact_tys.is_empty() {
+        if let Some(keys) = unanimous_location_keys(
+            candidates
+                .iter()
+                .filter(|cand| exact_tys.contains(&env.table.peeled(cand.ty_id))),
+        ) {
+            return Ok(keys);
         }
+    }
+
+    let mut global_loc_defs = BTreeSet::new();
+    let mut named_core_crates = BTreeSet::new();
+    for (item_id, entry) in env.items {
+        if let Some(def) = entry.caller_location_def {
+            global_loc_defs.insert(def);
+        }
+        if entry.is_core {
+            named_core_crates.insert(item_id.definition.crate_id);
+        }
+        if entry.standard.is_some_and(|std_op| {
+            std_op.is_str()
+                || matches!(
+                    std_op,
+                    rcgjs_object::jir::semantic::StandardOperation::SliceSwap
+                )
+        }) {
+            std_core_crates.insert(item_id.definition.crate_id);
+        }
+    }
+    let core_crate_ids = if !std_core_crates.is_empty() {
+        std_core_crates
+    } else {
+        named_core_crates
+    };
+    match select_location_field_keys(
+        env.table,
+        &candidates,
+        &exact_tys,
+        &global_loc_defs,
+        &core_crate_ids,
+        Some(env.func.item.definition.crate_id),
+    ) {
+        LocationKeysOutcome::Found(keys) => Ok(keys),
+        LocationKeysOutcome::Missing => Err(decline(
+            OpClass::Constant,
+            "a caller location is needed, but the type table describes no `Location` struct",
+        )),
+        LocationKeysOutcome::Ambiguous => Err(decline(
+            OpClass::Constant,
+            "the caller `Location` type is ambiguous in the type table",
+        )),
     }
 }
 
@@ -1397,15 +1427,22 @@ struct LocationCandidate<'a> {
     keys: (String, bool, String, String),
 }
 
-pub(crate) fn resolve_location_field_keys(
-    types: &TypeTable,
-    interns: &Interns,
-    exact_tys: &BTreeSet<TypeId>,
-    global_loc_defs: &BTreeSet<DefinitionId>,
-    core_crate_ids: &BTreeSet<u64>,
-    exclude_same_crate: Option<u64>,
+fn unanimous_location_keys<'a, 'b: 'a>(
+    mut iter: impl Iterator<Item = &'a LocationCandidate<'b>>,
+) -> Option<(String, bool, String, String)> {
+    let first = iter.next()?;
+    if iter.all(|other| other.keys == first.keys) {
+        Some(first.keys.clone())
+    } else {
+        None
+    }
+}
+
+fn collect_location_candidates<'a>(
+    types: &'a TypeTable,
+    interns: &'a Interns,
     decline_on_transparent: bool,
-) -> Res<LocationKeysOutcome> {
+) -> Res<Vec<LocationCandidate<'a>>> {
     let key_name = |key: FieldKey| -> Res<Option<String>> {
         match key {
             FieldKey::Name(id) => Ok(interns.str(id).map(str::to_owned)),
@@ -1430,7 +1467,7 @@ pub(crate) fn resolve_location_field_keys(
             )
     };
 
-    let mut candidates: Vec<LocationCandidate<'_>> = Vec::new();
+    let mut candidates: Vec<LocationCandidate<'a>> = Vec::new();
     for descriptor in types.descriptors() {
         let TypeKind::Adt {
             def,
@@ -1464,37 +1501,38 @@ pub(crate) fn resolve_location_field_keys(
             });
         }
     }
+    Ok(candidates)
+}
 
+fn select_location_field_keys(
+    types: &TypeTable,
+    candidates: &[LocationCandidate<'_>],
+    exact_tys: &BTreeSet<TypeId>,
+    global_loc_defs: &BTreeSet<DefinitionId>,
+    core_crate_ids: &BTreeSet<u64>,
+    exclude_same_crate: Option<u64>,
+) -> LocationKeysOutcome {
     if candidates.is_empty() {
-        return Ok(LocationKeysOutcome::Missing);
+        return LocationKeysOutcome::Missing;
     }
 
-    let unanimous = |mut iter: Box<dyn Iterator<Item = &LocationCandidate<'_>> + '_>| -> Option<(String, bool, String, String)> {
-        let first = iter.next()?;
-        if iter.all(|other| other.keys == first.keys) {
-            Some(first.keys.clone())
-        } else {
-            None
-        }
-    };
-
     if !exact_tys.is_empty() {
-        if let Some(keys) = unanimous(Box::new(
+        if let Some(keys) = unanimous_location_keys(
             candidates
                 .iter()
                 .filter(|cand| exact_tys.contains(&types.peeled(cand.ty_id))),
-        )) {
-            return Ok(LocationKeysOutcome::Found(keys));
+        ) {
+            return LocationKeysOutcome::Found(keys);
         }
     }
 
     if !global_loc_defs.is_empty() {
-        if let Some(keys) = unanimous(Box::new(
+        if let Some(keys) = unanimous_location_keys(
             candidates
                 .iter()
                 .filter(|cand| global_loc_defs.contains(&cand.def)),
-        )) {
-            return Ok(LocationKeysOutcome::Found(keys));
+        ) {
+            return LocationKeysOutcome::Found(keys);
         }
     }
 
@@ -1505,19 +1543,19 @@ pub(crate) fn resolve_location_field_keys(
         ) || name.starts_with("core::panic::location::Location<")
             || name.starts_with("core::panic::Location<")
     };
-    if let Some(keys) = unanimous(Box::new(
+    if let Some(keys) = unanimous_location_keys(
         candidates
             .iter()
             .filter(|cand| cand.desc_name.is_some_and(is_core_location_path)),
-    )) {
-        return Ok(LocationKeysOutcome::Found(keys));
+    ) {
+        return LocationKeysOutcome::Found(keys);
     }
 
     if !core_crate_ids.is_empty() {
-        if let Some(keys) = unanimous(Box::new(candidates.iter().filter(|cand| {
+        if let Some(keys) = unanimous_location_keys(candidates.iter().filter(|cand| {
             cand.variant_name == "Location" && core_crate_ids.contains(&cand.def.crate_id)
-        }))) {
-            return Ok(LocationKeysOutcome::Found(keys));
+        })) {
+            return LocationKeysOutcome::Found(keys);
         }
     }
 
@@ -1525,28 +1563,48 @@ pub(crate) fn resolve_location_field_keys(
         .iter()
         .filter(|cand| cand.variant_name == "Location")
         .collect();
-    if let Some(keys) = unanimous(Box::new(named.iter().copied())) {
-        return Ok(LocationKeysOutcome::Found(keys));
+    if let Some(keys) = unanimous_location_keys(named.iter().copied()) {
+        return LocationKeysOutcome::Found(keys);
     }
 
     if let Some(own_crate) = exclude_same_crate {
         if named.len() > 1 && named.iter().any(|cand| cand.def.crate_id == own_crate) {
-            if let Some(keys) = unanimous(Box::new(
+            if let Some(keys) = unanimous_location_keys(
                 named
                     .iter()
                     .copied()
                     .filter(|cand| cand.def.crate_id != own_crate),
-            )) {
-                return Ok(LocationKeysOutcome::Found(keys));
+            ) {
+                return LocationKeysOutcome::Found(keys);
             }
         }
     }
 
-    if let Some(keys) = unanimous(Box::new(candidates.iter())) {
-        return Ok(LocationKeysOutcome::Found(keys));
+    if let Some(keys) = unanimous_location_keys(candidates.iter()) {
+        return LocationKeysOutcome::Found(keys);
     }
 
-    Ok(LocationKeysOutcome::Ambiguous)
+    LocationKeysOutcome::Ambiguous
+}
+
+pub(crate) fn resolve_location_field_keys(
+    types: &TypeTable,
+    interns: &Interns,
+    exact_tys: &BTreeSet<TypeId>,
+    global_loc_defs: &BTreeSet<DefinitionId>,
+    core_crate_ids: &BTreeSet<u64>,
+    exclude_same_crate: Option<u64>,
+    decline_on_transparent: bool,
+) -> Res<LocationKeysOutcome> {
+    let candidates = collect_location_candidates(types, interns, decline_on_transparent)?;
+    Ok(select_location_field_keys(
+        types,
+        &candidates,
+        exact_tys,
+        global_loc_defs,
+        core_crate_ids,
+        exclude_same_crate,
+    ))
 }
 
 /// Returns `true` when `tree` depends only on literals and hoisted `function` declarations

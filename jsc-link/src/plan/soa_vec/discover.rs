@@ -1,6 +1,6 @@
 //! Candidate discovery, nested flat-aggregate extraction, and SoA layout assignment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use rcgjs_object::index_vec::IndexVec;
@@ -8,15 +8,15 @@ use rcgjs_object::index_vec::IndexVec;
 use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, HeapPlan};
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::{
-    audit_post_ssa_boundaries, descriptor_escape_flags, func_referenced_types,
+    audit_post_ssa_boundaries, descriptor_escape_flags, for_each_child_type,
     is_root_or_js_boundary_item, transparent_step, visit_reachable_types, ChildTypeMode,
-    PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
+    InternsKey, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, Op, Proj, Root, ValueId};
-use crate::jir::semantic::{Body, BodySemantic, StandardOperation};
+use crate::jir::repr::{Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::semantic::{Body, BodySemantic, ConstTree, GlobalReference, StandardOperation};
 use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, IteratorIdentity, NominalAbi,
     RepresentationCandidate, TypeId, TypeKind, TypeTable,
@@ -32,6 +32,38 @@ use super::{
     MAX_SOA_DEPTH, MAX_SOA_FIELDS, MIN_SOA_FIELDS,
 };
 
+/// Visits every [`TypeId`] referenced directly by `func` (matching `func_referenced_types`)
+/// without allocating a per-function set.
+pub(super) fn for_each_func_referenced_type(func: &Func, mut f: impl FnMut(TypeId)) {
+    for &arg in &func.sig.arguments {
+        f(arg);
+    }
+    f(func.sig.result);
+    for v in &func.values {
+        f(v.ty);
+    }
+    for c in &func.cells {
+        f(c.ty);
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Aggregate { ty, .. } => f(*ty),
+                OpKind::Cast { from, to, .. } => {
+                    f(*from);
+                    f(*to);
+                }
+                OpKind::Intrinsic { types, .. } => {
+                    for &ty in types {
+                        f(ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Phase 1: discover every structurally eligible `T` appearing as `Vec<T, Global>` in an
 /// effective-live JIR function.
 pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
@@ -44,6 +76,8 @@ pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
     let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
     let debug = soa_debug();
     let mut state = CandidateSet::default();
+    let mut universe_vecs: HashMap<InternsKey, HashMap<TypeId, TypeId>> = HashMap::new();
+    let mut checked_in_universe: HashSet<(InternsKey, TypeId)> = HashSet::new();
 
     for name in effective_live {
         let Some(item) = table.get(name) else {
@@ -63,16 +97,28 @@ pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
             continue;
         }
         let types = &interns.types;
-        for ty in func_referenced_types(func) {
-            if !is_direct_global_vec_ty(types, ty) {
-                continue;
+        let key = InternsKey::of(interns);
+        let vec_map = universe_vecs.entry(key).or_insert_with(|| {
+            let mut map = HashMap::new();
+            for desc in types.descriptors() {
+                if is_direct_global_vec_ty(types, desc.id) {
+                    if let Some(raw_elem) = global_vec_elem_ty(types, desc.id) {
+                        map.insert(desc.id, types.peeled(raw_elem));
+                    }
+                }
             }
-            let Some(raw_elem) = global_vec_elem_ty(types, ty) else {
-                continue;
+            map
+        });
+        if vec_map.is_empty() {
+            continue;
+        }
+        for_each_func_referenced_type(func, |ty| {
+            let Some(&elem_ty) = vec_map.get(&ty) else {
+                return;
             };
-            let elem_ty = types.peeled(raw_elem);
-            if state.disqualified.contains(&elem_ty) {
-                continue;
+            if state.disqualified.contains(&elem_ty) || !checked_in_universe.insert((key, elem_ty))
+            {
+                return;
             }
             match extract_candidate_shape(types, interns, elem_ty, heap) {
                 Some(shape) => {
@@ -112,10 +158,214 @@ pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
                 }
                 None => state.disqualify(elem_ty),
             }
-        }
+        });
     }
 
     state
+}
+
+fn audit_static_item(
+    name: &JsName,
+    item: &LinkItem,
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+    op_policy: InterceptedOpPolicy,
+    debug: bool,
+    state: &mut CandidateSet,
+) {
+    if is_root_or_js_boundary_item(item, opts) {
+        return;
+    }
+    let (Some(static_body), Some(interns)) = (
+        item.jir.body().and_then(Body::as_static),
+        item.jir.interns(),
+    ) else {
+        return;
+    };
+    let types = &interns.types;
+    let mut to_disqualify = BTreeSet::new();
+    let res_ty = static_body.ty;
+    if let Some(t) = is_soa_elem(types, res_ty, &state.candidates)
+        .or_else(|| is_soa_slice(types, res_ty, &state.candidates))
+        .or_else(|| is_soa_vec(types, res_ty, &state.candidates))
+        .or_else(|| is_soa_elem_ptr(types, res_ty, &state.candidates))
+        .or_else(|| is_soa_slice_ptr(types, res_ty, &state.candidates))
+    {
+        to_disqualify.insert(t);
+    } else {
+        audit_const_tree_with(
+            ConstTreeAuditCx {
+                table,
+                types,
+                interns,
+                candidates: &state.candidates,
+                op_policy,
+                touching_types: None,
+            },
+            &static_body.init,
+            res_ty,
+            1,
+            &mut to_disqualify,
+        );
+    }
+    for t in to_disqualify {
+        if debug {
+            eprintln!("[soa] disqualify {:?} (static init in {})", t, name);
+        }
+        state.disqualify(t);
+    }
+}
+
+/// Checks cross-crate shape consistency once per unique `Interns` universe rather than once per
+/// function, preserving exact determinism via `effective_live` universe discovery order.
+fn check_universe_shape_consistency(
+    universes: &[(&Interns, &JsName)],
+    heap: &HeapPlan,
+    debug: bool,
+    state: &mut CandidateSet,
+) {
+    for &(interns, sample_name) in universes {
+        let types = &interns.types;
+        let mismatch: Vec<TypeId> = state
+            .candidates
+            .iter()
+            .filter_map(|(&elem_ty, expected)| {
+                types.get(elem_ty)?;
+                let got = extract_candidate_shape(types, interns, elem_ty, heap);
+                (got.as_ref() != Some(expected)).then_some(elem_ty)
+            })
+            .collect();
+        for ty in mismatch {
+            if debug {
+                eprintln!(
+                    "[soa] disqualify {:?} (cross-crate shape mismatch in {})",
+                    ty, sample_name
+                );
+            }
+            state.disqualify(ty);
+        }
+        if state.candidates.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Precomputes the set of every [`TypeId`] in `interns.types` that transitively mentions any
+/// candidate in `candidates` (under `ChildTypeMode::Full`, a strict superset of every structural,
+/// pointer, slice, ADT-arg, and signature walk performed by [`SoaFuncAuditor`]).
+fn compute_candidate_mentioning_types(
+    interns: &Interns,
+    candidates: &BTreeMap<TypeId, CandidateShape>,
+) -> HashSet<TypeId> {
+    let descs = interns.types.descriptors();
+    let mut reverse_edges: HashMap<TypeId, Vec<TypeId>> = HashMap::with_capacity(descs.len());
+    let mut queue: Vec<TypeId> = Vec::with_capacity(candidates.len() * 4);
+    let mut touching: HashSet<TypeId> = HashSet::with_capacity(candidates.len() * 4);
+
+    for &cand in candidates.keys() {
+        if touching.insert(cand) {
+            queue.push(cand);
+        }
+    }
+    for desc in descs {
+        let id = desc.id;
+        if candidates.contains_key(&desc.js.peeled) && touching.insert(id) {
+            queue.push(id);
+        }
+        for_each_child_type(desc, Some(interns), ChildTypeMode::Full, |child| {
+            reverse_edges.entry(child).or_default().push(id);
+        });
+    }
+    while let Some(cur) = queue.pop() {
+        if let Some(parents) = reverse_edges.get(&cur) {
+            for &parent in parents {
+                if touching.insert(parent) {
+                    queue.push(parent);
+                }
+            }
+        }
+    }
+    touching
+}
+
+/// Iterative check for whether `tree` contains any `ConstTree::Global(Function)` reference, which
+/// `audit_const_tree_with` inspects via the global item table independently of the const's type.
+fn const_tree_has_fn_global(tree: &ConstTree) -> bool {
+    let mut stack = vec![tree];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ConstTree::Global {
+                target: GlobalReference::Function(_),
+                ..
+            } => return true,
+            ConstTree::Aggregate(subs)
+            | ConstTree::ConstSlot { elements: subs, .. }
+            | ConstTree::Variant { fields: subs, .. }
+            | ConstTree::Slice(subs) => {
+                stack.extend(subs.iter());
+            }
+            ConstTree::Reference(inner) => stack.push(inner),
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::Global {
+                target: GlobalReference::Static(_) | GlobalReference::Type(_),
+                ..
+            }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::Dyn { .. } => {}
+        }
+    }
+    false
+}
+
+/// Sound O(values + cells + ops) pre-filter returning `false` only when `func` references zero
+/// candidate-mentioning types and zero function-pointer constants, proving [`SoaFuncAuditor`]
+/// cannot disqualify any candidate.
+fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) -> bool {
+    if func
+        .sig
+        .arguments
+        .iter()
+        .any(|t| touching_types.contains(t))
+        || touching_types.contains(&func.sig.result)
+        || func.values.iter().any(|v| touching_types.contains(&v.ty))
+        || func.cells.iter().any(|c| touching_types.contains(&c.ty))
+    {
+        return true;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Aggregate { ty, .. } if touching_types.contains(ty) => return true,
+                OpKind::Cast { from, to, .. }
+                    if touching_types.contains(from) || touching_types.contains(to) =>
+                {
+                    return true;
+                }
+                OpKind::Intrinsic { types, .. }
+                    if types.iter().any(|t| touching_types.contains(t)) =>
+                {
+                    return true;
+                }
+                OpKind::BorrowView { path, .. }
+                | OpKind::RawView { path, .. }
+                | OpKind::Drop { path, .. }
+                    if path.iter().any(
+                        |p| matches!(p, Proj::Field { ty, .. } if touching_types.contains(ty)),
+                    ) =>
+                {
+                    return true;
+                }
+                OpKind::Const(tree) if const_tree_has_fn_global(tree) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Phase 2: whole-program fail-closed audit across every effective-live item.
@@ -172,12 +422,17 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
         return;
     }
 
-    // 2b. Per-item SoA-specific audits: internal `Static` `ConstTree` initializers, cross-crate
-    //     shape consistency, `SliceSort` bodies, and intra-function SSA op auditing.
+    // 2b. Audit internal `Static` initializers and collect eligible live functions + unique
+    //     `Interns` universes in deterministic `effective_live` order.
     let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
+    let mut universes: Vec<(&Interns, &JsName)> = Vec::new();
+    let mut universe_idx: HashMap<InternsKey, usize> = HashMap::new();
+    let mut slice_sort_fns: Vec<(&JsName, &Func, &TypeTable)> = Vec::new();
+    let mut fn_items: Vec<(&JsName, &Func, &Interns, usize)> = Vec::new();
+
     for name in effective_live {
         if state.candidates.is_empty() {
-            break;
+            return;
         }
         let Some(item) = table.get(name) else {
             continue;
@@ -185,49 +440,10 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
         if repr_bodies.contains_key(name) {
             continue;
         }
-
         if item.kind == ItemKind::Static {
-            if !is_root_or_js_boundary_item(item, opts) {
-                if let (Some(static_body), Some(interns)) = (
-                    item.jir.body().and_then(Body::as_static),
-                    item.jir.interns(),
-                ) {
-                    let types = &interns.types;
-                    let mut to_disqualify = BTreeSet::new();
-                    let res_ty = static_body.ty;
-                    if let Some(t) = is_soa_elem(types, res_ty, &state.candidates)
-                        .or_else(|| is_soa_slice(types, res_ty, &state.candidates))
-                        .or_else(|| is_soa_vec(types, res_ty, &state.candidates))
-                        .or_else(|| is_soa_elem_ptr(types, res_ty, &state.candidates))
-                        .or_else(|| is_soa_slice_ptr(types, res_ty, &state.candidates))
-                    {
-                        to_disqualify.insert(t);
-                    } else {
-                        audit_const_tree_with(
-                            ConstTreeAuditCx {
-                                table,
-                                types,
-                                interns,
-                                candidates: &state.candidates,
-                                op_policy,
-                            },
-                            &static_body.init,
-                            res_ty,
-                            1,
-                            &mut to_disqualify,
-                        );
-                    }
-                    for t in to_disqualify {
-                        if debug {
-                            eprintln!("[soa] disqualify {:?} (static init in {})", t, name);
-                        }
-                        state.disqualify(t);
-                    }
-                }
-            }
+            audit_static_item(name, item, table, opts, op_policy, debug, state);
             continue;
         }
-
         if item.kind != ItemKind::Fn {
             continue;
         }
@@ -238,51 +454,97 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let types = &interns.types;
-
-        // Consistency check across every live item whose TypeTable defines a candidate `elem_ty`.
-        let mismatch: Vec<TypeId> = state
-            .candidates
-            .iter()
-            .filter_map(|(&elem_ty, expected)| {
-                types.get(elem_ty)?;
-                let got = extract_candidate_shape(types, interns, elem_ty, heap);
-                (got.as_ref() != Some(expected)).then_some(elem_ty)
-            })
-            .collect();
-        for ty in mismatch {
-            if debug {
-                eprintln!(
-                    "[soa] disqualify {:?} (cross-crate shape mismatch in {})",
-                    ty, name
-                );
-            }
-            state.disqualify(ty);
-        }
-        if state.candidates.is_empty() {
-            break;
-        }
-
+        let u_idx = *universe_idx
+            .entry(InternsKey::of(interns))
+            .or_insert_with(|| {
+                let idx = universes.len();
+                universes.push((interns, name));
+                idx
+            });
         if let Some(BodySemantic::Standard(
             StandardOperation::SliceSort | StandardOperation::SliceSortCmp,
         )) = item.jir.body().and_then(Body::semantic)
         {
-            state.disqualify_func_mentions(name, func, types, "slice_sort_body");
-            continue;
+            slice_sort_fns.push((name, func, &interns.types));
+        } else {
+            fn_items.push((name, func, interns, u_idx));
         }
+    }
+    if state.candidates.is_empty() {
+        return;
+    }
 
+    // 2c. Cross-crate shape consistency check once per unique `Interns` universe.
+    check_universe_shape_consistency(&universes, heap, debug, state);
+    if state.candidates.is_empty() {
+        return;
+    }
+
+    // 2d. Disqualify any candidate mentioned in `SliceSort` / `SliceSortCmp` bodies.
+    for (name, func, types) in slice_sort_fns {
+        state.disqualify_func_mentions(name, func, types, "slice_sort_body");
+        if state.candidates.is_empty() {
+            return;
+        }
+    }
+
+    // 2e. Precompute per-universe candidate-mentioning `TypeId` sets once per unique `Interns`,
+    //     filter to functions that can actually reference a candidate, and audit them in parallel.
+    let candidates_snap = &state.candidates;
+    let universe_touching: Vec<HashSet<TypeId>> = if universes.len() >= 4 {
+        crate::par::map(&universes, |&(interns, _)| {
+            compute_candidate_mentioning_types(interns, candidates_snap)
+        })
+    } else {
+        universes
+            .iter()
+            .map(|&(interns, _)| compute_candidate_mentioning_types(interns, candidates_snap))
+            .collect()
+    };
+
+    let to_audit: Vec<(&JsName, &Func, &Interns, usize)> = fn_items
+        .into_iter()
+        .filter(|&(_, func, _, u_idx)| {
+            func_may_touch_soa_candidates(func, &universe_touching[u_idx])
+        })
+        .collect();
+    if to_audit.is_empty() {
+        return;
+    }
+
+    let direct_ok_fns: HashSet<&str> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            (res.is_ok() && !repr_bodies.contains_key(name) && table.contains_key(name))
+                .then_some(name.as_str())
+        })
+        .collect();
+
+    let audit_one = |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
         SoaFuncAuditor {
             fn_name: name,
             func,
-            types,
+            types: &interns.types,
             interns,
             table,
-            funcs,
-            repr_bodies,
+            direct_ok_fns: &direct_ok_fns,
             op_policy,
-            state,
+            candidates: candidates_snap,
+            touching_types: &universe_touching[u_idx],
         }
-        .audit();
+        .audit()
+    };
+
+    let per_fn_disqualified: Vec<BTreeSet<TypeId>> = if to_audit.len() > 16 {
+        crate::par::map(&to_audit, audit_one)
+    } else {
+        to_audit.iter().map(audit_one).collect()
+    };
+
+    for disqualified in per_fn_disqualified {
+        for ty in disqualified {
+            state.disqualify(ty);
+        }
     }
 }
 

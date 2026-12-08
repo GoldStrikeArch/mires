@@ -55,6 +55,29 @@ pub(super) fn thread_variant_switches(
     changed
 }
 
+/// Returns the edge argument slice for `edge` in `term` without heap allocation.
+#[inline]
+fn term_edge_args(term: &RTerm, edge: usize) -> Option<&[ValueId]> {
+    match term {
+        RTerm::Goto(target) => (edge == 0).then_some(target.args.as_slice()),
+        RTerm::Switch { cases, default, .. } => {
+            if edge < cases.len() {
+                Some(cases[edge].target.args.as_slice())
+            } else if edge == cases.len() {
+                Some(default.args.as_slice())
+            } else {
+                None
+            }
+        }
+        RTerm::Invoke { normal, unwind, .. } => match edge {
+            0 => Some(normal.args.as_slice()),
+            1 => Some(unwind.args.as_slice()),
+            _ => None,
+        },
+        RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => None,
+    }
+}
+
 /// One threading step: finds the first merge block with a threadable edge, localizes its values,
 /// and retargets every threadable edge. Reports whether it did anything.
 pub(super) fn thread_one_merge(
@@ -68,40 +91,60 @@ pub(super) fn thread_one_merge(
         return false;
     }
 
-    for merge_index in 1..func.blocks.len() {
+    let n_blocks = func.blocks.len();
+    let mut candidates: Vec<(RBlockId, usize, IntBytes)> = Vec::new();
+    let mut is_candidate: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for merge_index in 1..n_blocks {
         let merge_id = RBlockId(merge_index as u32);
-        let Some((position, width)) = merge_candidate(func, table, merge_id) else {
+        if let Some((position, width)) = merge_candidate(func, table, merge_id) {
+            is_candidate[merge_id] = true;
+            candidates.push((merge_id, position, width));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_blocks);
+    for (pred_id, pred) in func.blocks.iter_enumerated() {
+        // Invoke's normal successor is private and dominates its result uses. Threading
+        // either edge requires preserving that boundary as a separate rewrite.
+        if matches!(pred.term, RTerm::Invoke { .. }) {
             continue;
-        };
+        }
+        let mut edge = 0usize;
+        pred.term.for_each_target(|target| {
+            if is_candidate[target.block] {
+                incoming[target.block].push((pred_id, edge));
+            }
+            edge += 1;
+        });
+    }
+
+    for (merge_id, position, width) in candidates {
         // The threadable edges: (predecessor block, edge index, known logical discriminant).
         let mut threadable: Vec<(RBlockId, usize, i128)> = Vec::new();
         {
             let built = cache.built(func, table);
-            for (pred_id, pred) in func.blocks.iter_enumerated() {
-                // Invoke's normal successor is private and dominates its result uses. Threading
-                // either edge requires preserving that boundary as a separate rewrite.
-                if matches!(pred.term, RTerm::Invoke { .. }) {
+            for &(pred_id, edge) in &incoming[merge_id] {
+                let Some(args) = term_edge_args(&func.blocks[pred_id].term, edge) else {
+                    continue;
+                };
+                let Some(&arg) = args.get(position) else {
+                    continue;
+                };
+                let Some((ty, variant)) = built.get(arg) else {
+                    continue;
+                };
+                if table.transparent_field(ty).is_some() {
+                    threadable.push((pred_id, edge, 0));
                     continue;
                 }
-                for (edge, (target, args)) in pred.term.edges().into_iter().enumerate() {
-                    if target != merge_id {
-                        continue;
-                    }
-                    let Some(&arg) = args.get(position) else {
-                        continue;
-                    };
-                    let Some((ty, variant)) = built.get(arg) else {
-                        continue;
-                    };
-                    if table.transparent_field(ty).is_some() {
-                        threadable.push((pred_id, edge, 0));
-                        continue;
-                    }
-                    let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
-                        continue;
-                    };
-                    threadable.push((pred_id, edge, discr));
-                }
+                let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
+                    continue;
+                };
+                threadable.push((pred_id, edge, discr));
             }
         }
         if threadable.is_empty() {
@@ -114,7 +157,10 @@ pub(super) fn thread_one_merge(
         // Everything below reads the merge as `localize_merge_values` left it.
         let mut retargets: Vec<(RBlockId, usize, RBlockId, Vec<ValueId>)> = Vec::new();
         for (pred, edge, discr) in threadable {
-            let args: Vec<ValueId> = func.blocks[pred].term.edges()[edge].1.to_vec();
+            let Some(args) = term_edge_args(&func.blocks[pred].term, edge).map(<[ValueId]>::to_vec)
+            else {
+                continue;
+            };
             let merge = &func.blocks[merge_id];
             let RTerm::Switch { cases, default, .. } = &merge.term else {
                 break;
@@ -469,14 +515,16 @@ fn index_payload_merges<'a>(
                 }
             });
         }
-        for (edge, (target, args)) in block.term.edges().into_iter().enumerate() {
-            incoming[target].push((block_id, edge));
-            for &arg in args {
+        let mut edge = 0usize;
+        block.term.for_each_target(|target| {
+            incoming[target.block].push((block_id, edge));
+            for &arg in &target.args {
                 if is_merge_param[arg] {
                     invalid[arg] = true;
                 }
             }
-        }
+            edge += 1;
+        });
         match &block.term {
             RTerm::Switch { scrut, .. } if is_merge_param[*scrut] => {
                 invalid[*scrut] = true;
@@ -517,7 +565,7 @@ fn plan_payload_merge_edges(
     let mut direct = false;
     for &(pred_id, edge) in merge_incoming {
         let pred = &func.blocks[pred_id];
-        let (_, args) = pred.term.edges()[edge];
+        let args = term_edge_args(&pred.term, edge)?;
         let &arg = args.get(position)?;
         if let Some((built_variant, fields)) = index.agg_fields.get(&arg) {
             if *built_variant != variant {
@@ -659,7 +707,9 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) -> CfgMuta
                 // then the jump the edge was making, with the fields in the object's
                 // place. One read per distinct field; a repeated projection binds the
                 // same read twice.
-                let mut args: Vec<ValueId> = func.blocks[pred_id].term.edges()[edge].1.to_vec();
+                let mut args: Vec<ValueId> = term_edge_args(&func.blocks[pred_id].term, edge)
+                    .expect("planned payload split edge exists")
+                    .to_vec();
                 let mut values = Vec::with_capacity(projections.len());
                 let mut ops = Vec::with_capacity(projections.len());
                 for proj in &projections {

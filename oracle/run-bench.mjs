@@ -1,18 +1,22 @@
 #!/usr/bin/env node
 // Reproducible Real-Crate Benchmark & Bundle-Size Harness for Mires (Rust -> JS).
 //
-// Measures 8 real-world Rust workloads spanning every major Mires architecture path:
-//   1. serde_json      (fat_str = false, JSON parse + serialize)
-//   2. pulldown-cmark  (fat_str = false, Markdown -> HTML)
-//   3. regex           (fat_str = false, Unicode NFA/DFA search + captures)
-//   4. toml            (fat_str = true,  TOML parse + serialize via winnow provenance)
-//   5. yaml-rust2      (POD as_chunks + YAML parse + emit)
-//   6. encoding_rs     (POD as_chunks UTF-8 / Shift-JIS / UTF-16LE / Windows-1252)
-//   7. bytes           (_live_addrs bit-tagged Bytes::from(Vec<u8>) + BytesMut slicing)
-//   8. flate2          (miniz_oxide pure-Rust zlib + DEFLATE compress/decompress)
-//   9. url             (WHATWG URL parse, IDNA/punycode, relative resolution & query mutation)
-//  10. sha2            (SHA-256 + SHA-512 multi-block & streaming crypto hashing)
-//  11. ffi-core        (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
+// Measures 15 real-world Rust & full-stack ecosystem workloads spanning every major Mires path:
+//   1. serde_json       (fat_str = false, JSON parse + serialize)
+//   2. pulldown-cmark   (fat_str = false, Markdown -> HTML)
+//   3. regex            (fat_str = false, Unicode NFA/DFA search + captures)
+//   4. toml             (fat_str = true,  TOML parse + serialize via winnow provenance)
+//   5. yaml-rust2       (POD as_chunks + YAML parse + emit)
+//   6. encoding_rs      (POD as_chunks UTF-8 / Shift-JIS / UTF-16LE / Windows-1252)
+//   7. bytes            (_live_addrs bit-tagged Bytes::from(Vec<u8>) + BytesMut slicing)
+//   8. flate2           (miniz_oxide pure-Rust zlib + DEFLATE compress/decompress)
+//   9. url              (WHATWG URL parse, IDNA/punycode, relative resolution & query mutation)
+//  10. sha2             (SHA-256 + SHA-512 multi-block & streaming crypto hashing)
+//  11. rustfft          (Complex<f64> radix-2 / mixed-radix / Bluestein DSP)
+//  12. sqlparser        (Large recursive AST/enum SQL parser + round-trip formatter)
+//  13. chacha20poly1305 (ChaCha20/XChaCha20 ARX + Poly1305 130-bit AEAD)
+//  14. ffi-core         (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
+//  15. eco-fullstack    (mires-react SSR/hooks + mires-web DOM/Storage + mires-bindgen)
 //
 // For each workload, measures:
 //   - Bundle sizes (raw, gzip-9, brotli-11) across Mires release profiles (default:
@@ -38,6 +42,8 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const BENCH_MANIFEST = path.join(__dirname, "bench", "Cargo.toml");
 const FFI_MANIFEST = path.join(__dirname, "js-ffi", "Cargo.toml");
+const ECO_FULLSTACK_DIR = path.join(__dirname, "eco-fullstack");
+const ECO_FULLSTACK_MANIFEST = path.join(ECO_FULLSTACK_DIR, "Cargo.toml");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
 const DEFAULT_PROFILES = ["release-speed"];
@@ -136,6 +142,33 @@ const WORKLOADS = [
     isFfi: false,
   },
   {
+    name: "rustfft",
+    pkg: "bench_rustfft",
+    manifest: BENCH_MANIFEST,
+    archPath: "Complex<f64> radix-2 / mixed-radix / Bluestein DSP",
+    expectedFatStr: false,
+    defaultBatch: 10,
+    isFfi: false,
+  },
+  {
+    name: "sqlparser",
+    pkg: "bench_sqlparser",
+    manifest: BENCH_MANIFEST,
+    archPath: "Large recursive AST/enum SQL parser + round-trip formatter",
+    expectedFatStr: false,
+    defaultBatch: 10,
+    isFfi: false,
+  },
+  {
+    name: "chacha20poly1305",
+    pkg: "bench_chacha20poly1305",
+    manifest: BENCH_MANIFEST,
+    archPath: "ChaCha20/XChaCha20 ARX + Poly1305 130-bit AEAD",
+    expectedFatStr: false,
+    defaultBatch: 5,
+    isFfi: false,
+  },
+  {
     name: "ffi-core",
     pkg: "ffi_core",
     manifest: FFI_MANIFEST,
@@ -143,6 +176,19 @@ const WORKLOADS = [
     expectedFatStr: false,
     defaultBatch: 25,
     isFfi: true,
+    hasNative: true,
+  },
+  {
+    name: "eco-fullstack",
+    pkg: "eco_fullstack",
+    manifest: ECO_FULLSTACK_MANIFEST,
+    archPath: "mires-react SSR/hooks + mires-web DOM/Storage + mires-bindgen",
+    expectedFatStr: false,
+    defaultBatch: 100,
+    isFfi: true,
+    hasNative: false,
+    customHarness: path.join(ECO_FULLSTACK_DIR, "harness", "run-eco-fullstack.mjs"),
+    nodeModulesDir: path.join(ECO_FULLSTACK_DIR, "host", "react-runtime"),
   },
 ];
 
@@ -948,7 +994,7 @@ function main() {
   );
 
   let nativeInfo = null;
-  if (cfg.includeNative) {
+  if (cfg.includeNative && cfg.workloads.some((w) => w.hasNative !== false)) {
     console.log("==> Building native rustc -O reference (bench_native)...");
     nativeInfo = buildNative(cfg.verbose);
   }
@@ -974,7 +1020,7 @@ function main() {
       parityOk: true,
     };
 
-    if (nativeInfo) {
+    if (nativeInfo && w.hasNative !== false) {
       const nat = runNativeBench(nativeInfo.bin, w.name, cfg.warmup, cfg.samples, batch);
       entry.native = nat;
       entry.checksum = nat.checksum;
@@ -1045,8 +1091,19 @@ function main() {
         `  mires[${profile}]: fat_str=${built.fatStr}${witnessNote} size=${fmtKB(built.sizes.raw)} / gz ${fmtKB(built.sizes.gzip9)} / br ${fmtKB(built.sizes.brotli11)} (build ${built.buildMs}ms)`,
       );
 
+      if (w.nodeModulesDir) {
+        const linkPath = path.join(built.outDir, "node_modules");
+        if (!fs.existsSync(linkPath)) {
+          fs.symlinkSync(w.nodeModulesDir, linkPath, "dir");
+        }
+      }
+
       if (timedProfiles.includes(profile)) {
-        const script = w.isFfi ? harnesses.ffiCoreHarness : harnesses.miresCrateHarness;
+        const script = w.customHarness
+          ? w.customHarness
+          : w.isFfi
+            ? harnesses.ffiCoreHarness
+            : harnesses.miresCrateHarness;
         for (const eng of engines) {
           const timing = runSubprocessJson(
             eng.bin,

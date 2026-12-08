@@ -177,6 +177,83 @@ fn collect_atom_deps(expr: &Expr, deps: &mut Vec<String>, dep_props: &mut Vec<St
     }
 }
 
+fn expr_has_atom_dep(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Ident(s) => s == target,
+        Expr::Member(obj, _) => expr_has_atom_dep(obj, target),
+        Expr::Binary(_, l, r) => expr_has_atom_dep(l, target) || expr_has_atom_dep(r, target),
+        Expr::Cond(c, t, e) => {
+            expr_has_atom_dep(c, target)
+                || expr_has_atom_dep(t, target)
+                || expr_has_atom_dep(e, target)
+        }
+        _ => false,
+    }
+}
+
+/// Allocation-free check equivalent to `match_slot_def(target, rhs).is_some()`.
+fn is_slot_def(target: &str, rhs: &Expr) -> bool {
+    match rhs {
+        Expr::Cond(cond, then_e, else_e) => {
+            let Expr::Binary(BinOp::StrictEq, cl, cr) = cond.as_ref() else {
+                return false;
+            };
+            if !ast_util::is_zero_num(cr) {
+                return false;
+            }
+            if let Some((base, _, idx)) = match_offset_obj(else_e) {
+                then_e.as_ref() == base
+                    && cl.as_ref() == idx
+                    && !expr_has_atom_dep(base, target)
+                    && !expr_has_atom_dep(idx, target)
+            } else if let (Some((tb, to)), Some((eb, eo))) =
+                (match_plain_slot_obj(then_e), match_plain_slot_obj(else_e))
+            {
+                let Some(k) = is_nonneg_num_lit(to) else {
+                    return false;
+                };
+                if tb != eb || !is_base_atom(tb) || !is_simple_idx(cl) {
+                    return false;
+                }
+                let idx = cl.as_ref();
+                let off_expr = if k == 0.0
+                    && (eo == idx
+                        || matches!(
+                            eo,
+                            Expr::Binary(BinOp::Add, l, r)
+                                if (ast_util::is_pos_zero(l) && r.as_ref() == idx)
+                                    || (ast_util::is_pos_zero(r) && l.as_ref() == idx)
+                        )) {
+                    idx
+                } else if matches!(
+                    eo,
+                    Expr::Binary(BinOp::Add, l, r)
+                        if is_nonneg_num_lit(l) == Some(k) && r.as_ref() == idx
+                ) {
+                    eo
+                } else {
+                    return false;
+                };
+                !expr_has_atom_dep(tb, target) && !expr_has_atom_dep(off_expr, target)
+            } else {
+                false
+            }
+        }
+        _ => {
+            if let Some((base, _, idx)) = match_offset_obj(rhs) {
+                !expr_has_atom_dep(base, target) && !expr_has_atom_dep(idx, target)
+            } else if let Some((b, o)) = match_plain_slot_obj(rhs) {
+                is_base_atom(b)
+                    && is_simple_idx(o)
+                    && !expr_has_atom_dep(b, target)
+                    && !expr_has_atom_dep(o, target)
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn match_slot_def(target: &str, rhs: &Expr) -> Option<SlotDef> {
     let (buf, off, cond_off) = match rhs {
         Expr::Cond(cond, then_e, else_e) => {
@@ -452,31 +529,40 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
         off_reads: usize,
         other: usize,
     }
-    #[derive(Default)]
-    struct Scan {
-        usage: HashMap<String, SlotUsage>,
+    struct Scan<'a> {
+        locals: &'a HashSet<String>,
+        usage: HashMap<&'a str, SlotUsage>,
         has_raw: bool,
     }
-    impl LocalUsePolicy for Scan {
+    impl Scan<'_> {
+        #[inline]
+        fn entry(&mut self, name: &str) -> Option<&mut SlotUsage> {
+            let key = self.locals.get(name)?.as_str();
+            Some(self.usage.entry(key).or_default())
+        }
+    }
+    impl LocalUsePolicy for Scan<'_> {
         fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
-            let u = self.usage.entry(name.to_owned()).or_default();
-            u.writes += 1;
-            u.defs += usize::from(match_slot_def(name, rhs).is_some());
+            if let Some(u) = self.entry(name) {
+                u.writes += 1;
+                u.defs += usize::from(is_slot_def(name, rhs));
+            }
             true
         }
         fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
             if in_closure || !matches!(kind, LocalWrite::LetUninit) {
-                self.usage.entry(name.to_owned()).or_default().other += 1;
+                if let Some(u) = self.entry(name) {
+                    u.other += 1;
+                }
             }
         }
         fn match_expr<'a>(
             &mut self,
             expr: &'a Expr,
-            locals: &HashSet<String>,
+            _locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
             if let Some((name, is_buf)) = match_slot_prop_read(expr) {
-                if locals.contains(name) {
-                    let u = self.usage.entry(name.to_owned()).or_default();
+                if let Some(u) = self.entry(name) {
                     if is_buf {
                         u.buf_reads += 1;
                     } else {
@@ -490,18 +576,20 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
         fn match_assign_lhs<'a>(
             &mut self,
             lhs: &'a AssignTarget,
-            locals: &HashSet<String>,
+            _locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
             if let Some((name, _)) = match_slot_prop_target(lhs) {
-                if locals.contains(name) {
-                    self.usage.entry(name.to_owned()).or_default().other += 1;
+                if let Some(u) = self.entry(name) {
+                    u.other += 1;
                     return LocalUseMatch::Consumed;
                 }
             }
             LocalUseMatch::NoMatch
         }
         fn on_other_use(&mut self, name: &str, _in_closure: bool) {
-            self.usage.entry(name.to_owned()).or_default().other += 1;
+            if let Some(u) = self.entry(name) {
+                u.other += 1;
+            }
         }
         fn on_raw(&mut self) {
             self.has_raw = true;
@@ -584,12 +672,16 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
     }
 
     for _ in 0..4 {
-        let mut scan = Scan::default();
+        let mut scan = Scan {
+            locals,
+            usage: HashMap::new(),
+            has_raw: false,
+        };
         ast_util::scan_local_uses(body, locals, &mut scan);
         if scan.has_raw {
             return;
         }
-        let eligible: HashMap<String, (usize, usize)> = scan
+        let eligible: HashMap<&str, (usize, usize)> = scan
             .usage
             .into_iter()
             .filter(|(_, u)| {
@@ -607,11 +699,11 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
             while i < stmts.len() {
                 let matched = match &stmts[i] {
                     Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
-                        eligible.get(n).and_then(|&(br, or)| {
+                        eligible.get(n.as_str()).and_then(|&(br, or)| {
                             match_slot_def(n, rhs).map(|d| (n.clone(), br, or, d))
                         })
                     }
-                    Stmt::Let(n, Some(rhs)) => eligible.get(n).and_then(|&(br, or)| {
+                    Stmt::Let(n, Some(rhs)) => eligible.get(n.as_str()).and_then(|&(br, or)| {
                         match_slot_def(n, rhs).map(|d| (n.clone(), br, or, d))
                     }),
                     _ => None,
@@ -696,21 +788,24 @@ fn is_pure_len_expr(expr: &Expr) -> bool {
 /// Eliminates `__rt.sfp(ptr, len)` allocations on single-assignment locals whose only uses are
 /// element dereferences `v.$b[v.$o ...]`.
 pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
-    #[derive(Default)]
-    struct SfpScan {
-        usage: HashMap<String, (usize, usize, usize, usize)>,
+    struct SfpScan<'a> {
+        locals: &'a HashSet<String>,
+        usage: HashMap<&'a str, (usize, usize, usize, usize)>,
         has_raw: bool,
     }
-    impl SfpScan {
-        fn match_index<'a>(
-            &mut self,
-            obj: &'a Expr,
-            idx: &'a Expr,
-            locals: &HashSet<String>,
-        ) -> LocalUseMatch<'a> {
+    impl SfpScan<'_> {
+        #[inline]
+        fn entry(&mut self, name: &str) -> Option<&mut (usize, usize, usize, usize)> {
+            let key = self.locals.get(name)?.as_str();
+            Some(self.usage.entry(key).or_default())
+        }
+
+        fn match_index<'e>(&mut self, obj: &'e Expr, idx: &'e Expr) -> LocalUseMatch<'e> {
             if let Some(name) = ast_util::ident_member(obj, ptr::BUF) {
-                if locals.contains(name) && is_v_off_index(idx, name) {
-                    self.usage.entry(name.to_owned()).or_default().2 += 1;
+                if self.locals.contains(name) && is_v_off_index(idx, name) {
+                    if let Some(u) = self.entry(name) {
+                        u.2 += 1;
+                    }
                     return match idx {
                         Expr::Binary(_, _, r) => LocalUseMatch::ConsumedAndVisit(r),
                         _ => LocalUseMatch::Consumed,
@@ -720,55 +815,64 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
             LocalUseMatch::NoMatch
         }
     }
-    impl LocalUsePolicy for SfpScan {
+    impl LocalUsePolicy for SfpScan<'_> {
         fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
-            let u = self.usage.entry(name.to_owned()).or_default();
-            u.0 += 1;
-            u.1 += usize::from(matches!(
-                ast_util::rt_shim_call(rhs),
-                Some((ShimHelper::Sfp, [ArgOrElem::Value(_), ArgOrElem::Value(_)]))
-            ));
+            if let Some(u) = self.entry(name) {
+                u.0 += 1;
+                u.1 += usize::from(matches!(
+                    ast_util::rt_shim_call(rhs),
+                    Some((ShimHelper::Sfp, [ArgOrElem::Value(_), ArgOrElem::Value(_)]))
+                ));
+            }
             true
         }
         fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
             if in_closure || !matches!(kind, LocalWrite::LetUninit) {
-                self.usage.entry(name.to_owned()).or_default().3 += 1;
+                if let Some(u) = self.entry(name) {
+                    u.3 += 1;
+                }
             }
         }
         fn match_assign_lhs<'a>(
             &mut self,
             lhs: &'a AssignTarget,
-            locals: &HashSet<String>,
+            _locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
             if let AssignTarget::Index(obj, idx) = lhs {
-                return self.match_index(obj, idx, locals);
+                return self.match_index(obj, idx);
             }
             LocalUseMatch::NoMatch
         }
         fn match_expr<'a>(
             &mut self,
             expr: &'a Expr,
-            locals: &HashSet<String>,
+            _locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
             if let Expr::Index(obj, idx) = expr {
-                return self.match_index(obj, idx, locals);
+                return self.match_index(obj, idx);
             }
             LocalUseMatch::NoMatch
         }
         fn on_other_use(&mut self, name: &str, _in_closure: bool) {
-            self.usage.entry(name.to_owned()).or_default().3 += 1;
+            if let Some(u) = self.entry(name) {
+                u.3 += 1;
+            }
         }
         fn on_raw(&mut self) {
             self.has_raw = true;
         }
     }
 
-    let mut scan = SfpScan::default();
+    let mut scan = SfpScan {
+        locals,
+        usage: HashMap::new(),
+        has_raw: false,
+    };
     ast_util::scan_local_uses(body, locals, &mut scan);
     if scan.has_raw {
         return;
     }
-    let deref_only: HashSet<String> = scan
+    let deref_only: HashSet<&str> = scan
         .usage
         .into_iter()
         .filter(|(_, (w, sfp, _idx, other))| *w == 1 && *sfp == 1 && *other == 0)
@@ -778,14 +882,16 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
         return;
     }
 
-    struct Rewriter<'a>(&'a HashSet<String>);
+    struct Rewriter<'a>(&'a HashSet<&'a str>);
     impl VisitMut for Rewriter<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             let target_rhs = match stmt {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if self.0.contains(n) => {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs))
+                    if self.0.contains(n.as_str()) =>
+                {
                     Some(rhs.as_mut())
                 }
-                Stmt::Let(name, Some(init)) if self.0.contains(name) => Some(init),
+                Stmt::Let(name, Some(init)) if self.0.contains(name.as_str()) => Some(init),
                 Stmt::FunctionDecl { .. } => return,
                 _ => None,
             };

@@ -1,0 +1,11 @@
+# Inherits root thresholds and bans non-deterministic hash collections/hashers
+# in the SSA IR crate so verification, traversal, and reports stay canonical.
+too-many-lines-threshold = 250
+too-many-arguments-threshold = 7
+max-fn-params-bools = 3
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap/IndexVec for deterministic SSA IR analysis and serialization" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet/BitSet for deterministic SSA IR analysis and serialization" },
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use fixed-key Hash128 so digests are stable across builds and platforms" },
+]

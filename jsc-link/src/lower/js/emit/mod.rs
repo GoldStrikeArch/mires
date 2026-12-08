@@ -432,10 +432,12 @@ impl<'a> JsCx<'a> {
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
                     // Keep its definition's source, including an imported provider's origin.
-                    if let CopyOperand::Value(value) = copy.src {
-                        if self.is_inline(value) {
-                            let loc = self.def_of(value).and_then(|op| self.op_loc(op));
-                            self.mark(&mut out, &mut last, loc);
+                    if self.emit_locs {
+                        if let CopyOperand::Value(value) = copy.src {
+                            if self.is_inline(value) {
+                                let loc = self.def_of(value).and_then(|op| self.op_loc(op));
+                                self.mark(&mut out, &mut last, loc);
+                            }
                         }
                     }
                     self.emit_edge_copy(*copy, &mut out)?;
@@ -447,7 +449,7 @@ impl<'a> JsCx<'a> {
         }
         // An empty self-loop still executes its backedge. Its marker belongs
         // on the recovered loop header rather than an absent body statement.
-        if out.is_empty() {
+        if out.is_empty() && self.emit_locs {
             if let BlockPayload::Block { id: block, .. } = *payload {
                 if matches!(&self.func.blocks[block].term, RTerm::Goto(target) if target.block == block)
                 {
@@ -720,7 +722,7 @@ impl<'a> JsCx<'a> {
 
     /// The `Loc` of a block's terminator, through the origin table's terminator row.
     fn term_loc(&self, block: RBlockId) -> Option<Loc> {
-        if !self.opts.link.source_map {
+        if !self.emit_locs {
             return None;
         }
         let origins = self.origins?;

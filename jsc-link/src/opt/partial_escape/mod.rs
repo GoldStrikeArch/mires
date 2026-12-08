@@ -86,61 +86,353 @@ impl PeaStats {
 mod copy_elide;
 mod slice_sink;
 
+/// Whether [`run_with_options`] runs dominator-tree pure-op sinking (`sink_pure_ops`) at the end
+/// of the partial-escape pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SinkPureMode {
+    Disabled,
+    Enabled,
+}
+
+#[inline]
+fn could_be_pea_type(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    desc.js.transparent.is_none()
+        && desc.layout.is_sized()
+        && !desc.layout.is_zst()
+        && !desc.layout.needs_drop()
+        && matches!(
+            desc.kind,
+            TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Adt {
+                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                    ..
+                }
+        )
+}
+
+/// Single-pass presence summary over `func` computed before building [`Cfg`] so scalar functions
+/// fast-exit in O(Ops) and inapplicable auxiliary sub-passes skip in O(1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct PeaPresence(u16);
+
+impl PeaPresence {
+    pub(super) const PEA_SEED: u16 = 1 << 0;
+    pub(super) const NON_ENTRY_PARAM: u16 = 1 << 1;
+    pub(super) const CLONE_COPY: u16 = 1 << 2;
+    pub(super) const STORE_THROUGH: u16 = 1 << 3;
+    pub(super) const PREFIX_CAST_ARRAY: u16 = 1 << 4;
+    pub(super) const LOCAL_RAW_PTR: u16 = 1 << 5;
+    pub(super) const SLICE_VIEW: u16 = 1 << 6;
+    pub(super) const BYTE_ARRAY_DEREF: u16 = 1 << 7;
+    pub(super) const FIELD: u16 = 1 << 8;
+    pub(super) const AGGREGATE: u16 = 1 << 9;
+
+    #[inline]
+    pub(super) const fn has(self, flag: u16) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    #[inline]
+    const fn needs_pre_slice_views(self) -> bool {
+        (self.0
+            & (Self::STORE_THROUGH
+                | Self::PREFIX_CAST_ARRAY
+                | Self::LOCAL_RAW_PTR
+                | Self::SLICE_VIEW
+                | Self::BYTE_ARRAY_DEREF))
+            != 0
+    }
+
+    #[inline]
+    const fn needs_post_slice_views(self) -> bool {
+        (self.0
+            & (Self::PREFIX_CAST_ARRAY
+                | Self::LOCAL_RAW_PTR
+                | Self::SLICE_VIEW
+                | Self::BYTE_ARRAY_DEREF))
+            != 0
+            || (self.has(Self::FIELD) && self.has(Self::AGGREGATE))
+    }
+
+    #[inline]
+    const fn needs_copy_elide(self) -> bool {
+        (self.0 & (Self::NON_ENTRY_PARAM | Self::CLONE_COPY)) != 0
+    }
+
+    #[inline]
+    const fn needs_analysis(self) -> bool {
+        self.has(Self::PEA_SEED)
+    }
+
+    #[inline]
+    const fn any_non_sink_work(self) -> bool {
+        self.needs_pre_slice_views()
+            || self.needs_copy_elide()
+            || self.needs_analysis()
+            || (self.has(Self::FIELD) && self.has(Self::AGGREGATE))
+    }
+
+    pub(super) fn scan(func: &Func, table: &TypeTable) -> Self {
+        let mut bits = 0u16;
+        for (bb, block) in func.blocks.iter_enumerated() {
+            if bb.0 > 0 && !block.params.is_empty() {
+                bits |= Self::NON_ENTRY_PARAM;
+                if (bits & Self::PEA_SEED) == 0 {
+                    for &param in &block.params {
+                        let def = func.values[param];
+                        if def.carrier == Carrier::Baseline && could_be_pea_type(table, def.ty) {
+                            bits |= Self::PEA_SEED;
+                            break;
+                        }
+                    }
+                }
+            }
+            for op in &block.plain_ops {
+                match &op.kind {
+                    OpKind::Aggregate {
+                        ty, active_field, ..
+                    } => {
+                        bits |= Self::AGGREGATE;
+                        if (bits & Self::PEA_SEED) == 0
+                            && active_field.is_none()
+                            && op
+                                .result
+                                .is_some_and(|r| func.values[r].carrier == Carrier::Baseline)
+                            && could_be_pea_type(table, *ty)
+                        {
+                            bits |= Self::PEA_SEED;
+                        }
+                    }
+                    OpKind::Const(ConstTree::Aggregate(_) | ConstTree::Variant { .. })
+                        if (bits & Self::PEA_SEED) == 0 =>
+                    {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline && could_be_pea_type(table, def.ty)
+                            {
+                                bits |= Self::PEA_SEED;
+                            }
+                        }
+                    }
+                    OpKind::Copy(_) => {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline {
+                                if (bits & Self::CLONE_COPY) == 0 && table.needs_clone(def.ty) {
+                                    bits |= Self::CLONE_COPY;
+                                }
+                                if (bits & Self::PEA_SEED) == 0 && could_be_pea_type(table, def.ty)
+                                {
+                                    bits |= Self::PEA_SEED;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Field { .. } => {
+                        bits |= Self::FIELD;
+                    }
+                    OpKind::StoreThrough { ptr, v } if (bits & Self::STORE_THROUGH) == 0 => {
+                        if func.values[*ptr].carrier == Carrier::Baseline
+                            && func.values[*v].carrier == Carrier::Baseline
+                        {
+                            bits |= Self::STORE_THROUGH;
+                        }
+                    }
+                    OpKind::SliceView { .. } => {
+                        bits |= Self::SLICE_VIEW;
+                    }
+                    OpKind::Deref(_) if (bits & Self::BYTE_ARRAY_DEREF) == 0 => {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline {
+                                if let Some(TypeKind::Array { element, length }) =
+                                    table.get(table.peeled(def.ty)).map(|d| &d.kind)
+                                {
+                                    if (1..=8).contains(length)
+                                        && table.int_info(*element) == Some((false, 8))
+                                    {
+                                        bits |= Self::BYTE_ARRAY_DEREF;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Cast {
+                        kind:
+                            kind @ (CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion),
+                        to,
+                        ..
+                    } => {
+                        if let Some(res) = op.result {
+                            if (bits & Self::PREFIX_CAST_ARRAY) == 0 {
+                                if let Some(to_desc) = table.get(table.peeled(*to)) {
+                                    if let TypeKind::RawPointer { pointee, .. }
+                                    | TypeKind::Reference { pointee, .. } = to_desc.kind
+                                    {
+                                        if let Some(TypeKind::Array { element, length }) =
+                                            table.get(pointee).map(|d| &d.kind)
+                                        {
+                                            if *length > 0
+                                                && table.int_info(table.peeled(*element))
+                                                    == Some((false, 8))
+                                            {
+                                                bits |= Self::PREFIX_CAST_ARRAY;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (bits & Self::LOCAL_RAW_PTR) == 0
+                                && matches!(kind, CastKind::PtrToPtr | CastKind::Subtype)
+                            {
+                                let def = func.values[res];
+                                if def.carrier == Carrier::Baseline {
+                                    if let Some(res_desc) = table.get(def.ty) {
+                                        if res_desc.js.transparent.is_none()
+                                            && matches!(
+                                                res_desc.kind,
+                                                TypeKind::RawPointer { pointee, .. }
+                                                    if table.is_indirect(pointee)
+                                            )
+                                        {
+                                            bits |= Self::LOCAL_RAW_PTR;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(_),
+                        ..
+                    } if (bits & Self::LOCAL_RAW_PTR) == 0 => {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline {
+                                if let Some(res_desc) = table.get(def.ty) {
+                                    if res_desc.js.transparent.is_none()
+                                        && matches!(
+                                            res_desc.kind,
+                                            TypeKind::RawPointer { pointee, .. }
+                                                if table.is_indirect(pointee)
+                                        )
+                                    {
+                                        bits |= Self::LOCAL_RAW_PTR;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self(bits)
+    }
+}
+
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 #[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
-    run_with_interns(func, table, None)
+    run_with_options(func, table, None, SinkPureMode::Enabled)
 }
 
-/// Interns-aware entry point for [`run`], forwarding `interns` into slice-view forwarding so
-/// `offset`/`arith_offset` intrinsics can be fused.
-pub(crate) fn run_with_interns(
+/// Standalone dominator-tree pure-op sinking pass (invoked once at the end of full pipelines).
+pub(crate) fn sink_pure_ops(func: &mut Func, table: &TypeTable) -> bool {
+    slice_sink::sink_pure_ops_standalone(func, table)
+}
+
+/// Interns- and mode-aware entry point for partial escape analysis.
+pub(crate) fn run_with_options(
     func: &mut Func,
     table: &TypeTable,
     interns: Option<&Interns>,
+    sink_pure: SinkPureMode,
 ) -> PeaStats {
+    let presence = PeaPresence::scan(func, table);
+    if !presence.any_non_sink_work() {
+        return match sink_pure {
+            SinkPureMode::Disabled => PeaStats::default(),
+            SinkPureMode::Enabled => PeaStats {
+                aux_changed: slice_sink::sink_pure_ops_standalone(func, table),
+                ..PeaStats::default()
+            },
+        };
+    }
+
     let mut ref_cache = RefTypeCache::default();
     let cfg = Cfg::of(func);
     let mut reach_cache: Option<CfgReach<'_>> = None;
-    let pre_slice_changed =
-        slice_sink::forward_slice_views_with_interns(func, table, interns, &cfg, false);
-    let pre_copy_changed = copy_elide::elide_non_scalarizable_copies(
-        func,
-        table,
-        &cfg,
-        &mut reach_cache,
-        &mut ref_cache,
-    );
+    let pre_slice_changed = if presence.needs_pre_slice_views() {
+        slice_sink::forward_slice_views_with_presence(
+            func,
+            table,
+            interns,
+            &cfg,
+            slice_sink::SliceForwardPhase::PrePea,
+            presence,
+        )
+    } else {
+        false
+    };
+    let pre_copy_changed = if pre_slice_changed || presence.needs_copy_elide() {
+        copy_elide::elide_non_scalarizable_copies(
+            func,
+            table,
+            &cfg,
+            &mut reach_cache,
+            &mut ref_cache,
+            (!pre_slice_changed).then_some(presence),
+        )
+    } else {
+        false
+    };
     let mut aux_changed = pre_slice_changed || pre_copy_changed;
 
-    let analysis = Analysis::of(func, table, &cfg);
-    let objects = analysis.nodes.len() as u32;
-    let escaped = analysis.escaped_count as u32;
-    let mut stats = PeaStats {
-        objects,
-        scalarized: objects - escaped,
-        escaped,
-        params_added: 0,
-        aux_changed: false,
-    };
+    let mut stats = PeaStats::default();
     let mut rebuilt_cfg: Option<Cfg> = None;
-    if stats.scalarized > 0 {
-        match rewrite(func, table, &analysis, &cfg) {
-            Some((built, params_added)) => {
-                *func = built;
-                stats.params_added = params_added;
-                unbox_cells(func, table);
-                reach_cache = None;
-                rebuilt_cfg = Some(Cfg::of(func));
+    let (has_clone_copy, has_field, has_aggregate) =
+        if pre_slice_changed || pre_copy_changed || presence.needs_analysis() {
+            let analysis = Analysis::of(func, table, &cfg);
+            let objects = analysis.nodes.len() as u32;
+            let escaped = analysis.escaped_count as u32;
+            stats.objects = objects;
+            stats.scalarized = objects - escaped;
+            stats.escaped = escaped;
+            if stats.scalarized > 0 {
+                match rewrite(func, table, &analysis, &cfg) {
+                    Some((built, params_added)) => {
+                        *func = built;
+                        stats.params_added = params_added;
+                        unbox_cells(func, table);
+                        reach_cache = None;
+                        rebuilt_cfg = Some(Cfg::of(func));
+                    }
+                    // The rewrite found the function in a shape it does not model. Doing nothing is
+                    // always correct here, so the function is left exactly as the builder made it.
+                    None => {
+                        stats.scalarized = 0;
+                        stats.escaped = objects;
+                    }
+                }
             }
-            // The rewrite found the function in a shape it does not model. Doing nothing is always
-            // correct here, so the function is left exactly as the builder made it.
-            None => {
-                stats.scalarized = 0;
-                stats.escaped = objects;
-            }
-        }
-    }
+            (
+                analysis.has_clone_copy,
+                analysis.has_field,
+                analysis.has_aggregate,
+            )
+        } else {
+            (
+                presence.has(PeaPresence::CLONE_COPY),
+                presence.has(PeaPresence::FIELD),
+                presence.has(PeaPresence::AGGREGATE),
+            )
+        };
     let (final_cfg, post_copy_changed) = match &rebuilt_cfg {
         Some(new_cfg) => {
             let mut new_reach: Option<CfgReach<'_>> = None;
@@ -150,6 +442,7 @@ pub(crate) fn run_with_interns(
                 new_cfg,
                 &mut new_reach,
                 &mut ref_cache,
+                None,
             );
             (new_cfg, changed)
         }
@@ -158,13 +451,19 @@ pub(crate) fn run_with_interns(
             // there is no `needs_clone` `Copy` in the function, `elide_cross_block_copies` is
             // guaranteed to be a no-op (`dedup_block_params` already reached fixpoint and
             // `has_any_clone_copy` is false).
-            let changed = if pre_copy_changed || analysis.has_clone_copy {
+            let changed = if pre_copy_changed || has_clone_copy {
+                let post_presence = if pre_slice_changed || pre_copy_changed {
+                    None
+                } else {
+                    Some(presence)
+                };
                 copy_elide::elide_cross_block_copies(
                     func,
                     table,
                     &cfg,
                     &mut reach_cache,
                     &mut ref_cache,
+                    post_presence,
                 )
             } else {
                 false
@@ -180,12 +479,31 @@ pub(crate) fn run_with_interns(
         || pre_slice_changed
         || pre_copy_changed
         || post_copy_changed
-        || (analysis.has_field && analysis.has_aggregate)
+        || (has_field && has_aggregate)
     {
-        aux_changed |=
-            slice_sink::forward_slice_views_with_interns(func, table, interns, final_cfg, true);
+        let post_presence = if rebuilt_cfg.is_some()
+            || pre_slice_changed
+            || pre_copy_changed
+            || post_copy_changed
+        {
+            PeaPresence::scan(func, table)
+        } else {
+            presence
+        };
+        if post_presence.needs_post_slice_views() {
+            aux_changed |= slice_sink::forward_slice_views_with_presence(
+                func,
+                table,
+                interns,
+                final_cfg,
+                slice_sink::SliceForwardPhase::PostPea,
+                post_presence,
+            );
+        }
     }
-    aux_changed |= slice_sink::sink_pure_ops(func, table, final_cfg);
+    if sink_pure == SinkPureMode::Enabled {
+        aux_changed |= slice_sink::sink_pure_ops(func, table, final_cfg);
+    }
     stats.aux_changed = aux_changed;
     debug_assert_eq!(stats.scalarized + stats.escaped, stats.objects);
     stats

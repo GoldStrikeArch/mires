@@ -29,7 +29,9 @@ mod rewrite;
 #[cfg(test)]
 mod tests;
 
-use crate::jsast::{self, Stmt};
+use std::ops::ControlFlow;
+
+use crate::jsast::{self, try_walk_expr, try_walk_stmt, AssignTarget, Expr, Stmt, TryVisit};
 use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
 
 use self::alias::{forward_stable_aliases_in_place, rewrite_stmt, FreshAllocations};
@@ -84,6 +86,28 @@ pub fn optimize_jir_for_probe_tracked(
     )
 }
 
+/// Ultra-lightweight single-round SROA variant for throwaway inline-sizing probes: skips AST
+/// snapshotting, `sroa_cost` pretty-printing, copy-component pricing, and boxed-array init
+/// sinking, accepting single-round splits directly (capped at 4 lanes unless `speed_priority`).
+pub fn optimize_jir_for_inline_probe_tracked(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
+) -> (Stmt, bool) {
+    optimize_jir_with_mode(
+        decl,
+        mode,
+        target,
+        str_repr,
+        speed_priority,
+        SroaMode::InlineProbe,
+    )
+}
+
+const INLINE_PROBE_MAX_SPLIT_LANES: usize = 4;
+
 /// Execution policy for iterative JIR-AST SROA rounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SroaMode {
@@ -93,13 +117,16 @@ enum SroaMode {
     /// Single-round cost-pricing probe: skip copy-component pricing, accept non-splitting
     /// simplifications directly, and stop on first rejection.
     Probe,
+    /// Single-round inline-sizing probe: skip snapshotting, `sroa_cost` comparisons, and
+    /// size-neutral boxed-array sinking; accept bounded single-round splits directly.
+    InlineProbe,
 }
 
 impl SroaMode {
     const fn max_rounds(self) -> usize {
         match self {
             Self::Full => 8,
-            Self::Probe => 1,
+            Self::Probe | Self::InlineProbe => 1,
         }
     }
 
@@ -111,8 +138,23 @@ impl SroaMode {
         matches!(self, Self::Probe)
     }
 
+    const fn accept_round_directly(self) -> bool {
+        matches!(self, Self::InlineProbe)
+    }
+
     const fn stop_on_reject(self) -> bool {
-        matches!(self, Self::Probe)
+        matches!(self, Self::Probe | Self::InlineProbe)
+    }
+
+    const fn run_box_sink(self) -> bool {
+        matches!(self, Self::Full | Self::Probe)
+    }
+
+    const fn max_split_lanes(self, speed_priority: bool) -> Option<usize> {
+        match self {
+            Self::InlineProbe if !speed_priority => Some(INLINE_PROBE_MAX_SPLIT_LANES),
+            Self::Full | Self::Probe | Self::InlineProbe => None,
+        }
     }
 }
 
@@ -192,6 +234,133 @@ fn is_better_sroa_cost(
     }
 }
 
+fn is_fixed_path(mut expr: &Expr) -> bool {
+    loop {
+        match expr {
+            Expr::Ident(_) => return true,
+            Expr::Member(object, _) => expr = object,
+            _ => return false,
+        }
+    }
+}
+
+fn stmt_has_literal_rewrite_candidate(stmt: &Stmt) -> bool {
+    struct Scan {
+        has_call: bool,
+        has_array: bool,
+    }
+    impl TryVisit for Scan {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Call(..) => self.has_call = true,
+                Expr::Array(_) => self.has_array = true,
+                _ => {}
+            }
+            if self.has_call && self.has_array {
+                return ControlFlow::Break(());
+            }
+            try_walk_expr(self, expr)
+        }
+    }
+    Scan {
+        has_call: false,
+        has_array: false,
+    }
+    .visit_stmt(stmt)
+    .is_break()
+}
+
+/// Fast zero-allocation pre-scan: returns `false` only when none of SROA's sub-passes
+/// (`rewrite_stmt`, `scalarize_pod_init_slots_in_place`, `forward_stable_aliases_in_place`,
+/// `split_locals_in_place`, or `sink_boxed_array_inits_in_place`) can rewrite `body`.
+fn has_sroa_candidates(body: &[Stmt]) -> bool {
+    let mut has_uninit_local = false;
+    for stmt in body {
+        match stmt {
+            Stmt::Let(_, None) => has_uninit_local = true,
+            Stmt::Let(_, Some(Expr::Array(xs))) if xs.is_empty() => return true,
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    match init {
+                        None => has_uninit_local = true,
+                        Some(Expr::Array(xs)) if xs.is_empty() => return true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    struct Scan {
+        has_uninit_local: bool,
+        has_call: bool,
+        has_array: bool,
+    }
+    impl TryVisit for Scan {
+        type Break = ();
+
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            if self.has_uninit_local {
+                match stmt {
+                    Stmt::Let(_, Some(init)) | Stmt::Const(_, init) if is_fixed_path(init) => {
+                        return ControlFlow::Break(());
+                    }
+                    Stmt::Lets(decls)
+                        if decls
+                            .iter()
+                            .any(|(_, init)| init.as_ref().is_some_and(is_fixed_path)) =>
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    _ => {}
+                }
+            }
+            try_walk_stmt(self, stmt)
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if self.has_uninit_local {
+                match expr {
+                    Expr::Object(_) | Expr::Array(_) | Expr::New(..) | Expr::Arrow(..) => {
+                        return ControlFlow::Break(());
+                    }
+                    Expr::Assign(AssignTarget::Ident(_), rhs) if is_fixed_path(rhs) => {
+                        return ControlFlow::Break(());
+                    }
+                    _ => {}
+                }
+            } else {
+                match expr {
+                    Expr::Call(..) => self.has_call = true,
+                    Expr::Array(_) => self.has_array = true,
+                    _ => {}
+                }
+                if self.has_call && self.has_array {
+                    return ControlFlow::Break(());
+                }
+            }
+            try_walk_expr(self, expr)
+        }
+    }
+
+    Scan {
+        has_uninit_local,
+        has_call: false,
+        has_array: false,
+    }
+    .visit_stmts(body)
+    .is_break()
+}
+
+fn decl_has_sroa_candidates(decl: &Stmt) -> bool {
+    match decl {
+        Stmt::FunctionDecl { body, .. } => has_sroa_candidates(body),
+        other => stmt_has_literal_rewrite_candidate(other),
+    }
+}
+
 fn optimize_jir_with_mode(
     decl: Stmt,
     mode: OptimizerMode,
@@ -200,7 +369,7 @@ fn optimize_jir_with_mode(
     speed_priority: bool,
     sroa_mode: SroaMode,
 ) -> (Stmt, bool) {
-    if mode == OptimizerMode::Off {
+    if mode == OptimizerMode::Off || !decl_has_sroa_candidates(&decl) {
         return (decl, false);
     }
 
@@ -208,8 +377,13 @@ fn optimize_jir_with_mode(
     let mut try_cache = TryCatchOpaqueCache::for_decl(&rewritten);
     let mut best = BestState::Initial;
     let mut any_accepted = false;
+    let max_split_lanes = sroa_mode.max_split_lanes(speed_priority);
     for _ in 0..sroa_mode.max_rounds() {
-        let mut snapshot = best.snapshot_sink();
+        let mut snapshot = if sroa_mode.accept_round_directly() {
+            SnapshotSink::Skip
+        } else {
+            best.snapshot_sink()
+        };
         let pod_changed =
             scalarize_pod_init_slots_in_place(&mut rewritten, &mut try_cache, &mut snapshot);
         if pod_changed {
@@ -230,8 +404,13 @@ fn optimize_jir_with_mode(
         let split_changed = if alias_outcome.known_no_split {
             false
         } else {
-            let changed =
-                split_locals_in_place(&mut rewritten, true, &mut try_cache, &mut snapshot);
+            let changed = split_locals_in_place(
+                &mut rewritten,
+                true,
+                max_split_lanes,
+                &mut try_cache,
+                &mut snapshot,
+            );
             if changed {
                 try_cache.invalidate();
             }
@@ -240,10 +419,12 @@ fn optimize_jir_with_mode(
         if !pod_changed && !alias_changed && !split_changed {
             break;
         }
-        // In single-round probe mode without `split_locals`, `pod_init_slot` and direct alias
-        // forwarding strictly simplify/shrink without risk of splitting bloat; skip two full JS
-        // pretty-prints (`sroa_cost`) and accept directly.
-        if sroa_mode.accept_without_split_directly() && !split_changed {
+        // In inline-probe mode accept bounded single-round rewrites directly without snapshotting
+        // or two full JS pretty-prints (`sroa_cost`). In cost-trial probe mode without
+        // `split_locals`, `pod_init_slot` and direct alias forwarding strictly simplify/shrink.
+        if sroa_mode.accept_round_directly()
+            || (sroa_mode.accept_without_split_directly() && !split_changed)
+        {
             any_accepted = true;
             break;
         }
@@ -284,7 +465,9 @@ fn optimize_jir_with_mode(
     if rolled_back {
         try_cache.invalidate();
     }
-    sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
+    if sroa_mode.run_box_sink() {
+        sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
+    }
     // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
     // fresh-literal copies even when no iterative round accepted; report `true` unless the pass
     // ran zero rounds of local splitting AND we only skip post-SROA cleanup when we know neither

@@ -1,0 +1,11 @@
+{
+  "name": "react",
+  "version": "19.0.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./jsx-runtime": "./jsx-runtime.mjs",
+    "./compiler-runtime": "./compiler-runtime.mjs"
+  }
+}

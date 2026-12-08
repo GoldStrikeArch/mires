@@ -21,6 +21,14 @@ use super::super::cfg::{mask, sign_extend, substitute_chained, Cfg, DefUse};
 use super::super::slice_forward::{
     propagate_slice_views, slice_pointee_elem, SliceViewPropagation,
 };
+use super::PeaPresence;
+
+/// Whether slice-view forwarding is running before or after PEA scalarization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SliceForwardPhase {
+    PrePea,
+    PostPea,
+}
 
 /// Per-function cache for `TypeTable` descriptor lookups (`find_unsigned_int_ty` and
 /// `find_ref_ty`) so repeated queries avoid re-scanning the entire descriptor table.
@@ -2337,10 +2345,7 @@ fn upgrade_local_raw_ptrs(
 
 /// Interns-aware slice-view forwarding; when `interns` is `Some`, pointer-offset
 /// tracing also recognizes `OpKind::Intrinsic { name: "offset" | "arith_offset" }`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates slice-view forwarding rewrites (PtrMetadata, ConstantIndex, Subslice, byte array loads)"
-)]
+#[cfg(test)]
 pub(super) fn forward_slice_views_with_interns(
     func: &mut Func,
     table: &TypeTable,
@@ -2348,55 +2353,94 @@ pub(super) fn forward_slice_views_with_interns(
     cfg: &Cfg,
     fold_fields: bool,
 ) -> bool {
+    let phase = if fold_fields {
+        SliceForwardPhase::PostPea
+    } else {
+        SliceForwardPhase::PrePea
+    };
+    let presence = PeaPresence::scan(func, table);
+    forward_slice_views_with_presence(func, table, interns, cfg, phase, presence)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates slice-view forwarding rewrites (PtrMetadata, ConstantIndex, Subslice, byte array loads)"
+)]
+pub(super) fn forward_slice_views_with_presence(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    cfg: &Cfg,
+    phase: SliceForwardPhase,
+    presence: PeaPresence,
+) -> bool {
     let mut du_cache = DefUseCache::new();
     let mut ty_cache = TypeLookupCache::default();
-    let mut pre_changed = false;
-    if !fold_fields && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache) {
-        pre_changed = true;
+    let mut pre_mutated = false;
+    if phase == SliceForwardPhase::PrePea
+        && presence.has(PeaPresence::STORE_THROUGH)
+        && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache)
+    {
+        pre_mutated = true;
     }
-    if shrink_prefix_cast_arrays(func, table, &mut du_cache) {
-        pre_changed = true;
+    if (pre_mutated || presence.has(PeaPresence::PREFIX_CAST_ARRAY))
+        && shrink_prefix_cast_arrays(func, table, &mut du_cache)
+    {
+        pre_mutated = true;
     }
-    if upgrade_local_raw_ptrs(func, table, &mut ty_cache) {
+    if (pre_mutated || presence.has(PeaPresence::LOCAL_RAW_PTR))
+        && upgrade_local_raw_ptrs(func, table, &mut ty_cache)
+    {
         du_cache.invalidate();
-        pre_changed = true;
+        pre_mutated = true;
     }
-    let folded_fields = if fold_fields {
+    let folded_fields = if phase == SliceForwardPhase::PostPea
+        && (pre_mutated
+            || (presence.has(PeaPresence::FIELD) && presence.has(PeaPresence::AGGREGATE)))
+    {
         fold_immutable_aggregate_fields(func, table, cfg, &mut du_cache)
     } else {
         false
     };
-    let pre_changed = pre_changed || folded_fields;
-    let mut has_slice_view = false;
-    let mut has_byte_array_deref = false;
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::SliceView { .. } => has_slice_view = true,
-                OpKind::Deref(_) if !has_byte_array_deref => {
-                    if let Some(res) = op.result {
-                        if let Some(TypeKind::Array { element, length }) = table
-                            .get(table.peeled(func.values[res].ty))
-                            .map(|d| &d.kind)
-                        {
-                            if (1..=8).contains(length)
-                                && table.int_info(*element) == Some((false, 8))
+    let pre_changed = pre_mutated || folded_fields;
+    let (has_slice_view, has_byte_array_deref) = if !pre_mutated {
+        (
+            presence.has(PeaPresence::SLICE_VIEW),
+            presence.has(PeaPresence::BYTE_ARRAY_DEREF),
+        )
+    } else {
+        let mut has_slice_view = false;
+        let mut has_byte_array_deref = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::SliceView { .. } => has_slice_view = true,
+                    OpKind::Deref(_) if !has_byte_array_deref => {
+                        if let Some(res) = op.result {
+                            if let Some(TypeKind::Array { element, length }) = table
+                                .get(table.peeled(func.values[res].ty))
+                                .map(|d| &d.kind)
                             {
-                                has_byte_array_deref = true;
+                                if (1..=8).contains(length)
+                                    && table.int_info(*element) == Some((false, 8))
+                                {
+                                    has_byte_array_deref = true;
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+                if has_slice_view && has_byte_array_deref {
+                    break;
+                }
             }
             if has_slice_view && has_byte_array_deref {
                 break;
             }
         }
-        if has_slice_view && has_byte_array_deref {
-            break;
-        }
-    }
+        (has_slice_view, has_byte_array_deref)
+    };
     if !has_slice_view && !has_byte_array_deref {
         return pre_changed;
     }
@@ -2862,12 +2906,69 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
     }
 }
 
-/// Sinks pure, memory-independent ops down the dominator tree to the LCA of their use blocks,
-/// clamped outside any natural loop that does not contain the original defining block.
-pub(super) fn sink_pure_ops(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
+/// Fast O(Ops) check for whether any sinkable pure op is used exclusively outside its defining
+/// block. The first op sunk by [`sink_pure_ops`] must satisfy this (any use inside `def_bb` pins
+/// `lca == def_bb`), so returning `false` avoids building [`Cfg`] and `natural_loops` completely.
+fn has_cross_block_sinkable_op(func: &Func, table: &TypeTable) -> bool {
     if func.blocks.len() <= 1 {
         return false;
     }
+    let n_values = func.values.len();
+    let mut sinkable_def_bb: Vec<Option<RBlockId>> = vec![None; n_values];
+    let mut any_sinkable = false;
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            if is_sinkable_pure_op(func, table, op) {
+                if let Some(val) = op.result {
+                    if let Some(slot) = sinkable_def_bb.get_mut(val.0 as usize) {
+                        *slot = Some(bb);
+                        any_sinkable = true;
+                    }
+                }
+            }
+        }
+    }
+    if !any_sinkable {
+        return false;
+    }
+    const USED_IN_DEF: u8 = 1;
+    const USED_OUTSIDE: u8 = 2;
+    let mut use_flags: Vec<u8> = vec![0; n_values];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        block.for_each_use(|v| {
+            let vi = v.0 as usize;
+            if let Some(def_bb) = sinkable_def_bb.get(vi).copied().flatten() {
+                use_flags[vi] |= if def_bb == bb {
+                    USED_IN_DEF
+                } else {
+                    USED_OUTSIDE
+                };
+            }
+        });
+    }
+    use_flags.contains(&USED_OUTSIDE)
+}
+
+/// Standalone entry point for [`sink_pure_ops`], fast-exiting before building [`Cfg`] when no
+/// sinkable pure op can move across blocks.
+pub(super) fn sink_pure_ops_standalone(func: &mut Func, table: &TypeTable) -> bool {
+    if !has_cross_block_sinkable_op(func, table) {
+        return false;
+    }
+    let cfg = Cfg::of(func);
+    sink_pure_ops_checked(func, table, &cfg)
+}
+
+/// Sinks pure, memory-independent ops down the dominator tree to the LCA of their use blocks,
+/// clamped outside any natural loop that does not contain the original defining block.
+pub(super) fn sink_pure_ops(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
+    if !has_cross_block_sinkable_op(func, table) {
+        return false;
+    }
+    sink_pure_ops_checked(func, table, cfg)
+}
+
+fn sink_pure_ops_checked(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
     let loop_info = natural_loops(func.blocks.len(), &cfg.doms);
 
     // Precompute membership sets per loop for fast containment checks.

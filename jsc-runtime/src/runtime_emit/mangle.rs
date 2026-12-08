@@ -1,6 +1,6 @@
 //! Token/scope-aware JavaScript minifier and top-level / function-local identifier mangler.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::ident;
 use rcgjs_object::jslex::{self, TokenKind};
@@ -191,7 +191,7 @@ pub(super) struct MangleTok {
 
 pub(super) struct MangledShim {
     pub(super) source: String,
-    pub(super) renames: HashMap<String, String>,
+    pub(super) renames: BTreeMap<String, String>,
 }
 
 /// Mangles internal top-level runtime helper bindings (`$rt_*` and `_*`) in a lexical runtime
@@ -205,7 +205,7 @@ pub(super) fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
 pub(super) fn mangle_shim_js_with_options(
     source: &str,
     scope: MangleScope,
-    extra_forbidden: Option<&HashSet<String>>,
+    extra_forbidden: Option<&BTreeSet<String>>,
     direct_boost: Option<&BTreeSet<String>>,
 ) -> MangledShim {
     let mut mangled = mangle_shim_top_level(source, scope, extra_forbidden, direct_boost);
@@ -216,19 +216,18 @@ pub(super) fn mangle_shim_js_with_options(
 pub(super) fn mangle_shim_top_level(
     source: &str,
     scope: MangleScope,
-    extra_forbidden: Option<&HashSet<String>>,
+    extra_forbidden: Option<&BTreeSet<String>>,
     direct_boost: Option<&BTreeSet<String>>,
 ) -> MangledShim {
     let tokens = collect_mangle_tokens(source);
     if tokens.is_empty() {
         return MangledShim {
             source: source.to_owned(),
-            renames: HashMap::new(),
+            renames: BTreeMap::new(),
         };
     }
 
-    let mut all_idents: HashSet<&str> =
-        HashSet::with_capacity(tokens.len() / 3 + extra_forbidden.map_or(0, HashSet::len));
+    let mut all_idents: BTreeSet<&str> = BTreeSet::new();
     let mut declared_top: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -259,13 +258,13 @@ pub(super) fn mangle_shim_top_level(
     if declared_top.is_empty() {
         return MangledShim {
             source: source.to_owned(),
-            renames: HashMap::new(),
+            renames: BTreeMap::new(),
         };
     }
 
     // Count reference frequencies and exclude any candidate ever used as an object shorthand key.
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut unsafe_candidates: HashSet<&str> = HashSet::new();
+    let mut unsafe_candidates: BTreeSet<&str> = BTreeSet::new();
     let mut safe_undefined_positions: Vec<usize> = Vec::new();
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -333,7 +332,7 @@ pub(super) fn mangle_shim_top_level(
     if counts.is_empty() && !alias_undefined {
         return MangledShim {
             source: source.to_owned(),
-            renames: HashMap::new(),
+            renames: BTreeMap::new(),
         };
     }
 
@@ -346,7 +345,7 @@ pub(super) fn mangle_shim_top_level(
         None
     };
 
-    let mut rename_map: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
+    let mut rename_map: BTreeMap<&str, String> = BTreeMap::new();
     for (orig, _count) in ranked {
         let short = name_gen.next_name();
         let must_rename = extra_forbidden.is_some_and(|forb| forb.contains(orig));
@@ -358,14 +357,14 @@ pub(super) fn mangle_shim_top_level(
     if rename_map.is_empty() && undef_alias.is_none() {
         return MangledShim {
             source: source.to_owned(),
-            renames: HashMap::new(),
+            renames: BTreeMap::new(),
         };
     }
 
-    let undef_set: HashSet<usize> = if undef_alias.is_some() {
+    let undef_set: BTreeSet<usize> = if undef_alias.is_some() {
         safe_undefined_positions.into_iter().collect()
     } else {
-        HashSet::new()
+        BTreeSet::new()
     };
 
     let mut out = String::with_capacity(source.len());
@@ -431,7 +430,7 @@ struct TopFnSpan {
 }
 
 struct FnDelimInfo {
-    pair_close: HashMap<usize, usize>,
+    pair_close: BTreeMap<usize, usize>,
     innermost_brace: Vec<Option<usize>>,
 }
 
@@ -443,8 +442,8 @@ struct FnMangleCtx<'a> {
 }
 
 struct FnBindingState<'a> {
-    bindings: HashMap<&'a str, Vec<(usize, usize)>>,
-    unsafe_names: HashSet<&'a str>,
+    bindings: BTreeMap<&'a str, Vec<(usize, usize)>>,
+    unsafe_names: BTreeSet<&'a str>,
 }
 
 /// Scope-safe local variable & parameter mangler for top-level `function` declarations/IIFEs and
@@ -595,7 +594,7 @@ fn build_fn_delim_info(
     start: usize,
     end: usize,
 ) -> FnDelimInfo {
-    let mut pair_close: HashMap<usize, usize> = HashMap::new();
+    let mut pair_close: BTreeMap<usize, usize> = BTreeMap::new();
     let mut innermost_brace: Vec<Option<usize>> = Vec::with_capacity(end - start + 1);
     let mut delim_stack: Vec<(u8, usize)> = Vec::new();
     let mut brace_stack: Vec<usize> = Vec::new();
@@ -730,7 +729,7 @@ fn mark_idents_unsafe<'a>(
     tokens: &[MangleTok],
     from: usize,
     to: usize,
-    unsafe_names: &mut HashSet<&'a str>,
+    unsafe_names: &mut BTreeSet<&'a str>,
 ) {
     for idx in from..to {
         if tokens[idx].token.kind != TokenKind::Ident {
@@ -821,7 +820,7 @@ fn collect_fn_binding_spans<'a>(ctx: &FnMangleCtx<'a>, state: &mut FnBindingStat
 
     // Pre-scan nested function, object-method, and block-arrow headers so `active_fn_bodies`
     // accurately tracks the enclosing function body for any `var` declaration.
-    let mut nested_fn_bodies: HashMap<usize, usize> = HashMap::new();
+    let mut nested_fn_bodies: BTreeMap<usize, usize> = BTreeMap::new();
     for idx in (span.body_start + 1)..span.body_end {
         let tok = &tokens[idx];
         let text = tok.token.text(source);
@@ -1263,10 +1262,10 @@ fn collect_local_edits_for_fn(
         span,
     };
     let mut state = FnBindingState {
-        bindings: HashMap::new(),
-        unsafe_names: HashSet::new(),
+        bindings: BTreeMap::new(),
+        unsafe_names: BTreeSet::new(),
     };
-    let mut all_var_idents: HashSet<&str> = HashSet::new();
+    let mut all_var_idents: BTreeSet<&str> = BTreeSet::new();
     let mut var_occurrences: Vec<(usize, &str)> = Vec::new();
 
     for idx in span.params_start..=span.body_end {
@@ -1357,7 +1356,7 @@ fn collect_local_edits_for_fn(
     let ranked = rank_by_savings(counts);
 
     let mut name_gen = ShortNameGen::new(MangleScope::Module, &all_var_idents);
-    let mut local_renames: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
+    let mut local_renames: BTreeMap<&str, String> = BTreeMap::new();
     for (orig, _count) in ranked {
         let short = name_gen.next_name();
         if short.len() < orig.len() {
@@ -1391,12 +1390,12 @@ fn rank_by_savings<'a>(counts: BTreeMap<&'a str, usize>) -> Vec<(&'a str, usize)
 
 struct ShortNameGen<'a> {
     scope: MangleScope,
-    forbidden: &'a HashSet<&'a str>,
+    forbidden: &'a BTreeSet<&'a str>,
     next_index: usize,
 }
 
 impl<'a> ShortNameGen<'a> {
-    fn new(scope: MangleScope, forbidden: &'a HashSet<&'a str>) -> Self {
+    fn new(scope: MangleScope, forbidden: &'a BTreeSet<&'a str>) -> Self {
         Self {
             scope,
             forbidden,

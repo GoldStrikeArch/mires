@@ -23,6 +23,7 @@ use super::super::copy_elide::{
     is_disjoint_field_aggregate_ty, is_ptr_or_ref, is_pure_op_no_memory_write,
     trace_ownership_root, RefTypeCache,
 };
+use super::PeaPresence;
 
 /// Lazily computed per-function SSA/use/freshness cache invalidated only when a sub-pass mutates
 /// `func`.
@@ -1661,20 +1662,38 @@ fn elide_replace_take_copies(
     true
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CopyElideScope {
+    NonScalarizable,
+    CrossBlock,
+}
+
 fn run_copy_elide_fixpoint<'cfg>(
     func: &mut Func,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
-    max_iters: usize,
-    only_non_scalarizable: bool,
+    scope: CopyElideScope,
+    presence: Option<PeaPresence>,
 ) -> bool {
     let mut cache = CopyElideCache::new();
-    let mut changed = dedup_block_params(func, cfg, &mut cache);
-    if !has_any_clone_copy(func, table) {
+    let mut changed = if presence.is_none_or(|p| p.has(PeaPresence::NON_ENTRY_PARAM)) {
+        dedup_block_params(func, cfg, &mut cache)
+    } else {
+        false
+    };
+    let has_clone = presence.map_or_else(
+        || has_any_clone_copy(func, table),
+        |p| p.has(PeaPresence::CLONE_COPY),
+    );
+    if !has_clone {
         return changed;
     }
+    let (max_iters, only_non_scalarizable) = match scope {
+        CopyElideScope::NonScalarizable => (3, true),
+        CopyElideScope::CrossBlock => (5, false),
+    };
     let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
     for _ in 0..max_iters {
         let mut iter_changed = false;
@@ -1714,8 +1733,17 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
+    presence: Option<PeaPresence>,
 ) -> bool {
-    run_copy_elide_fixpoint(func, table, cfg, reach_cache, ref_cache, 3, true)
+    run_copy_elide_fixpoint(
+        func,
+        table,
+        cfg,
+        reach_cache,
+        ref_cache,
+        CopyElideScope::NonScalarizable,
+        presence,
+    )
 }
 
 /// Runs duplicate-parameter elimination, read-only `Copy` forwarding, `Option::take` /
@@ -1726,6 +1754,15 @@ pub(super) fn elide_cross_block_copies<'cfg>(
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
+    presence: Option<PeaPresence>,
 ) -> bool {
-    run_copy_elide_fixpoint(func, table, cfg, reach_cache, ref_cache, 5, false)
+    run_copy_elide_fixpoint(
+        func,
+        table,
+        cfg,
+        reach_cache,
+        ref_cache,
+        CopyElideScope::CrossBlock,
+        presence,
+    )
 }

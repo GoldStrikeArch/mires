@@ -38,7 +38,7 @@ pub(in super::super) enum FusedDivRemRole {
 pub(in super::super) struct I64FuncAnalysis {
     pub pair_arrays: PairArrayAnalysis,
     pub null_niche_i64: NullNicheI64Analysis,
-    pub bigint_native: BTreeSet<ValueId>,
+    pub bigint_native: IndexVec<ValueId, bool>,
     pub fused_divrem: BTreeMap<ValueId, FusedDivRemRole>,
     pub setfield_bases: BTreeSet<ValueId>,
 }
@@ -212,7 +212,7 @@ fn is_carried_overflow_root(
 
 /// Identifies `i64`/`u64` SSA values that remain canonical JS `BigInt` end-to-end because both
 /// their producer and every consumer are BigInt-native (avoiding redundant unpack -> repack pairs).
-fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
+fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
     let BigIntNativeCx {
         func,
         table,
@@ -224,6 +224,10 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
         pair_arrays,
         ..
     } = *cx;
+    let n = func.values.len();
+    if n == 0 {
+        return IndexVec::new();
+    }
     let entry_i64_pair_params: BTreeSet<usize> = target_abi
         .map(|sig| sig.i64_pair_jir_positions().into_iter().collect())
         .unwrap_or_default();
@@ -248,7 +252,8 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
             .is_some_and(|r| r.is_i64_pair())
     };
 
-    let mut set: BTreeSet<ValueId> = BTreeSet::new();
+    let mut set: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
+    let mut has_any = false;
 
     // 1. Seed candidate BigInt-native producers (direct and propagated).
     for (pos, &param) in func.params().iter().enumerate() {
@@ -257,7 +262,8 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
             && is_i64(table, func.values[param].ty)
             && !uses.setfield_bases.contains(&param)
         {
-            set.insert(param);
+            set[param] = true;
+            has_any = true;
         }
     }
     for (block_id, block) in func.blocks.iter_enumerated() {
@@ -267,7 +273,8 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
                     && is_i64(table, func.values[param].ty)
                     && !uses.setfield_bases.contains(&param)
                 {
-                    set.insert(param);
+                    set[param] = true;
+                    has_any = true;
                 }
             }
         }
@@ -297,12 +304,13 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
                 _ => false,
             };
             if eligible_def {
-                set.insert(res);
+                set[res] = true;
+                has_any = true;
             }
         }
     }
-    if set.is_empty() {
-        return set;
+    if !has_any {
+        return IndexVec::new();
     }
 
     // Precompute incoming edge arguments per block for BlockParam producer checking.
@@ -320,10 +328,14 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
     for block in &func.blocks {
         match &block.term {
             RTerm::Switch { scrut, .. } => {
-                set.remove(scrut);
+                if let Some(slot) = set.get_mut(*scrut) {
+                    *slot = false;
+                }
             }
             RTerm::Return(Some(v)) if target_returns_i64_pair => {
-                set.remove(v);
+                if let Some(slot) = set.get_mut(*v) {
+                    *slot = false;
+                }
             }
             _ => {}
         }
@@ -338,28 +350,31 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
             if block_id.0 > 0 {
                 let preds = &incoming[block_id.0 as usize];
                 for (pos, &param) in block.params.iter().enumerate() {
-                    if !set.contains(&param) {
+                    if !set.get(param).copied().unwrap_or(false) {
                         continue;
                     }
                     let all_ok = !preds.is_empty()
-                        && preds
-                            .iter()
-                            .all(|args| args.get(pos).is_some_and(|arg| set.contains(arg)));
+                        && preds.iter().all(|args| {
+                            args.get(pos)
+                                .is_some_and(|&arg| set.get(arg).copied().unwrap_or(false))
+                        });
                     if !all_ok {
-                        set.remove(&param);
+                        set[param] = false;
                         removed = true;
                     }
                 }
             }
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if !set.contains(&res) {
+                if !set.get(res).copied().unwrap_or(false) {
                     continue;
                 }
                 let def_ok = match &op.kind {
-                    OpKind::Copy(src) | OpKind::Move(src) => set.contains(src),
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        set.get(*src).copied().unwrap_or(false)
+                    }
                     OpKind::Field { base, .. } if is_i64(table, func.values[*base].ty) => {
-                        set.contains(base)
+                        set.get(*base).copied().unwrap_or(false)
                     }
                     OpKind::Aggregate {
                         ty,
@@ -380,7 +395,9 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
                                     true
                                 } else {
                                     let idx = if is_union { 0 } else { inner.field as usize };
-                                    fields.get(idx).is_none_or(|src| set.contains(src))
+                                    fields
+                                        .get(idx)
+                                        .is_none_or(|&src| set.get(src).copied().unwrap_or(false))
                                 }
                             } else {
                                 false
@@ -392,7 +409,7 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
                     _ => true,
                 };
                 if !def_ok {
-                    set.remove(&res);
+                    set[res] = false;
                     removed = true;
                 }
             }
@@ -402,32 +419,30 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
         for block in &func.blocks {
             for (target, args) in block.term.edges() {
                 let target_params = &func.blocks[target].params;
-                for (pos, arg) in args.iter().enumerate() {
-                    if !set.contains(arg) {
+                for (pos, &arg) in args.iter().enumerate() {
+                    if !set.get(arg).copied().unwrap_or(false) {
                         continue;
                     }
                     if target == RBlockId(0)
-                        || !target_params.get(pos).is_some_and(|p| set.contains(p))
+                        || !target_params
+                            .get(pos)
+                            .is_some_and(|&p| set.get(p).copied().unwrap_or(false))
                     {
-                        set.remove(arg);
+                        set[arg] = false;
                         removed = true;
                     }
                 }
             }
             for op in block.all_ops() {
-                let op_uses = op.kind.uses();
-                if op_uses.is_empty() {
-                    continue;
-                }
-                for u in op_uses {
-                    if !set.contains(&u) {
-                        continue;
+                op.kind.for_each_use(|u| {
+                    if !set.get(u).copied().unwrap_or(false) {
+                        return;
                     }
                     if !bigint_native_op_consumer_ok(cx, op, u, &set) {
-                        set.remove(&u);
+                        set[u] = false;
                         removed = true;
                     }
-                }
+                });
             }
         }
 
@@ -443,7 +458,7 @@ fn bigint_native_op_consumer_ok(
     cx: &BigIntNativeCx<'_>,
     op: &Op,
     u: ValueId,
-    set: &BTreeSet<ValueId>,
+    set: &IndexVec<ValueId, bool>,
 ) -> bool {
     let BigIntNativeCx {
         func,
@@ -453,9 +468,10 @@ fn bigint_native_op_consumer_ok(
         null_niche_i64,
         ..
     } = *cx;
+    let in_set = |v: ValueId| set.get(v).copied().unwrap_or(false);
     match &op.kind {
-        OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(|r| set.contains(&r)),
-        OpKind::Field { base, .. } if *base == u => op.result.is_some_and(|r| set.contains(&r)),
+        OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(in_set),
+        OpKind::Field { base, .. } if *base == u => op.result.is_some_and(in_set),
         OpKind::Aggregate { ty, .. } => {
             if let Some(res) = op.result {
                 if pair_arrays.arrays.contains_key(&PairArrayRoot::Value(res))
@@ -465,7 +481,7 @@ fn bigint_native_op_consumer_ok(
                     return false;
                 }
                 if is_i64(table, *ty) {
-                    return set.contains(&res);
+                    return in_set(res);
                 }
             }
             true
@@ -618,6 +634,21 @@ fn compute_fused_divrem(
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
     uses: &FuncUseIndex,
 ) -> BTreeMap<ValueId, FusedDivRemRole> {
+    let has_i64_divrem = func.blocks.iter().any(|block| {
+        block.plain_ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Binary {
+                    op: BinaryOp::Div | BinaryOp::Rem,
+                    ty,
+                    ..
+                } if is_i64(table, *ty)
+            )
+        })
+    });
+    if !has_i64_divrem {
+        return BTreeMap::new();
+    }
     let mut name_counts: HashMap<&str, usize> = HashMap::new();
     for name in plan.names.values() {
         *name_counts.entry(name.as_str()).or_insert(0) += 1;

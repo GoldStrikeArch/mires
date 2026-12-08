@@ -9,7 +9,7 @@ use crate::jir::repr::{Func, OpKind, RAssertMessage, RBlockId, RCallee, RTerm, V
 use crate::jir::semantic::CallSemantic;
 
 use super::cost::CostPolicy;
-use super::driver::{CallSiteAbi, SiteLookup};
+use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
     callee_has_host_boundary, callee_has_only_noop_invokes, callee_invoke_safe,
     callee_retargets_collide, count_direct_sites, count_item_refs, directly_calls_self,
@@ -19,7 +19,7 @@ use super::eligibility::{
     is_host_boundary_op, is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver,
     location_param_fields, unused_caller_location,
 };
-use super::remap::{InternsPool, Metadata};
+use super::remap::{InternsView, Metadata};
 use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
 
 /// Read-only site-collection context shared by [`InlineCx`] (serial pre-step) and
@@ -27,7 +27,7 @@ use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, Inlin
 pub(super) struct SiteCollector<'a> {
     pub(super) config: &'a InlineConfig<'a>,
     pub(super) policy: CostPolicy,
-    pub(super) pool: &'a InternsPool,
+    pub(super) resolver: InternsResolver<'a>,
     pub(super) recursive: &'a HashSet<JsName>,
     pub(super) base_mutual_callees: &'a BTreeSet<JsName>,
     pub(super) local_mutual_callees: &'a [JsName],
@@ -51,7 +51,7 @@ impl SiteCollector<'_> {
         lookup: SiteLookup<'_, '_>,
         mut stats: Option<&mut InlineStats>,
     ) -> Vec<Site> {
-        let caller_interns = self.pool.interns_of(caller_metadata);
+        let caller_interns = self.resolver.caller_interns(caller_metadata);
         let cx = CollectSiteCx {
             caller,
             func,
@@ -158,7 +158,9 @@ impl SiteCollector<'_> {
         let Some(callee_func) = cx.lookup.func(&callee) else {
             return Some(Err(InlineDecline::BodyUnavailable));
         };
-        let callee_interns = self.pool.interns_of(callee_metadata);
+        let callee_interns = self
+            .resolver
+            .callee_view(callee_metadata, cx.lookup.delta(&callee));
         if is_invoke && !callee_invoke_safe(callee_func, callee_interns) {
             return Some(Err(InlineDecline::ExceptionalControlFlow));
         }
@@ -281,9 +283,10 @@ impl SiteCollector<'_> {
             && !self.is_mutual_callee_inlined(callee)
             && cx.direct_site_counts.get(name).copied().unwrap_or(0) == 1
             && cx.lookup.func(callee).is_some_and(|cf| {
-                cx.lookup
-                    .metadata(callee)
-                    .is_some_and(|cm| !directly_calls_self(cf, self.pool.interns_of(cm), callee))
+                cx.lookup.metadata(callee).is_some_and(|cm| {
+                    let view = self.resolver.callee_view(cm, cx.lookup.delta(callee));
+                    !directly_calls_self(cf, view, callee)
+                })
             })
     }
 
@@ -293,7 +296,7 @@ impl SiteCollector<'_> {
         &self,
         callee: &JsName,
         callee_func: &Func,
-        callee_interns: &Interns,
+        callee_interns: InternsView<'_>,
     ) -> bool {
         let speed = self.is_speed();
         let is_nonempty_drop_glue = speed
@@ -305,13 +308,14 @@ impl SiteCollector<'_> {
                     callee_func.blocks[RBlockId(0)].term,
                     mires_jir_ssa::repr::RTerm::Return(None)
                 ));
+        let base_types = callee_interns.base_types();
         let is_protected_drop_glue = is_nonempty_drop_glue
             && callee_func
                 .sig
                 .arguments
                 .first()
-                .and_then(|&arg_ty| callee_interns.types.pointee(arg_ty))
-                .and_then(|pt| callee_interns.types.get(pt))
+                .and_then(|&arg_ty| base_types.pointee(arg_ty))
+                .and_then(|pt| base_types.get(pt))
                 .is_some_and(|d| {
                     (!self.config.fat_str
                         && self.config.str_repr == crate::opts::StrRepr::Bytes
@@ -321,7 +325,7 @@ impl SiteCollector<'_> {
                             && d.allocator() == rcgjs_object::jir::types::AllocatorIdentity::Global)
                 });
         let is_pre_repr_map_callee = !self.config.allow_std_post_repr
-            && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns);
+            && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns.base_interns());
         is_protected_drop_glue
             || is_pre_repr_map_callee
             || self.is_static_protected_standard_callee(callee_func, callee_interns)
@@ -336,7 +340,7 @@ impl SiteCollector<'_> {
         &self,
         callee_name: &str,
         callee_func: &Func,
-        callee_interns: &Interns,
+        callee_interns: InternsView<'_>,
     ) -> bool {
         if callee_func.sig.abi.caller_location
             || !self
@@ -351,7 +355,7 @@ impl SiteCollector<'_> {
             || is_core_slice_revswap_link_name(callee_name)
             || is_core_ptr_swap_nonoverlapping_link_name(callee_name)
             || (is_core_slice_cmp_link_name(callee_name)
-                && is_protected_primitive_slice_cmp(callee_func, &callee_interns.types))
+                && is_protected_primitive_slice_cmp(callee_func, callee_interns.base_types()))
     }
 
     /// Keeps constant-char `core::char::methods::{encode_utf8_raw,encode_utf8}` sites intact under
@@ -384,7 +388,7 @@ impl SiteCollector<'_> {
     pub(super) fn is_static_protected_standard_callee(
         &self,
         callee_func: &Func,
-        callee_interns: &Interns,
+        callee_interns: InternsView<'_>,
     ) -> bool {
         let speed = self.is_speed();
         self.config
@@ -413,7 +417,7 @@ impl SiteCollector<'_> {
                     || (speed
                         && op == crate::jir::semantic::StandardOperation::VecResize
                         && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
-                            is_ta_vec_resize_receiver(callee_interns, arg_ty)
+                            is_ta_vec_resize_receiver(callee_interns.base_interns(), arg_ty)
                         }))
             })
     }
@@ -423,7 +427,7 @@ impl SiteCollector<'_> {
         config: &InlineConfig<'_>,
         speed: bool,
         callee: &Func,
-        interns: &Interns,
+        interns: InternsView<'_>,
         caller_interns: &Interns,
         site_abi: CallSiteAbi,
         allow_host_boundary: bool,
@@ -450,7 +454,9 @@ impl SiteCollector<'_> {
                     && callee
                         .params()
                         .last()
-                        .and_then(|p| location_param_fields(&interns.types, callee.values[*p].ty))
+                        .and_then(|p| {
+                            location_param_fields(interns.base_types(), callee.values[*p].ty)
+                        })
                         .is_some()
             });
             if callee.params().len() == args + 1
