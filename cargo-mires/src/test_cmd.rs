@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,7 @@ fn compute_test_build_fp(
     link_args: &[&str],
     cfgs: &[CfgSpec],
     link_env_overrides: &[(String, String)],
+    codegen_units: u32,
 ) -> String {
     let sysroot = toolchain.sysroot_dir.to_string_lossy();
     let emit_joined = emit_args.join("\n");
@@ -243,7 +245,7 @@ fn compute_test_build_fp(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let mut parts: Vec<String> = Vec::with_capacity(8 + link_env_overrides.len());
+    let mut parts: Vec<String> = Vec::with_capacity(9 + link_env_overrides.len());
     parts.push(toolchain.dylib_sha256.as_str().to_owned());
     parts.push(toolchain.jsc_link_sha256.as_str().to_owned());
     parts.push(sysroot.into_owned());
@@ -251,12 +253,38 @@ fn compute_test_build_fp(
     parts.push(emit_joined);
     parts.push(link_joined);
     parts.push(cfgs_joined);
+    parts.push(format!("cgu={codegen_units}"));
     for (key, value) in link_env_overrides {
         parts.push(format!("{key}={value}"));
     }
     parts.push("mode=test".to_owned());
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     fingerprint(&refs)
+}
+
+fn resolve_test_target_dir(opts: &TestCliOptions) -> Option<PathBuf> {
+    if let Some(dir) = &opts.target_dir {
+        return Some(dir.clone());
+    }
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
+    if let Some(path) = &opts.manifest_path {
+        cmd.arg("--manifest-path").arg(path);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct TargetDirOnly {
+        target_directory: PathBuf,
+    }
+    serde_json::from_slice::<TargetDirOnly>(&output.stdout)
+        .ok()
+        .map(|meta| meta.target_directory)
 }
 
 fn compile_mires_tests(
@@ -286,6 +314,7 @@ fn compile_mires_tests(
         global_rustflags.as_deref(),
     );
 
+    let codegen_units = crate::build::resolve_codegen_units(profile);
     let link_env_overrides = crate::build::collect_link_env_overrides();
     let build_fp = compute_test_build_fp(
         toolchain,
@@ -294,6 +323,7 @@ fn compile_mires_tests(
         &link_args,
         &effective,
         &link_env_overrides,
+        codegen_units,
     );
 
     let target_rustflags = crate::build::build_target_rustflags(
@@ -310,6 +340,7 @@ fn compile_mires_tests(
                 producer: toolchain.dylib_sha256.clone(),
                 overflow_checks: dev_checks,
                 debug_assertions: dev_checks,
+                codegen_units,
                 emit_args,
                 link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
                 jsc_link: toolchain.jsc_link_path.clone(),
@@ -342,6 +373,15 @@ fn compile_mires_tests(
         .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+
+    let cache_target_dir = if env::var_os(crate::build::ENV_CACHE_DIR).is_none()
+        && env::var_os(crate::build::ENV_CACHE_DISABLE).as_deref() != Some(OsStr::new("1"))
+    {
+        resolve_test_target_dir(opts)
+    } else {
+        None
+    };
+    crate::build::apply_default_cargo_env(&mut cmd, profile, cache_target_dir.as_deref());
 
     let output = cmd
         .output()
@@ -1309,6 +1349,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[],
+            16,
         );
         let new_linker = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-2"),
@@ -1317,6 +1358,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[],
+            16,
         );
         let new_dylib = compute_test_build_fp(
             &make_tc("dylib-2", "jsc-link-1"),
@@ -1325,6 +1367,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[],
+            16,
         );
         let with_str_prov = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-1"),
@@ -1333,6 +1376,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())],
+            16,
         );
         let with_witness = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-1"),
@@ -1341,6 +1385,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
+            16,
         );
         let with_disable_passes = compute_test_build_fp(
             &make_tc("dylib-1", "jsc-link-1"),
@@ -1349,6 +1394,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[],
             &[("JSC_DISABLE_PASSES".to_owned(), "loop_opt".to_owned())],
+            16,
         );
 
         let with_cfgs = compute_test_build_fp(
@@ -1358,6 +1404,16 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             &link_args,
             &[CfgSpec::parse("getrandom_backend=\"custom\"").unwrap()],
             &[],
+            16,
+        );
+        let with_different_cgu = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[],
+            &[],
+            8,
         );
 
         assert_ne!(base, new_linker);
@@ -1366,6 +1422,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert_ne!(base, with_witness);
         assert_ne!(base, with_disable_passes);
         assert_ne!(base, with_cfgs);
+        assert_ne!(base, with_different_cgu);
         assert_ne!(with_str_prov, with_witness);
         assert_ne!(with_witness, with_disable_passes);
     }

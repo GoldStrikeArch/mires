@@ -610,9 +610,9 @@ impl VisitMut for BytesRewriter<'_> {
 /// Elides `__rt.bstr_bytes(S)` for local variables whose every assignment is `__rt.bstr_bytes(...)`
 /// and whose every read is strictly `.len`, `.off`, `.buf[v.off]`, `.buf[v.off + idx]`,
 /// `.buf[idx]`, or a read-only buffer alias `b = v.buf` only indexed as `b[idx]`.
-pub(super) fn elide_readonly_bstr_bytes_in(body: &mut [Stmt], locals: &BTreeSet<String>) {
+pub(super) fn elide_readonly_bstr_bytes_in(body: &mut [Stmt], locals: &BTreeSet<String>) -> bool {
     if locals.is_empty() {
-        return;
+        return false;
     }
     let mut scan = BytesScan {
         locals,
@@ -627,7 +627,9 @@ pub(super) fn elide_readonly_bstr_bytes_in(body: &mut [Stmt], locals: &BTreeSet<
             bufs: &elided_bufs,
         }
         .visit_stmts_mut(body);
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

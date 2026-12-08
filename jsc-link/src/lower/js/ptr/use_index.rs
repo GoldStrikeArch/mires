@@ -1,12 +1,14 @@
 //! Lazily-built O(N) per-function SSA pointer-use index and scale/unscale cast-use analyses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{CallSemantic, CastKind, DropGlue, StandardOperation};
-use rcgjs_object::jir::types::{AdtKind, PointerForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{
+    AdtKind, BoundaryKind, FieldKey, PointerForm, TypeId, TypeKind, TypeTable,
+};
 
 use super::super::value;
 use super::super::{JsCx, LowerEnv};
@@ -88,7 +90,12 @@ impl<'a> JsCx<'a> {
         };
         let direct_ref_copy_set = direct_ref_copy_eligible.then(|| {
             &*self.state.direct_ref_copy_casts.get_or_insert_with(|| {
-                crate::analysis::heap::direct_ref_copy_one_casts(env.func, env.table, env.interns)
+                crate::analysis::heap::direct_ref_copy_one_casts_with_pod_flat(
+                    env.func,
+                    env.table,
+                    env.interns,
+                    env.pod_flat,
+                )
             })
         });
         let ok = env.compute_unscale_scalar_casts_are_intrinsic_access(
@@ -100,6 +107,39 @@ impl<'a> JsCx<'a> {
         idx.unscale_scalar_intrinsic.insert(key, ok);
         ok
     }
+
+    /// Classifies all `*const/mut From -> *const/mut To` casts matching `(from_peeled, to_peeled)`
+    /// in `self.func`: returns `ReadOnly` / `ReadWrite` iff at least one such cast exists and
+    /// EVERY cast is used exclusively for direct offset-0 dereferences/loads/stores/atomics
+    /// (never pointer arithmetic, slice construction, `unproject`, comparison, address exposure,
+    /// or escape), so a `pod_elem_view` Proxy is provably unnecessary.
+    pub(super) fn offset0_cast_mode(
+        &mut self,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> Offset0CastMode {
+        let key = (from_peeled, to_peeled);
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        if let Some(&cached) = idx.offset0_cast_modes.get(&key) {
+            return cached;
+        }
+        let mode = env.compute_offset0_cast_mode(idx, from_peeled, to_peeled);
+        idx.offset0_cast_modes.insert(key, mode);
+        mode
+    }
+}
+
+/// Result of per-function non-arithmetic offset-0 `*Struct -> *Field0` cast analysis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Offset0CastMode {
+    /// Unsafe or unused: at least one cast may perform pointer arithmetic, slice construction,
+    /// `unproject`, comparison, address exposure, or escape (keep `pod_elem_view` / `prefix`).
+    None,
+    /// Every cast flows solely into offset-0 reads/loads (never mutates storage).
+    ReadOnly,
+    /// Every cast flows solely into offset-0 reads/writes/atomics (may mutate storage).
+    ReadWrite,
 }
 
 /// Location of a single op within `Func::blocks` (`func.blocks[block].op(op_idx as usize)`).
@@ -133,11 +173,14 @@ pub(super) enum PtrUseSite<'a> {
 pub(in super::super) struct PtrUseIndex {
     uses: IndexVec<ValueId, Vec<StoredUseSite>>,
     ptr_casts: BTreeMap<(TypeId, TypeId), Vec<OpLoc>>,
+    transmute_ptr_casts: BTreeSet<(TypeId, TypeId)>,
     pub(super) slice_ctors: BTreeMap<TypeId, Vec<ValueId>>,
     pub(super) raw_array_refs: BTreeMap<TypeId, Vec<ValueId>>,
+    pub(super) flat_sub_borrows: BTreeMap<TypeId, Vec<ValueId>>,
     scale_casts_dealloc_only: BTreeMap<(TypeId, TypeId), bool>,
     unscale_fresh_whole_store: BTreeMap<(TypeId, TypeId), bool>,
     unscale_scalar_intrinsic: BTreeMap<(TypeId, TypeId), bool>,
+    offset0_cast_modes: BTreeMap<(TypeId, TypeId), Offset0CastMode>,
     pub(super) chunk_slices_windowed: BTreeMap<(TypeId, TypeId), bool>,
     pub(super) chunk_slice_val_windowed: BTreeMap<ValueId, bool>,
     pub(super) array_refs_identity_free: BTreeMap<TypeId, bool>,
@@ -154,8 +197,10 @@ impl PtrUseIndex {
         let mut uses: IndexVec<ValueId, Vec<StoredUseSite>> =
             IndexVec::from_fn(func.values.len(), |_| Vec::new());
         let mut ptr_casts: BTreeMap<(TypeId, TypeId), Vec<OpLoc>> = BTreeMap::new();
+        let mut transmute_ptr_casts: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
         let mut slice_ctors: BTreeMap<TypeId, Vec<ValueId>> = BTreeMap::new();
         let mut raw_array_refs: BTreeMap<TypeId, Vec<ValueId>> = BTreeMap::new();
+        let mut flat_sub_borrows: BTreeMap<TypeId, Vec<ValueId>> = BTreeMap::new();
 
         for (blk_idx, block) in func.blocks.iter_enumerated() {
             for (op_idx, op) in block.all_ops().enumerate() {
@@ -204,13 +249,24 @@ impl PtrUseIndex {
                             slice_ctors.entry(table.peeled(p)).or_default().push(res);
                         }
                     }
-                    OpKind::Intrinsic { name, .. }
-                        if interns.str(*name) == Some("aggregate_raw_ptr") =>
-                    {
-                        if let Some(p) = value::pointee_of(table, func.values[res].ty) {
-                            slice_ctors.entry(table.peeled(p)).or_default().push(res);
+                    OpKind::Intrinsic { name, args, .. } => match interns.str(*name) {
+                        Some("aggregate_raw_ptr") => {
+                            if let Some(p) = value::pointee_of(table, func.values[res].ty) {
+                                slice_ctors.entry(table.peeled(p)).or_default().push(res);
+                            }
                         }
-                    }
+                        Some("transmute" | "transmute_unchecked") if args.len() == 1 => {
+                            let from_ty = table.peeled(func.values[args[0]].ty);
+                            let to_ty = table.peeled(func.values[res].ty);
+                            if let (Some(fp), Some(tp)) = (
+                                value::pointee_of(table, from_ty),
+                                value::pointee_of(table, to_ty),
+                            ) {
+                                transmute_ptr_casts.insert((table.peeled(fp), table.peeled(tp)));
+                            }
+                        }
+                        _ => {}
+                    },
                     OpKind::Aggregate {
                         ty,
                         variant: 0,
@@ -226,15 +282,22 @@ impl PtrUseIndex {
                             slice_ctors.entry(table.peeled(p)).or_default().push(res);
                         }
                     }
-                    OpKind::BorrowView {
-                        root: Root::Value(_),
-                        path,
-                        ..
-                    } if matches!(path.first(), Some(Proj::Deref)) => {
+                    OpKind::BorrowView { root, path, .. } => {
                         let res_ty = table.peeled(func.values[res].ty);
                         if matches!(value::kind(table, res_ty), Some(TypeKind::Reference { .. })) {
                             if let Some(p) = value::pointee_of(table, res_ty) {
-                                raw_array_refs.entry(table.peeled(p)).or_default().push(res);
+                                let peeled_p = table.peeled(p);
+                                if matches!(root, Root::Value(_))
+                                    && matches!(path.first(), Some(Proj::Deref))
+                                {
+                                    raw_array_refs.entry(peeled_p).or_default().push(res);
+                                }
+                                if matches!(
+                                    path.last(),
+                                    Some(Proj::Field { .. } | Proj::Subslice { .. })
+                                ) {
+                                    flat_sub_borrows.entry(peeled_p).or_default().push(res);
+                                }
                             }
                         }
                     }
@@ -263,11 +326,14 @@ impl PtrUseIndex {
         Self {
             uses,
             ptr_casts,
+            transmute_ptr_casts,
             slice_ctors,
             raw_array_refs,
+            flat_sub_borrows,
             scale_casts_dealloc_only: BTreeMap::new(),
             unscale_fresh_whole_store: BTreeMap::new(),
             unscale_scalar_intrinsic: BTreeMap::new(),
+            offset0_cast_modes: BTreeMap::new(),
             chunk_slices_windowed: BTreeMap::new(),
             chunk_slice_val_windowed: BTreeMap::new(),
             array_refs_identity_free: BTreeMap::new(),
@@ -742,6 +808,356 @@ impl<'a> LowerEnv<'a> {
             }
         }
         true
+    }
+
+    /// Walks an offset-0 non-ZST struct/tuple field chain from `from` down to `to`, rejecting
+    /// `PodFlat`, `SoaVec`, special representations, `"__proto__"`, and intermediate transparent
+    /// unions (`MaybeUninit<Inner>`).
+    pub(super) fn offset0_struct_field_chain(
+        &self,
+        from: TypeId,
+        to: TypeId,
+    ) -> Option<Vec<FieldKey>> {
+        let table = self.table;
+        let to = table.peeled(to);
+        let to_size = value::size_of(table, to)?;
+        if to_size == 0 || self.pod_flat_layout(to).is_some() {
+            return None;
+        }
+        let mut current = table.peeled(from);
+        if current == to {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for _ in 0..super::cast::CAST_DEPTH {
+            if self.pod_flat_layout(current).is_some()
+                || self.soa.is_some_and(|s| s.get(table, current).is_some())
+            {
+                return None;
+            }
+            let desc = table.get(current)?;
+            if !desc.layout.is_sized()
+                || desc.layout.is_zst()
+                || !table.is_indirect(current)
+                || desc.candidate().is_special_repr()
+                || matches!(
+                    desc.boundary_kind(),
+                    BoundaryKind::StdHashMap | BoundaryKind::StdHashSet
+                )
+            {
+                return None;
+            }
+            let cur_size = desc.layout.size()?;
+            if cur_size < to_size {
+                return None;
+            }
+            let fields = match &desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => fields.as_slice(),
+                TypeKind::Tuple(_) => desc.js.fields.as_slice(),
+                _ => return None,
+            };
+            let first = fields.iter().find(|f| {
+                f.offset == 0 && !table.is_zst(f.ty) && !matches!(f.key, FieldKey::Transparent)
+            })?;
+            if let FieldKey::Name(name_id) = first.key {
+                if self.interns.str(name_id)? == "__proto__" {
+                    return None;
+                }
+            }
+            keys.push(first.key);
+            let next = table.peeled(first.ty);
+            if next == to {
+                return Some(keys);
+            }
+            if table.crosses_transparent_union(first.ty) {
+                return None;
+            }
+            current = next;
+        }
+        None
+    }
+
+    fn compute_offset0_cast_mode(
+        &self,
+        index: &PtrUseIndex,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> Offset0CastMode {
+        let table = self.table;
+        let func = self.func;
+        if index
+            .transmute_ptr_casts
+            .contains(&(from_peeled, to_peeled))
+        {
+            return Offset0CastMode::None;
+        }
+        let Some(locs) = index.ptr_casts.get(&(from_peeled, to_peeled)) else {
+            return Offset0CastMode::None;
+        };
+        if locs.is_empty() {
+            return Offset0CastMode::None;
+        }
+        let is_thin_sized_pointee = |pt: TypeId| {
+            let p = table.peeled(pt);
+            !table.is_zst(p)
+                && table.unsized_tail(p).is_none()
+                && !matches!(
+                    value::kind(table, p),
+                    Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. })
+                )
+        };
+        let mut seeds = Vec::with_capacity(locs.len());
+        for &loc in locs {
+            let op = index.op(func, loc);
+            let res = op.result.expect("indexed cast has result");
+            let OpKind::Cast { from, to, .. } = &op.kind else {
+                unreachable!("indexed cast op");
+            };
+            let (Some(fp), Some(tp)) = (
+                value::pointee_of(table, table.peeled(*from)),
+                value::pointee_of(table, table.peeled(*to)),
+            ) else {
+                return Offset0CastMode::None;
+            };
+            if table.crosses_transparent_union(fp)
+                || !is_thin_sized_pointee(fp)
+                || !is_thin_sized_pointee(tp)
+            {
+                return Offset0CastMode::None;
+            }
+            seeds.push(res);
+        }
+        let mut seen = BTreeSet::new();
+        let mut queue = seeds;
+        let mut saw_deref = false;
+        let mut saw_write = false;
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let cur_pointee = value::pointee_of(table, table.peeled(func.values[cur].ty))
+                .map(|pt| table.peeled(pt));
+            for site in index.uses_of(func, cur) {
+                match site {
+                    PtrUseSite::EdgeArg(param) => queue.push(param),
+                    PtrUseSite::Escape => return Offset0CastMode::None,
+                    PtrUseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            let Some(r) = op.result else {
+                                return Offset0CastMode::None;
+                            };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        } => {
+                            let Some(r) = op.result else {
+                                return Offset0CastMode::None;
+                            };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                            to,
+                            ..
+                        } => {
+                            let Some(cur_pt) = cur_pointee else {
+                                return Offset0CastMode::None;
+                            };
+                            let Some(next_pt_raw) = value::pointee_of(table, table.peeled(*to))
+                            else {
+                                return Offset0CastMode::None;
+                            };
+                            if !is_thin_sized_pointee(next_pt_raw) {
+                                return Offset0CastMode::None;
+                            }
+                            let next_pt = table.peeled(next_pt_raw);
+                            if next_pt != cur_pt
+                                && self.offset0_struct_field_chain(cur_pt, next_pt).is_none()
+                            {
+                                return Offset0CastMode::None;
+                            }
+                            let Some(r) = op.result else {
+                                return Offset0CastMode::None;
+                            };
+                            queue.push(r);
+                        }
+                        OpKind::Aggregate {
+                            variant: 0,
+                            active_field: None,
+                            fields,
+                            ..
+                        } => {
+                            let non_zst_count = fields
+                                .iter()
+                                .filter(|&&f| !table.is_zst(func.values[f].ty))
+                                .count();
+                            if non_zst_count != 1 {
+                                return Offset0CastMode::None;
+                            }
+                            let Some(r) = op.result else {
+                                return Offset0CastMode::None;
+                            };
+                            queue.push(r);
+                        }
+                        OpKind::Field { base, .. } if *base == cur => {
+                            let Some(r) = op.result else {
+                                return Offset0CastMode::None;
+                            };
+                            queue.push(r);
+                        }
+                        OpKind::Deref(p) if *p == cur => {
+                            saw_deref = true;
+                        }
+                        OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {
+                            saw_deref = true;
+                            saw_write = true;
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable,
+                        } if *r == cur
+                            && matches!(path.first(), Some(Proj::Deref))
+                            && !path
+                                .iter()
+                                .any(|pr| matches!(pr, Proj::Index(iv) if *iv == cur)) =>
+                        {
+                            let Some(cur_pt) = cur_pointee else {
+                                return Offset0CastMode::None;
+                            };
+                            if path.len() == 1 {
+                                if table.is_indirect(cur_pt) {
+                                    saw_deref = true;
+                                    if *mutable {
+                                        saw_write = true;
+                                    }
+                                } else {
+                                    let Some(res) = op.result else {
+                                        return Offset0CastMode::None;
+                                    };
+                                    queue.push(res);
+                                }
+                            } else if table.is_indirect(cur_pt)
+                                && path[1..].iter().any(|pr| {
+                                    matches!(
+                                        pr,
+                                        Proj::Field { .. }
+                                            | Proj::Index(_)
+                                            | Proj::ConstantIndex { .. }
+                                            | Proj::Subslice { .. }
+                                    )
+                                })
+                            {
+                                saw_deref = true;
+                                if *mutable {
+                                    saw_write = true;
+                                }
+                            } else {
+                                return Offset0CastMode::None;
+                            }
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path,
+                            mutable,
+                        } if *r == cur
+                            && matches!(path.first(), Some(Proj::Deref))
+                            && !path
+                                .iter()
+                                .any(|pr| matches!(pr, Proj::Index(iv) if *iv == cur)) =>
+                        {
+                            let Some(cur_pt) = cur_pointee else {
+                                return Offset0CastMode::None;
+                            };
+                            let mut cur_ty =
+                                value::pointee_of(table, func.values[cur].ty).unwrap_or(cur_pt);
+                            let mut crossed_real_field = false;
+                            let mut valid = true;
+                            for pr in &path[1..] {
+                                match pr {
+                                    Proj::Downcast { .. } => {}
+                                    Proj::Field { field, ty } => {
+                                        if table
+                                            .field(cur_ty, None, *field)
+                                            .is_some_and(|f| f.key == FieldKey::Transparent)
+                                        {
+                                            cur_ty = *ty;
+                                        } else {
+                                            crossed_real_field = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !valid {
+                                return Offset0CastMode::None;
+                            }
+                            if !crossed_real_field {
+                                let Some(res) = op.result else {
+                                    return Offset0CastMode::None;
+                                };
+                                queue.push(res);
+                            } else if table.is_indirect(cur_pt) {
+                                saw_deref = true;
+                                if *mutable {
+                                    saw_write = true;
+                                }
+                            } else {
+                                return Offset0CastMode::None;
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if args.first() == Some(&cur) && !args[1..].contains(&cur) =>
+                        {
+                            let Some(n) = self.interns.str(*name) else {
+                                return Offset0CastMode::None;
+                            };
+                            if matches!(
+                                n,
+                                "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
+                            ) || n.starts_with("atomic_load")
+                            {
+                                saw_deref = true;
+                            } else if matches!(
+                                n,
+                                "write_via_move"
+                                    | "volatile_store"
+                                    | "unaligned_volatile_store"
+                                    | "nontemporal_store"
+                            ) || n.starts_with("atomic_")
+                            {
+                                saw_deref = true;
+                                saw_write = true;
+                            } else {
+                                return Offset0CastMode::None;
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return Offset0CastMode::None,
+                    },
+                }
+            }
+        }
+        if !saw_deref {
+            Offset0CastMode::None
+        } else if saw_write {
+            Offset0CastMode::ReadWrite
+        } else {
+            Offset0CastMode::ReadOnly
+        }
     }
 }
 

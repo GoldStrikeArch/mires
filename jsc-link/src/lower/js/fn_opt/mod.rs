@@ -58,7 +58,6 @@ fn expr_is_dead_write_candidate(expr: &Expr) -> bool {
         Expr::Assign(AssignTarget::Ident(_), _) => true,
         Expr::Seq(items) => items.len() <= 1 || items.iter().any(expr_is_dead_write_candidate),
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)

@@ -20,9 +20,11 @@
 //! call the dispatch would have made. Every rewrite is applied transactionally and re-verified
 //! under its observed carriers; any failure reverts the whole function.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
@@ -35,7 +37,7 @@ use crate::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, HostPayload,
     ItemId, TypeId, VtableMethod,
 };
-use crate::jir::types::{TypeKind, TypeTable, TypeWalk};
+use crate::jir::types::{AdtKind, TypeKind, TypeTable};
 use crate::lower::js::unsize::VtableIndex;
 
 use super::cfg::{Cfg, DefUse};
@@ -103,30 +105,38 @@ impl<N> DevirtRewrite<N> {
 type PlannedRewrite = DevirtRewrite<TargetName>;
 type ResolvedRewrite = DevirtRewrite<StrId>;
 
-/// Single-implementor entry in [`ChaIndex`]: the unique live vtable item for a principal trait.
-struct ChaUniqueVtable {
-    vtable_name: JsName,
-    concrete: TypeId,
-}
-
 /// Per-principal accumulation state while scanning the live program for CHA.
 enum ChaSlot {
-    Unique(ChaUniqueVtable),
+    Unique(JsName),
     Disqualified,
 }
 
 /// Closed-world Class Hierarchy Analysis (CHA) index over the linked program's live items.
-struct ChaIndex {
-    unique: BTreeMap<DefinitionId, ChaUniqueVtable>,
+#[derive(Clone, Debug)]
+pub(crate) struct ChaIndex {
+    unique: BTreeMap<DefinitionId, JsName>,
 }
 
 /// Whether the linked program satisfies closed-world CHA preconditions.
-enum WorldClosure {
+#[derive(Clone, Debug)]
+pub(crate) enum WorldClosure {
     Open,
     Closed(ChaIndex),
 }
 
 impl WorldClosure {
+    /// Constructs a [`WorldClosure`] directly from Stage 1 ThinLTO summary-solved unique vtables.
+    /// Returns [`WorldClosure::Open`] when `unique_vtables` is empty.
+    pub(crate) fn from_cha_vtables(unique_vtables: BTreeMap<DefinitionId, JsName>) -> Self {
+        if unique_vtables.is_empty() {
+            Self::Open
+        } else {
+            Self::Closed(ChaIndex {
+                unique: unique_vtables,
+            })
+        }
+    }
+
     fn analyze<S>(
         items: &BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -136,16 +146,28 @@ impl WorldClosure {
             return Self::Open;
         }
         let mut slots: BTreeMap<DefinitionId, ChaSlot> = BTreeMap::new();
+        let mut memo = ChaDisqualifyMemo::default();
 
         for name in live {
             let Some(item) = items.get(name) else {
                 return Self::Open;
             };
-            if !scan_live_item_for_cha(name, item, items, funcs, &mut slots) {
+            if !scan_live_item_for_cha(name, item, items, funcs, &mut slots, &mut memo) {
                 return Self::Open;
             }
         }
 
+        // Loop 2 only inserts `ChaSlot::Disqualified` or aborts to `Open`; if no principal has a
+        // unique live vtable after scanning `live`, `Closed(empty)` is indistinguishable from
+        // `Open`.
+        if !slots
+            .values()
+            .any(|slot| matches!(slot, ChaSlot::Unique(_)))
+        {
+            return Self::Open;
+        }
+
+        let mut live_funcs: Vec<(&LinkItem, &Func, &TypeTable)> = Vec::new();
         for (name, res) in funcs {
             if !live.contains(name) {
                 continue;
@@ -159,19 +181,57 @@ impl WorldClosure {
             let Some(interns) = item.jir.interns() else {
                 return Self::Open;
             };
-            if !scan_func_for_cha(item, func, &interns.types, &mut slots) {
-                return Self::Open;
+            live_funcs.push((item, func.as_func(), &interns.types));
+        }
+
+        if live_funcs.len() < 32 || crate::par::num_threads() <= 1 {
+            for (item, func, types) in live_funcs {
+                if !scan_func_for_cha(item, func, types, &mut slots, &mut memo) {
+                    return Self::Open;
+                }
+            }
+        } else {
+            let n_chunks = (crate::par::num_threads() * 2).clamp(1, live_funcs.len());
+            let chunk_size = live_funcs.len().div_ceil(n_chunks).max(1);
+            let chunks: Vec<std::ops::Range<usize>> = (0..live_funcs.len())
+                .step_by(chunk_size)
+                .map(|start| start..(start + chunk_size).min(live_funcs.len()))
+                .collect();
+            let aborted = AtomicBool::new(false);
+            let partials: Vec<Option<BTreeMap<DefinitionId, ChaSlot>>> =
+                crate::par::map(&chunks, |range| {
+                    let mut local_slots: BTreeMap<DefinitionId, ChaSlot> = BTreeMap::new();
+                    let mut local_memo = ChaDisqualifyMemo::default();
+                    for &(item, func, types) in &live_funcs[range.clone()] {
+                        if aborted.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        if !scan_func_for_cha(item, func, types, &mut local_slots, &mut local_memo)
+                        {
+                            aborted.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
+                    Some(local_slots)
+                });
+            for partial in partials {
+                let Some(local_slots) = partial else {
+                    return Self::Open;
+                };
+                for (principal, _) in local_slots {
+                    slots.insert(principal, ChaSlot::Disqualified);
+                }
             }
         }
 
         let unique = slots
             .into_iter()
             .filter_map(|(principal, slot)| match slot {
-                ChaSlot::Unique(vtable) => Some((principal, vtable)),
+                ChaSlot::Unique(vtable_name) => Some((principal, vtable_name)),
                 ChaSlot::Disqualified => None,
             })
             .collect();
-        Self::Closed(ChaIndex { unique })
+        Self::from_cha_vtables(unique)
     }
 }
 
@@ -179,17 +239,10 @@ fn record_cha_vtable(
     slots: &mut BTreeMap<DefinitionId, ChaSlot>,
     principal: DefinitionId,
     vtable_name: JsName,
-    concrete: TypeId,
 ) {
     match slots.get_mut(&principal) {
         None => {
-            slots.insert(
-                principal,
-                ChaSlot::Unique(ChaUniqueVtable {
-                    vtable_name,
-                    concrete,
-                }),
-            );
+            slots.insert(principal, ChaSlot::Unique(vtable_name));
         }
         Some(slot) => {
             *slot = ChaSlot::Disqualified;
@@ -197,27 +250,128 @@ fn record_cha_vtable(
     }
 }
 
-fn disqualify_dyn_principals(
+/// Per-`TypeTable` monotone visited cache for [`WorldClosure::analyze`].
+///
+/// Every call either inserts the absorbing `ChaSlot::Disqualified` state or aborts
+/// `WorldClosure::analyze` immediately on a missing descriptor, so once a `TypeId` and its
+/// `TypeWalk::ThroughPointers` closure have been traversed in a `TypeTable`, re-visiting it cannot
+/// discover any new `dyn` principal or missing descriptor.
+#[derive(Default)]
+struct ChaDisqualifyMemo {
+    visited_by_table: HashMap<TypeTableKey, HashSet<TypeId>>,
+    stack: Vec<TypeId>,
+}
+
+impl ChaDisqualifyMemo {
+    fn table_visited(&mut self, types: &TypeTable) -> (&mut HashSet<TypeId>, &mut Vec<TypeId>) {
+        (
+            self.visited_by_table
+                .entry(TypeTableKey::of(types))
+                .or_default(),
+            &mut self.stack,
+        )
+    }
+
+    fn disqualify_dyn_principals(
+        &mut self,
+        ty: TypeId,
+        types: &TypeTable,
+        slots: &mut BTreeMap<DefinitionId, ChaSlot>,
+    ) -> bool {
+        let (visited, stack) = self.table_visited(types);
+        disqualify_dyn_principals_in_table(ty, types, visited, stack, slots)
+    }
+}
+
+fn disqualify_dyn_principals_in_table(
     ty: TypeId,
     types: &TypeTable,
+    visited: &mut HashSet<TypeId>,
+    stack: &mut Vec<TypeId>,
     slots: &mut BTreeMap<DefinitionId, ChaSlot>,
 ) -> bool {
-    let mut complete = true;
-    types.visit_types(ty, TypeWalk::ThroughPointers, &mut |cur| {
-        if !complete {
-            return;
-        }
-        match types.get(cur).map(|d| &d.kind) {
-            None => complete = false,
-            Some(TypeKind::Dynamic {
+    if !visited.insert(ty) {
+        return true;
+    }
+    stack.clear();
+    stack.push(ty);
+    while let Some(cur) = stack.pop() {
+        let Some(desc) = types.get(cur) else {
+            stack.clear();
+            return false;
+        };
+        let mut push = |child: TypeId| {
+            if visited.insert(child) {
+                stack.push(child);
+            }
+        };
+        // Exact child traversal of `TypeTable::visit_types(_, TypeWalk::ThroughPointers, _)`:
+        // descends through references/raw pointers and structural fields/variants/upvars while
+        // skipping unstored `Adt::args`.
+        match &desc.kind {
+            TypeKind::Dynamic {
                 principal: Some(p), ..
-            }) => {
+            } => {
                 slots.insert(*p, ChaSlot::Disqualified);
             }
-            _ => {}
+            TypeKind::Tuple(elements) => {
+                for &elem in elements.iter().rev() {
+                    push(elem);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            } => push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for field in fields.iter().rev() {
+                        push(field.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants.iter().rev() {
+                        for field in variant.fields.iter().rev() {
+                            push(field.ty);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &upvar in upvars.iter().rev() {
+                    push(upvar);
+                }
+            }
+            TypeKind::Coroutine(coro) => {
+                for saved in coro.saved_locals.iter().rev() {
+                    push(saved.ty);
+                }
+                for &upvar in coro.upvars.iter().rev() {
+                    push(upvar);
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic {
+                principal: None, ..
+            }
+            | TypeKind::Foreign(_) => {}
         }
-    });
-    complete
+    }
+    true
 }
 
 fn scan_live_item_for_cha<S>(
@@ -226,6 +380,7 @@ fn scan_live_item_for_cha<S>(
     items: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     slots: &mut BTreeMap<DefinitionId, ChaSlot>,
+    memo: &mut ChaDisqualifyMemo,
 ) -> bool {
     match item.kind {
         ItemKind::Vtable => {
@@ -236,7 +391,7 @@ fn scan_live_item_for_cha<S>(
                 return false;
             };
             if let Some(principal) = vtable.trait_ref {
-                record_cha_vtable(slots, principal, name.clone(), vtable.concrete);
+                record_cha_vtable(slots, principal, name.clone());
             }
             for method in &vtable.methods {
                 if let VtableMethod::TraitVPtr(super_str) = method {
@@ -273,11 +428,11 @@ fn scan_live_item_for_cha<S>(
                 return false;
             }
             for &arg_ty in &func.signature.arguments {
-                if !disqualify_dyn_principals(arg_ty, &interns.types, slots) {
+                if !memo.disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            disqualify_dyn_principals(func.signature.result, &interns.types, slots)
+            memo.disqualify_dyn_principals(func.signature.result, &interns.types, slots)
         }
         ItemKind::Import => {
             let (Some(func), Some(interns)) =
@@ -286,11 +441,11 @@ fn scan_live_item_for_cha<S>(
                 return false;
             };
             for &arg_ty in &func.signature.arguments {
-                if !disqualify_dyn_principals(arg_ty, &interns.types, slots) {
+                if !memo.disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            disqualify_dyn_principals(func.signature.result, &interns.types, slots)
+            memo.disqualify_dyn_principals(func.signature.result, &interns.types, slots)
         }
         ItemKind::Static => {
             let is_boundary =
@@ -304,7 +459,7 @@ fn scan_live_item_for_cha<S>(
             ) else {
                 return false;
             };
-            disqualify_dyn_principals(static_body.ty, &interns.types, slots)
+            memo.disqualify_dyn_principals(static_body.ty, &interns.types, slots)
         }
         ItemKind::Alloc | ItemKind::Const => true,
     }
@@ -332,14 +487,16 @@ fn scan_func_for_cha(
     func: &Func,
     types: &TypeTable,
     slots: &mut BTreeMap<DefinitionId, ChaSlot>,
+    memo: &mut ChaDisqualifyMemo,
 ) -> bool {
+    let (visited, stack) = memo.table_visited(types);
     if is_js_boundary_item(item) {
         for &arg_ty in &func.sig.arguments {
-            if !disqualify_dyn_principals(arg_ty, types, slots) {
+            if !disqualify_dyn_principals_in_table(arg_ty, types, visited, stack, slots) {
                 return false;
             }
         }
-        if !disqualify_dyn_principals(func.sig.result, types, slots) {
+        if !disqualify_dyn_principals_in_table(func.sig.result, types, visited, stack, slots) {
             return false;
         }
     }
@@ -356,7 +513,7 @@ fn scan_func_for_cha(
                     to,
                     ..
                 } => {
-                    if !disqualify_dyn_principals(*to, types, slots) {
+                    if !disqualify_dyn_principals_in_table(*to, types, visited, stack, slots) {
                         return false;
                     }
                 }
@@ -365,7 +522,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !disqualify_dyn_principals(ty, types, slots) {
+                        if !disqualify_dyn_principals_in_table(ty, types, visited, stack, slots) {
                             return false;
                         }
                     }
@@ -375,7 +532,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !disqualify_dyn_principals(ty, types, slots) {
+                        if !disqualify_dyn_principals_in_table(ty, types, visited, stack, slots) {
                             return false;
                         }
                     }
@@ -390,7 +547,9 @@ fn scan_func_for_cha(
                                     | TypeKind::RawPointer { mutable: true, .. }
                             )
                         );
-                        if mutable_ptr && !disqualify_dyn_principals(ty, types, slots) {
+                        if mutable_ptr
+                            && !disqualify_dyn_principals_in_table(ty, types, visited, stack, slots)
+                        {
                             return false;
                         }
                     }
@@ -410,7 +569,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !disqualify_dyn_principals(ty, types, slots) {
+                        if !disqualify_dyn_principals_in_table(ty, types, visited, stack, slots) {
                             return false;
                         }
                     }
@@ -418,7 +577,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(arg) else {
                             return false;
                         };
-                        if !disqualify_dyn_principals(ty, types, slots) {
+                        if !disqualify_dyn_principals_in_table(ty, types, visited, stack, slots) {
                             return false;
                         }
                     }
@@ -430,6 +589,57 @@ fn scan_func_for_cha(
     true
 }
 
+/// Classifies an op that [`plan`] can attempt to devirtualize: `Some(true)` for an eligible
+/// [`RCallee::Virtual`] call, `Some(false)` for an eligible [`RCallee::Indirect`] call, and
+/// `None` otherwise.
+fn op_devirt_candidate(op: &Op) -> Option<bool> {
+    let OpKind::Call {
+        callee,
+        track_caller: CallerLocation::None | CallerLocation::NotTracked,
+        semantic,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if semantic.is_host() {
+        return None;
+    }
+    match callee {
+        RCallee::Indirect { .. } => Some(false),
+        RCallee::Virtual { .. } => Some(true),
+        _ => None,
+    }
+}
+
+/// Fast O(|ops|) pre-filter checking whether `func` contains any eligible indirect or virtual call
+/// (in `plain_ops` or `RTerm::Invoke`).
+fn func_has_devirt_candidate(func: &Func) -> bool {
+    func.blocks.iter().any(|block| {
+        block
+            .plain_ops
+            .iter()
+            .any(|op| op_devirt_candidate(op).is_some())
+            || block
+                .invoke_op()
+                .is_some_and(|op| op_devirt_candidate(op.as_op()).is_some())
+    })
+}
+
+/// Whether `func` contains any eligible [`RCallee::Virtual`] call (the only dispatch shape that
+/// consults closed-world CHA).
+fn func_has_virtual_candidate(func: &Func) -> bool {
+    func.blocks.iter().any(|block| {
+        block
+            .plain_ops
+            .iter()
+            .any(|op| op_devirt_candidate(op) == Some(true))
+            || block
+                .invoke_op()
+                .is_some_and(|op| op_devirt_candidate(op.as_op()) == Some(true))
+    })
+}
+
 /// Runs the pass over every `Ok` func, in place, interning any newly referenced cross-crate target
 /// names into the caller's shared [`Interns`] universe.
 pub fn run<S>(
@@ -438,29 +648,103 @@ pub fn run<S>(
     vtables: &VtableIndex,
     live: &BTreeSet<JsName>,
 ) -> DevirtStats {
-    let mut stats = DevirtStats::default();
-    let world = WorldClosure::analyze(items, funcs, live);
+    let has_virtual = funcs
+        .values()
+        .filter_map(|res| res.as_ref().ok())
+        .any(|func| func_has_virtual_candidate(func.as_func()));
+    let world = if has_virtual {
+        WorldClosure::analyze(items, funcs, live)
+    } else {
+        WorldClosure::Open
+    };
+    run_with_world(funcs, items, vtables, &world, None)
+}
 
-    // 1. Plan rewrites with immutable borrows of `funcs` and `items`.
-    let mut planned_by_caller: Vec<(JsName, InternsKey, Vec<PlannedRewrite>)> = Vec::new();
-    for (name, res) in funcs.iter() {
-        let Ok(func) = res else {
-            continue;
-        };
-        let Some(caller_interns) = items.get(name).and_then(|item| item.jir.interns()) else {
-            continue;
-        };
-        let rewrites = plan(func, caller_interns, funcs, items, vtables, &world);
-        if !rewrites.is_empty() {
-            planned_by_caller.push((name.clone(), InternsKey::of(caller_interns), rewrites));
-        }
+/// Runs devirtualization using a precomputed [`WorldClosure`], restricted to `target_callers`
+/// when `Some` (for Stage 2 ThinLTO partitions).
+pub(crate) fn run_with_world<S>(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    items: &mut BTreeMap<JsName, LinkItem>,
+    vtables: &VtableIndex,
+    world: &WorldClosure,
+    target_callers: Option<&BTreeSet<JsName>>,
+) -> DevirtStats {
+    let mut stats = DevirtStats::default();
+    let ok_funcs: Vec<(&JsName, &Func)> = match target_callers {
+        Some(targets) => targets
+            .iter()
+            .filter_map(|name| {
+                let (key, res) = funcs.get_key_value(name)?;
+                Some((key, res.as_ref().ok()?.as_func()))
+            })
+            .collect(),
+        None => funcs
+            .iter()
+            .filter_map(|(name, res)| Some((name, res.as_ref().ok()?.as_func())))
+            .collect(),
+    };
+    if ok_funcs.is_empty() {
+        return stats;
     }
+
+    // Pre-filter to functions carrying at least one eligible indirect/virtual call so the ~95%
+    // non-candidate functions never touch `PlanCx` or `items` lookups.
+    let candidates: Vec<(&JsName, &Func, &Interns)> = if ok_funcs.len() >= 64
+        && crate::par::num_threads() > 1
+    {
+        let n_chunks = (crate::par::num_threads() * 4).clamp(1, ok_funcs.len());
+        let chunk_size = ok_funcs.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<std::ops::Range<usize>> = (0..ok_funcs.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(ok_funcs.len()))
+            .collect();
+        crate::par::map(&chunks, |range| {
+            let mut out = Vec::new();
+            for &(name, func) in &ok_funcs[range.clone()] {
+                if !func_has_devirt_candidate(func) {
+                    continue;
+                }
+                if let Some(caller_interns) = items.get(name).and_then(|item| item.jir.interns()) {
+                    out.push((name, func, caller_interns));
+                }
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        ok_funcs
+            .into_iter()
+            .filter_map(|(name, func)| {
+                if !func_has_devirt_candidate(func) {
+                    return None;
+                }
+                let caller_interns = items.get(name).and_then(|item| item.jir.interns())?;
+                Some((name, func, caller_interns))
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return stats;
+    }
+
+    // 1. Plan rewrites in parallel over candidate callers, preserving exact `BTreeMap` order.
+    let planned_by_caller: Vec<(JsName, InternsKey, Vec<PlannedRewrite>)> =
+        crate::par::map(&candidates, |&(name, func, caller_interns)| {
+            let rewrites = plan(func, caller_interns, funcs, items, vtables, world);
+            (!rewrites.is_empty()).then(|| (name.clone(), InternsKey::of(caller_interns), rewrites))
+        })
+        .into_iter()
+        .flatten()
+        .collect();
     if planned_by_caller.is_empty() {
         return stats;
     }
 
-    // 2. Resolve any cross-crate target names by cloning each affected `Interns` universe once
-    //    and appending missing link-name strings (preserving all existing `StrId`s).
+    // 2. Resolve any cross-crate target names sequentially in canonical caller order by cloning
+    //    each affected `Interns` universe once and appending missing link-name strings (preserving
+    //    all existing `StrId`s and guaranteeing deterministic new `StrId` assignment).
     let mut pending_interns: BTreeMap<InternsKey, Interns> = BTreeMap::new();
     let mut resolved_by_caller: Vec<(JsName, InternsKey, bool, Vec<ResolvedRewrite>)> =
         Vec::with_capacity(planned_by_caller.len());
@@ -486,37 +770,44 @@ pub fn run<S>(
         resolved_by_caller.push((name, universe_key, needed_intern, resolved));
     }
 
-    // 3. Apply and verify each caller transactionally.
+    // 3. Apply and verify each caller transactionally in parallel, preserving exact order.
+    let applied = crate::par::map(
+        &resolved_by_caller,
+        |(name, universe_key, needed_intern, rewrites)| {
+            let func = funcs.get(name)?.as_ref().ok()?;
+            let table = items
+                .get(name)
+                .and_then(|item| item.jir.interns())
+                .map(|interns| &interns.types)?;
+            match try_rewrite_func::<_, S>(
+                func,
+                table,
+                |rewritten| apply_rewrites(rewritten, rewrites),
+                |_, _| true,
+            ) {
+                TxOutcome::Unchanged | TxOutcome::RolledBack(_) => None,
+                TxOutcome::Committed {
+                    func: rewritten,
+                    payload: applied_count,
+                } => Some((
+                    name.clone(),
+                    *universe_key,
+                    *needed_intern,
+                    rewritten,
+                    applied_count,
+                )),
+            }
+        },
+    );
     let mut committed_universes: BTreeSet<InternsKey> = BTreeSet::new();
     let mut committed_funcs: Vec<(JsName, VerifiedFunc<S>, u32)> = Vec::new();
-    for (name, universe_key, needed_intern, rewrites) in resolved_by_caller {
-        let Some(Ok(func)) = funcs.get(&name) else {
-            continue;
-        };
-        let Some(table) = items
-            .get(&name)
-            .and_then(|item| item.jir.interns())
-            .map(|interns| &interns.types)
-        else {
-            continue;
-        };
-        match try_rewrite_func::<_, S>(
-            func,
-            table,
-            |rewritten| apply_rewrites(rewritten, &rewrites),
-            |_, _| true,
-        ) {
-            TxOutcome::Unchanged | TxOutcome::RolledBack(_) => {}
-            TxOutcome::Committed {
-                func: rewritten,
-                payload: applied_count,
-            } => {
-                if needed_intern {
-                    committed_universes.insert(universe_key);
-                }
-                committed_funcs.push((name, rewritten, applied_count));
-            }
+    for (name, universe_key, needed_intern, rewritten, applied_count) in
+        applied.into_iter().flatten()
+    {
+        if needed_intern {
+            committed_universes.insert(universe_key);
         }
+        committed_funcs.push((name, rewritten, applied_count));
     }
 
     // 4. Commit updated `Arc<Interns>` universes for committed cross-crate rewrites, then install
@@ -615,7 +906,7 @@ struct PlanCx<'a, S> {
     vtables: &'a VtableIndex,
     world: &'a WorldClosure,
     def_use: DefUse,
-    forwarded: BTreeMap<ValueId, ValueId>,
+    forwarded: HashMap<ValueId, ValueId>,
 }
 
 impl<'a, S> PlanCx<'a, S> {
@@ -632,7 +923,7 @@ impl<'a, S> PlanCx<'a, S> {
         // and the constant a caller passed flows through it).
         let def_use = DefUse::of(func);
         let incoming = Cfg::incoming_args(func);
-        let mut forwarded: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        let mut forwarded: HashMap<ValueId, ValueId> = HashMap::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             let [args] = incoming[block_id.0 as usize].as_slice() else {
                 continue;
@@ -866,9 +1157,12 @@ impl<'a, S> PlanCx<'a, S> {
         let WorldClosure::Closed(cha) = self.world else {
             return None;
         };
-        let unique = cha.unique.get(&call_principal)?;
-        let vtable = self.items.get(&unique.vtable_name)?;
+        let vtable_name = cha.unique.get(&call_principal)?;
+        let vtable = self.items.get(vtable_name)?;
         let vtable_body = vtable.jir.body()?.as_vtable()?;
+        if vtable_body.trait_ref != Some(call_principal) {
+            return None;
+        }
         let VtableMethod::Method(method) = vtable_body.method_at_slot(slot)? else {
             return None;
         };
@@ -908,7 +1202,7 @@ impl<'a, S> PlanCx<'a, S> {
         else {
             return None;
         };
-        if callee_table.peeled(concrete_pt) != callee_table.peeled(unique.concrete) {
+        if callee_table.peeled(concrete_pt) != callee_table.peeled(vtable_body.concrete) {
             return None;
         }
         let concrete_desc = callee_table.get(concrete_pt)?;
@@ -936,7 +1230,7 @@ fn plan<S>(
     vtables: &VtableIndex,
     world: &WorldClosure,
 ) -> Vec<PlannedRewrite> {
-    let cx = PlanCx::new(func, caller_interns, funcs, items, vtables, world);
+    let mut cx: Option<PlanCx<'_, S>> = None;
     let mut rewrites = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.all_ops().enumerate() {
@@ -954,6 +1248,9 @@ fn plan<S>(
             }
             let planned = match callee {
                 RCallee::Indirect { function, .. } => {
+                    let cx = cx.get_or_insert_with(|| {
+                        PlanCx::new(func, caller_interns, funcs, items, vtables, world)
+                    });
                     cx.fn_target(*function).and_then(|(item, link_name)| {
                         cx.aligned(link_name, args.len())?;
                         Some(PlannedRewrite {
@@ -965,16 +1262,20 @@ fn plan<S>(
                         })
                     })
                 }
-                RCallee::Virtual { slot, receiver } => cx
-                    .virtual_target(args, *slot, *receiver)
-                    .or_else(|| cx.cha_virtual_target(args, op.result, *slot, *receiver))
-                    .map(|(item, target, receiver)| PlannedRewrite {
-                        block: block_id,
-                        op: op_index,
-                        item,
-                        target,
-                        receiver,
-                    }),
+                RCallee::Virtual { slot, receiver } => {
+                    let cx = cx.get_or_insert_with(|| {
+                        PlanCx::new(func, caller_interns, funcs, items, vtables, world)
+                    });
+                    cx.virtual_target(args, *slot, *receiver)
+                        .or_else(|| cx.cha_virtual_target(args, op.result, *slot, *receiver))
+                        .map(|(item, target, receiver)| PlannedRewrite {
+                            block: block_id,
+                            op: op_index,
+                            item,
+                            target,
+                            receiver,
+                        })
+                }
                 _ => None,
             };
             rewrites.extend(planned);
@@ -1684,5 +1985,722 @@ mod tests {
         // Exported function accepting `&dyn Trait`: CHA must NOT fire.
         let (stats_export, _, _) = run_case(false, true);
         assert_eq!(stats_export.applied, 0);
+    }
+
+    #[test]
+    fn cha_disqualify_memo_matches_through_pointers_walk_across_cycles_and_shared_table() {
+        use crate::jir::types::{AdtMeta, FieldDescriptor, FieldKey, TypeWalk, VariantDescriptor};
+
+        const TRAIT_A: DefinitionId = TRAIT_DEF;
+        const TRAIT_B: DefinitionId = DefinitionId {
+            crate_id: 7,
+            local_hash: 100,
+        };
+        const DYN_B: TypeId = TypeId(30);
+        const NODE_PTR: TypeId = TypeId(31);
+        const NODE_ENUM: TypeId = TypeId(32);
+        const PHANTOM_B: TypeId = TypeId(33);
+        const OUTER_STRUCT: TypeId = TypeId(34);
+        const MISSING_TY: TypeId = TypeId(999);
+        const REF_MISSING: TypeId = TypeId(35);
+
+        let mut base = dyn_interns();
+        let empty_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let v_rec = base.intern_str("Rec");
+        let v_dyn = base.intern_str("Dyn");
+        let s_phantom = base.intern_str("Phantom");
+        let s_outer = base.intern_str("Outer");
+        let f0 = base.intern_str("_0");
+
+        base.intern_type(TypeDescriptor {
+            id: DYN_B,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(TRAIT_B),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::default(),
+            js: empty_js(DYN_B),
+        });
+        base.intern_type(TypeDescriptor {
+            id: NODE_PTR,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: NODE_ENUM,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+            js: empty_js(NODE_PTR),
+        });
+        base.intern_type(TypeDescriptor {
+            id: NODE_ENUM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 32,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_rec,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: NODE_PTR,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_dyn,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: REF_DYN_TRAIT,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: crate::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::MIN),
+            js: empty_js(NODE_ENUM),
+        });
+        // `Adt::args` carries `DYN_B`, which `TypeWalk::ThroughPointers` must NOT traverse.
+        base.intern_type(TypeDescriptor {
+            id: PHANTOM_B,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 33,
+                },
+                args: vec![DYN_B],
+                kind: AdtKind::Struct {
+                    name: s_phantom,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::zst(),
+            js: empty_js(PHANTOM_B),
+        });
+        base.intern_type(TypeDescriptor {
+            id: OUTER_STRUCT,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 34,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f0),
+                            ty: NODE_PTR,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f0),
+                            ty: PHANTOM_B,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
+            js: empty_js(OUTER_STRUCT),
+        });
+        base.intern_type(TypeDescriptor {
+            id: REF_MISSING,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: MISSING_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+            js: empty_js(REF_MISSING),
+        });
+
+        let expected_for = |root: TypeId| -> (bool, BTreeSet<DefinitionId>) {
+            let mut ok = true;
+            let mut disq = BTreeSet::new();
+            base.types
+                .visit_types(root, TypeWalk::ThroughPointers, &mut |cur| {
+                    if !ok {
+                        return;
+                    }
+                    match base.types.get(cur).map(|d| &d.kind) {
+                        None => ok = false,
+                        Some(TypeKind::Dynamic {
+                            principal: Some(p), ..
+                        }) => {
+                            disq.insert(*p);
+                        }
+                        _ => {}
+                    }
+                });
+            (ok, disq)
+        };
+
+        let mut memo = ChaDisqualifyMemo::default();
+        let mut slots = BTreeMap::new();
+        let mut expected_all = BTreeSet::new();
+        // Query in repeated/overlapping orders over the same `TypeTable`.
+        for root in [PHANTOM_B, NODE_ENUM, OUTER_STRUCT, NODE_PTR, OUTER_STRUCT] {
+            let (exp_ok, exp_disq) = expected_for(root);
+            assert!(exp_ok);
+            expected_all.extend(exp_disq);
+            assert!(memo.disqualify_dyn_principals(root, &base.types, &mut slots));
+        }
+        let actual_all: BTreeSet<DefinitionId> = slots
+            .iter()
+            .filter_map(|(&p, s)| matches!(s, ChaSlot::Disqualified).then_some(p))
+            .collect();
+        assert_eq!(actual_all, expected_all);
+        assert!(actual_all.contains(&TRAIT_A));
+        assert!(!actual_all.contains(&TRAIT_B));
+
+        // Missing descriptor must return `false` just like the unmemoized walk.
+        let (exp_missing_ok, _) = expected_for(REF_MISSING);
+        assert!(!exp_missing_ok);
+        assert!(!memo.disqualify_dyn_principals(REF_MISSING, &base.types, &mut slots));
+    }
+
+    #[test]
+    fn func_has_devirt_candidate_matches_plain_and_invoke_dispatches() {
+        use crate::jir::repr::{BlockTarget, ThrowingOpKind};
+
+        assert!(!func_has_devirt_candidate(&identity()));
+        assert!(!func_has_virtual_candidate(&identity()));
+
+        let mut base = dyn_interns();
+        let g = base.intern_str("g");
+        let indirect_plain = calls_through_pointer(g, true);
+        assert!(func_has_devirt_candidate(&indirect_plain));
+        assert!(!func_has_virtual_candidate(&indirect_plain));
+
+        // Direct call only -> not a candidate.
+        let mut direct_only = FuncBuilder::new(item(40), sig(1));
+        let x = direct_only.param(I32, O);
+        let r = direct_only.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: g,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        direct_only.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        assert!(!func_has_devirt_candidate(&direct_only.finish()));
+
+        // Virtual call inside `RTerm::Invoke` -> candidate and virtual candidate.
+        let mut invoke_virt = FuncBuilder::new(
+            item(41),
+            Signature {
+                arguments: vec![REF_DYN_TRAIT],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let fat = invoke_virt.param(REF_DYN_TRAIT, O);
+        let normal = invoke_virt.block();
+        let unwind = invoke_virt.block();
+        let res = invoke_virt.invoke_op(
+            FuncBuilder::ENTRY,
+            ThrowingOpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: DYN_TRAIT,
+                },
+                args: vec![fat],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+            BlockTarget::bare(normal),
+            BlockTarget::bare(unwind),
+        );
+        invoke_virt.terminate(normal, RTerm::Return(Some(res)));
+        invoke_virt.terminate(unwind, RTerm::Throw(None));
+        let invoke_func = invoke_virt.finish();
+        assert!(func_has_devirt_candidate(&invoke_func));
+        assert!(func_has_virtual_candidate(&invoke_func));
+
+        // Tracked caller location -> excluded from devirt candidates.
+        let mut tracked = FuncBuilder::new(
+            item(42),
+            Signature {
+                arguments: vec![REF_DYN_TRAIT],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let fat2 = tracked.param(REF_DYN_TRAIT, O);
+        let r2 = tracked.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: DYN_TRAIT,
+                },
+                args: vec![fat2],
+                track_caller: CallerLocation::Forward,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        tracked.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r2)));
+        assert!(!func_has_devirt_candidate(&tracked.finish()));
+    }
+
+    #[test]
+    fn parallel_devirt_and_cha_over_many_callers_preserves_deterministic_interns_and_stats() {
+        // Build 80 functions (above both the 64-func pre-filter threshold and 32-func CHA parallel
+        // threshold): 60 non-candidates, 10 indirect callers, and 10 CHA virtual callers sharing
+        // one `Interns` universe without `concrete_method` pre-interned.
+        let mut shared_interns_val = dyn_interns();
+        let g_str = shared_interns_val.intern_str("g");
+        let shared_interns = Arc::new(shared_interns_val);
+        assert!(!shared_interns.contains_str("concrete_method"));
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+
+        funcs.insert(
+            JsName::new("g".to_owned()),
+            Ok(identity()
+                .into_verified(&shared_interns.types)
+                .expect("g verifies")),
+        );
+        items.insert(
+            JsName::new("g".to_owned()),
+            link_item("g", ItemKind::Fn, Arc::clone(&shared_interns)),
+        );
+        funcs.insert(
+            JsName::new("concrete_method".to_owned()),
+            Ok(concrete_method_func()
+                .into_verified(&shared_interns.types)
+                .expect("concrete_method verifies")),
+        );
+        items.insert(
+            JsName::new("concrete_method".to_owned()),
+            link_item("concrete_method", ItemKind::Fn, Arc::new(dyn_interns())),
+        );
+        items.insert(
+            JsName::new("vt_i32".to_owned()),
+            make_vtable_item("vt_i32", I32, item(20), "concrete_method"),
+        );
+
+        for i in 0..60u64 {
+            let name = format!("plain_{i:03}");
+            funcs.insert(
+                JsName::new(name.clone()),
+                Ok(identity()
+                    .into_verified(&shared_interns.types)
+                    .expect("plain verifies")),
+            );
+            items.insert(
+                JsName::new(name.clone()),
+                link_item(&name, ItemKind::Fn, Arc::clone(&shared_interns)),
+            );
+        }
+
+        let mut expected_items = BTreeSet::new();
+        for i in 0..10u64 {
+            let name = format!("ind_{i:03}");
+            expected_items.insert(JsName::new(name.clone()));
+            funcs.insert(
+                JsName::new(name.clone()),
+                Ok(calls_through_pointer(g_str, true)
+                    .into_verified(&shared_interns.types)
+                    .expect("ind verifies")),
+            );
+            items.insert(
+                JsName::new(name.clone()),
+                link_item(&name, ItemKind::Fn, Arc::clone(&shared_interns)),
+            );
+        }
+
+        for i in 0..10u64 {
+            let name = format!("virt_{i:03}");
+            expected_items.insert(JsName::new(name.clone()));
+            let mut b = FuncBuilder::new(
+                item(100 + i),
+                Signature {
+                    arguments: vec![REF_DYN_TRAIT],
+                    result: I32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let fat = b.param(REF_DYN_TRAIT, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: DYN_TRAIT,
+                    },
+                    args: vec![fat],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            funcs.insert(
+                JsName::new(name.clone()),
+                Ok(b.finish()
+                    .into_verified(&shared_interns.types)
+                    .expect("virt verifies")),
+            );
+            items.insert(
+                JsName::new(name.clone()),
+                link_item(&name, ItemKind::Fn, Arc::clone(&shared_interns)),
+            );
+        }
+
+        let live: BTreeSet<JsName> = items.keys().cloned().collect();
+        let vtables = VtableIndex::new();
+        let stats = run(&mut funcs, &mut items, &vtables, &live);
+        assert_eq!(stats.applied, 20);
+        assert_eq!(stats.items, expected_items);
+
+        let expected_id = items
+            .get("virt_000")
+            .and_then(|it| it.jir.interns())
+            .and_then(|ins| ins.str_id("concrete_method"))
+            .expect("concrete_method interned into shared universe");
+        for i in 0..10u64 {
+            let name = format!("virt_{i:03}");
+            let updated_interns = items.get(name.as_str()).unwrap().jir.interns().unwrap();
+            assert_eq!(updated_interns.str_id("concrete_method"), Some(expected_id));
+            let f = funcs.get(name.as_str()).unwrap().as_ref().unwrap();
+            f.verify(&updated_interns.types)
+                .expect("rewritten verifies");
+            let has_direct = f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } if *link_name == expected_id
+                )
+            });
+            assert!(has_direct, "{name} should call concrete_method directly");
+        }
+    }
+
+    fn make_cha_caller(item_id: u64) -> (Func, ValueId) {
+        let mut b = FuncBuilder::new(
+            item(item_id),
+            Signature {
+                arguments: vec![REF_DYN_TRAIT],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let fat = b.param(REF_DYN_TRAIT, O);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: DYN_TRAIT,
+                },
+                args: vec![fat],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        (b.finish(), fat)
+    }
+
+    #[test]
+    fn from_cha_vtables_empty_is_open_and_preserves_local_devirt() {
+        let world = WorldClosure::from_cha_vtables(BTreeMap::new());
+        assert!(matches!(world, WorldClosure::Open));
+
+        let mut base = dyn_interns();
+        let g_str = base.intern_str("g");
+        let shared = Arc::new(base);
+        let (cha_caller, _) = make_cha_caller(200);
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::from("g"),
+            Ok(identity().into_verified(&shared.types).expect("g verifies")),
+        );
+        funcs.insert(
+            JsName::from("ind"),
+            Ok(calls_through_pointer(g_str, true)
+                .into_verified(&shared.types)
+                .expect("ind verifies")),
+        );
+        funcs.insert(
+            JsName::from("virt"),
+            Ok(cha_caller
+                .into_verified(&shared.types)
+                .expect("virt verifies")),
+        );
+        funcs.insert(
+            JsName::from("concrete_method"),
+            Ok(concrete_method_func()
+                .into_verified(&shared.types)
+                .expect("concrete_method verifies")),
+        );
+
+        let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for name in ["g", "ind", "virt", "concrete_method"] {
+            items.insert(
+                JsName::from(name),
+                link_item(name, ItemKind::Fn, Arc::clone(&shared)),
+            );
+        }
+        items.insert(
+            JsName::from("vt_i32"),
+            make_vtable_item("vt_i32", I32, item(20), "concrete_method"),
+        );
+
+        let vtables = VtableIndex::new();
+        let stats = run_with_world(&mut funcs, &mut items, &vtables, &world, None);
+        assert_eq!(stats.applied, 1);
+        assert_eq!(stats.items, BTreeSet::from([JsName::from("ind")]));
+    }
+
+    #[test]
+    fn from_cha_vtables_and_run_with_world_scopes_to_target_callers() {
+        let (cha_caller_a, fat_a) = make_cha_caller(201);
+        let (cha_caller_b, _) = make_cha_caller(202);
+        let base_interns = dyn_interns();
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>> =
+            BTreeMap::new();
+        funcs.insert(
+            JsName::from("caller_a"),
+            Ok(cha_caller_a
+                .into_verified(&base_interns.types)
+                .expect("caller_a verifies")),
+        );
+        funcs.insert(
+            JsName::from("caller_b"),
+            Ok(cha_caller_b
+                .into_verified(&base_interns.types)
+                .expect("caller_b verifies")),
+        );
+        funcs.insert(
+            JsName::from("concrete_method"),
+            Ok(concrete_method_func()
+                .into_verified(&base_interns.types)
+                .expect("concrete_method verifies")),
+        );
+
+        let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        items.insert(
+            JsName::from("caller_a"),
+            link_item("caller_a", ItemKind::Fn, Arc::new(dyn_interns())),
+        );
+        items.insert(
+            JsName::from("caller_b"),
+            link_item("caller_b", ItemKind::Fn, Arc::new(dyn_interns())),
+        );
+        items.insert(
+            JsName::from("concrete_method"),
+            link_item("concrete_method", ItemKind::Fn, Arc::new(dyn_interns())),
+        );
+        items.insert(
+            JsName::from("vt_i32"),
+            make_vtable_item("vt_i32", I32, item(20), "concrete_method"),
+        );
+
+        let world =
+            WorldClosure::from_cha_vtables(BTreeMap::from([(TRAIT_DEF, JsName::from("vt_i32"))]));
+        let vtables = VtableIndex::new();
+
+        // Empty target set must be a strict no-op.
+        let empty = BTreeSet::new();
+        let empty_stats = run_with_world(&mut funcs, &mut items, &vtables, &world, Some(&empty));
+        assert_eq!(empty_stats.applied, 0);
+        assert!(empty_stats.items.is_empty());
+
+        // Partition target set includes `caller_a` (and a non-function item name that is skipped)
+        // while excluding `caller_b`.
+        let targets = BTreeSet::from([JsName::from("caller_a"), JsName::from("vt_i32")]);
+        let caller_b_before = funcs.get("caller_b").cloned();
+        let stats = run_with_world(&mut funcs, &mut items, &vtables, &world, Some(&targets));
+        assert_eq!(stats.applied, 1);
+        assert_eq!(stats.items, BTreeSet::from([JsName::from("caller_a")]));
+
+        let a_interns = items.get("caller_a").unwrap().jir.interns().unwrap();
+        let a_func = funcs.get("caller_a").unwrap().as_ref().unwrap();
+        a_func
+            .verify(&a_interns.types)
+            .expect("rewritten caller_a verifies");
+        let ops = &a_func.blocks[FuncBuilder::ENTRY].plain_ops;
+        assert_eq!(ops.len(), 2);
+        let data_val = match &ops[0].kind {
+            OpKind::Deref(ptr) => {
+                assert_eq!(*ptr, fat_a);
+                ops[0].result.expect("deref result")
+            }
+            other => panic!("expected Deref(fat) before CHA call, got {other:?}"),
+        };
+        assert!(matches!(
+            &ops[1].kind,
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                ..
+            } if a_interns.str(*link_name) == Some("concrete_method")
+                && args.as_slice() == [data_val]
+        ));
+
+        // `caller_b` was outside `target_callers` and must remain untouched.
+        assert_eq!(funcs.get("caller_b"), caller_b_before.as_ref());
+    }
+
+    #[test]
+    fn run_with_world_fails_closed_on_undecoded_or_mismatched_cha_vtable() {
+        const OTHER_TRAIT: DefinitionId = DefinitionId {
+            crate_id: 7,
+            local_hash: 101,
+        };
+        let (cha_caller, _) = make_cha_caller(203);
+        let base_interns = dyn_interns();
+
+        let make_state = |vtable_item: LinkItem| {
+            let mut funcs: BTreeMap<
+                JsName,
+                Result<VerifiedFunc<crate::jir::repr::PreAbi>, Decline>,
+            > = BTreeMap::new();
+            funcs.insert(
+                JsName::from("caller"),
+                Ok(cha_caller
+                    .clone()
+                    .into_verified(&base_interns.types)
+                    .expect("caller verifies")),
+            );
+            funcs.insert(
+                JsName::from("concrete_method"),
+                Ok(concrete_method_func()
+                    .into_verified(&base_interns.types)
+                    .expect("concrete_method verifies")),
+            );
+            let mut items = BTreeMap::new();
+            items.insert(
+                JsName::from("caller"),
+                link_item("caller", ItemKind::Fn, Arc::new(dyn_interns())),
+            );
+            items.insert(
+                JsName::from("concrete_method"),
+                link_item("concrete_method", ItemKind::Fn, Arc::new(dyn_interns())),
+            );
+            items.insert(JsName::from("vt_bad"), vtable_item);
+            (funcs, items)
+        };
+
+        let world =
+            WorldClosure::from_cha_vtables(BTreeMap::from([(TRAIT_DEF, JsName::from("vt_bad"))]));
+        let targets = BTreeSet::from([JsName::from("caller")]);
+        let vtables = VtableIndex::new();
+
+        // 1. Undecoded vtable (summary-only, no body): fails closed.
+        let (mut funcs_undecoded, mut items_undecoded) = make_state(link_item(
+            "vt_bad",
+            ItemKind::Vtable,
+            Arc::new(dyn_interns()),
+        ));
+        let stats_undecoded = run_with_world(
+            &mut funcs_undecoded,
+            &mut items_undecoded,
+            &vtables,
+            &world,
+            Some(&targets),
+        );
+        assert_eq!(stats_undecoded.applied, 0);
+
+        // 2. Decoded vtable whose `trait_ref` does not match `TRAIT_DEF`: fails closed.
+        let mut vt_interns = dyn_interns();
+        let method_str = vt_interns.intern_str("concrete_method");
+        let vt_interns = Arc::new(vt_interns);
+        let mut mismatched = link_item("vt_bad", ItemKind::Vtable, Arc::clone(&vt_interns));
+        let body = Body::Vtable(rcgjs_object::jir::semantic::VtableBody {
+            item: item(31),
+            concrete: I32,
+            trait_ref: Some(OTHER_TRAIT),
+            drop_in_place: None,
+            size: 4,
+            align: std::num::NonZeroU64::new(4).unwrap(),
+            methods: vec![VtableMethod::Method(DirectItemRef {
+                item: item(20),
+                link_name: method_str,
+            })],
+        });
+        mismatched.jir = crate::item::LinkJir::from_decoded(
+            crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from("vt_bad"),
+                Some(body.item()),
+            )
+            .with_kind(ItemKind::Vtable),
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            vt_interns,
+            crate::opts::StrRepr::Bytes,
+        );
+        let (mut funcs_mismatched, mut items_mismatched) = make_state(mismatched);
+        let stats_mismatched = run_with_world(
+            &mut funcs_mismatched,
+            &mut items_mismatched,
+            &vtables,
+            &world,
+            Some(&targets),
+        );
+        assert_eq!(stats_mismatched.applied, 0);
     }
 }

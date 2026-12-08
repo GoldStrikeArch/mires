@@ -202,7 +202,6 @@ pub fn is_simple_atom(expr: &Expr) -> bool {
         expr,
         Expr::Ident(_)
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::Bool(_)
             | Expr::Str(_)
             | Expr::Undefined
@@ -217,30 +216,26 @@ pub fn is_pure_atom(expr: &Expr) -> bool {
     is_simple_atom(expr)
         || matches!(
             expr,
-            Expr::Unary(UnOp::Neg, inner) if matches!(inner.as_ref(), Expr::Num(_) | Expr::RawNum(_))
+            Expr::Unary(UnOp::Neg, inner) if matches!(inner.as_ref(), Expr::Num(_))
         )
 }
 
-/// Whether `expr` is a numeric literal equal to `0` (`+0`, `-0`, or `RawNum("0")`).
+/// Whether `expr` is a numeric literal equal to `0` (`+0` or `-0`).
 pub fn is_zero_num(expr: &Expr) -> bool {
-    matches!(expr, Expr::Num(n) if *n == 0.0) || matches!(expr, Expr::RawNum(s) if s == "0")
+    matches!(expr, Expr::Num(n) if *n == 0.0)
 }
 
-/// Whether `expr` is a positive zero literal (`+0`, rejecting `-0.0`, or `RawNum("0")`).
+/// Whether `expr` is a positive zero literal (`+0`, rejecting `-0.0`).
 ///
 /// Unlike [`is_zero_num`], this rejects `-0.0`, which is required for IEEE-754-exact
 /// simplifications such as `0 + x`, `0 - x`, and index offset folding.
 pub fn is_pos_zero(expr: &Expr) -> bool {
-    match expr {
-        Expr::Num(n) => *n == 0.0 && !n.is_sign_negative(),
-        Expr::RawNum(s) => s == "0",
-        _ => false,
-    }
+    matches!(expr, Expr::Num(n) if *n == 0.0 && !n.is_sign_negative())
 }
 
-/// Whether `expr` is a numeric literal equal to `1` (`1` or `RawNum("1")`).
+/// Whether `expr` is a numeric literal equal to `1`.
 pub fn is_one_num(expr: &Expr) -> bool {
-    matches!(expr, Expr::Num(n) if *n == 1.0) || matches!(expr, Expr::RawNum(s) if s == "1")
+    matches!(expr, Expr::Num(n) if *n == 1.0)
 }
 
 /// If `expr` is a numeric `f64` literal (optionally negated via unary `-`), returns its value.
@@ -259,17 +254,12 @@ pub fn exact_f64_lit(expr: &Expr) -> Option<f64> {
 /// optionally negated via unary `-`, returns its `i64` value.
 pub fn exact_int_lit(expr: &Expr) -> Option<i64> {
     const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
-    const MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
     match expr {
         Expr::Num(n)
             if n.is_finite() && n.fract() == 0.0 && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) =>
         {
             Some(*n as i64)
         }
-        Expr::RawNum(s) => s
-            .parse::<i64>()
-            .ok()
-            .filter(|v| (-MAX_SAFE_I64..=MAX_SAFE_I64).contains(v)),
         Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
             Expr::Num(n)
                 if n.is_finite()
@@ -278,11 +268,6 @@ pub fn exact_int_lit(expr: &Expr) -> Option<i64> {
             {
                 Some(-(*n as i64))
             }
-            Expr::RawNum(s) => s
-                .parse::<i64>()
-                .ok()
-                .and_then(i64::checked_neg)
-                .filter(|v| (-MAX_SAFE_I64..=MAX_SAFE_I64).contains(v)),
             _ => None,
         },
         _ => None,
@@ -810,7 +795,7 @@ fn collect_direct_block_decls(stmts: &[Stmt], out: &mut Vec<String>) {
 
 /// Whole-function safety and scope-shadowing scan shared by post-lowering passes.
 ///
-/// Detects verbatim JavaScript (`Stmt::Raw` or `Expr::Raw` anywhere, including inside closures),
+/// Detects verbatim JavaScript (`Expr::Raw` anywhere, including inside closures),
 /// counts non-nested `let`/`const` declarations, records all identifiers declared in the scanned
 /// region, collects identifiers disqualified by closure capture / nested declarations / `try/catch`
 /// bindings / nested function or arrow parameters, and tracks non-nested identifier references.
@@ -841,7 +826,6 @@ impl Visit for FunctionSafetyScan {
             return;
         }
         match stmt {
-            Stmt::Raw(_) => self.has_raw = true,
             Stmt::Let(n, _) | Stmt::Const(n, _) => {
                 self.record_decl(n);
                 walk_stmt(self, stmt);
@@ -1145,7 +1129,6 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<
 
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Raw(_) => self.has_raw = true,
             Stmt::Let(n, init) => self.visit_let_decl(n, init),
             Stmt::Const(n, e) => {
                 self.emit(n, LocalWrite::ConstInit(e));
@@ -1274,11 +1257,6 @@ pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) -> Wr
     })
 }
 
-/// Collects every identifier written inside `stmt`.
-pub fn collect_written_idents_stmt(stmt: &Stmt, out: &mut HashSet<String>) -> WriteScanResult {
-    collect_written_idents_stmts_with(std::slice::from_ref(stmt), out, WriteScanMode::ALL)
-}
-
 /// Collects every identifier written inside `stmts`.
 pub fn collect_written_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) -> WriteScanResult {
     collect_written_idents_stmts_with(stmts, out, WriteScanMode::ALL)
@@ -1362,7 +1340,6 @@ pub fn scan_local_rw_usage(stmts: &[Stmt], filter: Option<&HashSet<String>>) -> 
     impl Visit for Scan<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::Raw(_) => self.summary.has_raw = true,
                 Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
                     self.note_write(n);
                     self.visit_expr(e);
@@ -1534,10 +1511,6 @@ impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
 
     fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
         match stmt {
-            Stmt::Raw(_) => {
-                self.has_raw = true;
-                ControlFlow::Break(())
-            }
             Stmt::Switch(disc, cases) if self.scope.in_closure && self.scope.respect_shadowing => {
                 self.visit_expr(disc)?;
                 let mark = self.scope.push_switch(cases);
@@ -1599,7 +1572,7 @@ impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
 
 /// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
 /// `Stmt::FunctionDecl` within `stmts`, parameterized by [`ClosureShadowMode`].
-/// Conservatively returns all of `locals` if verbatim JS (`Stmt::Raw` / `Expr::Raw`) is present.
+/// Conservatively returns all of `locals` if verbatim JS (`Expr::Raw`) is present.
 #[cfg(test)]
 pub fn collect_closure_captured(
     stmts: &[Stmt],
@@ -1741,7 +1714,6 @@ pub fn scan_local_uses<P: LocalUsePolicy>(
 
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::Raw(_) => self.policy.on_raw(),
                 Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs))
                     if !self.scope.in_closure && self.tracks(name) =>
                 {
@@ -2200,23 +2172,25 @@ mod tests {
     #[test]
     fn raw_js_is_conservative_across_all_scanners() {
         let raw_expr = Expr::Raw("/* opaque */".to_owned());
-        let raw_stmt_list = vec![Stmt::Raw("x = 1;".to_owned())];
         let raw_expr_stmts = vec![Stmt::ExprStmt(raw_expr.clone())];
         let locals = set(&["a", "b"]);
         let btree_locals = btree(&["a", "b"]);
 
         let mut out = HashSet::new();
-        assert!(collect_written_idents_stmts(&raw_stmt_list, &mut out).has_raw);
+        assert!(collect_written_idents_stmts(&raw_expr_stmts, &mut out).has_raw);
         assert!(collect_written_idents_expr(&raw_expr, &mut out).has_raw);
         assert!(expr_writes_ident(&raw_expr, "a"));
         assert!(expr_mentions_ident(&raw_expr, "a"));
         assert!(expr_mentions_any_local_ident(&raw_expr, &locals));
 
-        assert!(scan_local_rw_usage(&raw_stmt_list, None).has_raw);
         assert!(scan_local_rw_usage(&raw_expr_stmts, None).has_raw);
 
         assert_eq!(
-            collect_closure_captured(&raw_stmt_list, &locals, ClosureShadowMode::RespectShadowing),
+            collect_closure_captured(
+                &raw_expr_stmts,
+                &locals,
+                ClosureShadowMode::RespectShadowing
+            ),
             locals
         );
         assert_eq!(
@@ -2235,9 +2209,8 @@ mod tests {
             }
         }
         let mut probe = RawProbe(0);
-        scan_local_uses(&raw_stmt_list, &locals, &mut probe);
         scan_local_uses(&raw_expr_stmts, &locals, &mut probe);
-        assert_eq!(probe.0, 2);
+        assert_eq!(probe.0, 1);
     }
 
     #[test]
@@ -2505,7 +2478,6 @@ mod tests {
         assert!(is_zero_num(&neg_zero));
         assert!(!is_pos_zero(&neg_zero));
         assert!(is_pos_zero(&pos_zero));
-        assert!(is_pos_zero(&Expr::RawNum("0".to_owned())));
 
         // Pure atoms vs simple atoms.
         let neg_one = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(1.0)));

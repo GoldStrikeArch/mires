@@ -1713,6 +1713,7 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
         pointer: ptr::window_slot(jsast::id("buf"), jsast::id("off"), 4),
         element: t_u8,
         length: 4,
+        pod_flat: None,
     };
     assert_eq!(
         jsast::expr_to_string(&cx.read_place(&win_place)),
@@ -1726,6 +1727,7 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
         pointer: ptr::owned_field_slot(jsast::id("s"), jsast::string("seeds")),
         element: t_u8,
         length: 4,
+        pod_flat: None,
     };
     assert_eq!(
         jsast::expr_to_string(&cx_dirty.read_place(&owned_small)),
@@ -1735,6 +1737,7 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
         pointer: ptr::owned_field_slot(jsast::id("s"), jsast::string("block")),
         element: t_u8,
         length: 64,
+        pod_flat: None,
     };
     assert_eq!(
         jsast::expr_to_string(&cx_dirty.read_place(&owned_large)),
@@ -2997,5 +3000,843 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
     assert!(
         !js_without.contains("note_prefix"),
         "empty erased_cast_targets must elide note_prefix: {js_without}"
+    );
+}
+
+#[test]
+fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::place::JsPlace;
+    use crate::lower::js::{JsCx, ProgramPlans};
+    use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+    use mires_jir_ssa::repr::{Carrier, CellDef, CellId, Func, RBlock, RTerm, ValueDef};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use rcgjs_object::jir::types::PointerForm;
+
+    let mut interns = Interns::new();
+    let f_a = interns.intern_str("a");
+    let f_b = interns.intern_str("b");
+    let f_h = interns.intern_str("h");
+    let f_rest = interns.intern_str("rest");
+    let s_inner4 = interns.intern_str("Inner4");
+    let s_outer16 = interns.intern_str("Outer16");
+
+    let t_u8 = TypeId(1);
+    let t_arr3 = TypeId(2);
+    let t_arr12 = TypeId(3);
+    let t_arr16 = TypeId(4);
+    let t_inner4 = TypeId(5);
+    let t_outer16 = TypeId(6);
+    let t_slice_outer16 = TypeId(7);
+    let t_slice_arr16 = TypeId(8);
+    let t_ref_outer16 = TypeId(9);
+
+    interns.intern_type(TypeDescriptor {
+        id: t_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: Some(rcgjs_object::jir::types::IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    for (id, len) in [(t_arr3, 3u64), (t_arr12, 12u64), (t_arr16, 16u64)] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u8,
+                length: len,
+            },
+            layout: LayoutFacts::sized(len, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    }
+    let mut inner4_desc = make_struct_desc(
+        t_inner4.0,
+        4,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: t_u8,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: t_arr3,
+                offset: 1,
+            },
+        ],
+        s_inner4,
+    );
+    inner4_desc.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap());
+    inner4_desc.js.needs_clone = true;
+    interns.intern_type(inner4_desc);
+
+    let mut outer16_desc = make_struct_desc(
+        t_outer16.0,
+        16,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_h),
+                ty: t_inner4,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_rest),
+                ty: t_arr12,
+                offset: 4,
+            },
+        ],
+        s_outer16,
+    );
+    outer16_desc.layout = LayoutFacts::sized(16, std::num::NonZeroU64::new(1).unwrap());
+    outer16_desc.js.needs_clone = true;
+    interns.intern_type(outer16_desc);
+
+    for (id, elem) in [(t_slice_outer16, t_outer16), (t_slice_arr16, t_arr16)] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Slice(elem),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: t_ref_outer16,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_outer16,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_outer16,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mut layouts = BTreeMap::new();
+    layouts.insert(
+        t_inner4,
+        PodFlatLayout {
+            elem: PodFlatElem::U8,
+            len: 4,
+            depth: 2,
+            fields: vec![
+                PodFlatFieldKind::ByteLeaf { offset: 0 },
+                PodFlatFieldKind::SubBytes {
+                    offset: 1,
+                    len: 3,
+                    ty: t_arr3,
+                },
+            ],
+            nested_pod_flat: Vec::new(),
+        },
+    );
+    layouts.insert(
+        t_outer16,
+        PodFlatLayout {
+            elem: PodFlatElem::U8,
+            len: 16,
+            depth: 3,
+            fields: vec![
+                PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 4,
+                    ty: t_inner4,
+                },
+                PodFlatFieldKind::SubBytes {
+                    offset: 4,
+                    len: 12,
+                    ty: t_arr12,
+                },
+            ],
+            nested_pod_flat: vec![t_inner4],
+        },
+    );
+    let pod_flat = PodFlatPlan::from_layouts(layouts);
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 410,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_ref_outer16],
+            result: t_u8,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::from(vec![CellDef {
+            ty: t_outer16,
+            boxed: false,
+            origin: OriginId(0),
+        }]),
+        values: IndexVec::from(vec![ValueDef {
+            ty: t_ref_outer16,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        }]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
+    let clean_heap = crate::analysis::heap::HeapPlan {
+        any_boxed: false,
+        non_rc_raw_alloc_reachable: false,
+        ..crate::analysis::heap::HeapPlan::default()
+    };
+    let mut cx = JsCx::with_plans(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        ProgramPlans {
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&clean_heap),
+            pod_flat: Some(&pod_flat),
+            ..ProgramPlans::default()
+        },
+    );
+
+    // 1. *const Outer16 <-> *const [u8; 16] is a zero-cost identity cast.
+    assert_eq!(
+        jsast::expr_to_string(&cx.cast_pointer(t_outer16, t_arr16, jsast::id("p")).unwrap()),
+        "p"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&cx.cast_pointer(t_arr16, t_outer16, jsast::id("p")).unwrap()),
+        "p"
+    );
+
+    // 2. *const [Outer16] -> *const [[u8; 16]] is a zero-Proxy identity cast.
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx.cast_pointer(t_slice_outer16, t_slice_arr16, jsast::id("s"))
+                .unwrap()
+        ),
+        "s"
+    );
+
+    // 3. *const Outer16 -> *const u8 uses unwindow (NOT pod_byte_view), and folds local cell box.
+    let to_u8 = jsast::expr_to_string(&cx.cast_pointer(t_outer16, t_u8, jsast::id("p")).unwrap());
+    assert!(to_u8.contains("__rt.unwindow(p, 16)"), "{to_u8}");
+    assert!(!to_u8.contains("pod_byte_view"), "{to_u8}");
+    let cell_name = plan.cell_names[&CellId(0)].clone();
+    let local_to_u8 = jsast::expr_to_string(
+        &cx.cast_pointer(
+            t_outer16,
+            t_u8,
+            shim_call(ShimHelper::Box, vec![jsast::id(cell_name.clone())]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(local_to_u8, format!("{{ $b: {cell_name}, $o: 0 }}"));
+
+    // 4. *const u8 -> *const Outer16 emits a window slot (NOT pod_unbyte_view).
+    let from_u8 = jsast::expr_to_string(&cx.cast_pointer(t_u8, t_outer16, jsast::id("p")).unwrap());
+    assert!(from_u8.contains("$w: 16"), "{from_u8}");
+    assert!(!from_u8.contains("pod_unbyte_view"), "{from_u8}");
+
+    // 5. Chained projections through Outer16 -> h (Inner4) -> b ([u8; 3]) -> [2] collapse to base[3].
+    let leaf_walk = cx
+        .walk_place(
+            &Root::Cell(CellId(0)),
+            &[
+                Proj::Field {
+                    field: 0,
+                    ty: t_inner4,
+                },
+                Proj::Field {
+                    field: 1,
+                    ty: t_arr3,
+                },
+                Proj::ConstantIndex {
+                    offset: 2,
+                    min_length: 3,
+                    from_end: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&cx.read_place(&leaf_walk.place)),
+        format!("{cell_name}[3]")
+    );
+
+    // 6. SubBytes field (`outer.h`) clones via `.slice` on load (NEVER `.subarray`), aliases via
+    //    `array_ref`/`subarray` on borrow, and aliases via `{ $b, $o, $w }` on raw view.
+    let sub_walk = cx
+        .walk_place(
+            &Root::Cell(CellId(0)),
+            &[Proj::Field {
+                field: 0,
+                ty: t_inner4,
+            }],
+        )
+        .unwrap();
+    assert!(matches!(sub_walk.place, JsPlace::FlatSub { width: 4, .. }));
+    let sub_load = jsast::expr_to_string(&cx.read_place(&sub_walk.place));
+    assert!(sub_load.contains(".slice(0, 4)"), "{sub_load}");
+    assert!(!sub_load.contains(".subarray("), "{sub_load}");
+    assert!(
+        sub_load.contains("new Uint8Array("),
+        "loading PodFlat FlatSub must coerce non-views to Uint8Array: {sub_load}"
+    );
+    let sub_raw = jsast::expr_to_string(
+        &cx.raw_view(
+            &Root::Cell(CellId(0)),
+            &[Proj::Field {
+                field: 0,
+                ty: t_inner4,
+            }],
+            false,
+        )
+        .unwrap(),
+    );
+    assert_eq!(sub_raw, format!("{{ $b: {cell_name}, $o: 0, $w: 4 }}"));
+
+    // 7. deref_read on a window slot of PodFlat coerces to Uint8Array (never plain JS Array).
+    let win_read = jsast::expr_to_string(&cx.deref_read(
+        t_outer16,
+        ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16),
+    ));
+    assert!(win_read.contains(".slice(off, off + 16)"), "{win_read}");
+    assert!(win_read.contains("new Uint8Array("), "{win_read}");
+}
+
+#[test]
+fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keeps_it() {
+    use crate::lower::js::{JsCx, ProgramPlans};
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use rcgjs_object::jir::types::PointerForm;
+
+    let mut interns = Interns::new();
+    let f_val = interns.intern_str("value");
+    let f_strong = interns.intern_str("strong");
+    let f_weak = interns.intern_str("weak");
+    let f_a = interns.intern_str("a");
+    let f_b = interns.intern_str("b");
+    let s_uc = interns.intern_str("UnsafeCell");
+    let s_cell = interns.intern_str("Cell");
+    let s_rc = interns.intern_str("RcInner");
+    let s_pair = interns.intern_str("Pair");
+
+    let t_usize = TypeId(1);
+    let t_unit = TypeId(2);
+    let t_uc = TypeId(3);
+    let t_cell = TypeId(4);
+    let t_rc = TypeId(5);
+    let t_pair = TypeId(6);
+    let t_ptr_usize = TypeId(10);
+    let t_ptr_uc = TypeId(11);
+    let t_ptr_cell = TypeId(12);
+    let t_ptr_rc = TypeId(13);
+    let t_ptr_pair = TypeId(14);
+    let t_slice_usize = TypeId(15);
+    let t_ptr_slice_usize = TypeId(16);
+
+    interns.intern_type(make_usize_desc(t_usize.0));
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_unit,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(make_struct_desc(
+        t_uc.0,
+        4,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(f_val),
+            ty: t_usize,
+            offset: 0,
+        }],
+        s_uc,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_cell.0,
+        4,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(f_val),
+            ty: t_uc,
+            offset: 0,
+        }],
+        s_cell,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_rc.0,
+        8,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_strong),
+                ty: t_cell,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_weak),
+                ty: t_cell,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_val),
+                ty: t_unit,
+                offset: 8,
+            },
+        ],
+        s_rc,
+    ));
+    interns.intern_type(make_struct_desc(
+        t_pair.0,
+        8,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: t_usize,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: t_usize,
+                offset: 4,
+            },
+        ],
+        s_pair,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: t_slice_usize,
+        name: None,
+        kind: TypeKind::Slice(t_usize),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_slice_usize,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    for (id, pt, form) in [
+        (t_ptr_usize, t_usize, PointerForm::Slot),
+        (t_ptr_uc, t_uc, PointerForm::Slot),
+        (t_ptr_cell, t_cell, PointerForm::Slot),
+        (t_ptr_rc, t_rc, PointerForm::Slot),
+        (t_ptr_pair, t_pair, PointerForm::Slot),
+        (t_ptr_slice_usize, t_slice_usize, PointerForm::FatSlice),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: pt,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(
+                if form == PointerForm::FatSlice { 8 } else { 4 },
+                std::num::NonZeroU64::new(4).unwrap(),
+            ),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(form),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    }
+
+    let mk_op = |res: Option<u32>, kind: OpKind| Op {
+        result: res.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let summary = ItemSummary::synthetic_available(JsName::from("offset0_test"), None);
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 9,
+            local_hash: 411,
+        },
+        instantiation: 1,
+    };
+
+    let lower_cast = |func: &Func, from: TypeId, to: TypeId, val: Expr| {
+        let plan = crate::lower::fuse::plan(func, None, &interns.types, &interns, &opts);
+        let mut cx = JsCx::with_plans(
+            func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+        jsast::expr_to_string(&cx.cast_pointer(from, to, val).unwrap())
+    };
+
+    // 1. Read-only `*const RcInner<()> -> *const Cell<usize>` + Deref: zero pod_elem_view!
+    let f_ro = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_rc],
+            result: t_cell,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_ptr_rc), vdef(t_ptr_cell), vdef(t_cell)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_rc,
+                        to: t_ptr_cell,
+                    },
+                ),
+                mk_op(Some(2), OpKind::Deref(ValueId(1))),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+    let ro_box = lower_cast(
+        &f_ro,
+        t_rc,
+        t_cell,
+        shim_call(ShimHelper::Box, vec![jsast::id("rc")]),
+    );
+    assert_eq!(ro_box, "{ $b: rc, $o: \"strong\" }");
+    let ro_ptr = lower_cast(&f_ro, t_rc, t_cell, jsast::id("p"));
+    assert!(!ro_ptr.contains("pod_elem_view"), "{ro_ptr}");
+    assert!(ro_ptr.contains("$o: \"strong\""), "{ro_ptr}");
+
+    // 2. Cell::set (`*const UnsafeCell<usize> -> *mut usize` + StoreThrough) on `__rt.box(uc)`:
+    //    folds directly to `{ $b: uc, $o: "value" }` with zero box & zero pod_elem_view!
+    let f_cell_set = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_uc, t_usize],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_ptr_uc), vdef(t_usize), vdef(t_ptr_usize)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_uc,
+                        to: t_ptr_usize,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(2),
+                        v: ValueId(1),
+                    },
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+    let cell_set_box = lower_cast(
+        &f_cell_set,
+        t_uc,
+        t_usize,
+        shim_call(ShimHelper::Box, vec![jsast::id("uc")]),
+    );
+    assert_eq!(cell_set_box, "{ $b: uc, $o: \"value\" }");
+
+    // 3. Arithmetic `*const Pair -> *const usize` followed by `Offset` MUST keep `pod_elem_view`!
+    let f_arith = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_pair, t_usize],
+            result: t_usize,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_ptr_pair),
+            vdef(t_usize),
+            vdef(t_ptr_usize),
+            vdef(t_ptr_usize),
+            vdef(t_usize),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_pair,
+                        to: t_ptr_usize,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: ValueId(2),
+                        r: ValueId(1),
+                        ty: t_ptr_usize,
+                    },
+                ),
+                mk_op(Some(4), OpKind::Deref(ValueId(3))),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+    let arith_js = lower_cast(&f_arith, t_pair, t_usize, jsast::id("p"));
+    assert!(
+        arith_js.contains("pod_elem_view"),
+        "arithmetic offset cast must keep pod_elem_view: {arith_js}"
+    );
+
+    // 4. Slice construction (`SliceView`) on `*const Pair -> *const usize` MUST keep `pod_elem_view`!
+    let f_slice = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_pair, t_usize],
+            result: t_ptr_slice_usize,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_ptr_pair),
+            vdef(t_usize),
+            vdef(t_ptr_usize),
+            vdef(t_ptr_slice_usize),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_pair,
+                        to: t_ptr_usize,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::SliceView {
+                        ptr: ValueId(2),
+                        len: ValueId(1),
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(3))),
+        }]),
+    };
+    let slice_js = lower_cast(&f_slice, t_pair, t_usize, jsast::id("p"));
+    assert!(
+        slice_js.contains("pod_elem_view"),
+        "slice-building cast must keep pod_elem_view: {slice_js}"
+    );
+
+    // 5. Escaping cast (`Return`) MUST keep `pod_elem_view`!
+    let f_escape = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_pair],
+            result: t_ptr_usize,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_ptr_pair), vdef(t_ptr_usize)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: t_ptr_pair,
+                    to: t_ptr_usize,
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+    let escape_js = lower_cast(&f_escape, t_pair, t_usize, jsast::id("p"));
+    assert!(
+        escape_js.contains("pod_elem_view"),
+        "escaping cast must keep pod_elem_view: {escape_js}"
+    );
+
+    // 6. Chained cast `*const RcInner<()> -> *const Cell<usize> -> *const usize` followed by `Offset`
+    //    MUST keep `pod_elem_view` on BOTH casts!
+    let f_chained_arith = Func {
+        item,
+        sig: Signature {
+            arguments: vec![t_ptr_rc, t_usize],
+            result: t_usize,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_ptr_rc),
+            vdef(t_usize),
+            vdef(t_ptr_cell),
+            vdef(t_ptr_usize),
+            vdef(t_ptr_usize),
+            vdef(t_usize),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_rc,
+                        to: t_ptr_cell,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: t_ptr_cell,
+                        to: t_ptr_usize,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: ValueId(3),
+                        r: ValueId(1),
+                        ty: t_ptr_usize,
+                    },
+                ),
+                mk_op(Some(5), OpKind::Deref(ValueId(4))),
+            ],
+            term: RTerm::Return(Some(ValueId(5))),
+        }]),
+    };
+    let chained_outer_js = lower_cast(&f_chained_arith, t_rc, t_cell, jsast::id("p"));
+    assert!(
+        chained_outer_js.contains("pod_elem_view"),
+        "outer cast feeding chained arithmetic must keep pod_elem_view: {chained_outer_js}"
     );
 }

@@ -1,37 +1,13 @@
-//! Declares a JavaScript interface to `rustc_codegen_js`, so a program can call one without
-//! anybody hand writing the encoding that carries it.
+//! Procedural macros for `js_bindings!`, `#[js_export]`, `#[js_opaque]`, `#[js_interface]`,
+//! `#[derive(ToJs)]`, and `#[derive(FromJs)]` in `mires`.
 //!
-//! ```ignore
-//! #[js_extern(module = "chart.js")]
-//! unsafe extern "C" {
-//!     #[js(new = "Chart")]
-//!     fn chart_new(canvas: &str, config: &Config) -> Chart;
-//!
-//!     #[js(method = "update")]
-//!     fn chart_update(chart: &Chart);
-//!
-//!     #[js(get = "width", nullable)]
-//!     fn chart_width(chart: &Chart) -> Option<f64>;
-//!
-//!     // A browser global, reached through no module at all.
-//!     #[js(global, new = "EventSource")]
-//!     fn event_source(url: &str) -> Source;
-//! }
-//! ```
-//!
-//! Each declaration becomes a marker function: an ordinary Rust `fn` whose body never runs and
-//! whose `link_section` the backend matches on. The declaration is written as a foreign block
-//! because that is the shape a reader expects and the shape the signatures suit; nothing foreign
-//! survives the expansion, and it must not, because rustc has announced that `link_section` on a
-//! foreign function will become a hard error.
-//!
-//! See [`mires_marker_abi::descriptor`] for the encoding and for the shapes.
+//! See [`mires_marker_abi::descriptor`] for the `js_bindings!` descriptor encoding.
 
 use std::collections::BTreeMap;
 
 use mires_marker_abi::descriptor::{
-    BindingRoot, CarrierFact, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier,
-    NonEmptySlotFacts, ObservationFact, ReturnKind, Shape, Slot, SlotFacts,
+    BindingRoot, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier, NonEmptySlotFacts,
+    ObservationFact, ReturnKind, Shape, Slot, SlotFacts,
 };
 use proc_macro::TokenStream;
 use quote::quote;
@@ -39,8 +15,8 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    AngleBracketedGenericArguments, Attribute, FnArg, ForeignItem, GenericArgument, Ident,
-    ItemForeignMod, LitStr, PathArguments, ReturnType, Signature, Token, Type, Visibility,
+    AngleBracketedGenericArguments, Attribute, FnArg, GenericArgument, Ident, LitStr,
+    PathArguments, ReturnType, Signature, Token, Type, Visibility,
 };
 
 mod attr_common;
@@ -52,29 +28,12 @@ mod type_bindings;
 
 use type_bindings::{expand_bindings, Bindings};
 
-/// Declares the JavaScript interface a foreign block describes. See the crate docs.
-#[proc_macro_attribute]
-pub fn js_extern(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let module = match syn::parse::<ModuleArg>(attr) {
-        Ok(arg) => arg.module,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    let block = match syn::parse::<ItemForeignMod>(item) {
-        Ok(block) => block,
-        Err(error) => return error.to_compile_error().into(),
-    };
-    match expand(module.as_ref(), &block) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
-}
-
 /// Declares JavaScript bindings without an unsafe foreign block.
 ///
 /// Supports optional block-level `module = "..";` and `crate = <path>;` headers, followed by any
 /// mix of:
 ///
-/// - Free `fn` declarations carrying `#[js(..)]` (identical to [`js_extern`]).
+/// - Free `fn` declarations carrying `#[js(..)]`.
 /// - Opaque host handle `type Foo;` / `type Signal<T>;` declarations (expanded via `#[js_opaque]`
 ///   semantics with automatic `Clone` / `Copy` and `HostValue`).
 /// - Type-attached inherent `impl Foo { ... }` blocks declaring constructors, instance methods,
@@ -171,34 +130,6 @@ pub fn derive_from_js(item: TokenStream) -> TokenStream {
     match codec::expand_derive_from_js(item.into()) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
-    }
-}
-
-/// The attribute's own argument: `module = "chart.js"`, or nothing for a global.
-struct ModuleArg {
-    module: Option<ModuleSpecifier>,
-}
-
-impl Parse for ModuleArg {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.is_empty() {
-            return Ok(Self { module: None });
-        }
-        let key: Ident = input.parse()?;
-        if key != "module" {
-            return Err(syn::Error::new(
-                key.span(),
-                "`js_extern` takes `module = \"..\"`, or nothing for a global",
-            ));
-        }
-        input.parse::<Token![=]>()?;
-        let value: LitStr = input.parse()?;
-        if !input.is_empty() {
-            return Err(input.error("`js_extern` takes one argument"));
-        }
-        Ok(Self {
-            module: ModuleSpecifier::from_string(value.value()),
-        })
     }
 }
 
@@ -656,19 +587,7 @@ impl Parse for JsEntry {
     }
 }
 
-/// One parameter's `#[js(..)]`: what the host does with that argument.
-///
-/// ```ignore
-/// js_bindings! {
-///     #[js(method = "write")]
-///     fn write(sink: &Sink, #[js(reads, accepts(host_string))] text: &str);
-/// }
-/// ```
-///
-/// `accepts(..)` names the carriers the host takes the value in unchanged; every other entry is a
-/// bare word naming how the host observes it. A parameter with no attribute says nothing, which is
-/// what every declaration written before this existed says, and the consumer classifies it from
-/// its Rust type instead.
+/// One parameter's `#[js(..)]`: effect annotations for that argument (`throws`).
 struct SlotAttr(NonEmptySlotFacts);
 
 impl Parse for SlotAttr {
@@ -676,33 +595,16 @@ impl Parse for SlotAttr {
         let mut facts = SlotFacts::EMPTY;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            if key == "accepts" {
-                let carriers;
-                syn::parenthesized!(carriers in input);
-                for name in Punctuated::<Ident, Token![,]>::parse_terminated(&carriers)? {
-                    let carrier = CarrierFact::from_word(&name.to_string()).ok_or_else(|| {
-                        syn::Error::new(
-                            name.span(),
-                            format!(
-                                "`{name}` is not a carrier: {}",
-                                format_words(CarrierFact::all().map(CarrierFact::word))
-                            ),
-                        )
-                    })?;
-                    facts = facts.with_carrier(carrier);
-                }
-            } else {
-                let obs = ObservationFact::from_word(&key.to_string()).ok_or_else(|| {
-                    syn::Error::new(
-                        key.span(),
-                        format!(
-                            "`{key}` is not a parameter fact: `accepts(..)`, {}",
-                            format_words(ObservationFact::all().map(ObservationFact::word))
-                        ),
-                    )
-                })?;
-                facts = facts.with_observation(obs);
-            }
+            let obs = ObservationFact::from_word(&key.to_string()).ok_or_else(|| {
+                syn::Error::new(
+                    key.span(),
+                    format!(
+                        "`{key}` is not a parameter fact: {}",
+                        format_words(ObservationFact::all().map(ObservationFact::word))
+                    ),
+                )
+            })?;
+            facts = facts.with_observation(obs);
             if input.is_empty() {
                 break;
             }
@@ -760,30 +662,7 @@ fn take_slots(signature: &mut Signature) -> syn::Result<BTreeMap<Slot, NonEmptyS
     Ok(slots)
 }
 
-/// The marker functions a block expands to.
-fn expand(
-    module: Option<&ModuleSpecifier>,
-    block: &ItemForeignMod,
-) -> syn::Result<proc_macro2::TokenStream> {
-    let mut out = proc_macro2::TokenStream::new();
-    for item in &block.items {
-        let ForeignItem::Fn(function) = item else {
-            return Err(syn::Error::new(
-                item.span(),
-                "`js_extern` declares functions and nothing else",
-            ));
-        };
-        out.extend(marker(
-            module,
-            &function.attrs,
-            &function.vis,
-            &function.sig,
-        )?);
-    }
-    Ok(out)
-}
-
-/// Parsed parts of one `#[js_extern]` / `js_bindings!` function declaration before validation.
+/// Parsed parts of one `js_bindings!` function declaration before validation.
 struct ParsedDecl<'a> {
     block_module: Option<&'a ModuleSpecifier>,
     js: JsAttr,
@@ -1123,11 +1002,12 @@ pub(crate) fn is_js_name(name: &str) -> bool {
 mod tests {
     use super::export::{expand_export, JS_RESERVED_WORDS};
     use super::*;
+    use syn::{ForeignItem, ItemForeignMod};
 
     fn descriptor(module: &str, source: &str) -> Result<String, String> {
-        let block: ItemForeignMod = syn::parse_str(source).expect("the block parses");
+        let block: syn::ItemForeignMod = syn::parse_str(source).expect("the block parses");
         let function = match &block.items[0] {
-            ForeignItem::Fn(function) => function,
+            syn::ForeignItem::Fn(function) => function,
             _ => panic!("the fixture declares a function"),
         };
         let spec = ModuleSpecifier::new(module);
@@ -1673,16 +1553,13 @@ mod tests {
                 #[js(method = "write")]
                 fn write(
                     sink: JsValue,
-                    #[js(reads, accepts(host_string, scalar))] text: &str,
-                    #[js(retains, mutates)] buffer: &mut [u8],
+                    #[js(throws)] text: &str,
                 );
             "#,
         )
         .unwrap();
         let text = expand_bindings(&bindings).unwrap().to_string();
-        // Parameter 1 reads and takes a host string or a scalar; parameter 2 keeps what it writes
-        // through. Parameter 0 said nothing, so it is not written at all.
-        assert!(text.contains("rcgjs.ext.3.s-.1hcr,2mt.0,5.write"), "{text}");
+        assert!(text.contains("rcgjs.ext.3.s-.1x.0,5.write"), "{text}");
         // `#[js(..)]` is not an attribute rustc knows, so nothing of it survives the expansion.
         assert!(!text.contains("# [js"), "{text}");
         assert!(text.contains("text : & str"), "{text}");
@@ -1693,10 +1570,8 @@ mod tests {
         for (attr, why) in [
             ("#[js(reeds)]", "not a parameter fact"),
             ("#[js(host_string)]", "not a parameter fact"),
-            ("#[js(accepts(reads))]", "not a carrier"),
-            ("#[js(accepts(host_strings))]", "not a carrier"),
             ("#[js()]", "says at least one thing"),
-            ("#[js(reads)] #[js(owns)]", "one `#[js(..)]`"),
+            ("#[js(throws)] #[js(throws)]", "one `#[js(..)]`"),
         ] {
             let source = format!(
                 r#"unsafe extern "C" {{ #[js(method = "m")] fn f(a: u32, {attr} b: u32); }}"#

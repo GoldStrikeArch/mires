@@ -347,8 +347,12 @@ if [ "$touch_compiler" -eq 1 ]; then
 	step "Incremental compiler build (scripts/build.sh --locked)"
 	bash scripts/build.sh --locked
 
-	step "Round-2 regression check (--mode both)"
-	python3 scripts/check-round2-open.py --mode both
+	step "Core -Oz + MIR-inline regression subset"
+	SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+	SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
+		bash scripts/test.sh --require-core \
+		517_round2_array_rest_write 518_round2_large_enum_copy \
+		519_round2_static_projection_cycle 520_round2_static_proto_field
 
 	step "Standalone contract check"
 	node scripts/standalone-check.mjs

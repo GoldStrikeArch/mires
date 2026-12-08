@@ -591,7 +591,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     ) -> Vec<(StrId, DirectItemRef)> {
         let (helper, argument) = match intrinsic {
             HostIntrinsic::Spawn | HostIntrinsic::SpawnScoped => ("poll_once", 0),
-            HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise => ("poll_result", 0),
+            HostIntrinsic::FuturePromise => ("poll_result", 0),
             _ => return Vec::new(),
         };
         let Some(argument) = args.get(argument) else {

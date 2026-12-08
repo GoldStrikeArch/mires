@@ -253,7 +253,7 @@ fn link_item<const N: usize>(
 
 /// Spells every BigInt constant of the function `decl` as its binding's name, and adds the digits
 /// of each one it names to `used`. A constant [`BigIntNames::name`] refuses keeps its inline
-/// spelling. Verbatim JavaScript (`Expr::Raw`, `Stmt::Raw`) is opaque and left alone.
+/// spelling. Verbatim JavaScript (`Expr::Raw`) is opaque and left alone.
 ///
 /// The first constant an activation of the function can evaluate on each path is guarded,
 /// `(<ok>?<name>:<no>())`, which throws exactly where the inline `BigInt("…")` would have thrown on
@@ -347,7 +347,6 @@ impl Hoist<'_> {
             | Stmt::Break(_)
             | Stmt::Import { .. }
             | Stmt::Comment(_)
-            | Stmt::Raw(_)
             | Stmt::Loc(_) => guarded,
         }
     }
@@ -442,7 +441,6 @@ impl Hoist<'_> {
                 guarded
             }
             Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::Str(_)
             | Expr::Bool(_)
             | Expr::Undefined
@@ -730,7 +728,7 @@ mod tests {
             jsast::num(f64::INFINITY),
             jsast::num(18_014_398_509_481_984.0),
             jsast::id("a"),
-            jsast::raw_num("33"),
+            Expr::Raw("33".to_owned()),
         ] {
             assert_eq!(integer_literal(&refused), None, "{refused:?}");
         }

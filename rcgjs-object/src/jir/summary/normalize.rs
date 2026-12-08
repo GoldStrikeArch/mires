@@ -7,10 +7,9 @@ use crate::jir::interns::{BytesId, Interns, StrId};
 use crate::jir::origin::{SourceFact, SourceFactId};
 use crate::jir::semantic::{
     AbiSignature, AssertMessage, BasicBlock, BlockId, Body, Call, CallSemantic, Callee, ConstTree,
-    Constant, DirectItemRef, DropGlue, FnBody, GlobalReference, HostPayload, Local, LocalId,
-    LocalRole, Operand, OperandKind, Place, Projection, Rvalue, Signature, SpreadArgument,
-    Statement, StatementKind, StaticBody, StaticRef, StaticStep, Terminator, Unwind, VtableBody,
-    VtableMethod,
+    Constant, DirectItemRef, DropGlue, FnBody, GlobalReference, HostPayload, LocalId, LocalRole,
+    Operand, OperandKind, Place, Projection, Rvalue, Signature, SpreadArgument, Statement,
+    StatementKind, StaticBody, StaticRef, StaticStep, Terminator, Unwind, VtableBody, VtableMethod,
 };
 use crate::jir::JIR_SCHEMA;
 
@@ -115,42 +114,176 @@ impl NormalizedBody {
 /// Domain separation, so a normalized body hash can never collide with a blob hash by accident.
 const HASH_DOMAIN: &[u8] = b"rcgjs.jir.body.normalized\0";
 
+trait RawId: Copy + Eq {
+    fn raw(self) -> u32;
+}
+
+impl RawId for StrId {
+    #[inline]
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl RawId for BytesId {
+    #[inline]
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl RawId for SourceFactId {
+    #[inline]
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+const SMALL_MAP_LINEAR_LIMIT: usize = 16;
+
+/// Small-to-large deterministic lookup map for per-body intern ID remapping.
+///
+/// Allocates nothing when empty, uses a compact linear scan for the typical small number of
+/// distinct intern references per function, and promotes to an open-addressed table for large
+/// bodies. Never iterated, so insertion/hash layout cannot affect output determinism.
+enum SmallIdMap<K, V> {
+    Linear(Vec<(K, V)>),
+    Table {
+        slots: Vec<Option<(K, V)>>,
+        len: usize,
+    },
+}
+
+impl<K: RawId, V: Copy> SmallIdMap<K, V> {
+    fn new() -> Self {
+        Self::Linear(Vec::new())
+    }
+
+    #[inline]
+    fn get(&self, key: K) -> Option<V> {
+        match self {
+            Self::Linear(entries) => entries.iter().find_map(|&(k, v)| (k == key).then_some(v)),
+            Self::Table { slots, .. } => {
+                let mask = slots.len() - 1;
+                let mut idx = (key.raw().wrapping_mul(2_654_435_761) as usize) & mask;
+                loop {
+                    match slots[idx] {
+                        Some((k, v)) if k == key => return Some(v),
+                        Some(_) => idx = (idx + 1) & mask,
+                        None => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        match self {
+            Self::Linear(entries) => {
+                for (k, v) in entries.iter_mut() {
+                    if *k == key {
+                        *v = value;
+                        return;
+                    }
+                }
+                if entries.len() < SMALL_MAP_LINEAR_LIMIT {
+                    entries.push((key, value));
+                    return;
+                }
+                let mut slots = vec![None; 64];
+                let mut len = 0usize;
+                for (k, v) in entries.drain(..) {
+                    Self::table_insert(&mut slots, &mut len, k, v);
+                }
+                Self::table_insert(&mut slots, &mut len, key, value);
+                *self = Self::Table { slots, len };
+            }
+            Self::Table { slots, len } => {
+                if (*len + 1) * 2 > slots.len() {
+                    let mut next = vec![None; slots.len() * 2];
+                    let mut next_len = 0usize;
+                    for (k, v) in slots.drain(..).flatten() {
+                        Self::table_insert(&mut next, &mut next_len, k, v);
+                    }
+                    *slots = next;
+                    *len = next_len;
+                }
+                Self::table_insert(slots, len, key, value);
+            }
+        }
+    }
+
+    fn table_insert(slots: &mut [Option<(K, V)>], len: &mut usize, key: K, value: V) {
+        let mask = slots.len() - 1;
+        let mut idx = (key.raw().wrapping_mul(2_654_435_761) as usize) & mask;
+        loop {
+            match &mut slots[idx] {
+                Some((k, v)) if *k == key => {
+                    *v = value;
+                    return;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                slot @ None => {
+                    *slot = Some((key, value));
+                    *len += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// The rewriting state: one pass over a body, assigning dense ids as it goes.
 struct Normalizer<'a> {
     interns: &'a Interns,
-    blocks: BTreeMap<BlockId, BlockId>,
-    locals: BTreeMap<LocalId, LocalId>,
+    blocks: Vec<Option<BlockId>>,
+    blocks_overflow: BTreeMap<BlockId, BlockId>,
+    locals: Vec<Option<LocalId>>,
+    locals_overflow: BTreeMap<LocalId, LocalId>,
+    used_locals: Vec<LocalId>,
     next_local: u32,
     strings: Vec<String>,
-    string_index: BTreeMap<StrId, StrId>,
+    string_index: SmallIdMap<StrId, StrId>,
     bytes: Vec<Vec<u8>>,
-    bytes_index: BTreeMap<BytesId, BytesId>,
+    bytes_index: SmallIdMap<BytesId, BytesId>,
     source_facts: Vec<SourceFact>,
-    source_fact_index: BTreeMap<SourceFactId, SourceFactId>,
+    source_fact_index: SmallIdMap<SourceFactId, SourceFactId>,
 }
 
 impl<'a> Normalizer<'a> {
     fn new(interns: &'a Interns) -> Normalizer<'a> {
         Normalizer {
             interns,
-            blocks: BTreeMap::new(),
-            locals: BTreeMap::new(),
+            blocks: Vec::new(),
+            blocks_overflow: BTreeMap::new(),
+            locals: Vec::new(),
+            locals_overflow: BTreeMap::new(),
+            used_locals: Vec::new(),
             next_local: 0,
             strings: Vec::new(),
-            string_index: BTreeMap::new(),
+            string_index: SmallIdMap::new(),
             bytes: Vec::new(),
-            bytes_index: BTreeMap::new(),
+            bytes_index: SmallIdMap::new(),
             source_facts: Vec::new(),
-            source_fact_index: BTreeMap::new(),
+            source_fact_index: SmallIdMap::new(),
         }
     }
 
     fn run(mut self, body: &Body) -> NormalizedBody {
         let normalized_body = match body {
             Body::Function(func) => {
+                self.blocks.resize(func.blocks.len(), None);
+                self.locals.resize(func.locals.len(), None);
+                self.used_locals.reserve(func.locals.len());
+
                 let order = reverse_postorder(body);
                 for (position, &id) in order.iter().enumerate() {
-                    self.blocks.insert(id, BlockId(position as u32));
+                    let mapped = BlockId(position as u32);
+                    if let Some(slot) = self.blocks.get_mut(id.0 as usize) {
+                        *slot = Some(mapped);
+                    } else {
+                        self.blocks_overflow.insert(id, mapped);
+                    }
                 }
                 // The return local and the arguments hold their positions: they are the JavaScript
                 // parameter shape, not an internal numbering.
@@ -202,19 +335,11 @@ impl<'a> Normalizer<'a> {
                     },
                 };
 
-                // Only the locals the surviving body mentions, in their new order.
-                let mut locals: Vec<(LocalId, Local)> = func
-                    .locals
-                    .iter_enumerated()
-                    .filter_map(|(old_id, local)| {
-                        self.locals.get(&old_id).map(|&new_id| (new_id, *local))
-                    })
-                    .collect();
-                locals.sort_by_key(|(new_id, _)| *new_id);
+                // Only the locals the surviving body mentions, already in their assigned new order.
                 let locals = crate::index_vec::IndexVec::from(
-                    locals
-                        .into_iter()
-                        .map(|(_, local)| local)
+                    self.used_locals
+                        .iter()
+                        .map(|&old_id| func.locals[old_id])
                         .collect::<Vec<_>>(),
                 );
                 Body::Function(FnBody {
@@ -256,28 +381,42 @@ impl<'a> Normalizer<'a> {
 
     // -- id remapping --
 
+    #[inline]
     fn block(&self, id: BlockId) -> BlockId {
         // A branch to a block the walk did not reach cannot be taken; it keeps a distinct id far
         // above the reachable range so it stays a difference rather than an aliasing accident.
         self.blocks
-            .get(&id)
+            .get(id.0 as usize)
             .copied()
+            .flatten()
+            .or_else(|| self.blocks_overflow.get(&id).copied())
             .unwrap_or(BlockId(u32::MAX - id.0.min(u32::MAX - 1)))
     }
 
+    #[inline]
     fn local(&mut self, id: LocalId) -> LocalId {
-        if let Some(mapped) = self.locals.get(&id) {
-            return *mapped;
+        if let Some(slot) = self.locals.get_mut(id.0 as usize) {
+            if let Some(mapped) = *slot {
+                return mapped;
+            }
+            let mapped = LocalId(self.next_local);
+            self.next_local += 1;
+            *slot = Some(mapped);
+            self.used_locals.push(id);
+            return mapped;
+        }
+        if let Some(&mapped) = self.locals_overflow.get(&id) {
+            return mapped;
         }
         let mapped = LocalId(self.next_local);
         self.next_local += 1;
-        self.locals.insert(id, mapped);
+        self.locals_overflow.insert(id, mapped);
         mapped
     }
 
     fn string(&mut self, id: StrId) -> StrId {
-        if let Some(mapped) = self.string_index.get(&id) {
-            return *mapped;
+        if let Some(mapped) = self.string_index.get(id) {
+            return mapped;
         }
         let value = match self.interns.str(id) {
             Some(value) => value.to_owned(),
@@ -290,8 +429,8 @@ impl<'a> Normalizer<'a> {
     }
 
     fn blob(&mut self, id: BytesId) -> BytesId {
-        if let Some(mapped) = self.bytes_index.get(&id) {
-            return *mapped;
+        if let Some(mapped) = self.bytes_index.get(id) {
+            return mapped;
         }
         let value = match self.interns.bytes(id) {
             Some(value) => value.to_vec(),
@@ -304,8 +443,8 @@ impl<'a> Normalizer<'a> {
     }
 
     fn source_fact(&mut self, id: SourceFactId) -> SourceFactId {
-        if let Some(mapped) = self.source_fact_index.get(&id) {
-            return *mapped;
+        if let Some(mapped) = self.source_fact_index.get(id) {
+            return mapped;
         }
         let fact = self.interns.source_fact(id).cloned();
         let fact = match fact {
@@ -777,6 +916,92 @@ pub fn successors(terminator: &Terminator) -> Vec<BlockId> {
     targets
 }
 
+enum InlineSuccs {
+    Small { buf: [BlockId; 3], len: u8 },
+    Large(Vec<BlockId>),
+}
+
+impl InlineSuccs {
+    fn empty() -> Self {
+        Self::Small {
+            buf: [BlockId(0); 3],
+            len: 0,
+        }
+    }
+
+    fn of(terminator: &Terminator) -> Self {
+        let mut buf = [BlockId(0); 3];
+        let mut len = 0usize;
+        let mut push = |block: BlockId| {
+            buf[len] = block;
+            len += 1;
+        };
+        match terminator {
+            Terminator::Goto(target)
+            | Terminator::FalseEdge { real: target, .. }
+            | Terminator::FalseUnwind { real: target, .. } => push(*target),
+            Terminator::Switch {
+                targets: arms,
+                otherwise,
+                ..
+            } => {
+                if arms.len() <= 2 {
+                    for &(_, target) in arms {
+                        push(target);
+                    }
+                    push(*otherwise);
+                } else {
+                    return Self::Large(successors(terminator));
+                }
+            }
+            Terminator::Call(call) => {
+                if let Some(target) = call.target {
+                    push(target);
+                }
+                if let Unwind::Cleanup(block) = call.unwind {
+                    push(block);
+                }
+            }
+            Terminator::Drop {
+                target,
+                unwind,
+                async_drop,
+                ..
+            } => {
+                push(*target);
+                if let Some(block) = *async_drop {
+                    push(block);
+                }
+                if let Unwind::Cleanup(block) = *unwind {
+                    push(block);
+                }
+            }
+            Terminator::Assert { target, unwind, .. } => {
+                push(*target);
+                if let Unwind::Cleanup(block) = *unwind {
+                    push(block);
+                }
+            }
+            Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_) => {}
+        }
+        Self::Small {
+            buf,
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[BlockId] {
+        match self {
+            Self::Small { buf, len } => &buf[..usize::from(*len)],
+            Self::Large(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// The reachable blocks in reverse postorder from the entry block (`blocks[0]`).
 ///
 /// Reverse postorder rather than the order the blocks happen to be stored in: two passes that
@@ -792,21 +1017,36 @@ pub fn reverse_postorder(body: &Body) -> Vec<BlockId> {
     let children_of = |id: BlockId| {
         func.blocks
             .get(id)
-            .map(|block| successors(&block.terminator))
-            .unwrap_or_default()
+            .map(|block| InlineSuccs::of(&block.terminator))
+            .unwrap_or_else(InlineSuccs::empty)
     };
     let mut postorder = Vec::with_capacity(func.blocks.len());
-    let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+    let mut seen = vec![false; func.blocks.len()];
+    let mut seen_overflow: BTreeSet<BlockId> = BTreeSet::new();
+    let mut mark_seen = |id: BlockId| -> bool {
+        if let Some(slot) = seen.get_mut(id.0 as usize) {
+            if *slot {
+                false
+            } else {
+                *slot = true;
+                true
+            }
+        } else {
+            seen_overflow.insert(id)
+        }
+    };
     // (block, its successors, index of the next successor to visit); an explicit stack, because a
     // body can be deeper than the native one.
-    let mut stack: Vec<(BlockId, Vec<BlockId>, usize)> = Vec::new();
-    seen.insert(entry);
+    let mut stack: Vec<(BlockId, InlineSuccs, usize)> =
+        Vec::with_capacity(func.blocks.len().min(64));
+    mark_seen(entry);
     stack.push((entry, children_of(entry), 0));
     while let Some((block, children, next)) = stack.last_mut() {
-        if *next < children.len() {
-            let child = children[*next];
+        let slice = children.as_slice();
+        if *next < slice.len() {
+            let child = slice[*next];
             *next += 1;
-            if seen.insert(child) {
+            if mark_seen(child) {
                 stack.push((child, children_of(child), 0));
             }
         } else {
@@ -816,4 +1056,74 @@ pub fn reverse_postorder(body: &Body) -> Vec<BlockId> {
     }
     postorder.reverse();
     postorder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::semantic::{BodySemantic, DefinitionId, ItemId, Local};
+    use crate::jir::types::TypeId;
+
+    #[test]
+    fn small_id_map_matches_btree_across_promotion_and_max_key() {
+        let mut small = SmallIdMap::new();
+        let mut reference = BTreeMap::new();
+        let keys: Vec<StrId> = (0..120u32)
+            .map(StrId)
+            .chain(std::iter::once(StrId(u32::MAX)))
+            .collect();
+        for (i, &key) in keys.iter().enumerate() {
+            let val = StrId(i as u32);
+            small.insert(key, val);
+            reference.insert(key, val);
+            for &probe in &keys[..=i] {
+                assert_eq!(small.get(probe), reference.get(&probe).copied());
+            }
+            assert_eq!(small.get(StrId(999_999)), None);
+        }
+    }
+
+    #[test]
+    fn normalizer_handles_out_of_range_ids_without_panicking() {
+        let interns = Interns::new();
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: TypeId(1),
+                abi: AbiSignature::default(),
+            },
+            locals: crate::index_vec::IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: TypeId(1),
+            }]),
+            blocks: crate::index_vec::IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(42),
+                            projection: Vec::new(),
+                            ty: TypeId(1),
+                        },
+                        value: Rvalue::Use(Operand {
+                            ty: TypeId(1),
+                            kind: OperandKind::Constant(Constant::String(StrId(777))),
+                        }),
+                    },
+                }],
+                terminator: Terminator::Goto(BlockId(99)),
+            }]),
+        });
+        let normalized = NormalizedBody::of(&body, &interns);
+        assert_eq!(normalized.hash(), semantic_hash(&body, &interns));
+        assert_eq!(normalized.strings, vec!["\u{0}unresolved-string:777"]);
+    }
 }

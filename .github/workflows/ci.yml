@@ -132,12 +132,14 @@ jobs:
           rm -f compiler-bundle.tar
       - run: npm ci --ignore-scripts
       - name: Run core-tests suite
-        run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/test.sh --require-core
-      - name: Safe-Rust regression gates (known-gaps, round1-open, round2-open)
+        run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core
+      - name: Run -Oz + MIR-inline regression subset
         run: |
-          python3 scripts/check-known-gaps.py
-          python3 scripts/check-round1-open.py
-          python3 scripts/check-round2-open.py --mode both
+          SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+          SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
+            bash scripts/test.sh --require-core \
+            517_round2_array_rest_write 518_round2_large_enum_copy \
+            519_round2_static_projection_cycle 520_round2_static_proto_field
       - run: node scripts/standalone-check.mjs
       - name: Cleanup & unwinding suites
         run: |

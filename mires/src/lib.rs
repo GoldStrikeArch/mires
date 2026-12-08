@@ -73,20 +73,20 @@ macro_rules! js {
     };
 }
 pub use mires_js::{
-    abort, await_promise, callback, callback0, callback1, callback2, callback3, callback4,
-    callback_mut, callback_once, collections, construct, from_json_js, from_json_str,
-    future_to_promise, import_chunk, import_chunk_typed, invoke, js_bindings, js_exception_message,
-    js_export, js_extern, js_init, js_interface, js_once, js_opaque, json_parse, json_parse_js,
-    json_stringify, marshal_from_js, marshal_from_js_unchecked, marshal_from_json,
-    marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js, spawn_local,
-    spawn_local_catch, spawn_local_scoped, spawn_local_scoped_catch, throw_value, to_json_js,
-    to_json_string, try_host, web, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once,
-    yield_task, DisposableCallback, DisposableFn, FromJs, HostBox, HostBoxError, HostCallReturn,
-    HostHandle, HostReturn, HostValue, InitialPoll, IntoJsCallback, IntoJsMutCallback,
-    IntoJsOnceCallback, IntoScopedJsCallback, IntoScopedJsMutCallback, IntoScopedJsOnceCallback,
-    JsArray, JsArrayGetError, JsBTreeMapEntries, JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs,
-    JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array, JsValue, Promise, PromiseFuture,
-    ReactiveOwner, SpawnScope, ToJs, TypedPromise, TypedPromiseFuture, YieldTask,
+    abort, await_promise, callback, callback_mut, callback_once, collections, construct,
+    from_json_js, from_json_str, future_to_promise, import_chunk, import_chunk_typed, invoke,
+    js_bindings, js_exception_message, js_export, js_init, js_interface, js_once, js_opaque,
+    json_parse, json_parse_js, json_stringify, marshal_from_js, marshal_from_js_unchecked,
+    marshal_from_json, marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js,
+    spawn_local, spawn_local_catch, spawn_local_scoped, spawn_local_scoped_catch, throw_value,
+    to_json_js, to_json_string, try_host, web, with_scoped_fn, with_scoped_fn_mut,
+    with_scoped_fn_once, yield_task, DisposableCallback, DisposableFn, FromJs, HostBox,
+    HostBoxError, HostCallReturn, HostHandle, HostReturn, HostValue, InitialPoll, IntoJsCallback,
+    IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback, IntoScopedJsMutCallback,
+    IntoScopedJsOnceCallback, JsArray, JsArrayGetError, JsBTreeMapEntries, JsBTreeSetEntries,
+    JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array,
+    JsValue, Promise, PromiseFuture, ReactiveOwner, SpawnScope, ToJs, TypedPromise,
+    TypedPromiseFuture, YieldTask,
 };
 
 /// Fast pure-AST JS object/array/slot/property and raw opaque value primitives lowered directly by
@@ -277,12 +277,6 @@ mod tests {
         fn host_only_max(a: f64, b: f64) -> f64;
     }
 
-    #[js_extern]
-    unsafe extern "C" {
-        #[js(call = "Math.min")]
-        fn host_only_min(a: f64, b: f64) -> f64;
-    }
-
     #[test]
     fn js_error_construction_display_and_conversions() {
         let from_new = JsError::new("something went wrong");
@@ -348,14 +342,6 @@ mod tests {
     )]
     fn js_bindings_panic_cleanly_when_called_on_host() {
         let _ = host_only_max(1.0, 2.0);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "mires JS binding 'host_only_min' is only available on the mires JS target"
-    )]
-    fn js_extern_panics_cleanly_when_called_on_host() {
-        let _ = host_only_min(1.0, 2.0);
     }
 
     fn poll_ready<F: Future>(future: F) -> F::Output {

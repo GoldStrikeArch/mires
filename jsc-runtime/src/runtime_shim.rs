@@ -1184,17 +1184,11 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         assert_eq!(seen.len(), shim.order.len());
         assert_eq!(seen.len(), shim.members.len());
 
-        // 2) Every `__rt.<name>` referenced inside `runtime/shim.js` exists in `shim.members`
-        //    (except compiler-elided virtual `native_str_wf`, only used by legacy UTF-16
-        //    `str_to_lowercase` / `str_to_uppercase`).
+        // 2) Every `__rt.<name>` referenced inside `runtime/shim.js` exists in `shim.members`.
         for (owner, statement) in &shim.members {
             for target in referenced_members(statement) {
-                if shim.members.contains_key(&target) {
-                    continue;
-                }
                 assert!(
-                    target == "native_str_wf"
-                        && matches!(owner.as_str(), "str_to_lowercase" | "str_to_uppercase"),
+                    shim.members.contains_key(&target),
                     "shim member `{owner}` references undefined `__rt.{target}`"
                 );
             }
@@ -1206,7 +1200,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "bstr_str_in",
             "fstr_str_in",
             "js_panic_error",
-            "js_throw_error",
             "u8array_length",
         ] {
             let src = shim
@@ -1231,7 +1224,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "bstr_sub_from",
             "bstr_sub_to",
             "js_panic_error",
-            "js_throw_error",
             "js_catch_unwind",
             "u8array_length",
             "u8array_into_bytes",

@@ -18,7 +18,7 @@ use super::super::ast_util::{self, LocalUseMatch, LocalUsePolicy, LocalWrite, Wr
 fn is_numeric_offset_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Num(n) => n.is_finite() && !(*n == 0.0 && n.is_sign_negative()),
-        Expr::RawNum(_) | Expr::Ident(_) | Expr::Member(_, _) | Expr::Index(_, _) => true,
+        Expr::Ident(_) | Expr::Member(_, _) | Expr::Index(_, _) => true,
         Expr::Unary(UnOp::BitNot, inner) => is_numeric_offset_expr(inner),
         Expr::Unary(UnOp::Neg, inner) => {
             !ast_util::is_pos_zero(inner) && is_numeric_offset_expr(inner)
@@ -101,13 +101,12 @@ fn is_base_atom(expr: &Expr) -> bool {
 }
 
 fn is_simple_idx(expr: &Expr) -> bool {
-    matches!(expr, Expr::Num(_) | Expr::RawNum(_)) || is_base_atom(expr)
+    matches!(expr, Expr::Num(_)) || is_base_atom(expr)
 }
 
 fn is_nonneg_num_lit(expr: &Expr) -> Option<f64> {
     match expr {
         Expr::Num(n) if n.is_finite() && !(*n == 0.0 && n.is_sign_negative()) => Some(*n),
-        Expr::RawNum(s) if s == "0" => Some(0.0),
         _ => None,
     }
 }
@@ -779,7 +778,7 @@ fn is_v_off_index(expr: &Expr, name: &str) -> bool {
 
 fn is_pure_len_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Ident(_) | Expr::Num(_) => true,
         Expr::Member(obj, _) => is_pure_len_expr(obj),
         _ => false,
     }

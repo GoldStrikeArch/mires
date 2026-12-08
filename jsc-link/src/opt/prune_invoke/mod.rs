@@ -216,8 +216,6 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
                 | MapIntrinsic::Has
                 | MapIntrinsic::Set
                 | MapIntrinsic::Del
-                | MapIntrinsic::Get
-                | MapIntrinsic::GetMut
                 | MapIntrinsic::TryGet
                 | MapIntrinsic::TryGetMut
                 | MapIntrinsic::Keys
@@ -263,9 +261,6 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
                     | HostIntrinsic::Throw
                     | HostIntrinsic::Uint8ArrayLength
                     | HostIntrinsic::Uint8ArrayIntoBytes
-                    | HostIntrinsic::Base64Url
-                    | HostIntrinsic::Base64UrlNative
-                    | HostIntrinsic::Base64UrlSupported
                     | HostIntrinsic::ObjLit
                     | HostIntrinsic::SlotGet
                     | HostIntrinsic::SlotSet
@@ -291,7 +286,6 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
                     | HostIntrinsic::Spawn
                     | HostIntrinsic::SpawnScoped
                     | HostIntrinsic::FuturePromise
-                    | HostIntrinsic::FutureNativePromise
                     | HostIntrinsic::BoxNew
                     | HostIntrinsic::BoxRef
                     | HostIntrinsic::BoxMut

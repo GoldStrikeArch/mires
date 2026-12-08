@@ -165,10 +165,11 @@ pub fn rust_entry() {
         matches!(bytes.copy_from(bytes, 1), Err(value) if value.is_error()),
     );
 
-    let getter = mires_js::callback0(|| {
+    let getter = mires_js::callback(|| {
         report("lazy-getter", true);
         JsValue::erase("lazy-value")
-    });
+    })
+    .as_value();
     let descriptor = object();
     set_get(descriptor, getter);
     set_enumerable(descriptor, true);

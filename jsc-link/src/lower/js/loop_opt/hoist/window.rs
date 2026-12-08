@@ -61,12 +61,9 @@ pub(super) fn expr_is_pure_raw_array_cond(
                         ControlFlow::Break(())
                     }
                 }
-                Expr::Num(_)
-                | Expr::RawNum(_)
-                | Expr::Str(_)
-                | Expr::Bool(_)
-                | Expr::Null
-                | Expr::Undefined => ControlFlow::Continue(()),
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined => {
+                    ControlFlow::Continue(())
+                }
                 Expr::Unary(UnOp::TypeOf, inner) => self.visit_expr(inner),
                 Expr::Binary(
                     BinOp::And

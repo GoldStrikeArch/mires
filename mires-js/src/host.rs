@@ -1191,58 +1191,40 @@ crate::js_bindings! {
     fn js_callback_dispose(callback: JsValue);
 }
 
-/// Converts a Rust closure with no arguments into a JavaScript callback.
-///
-/// The callback transfers its capture environment to the host for the rest of the JavaScript
-/// realm. Captured Rust destructors are intentionally not run. Capture primitives and host-owned
-/// values only; use a separate explicit cleanup operation for resources that need deterministic
-/// release.
 #[must_use]
-pub fn callback0<F>(f: F) -> JsValue
+pub(crate) fn callback0<F>(f: F) -> JsValue
 where
     F: Fn() -> JsValue + 'static,
 {
     host_callback0(f)
 }
 
-/// Converts a Rust closure with one argument into a JavaScript callback.
-///
-/// The callback has the same host-owned capture contract as [`callback0`].
 #[must_use]
-pub fn callback1<F>(f: F) -> JsValue
+pub(crate) fn callback1<F>(f: F) -> JsValue
 where
     F: Fn(JsValue) -> JsValue + 'static,
 {
     host_callback1(f)
 }
 
-/// Converts a Rust closure with two arguments into a JavaScript callback.
-///
-/// The callback has the same host-owned capture contract as [`callback0`].
 #[must_use]
-pub fn callback2<F>(f: F) -> JsValue
+pub(crate) fn callback2<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue) -> JsValue + 'static,
 {
     host_callback2(f)
 }
 
-/// Converts a Rust closure with three arguments into a JavaScript callback.
-///
-/// The callback has the same host-owned capture contract as [`callback0`].
 #[must_use]
-pub fn callback3<F>(f: F) -> JsValue
+pub(crate) fn callback3<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue) -> JsValue + 'static,
 {
     host_callback3(f)
 }
 
-/// Converts a Rust closure with four arguments into a JavaScript callback.
-///
-/// The callback has the same host-owned capture contract as [`callback0`].
 #[must_use]
-pub fn callback4<F>(f: F) -> JsValue
+pub(crate) fn callback4<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue + 'static,
 {
@@ -1524,18 +1506,6 @@ macro_rules! marker {
 
 marker!(host_undefined() -> JsValue, "rcgjs.host.undefined");
 marker!(host_null() -> JsValue, "rcgjs.host.null");
-marker!(
-    pub(crate) host_base64_url(value: crate::JsUint8Array) -> crate::JsString,
-    "rcgjs.host.base64url"
-);
-marker!(
-    pub(crate) host_base64_url_native(value: crate::JsUint8Array) -> crate::JsString,
-    "rcgjs.host.base64urlnative"
-);
-marker!(
-    pub(crate) host_base64_url_supported() -> bool,
-    "rcgjs.host.base64urlsupported"
-);
 marker!(
     pub(crate) host_u8array_from_bytes(bytes: &[u8]) -> crate::JsUint8Array,
     "rcgjs.host.u8arrayfrombytes"

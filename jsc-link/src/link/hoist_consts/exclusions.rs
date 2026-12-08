@@ -222,13 +222,6 @@ fn collect_raw_from_stmt(
         strings: &'a mut BTreeSet<String>,
     }
     impl Visit for V<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let Stmt::Raw(text) = stmt {
-                collect_js_text_tokens_and_strings(text, self.tokens, self.strings);
-                return;
-            }
-            jsast::walk_stmt(self, stmt);
-        }
         fn visit_expr(&mut self, expr: &Expr) {
             if let Expr::Raw(text) = expr {
                 collect_js_text_tokens_and_strings(text, self.tokens, self.strings);

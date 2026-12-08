@@ -284,7 +284,7 @@ impl Emitter<'_, '_> {
             Region::Unreachable => vec![jsast::throw_abort(
                 "rustc_codegen_js: entered unreachable code",
             )],
-            Region::Throw if self.cx.func.has_invoke() => Vec::new(),
+            Region::Throw if self.cx.has_invoke() => Vec::new(),
             Region::Throw => vec![jsast::throw_abort(
                 "rustc_codegen_js: unwinding is not supported",
             )],

@@ -18,37 +18,54 @@ use rcgjs_object::object::ItemKind;
 
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
+use crate::plan::pod_flat::PodFlatPlan;
 
-fn is_pure_value_ty(table: &TypeTable, ty: TypeId) -> bool {
+fn is_pure_value_ty(table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) -> bool {
     let peeled = table.peeled(ty);
     if table.is_zst(peeled) {
         return true;
     }
-    match value::kind(table, peeled) {
-        Some(
-            TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char,
-        ) => true,
-        Some(TypeKind::Array { element, .. }) => is_pure_value_ty(table, *element),
-        _ => false,
+    if let Some((element, _)) = PodFlatPlan::flat_array_shape(table, pod_flat, peeled) {
+        return is_pure_value_ty(table, pod_flat, element);
     }
+    matches!(
+        value::kind(table, peeled),
+        Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char,)
+    )
 }
 
-fn ptr_elem_family(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+fn ptr_elem_family(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    ty: TypeId,
+) -> Option<TypeId> {
     let peeled = table.peeled(ty);
     let pointee = value::pointee_of(table, peeled)?;
     let p = table.peeled(pointee);
+    if let Some((element, _)) = PodFlatPlan::flat_array_shape(table, pod_flat, p) {
+        let e = table.peeled(element);
+        return is_pure_value_ty(table, pod_flat, e).then_some(e);
+    }
     match value::kind(table, p) {
-        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+        Some(TypeKind::Slice(element)) => {
             let e = table.peeled(*element);
-            is_pure_value_ty(table, e).then_some(e)
+            is_pure_value_ty(table, pod_flat, e).then_some(e)
         }
-        _ => is_pure_value_ty(table, p).then_some(p),
+        _ => is_pure_value_ty(table, pod_flat, p).then_some(p),
     }
 }
 
-fn same_scalar_ptr_family(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+fn same_scalar_ptr_family(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
     matches!(
-        (ptr_elem_family(table, from), ptr_elem_family(table, to)),
+        (
+            ptr_elem_family(table, pod_flat, from),
+            ptr_elem_family(table, pod_flat, to)
+        ),
         (Some(a), Some(b)) if a == b
     )
 }
@@ -64,6 +81,7 @@ enum IdFreeUse<'a> {
 struct IdFreeFnUses<'a> {
     func: &'a Func,
     interns: &'a Interns,
+    pod_flat: Option<&'a PodFlatPlan>,
     val_uses: Vec<Vec<IdFreeUse<'a>>>,
     cell_uses: Vec<Vec<&'a mires_jir_ssa::repr::Op>>,
 }
@@ -102,7 +120,7 @@ fn check_identity_free_param(
                     }
                     OpKind::Deref(p) if *p == v => {
                         if let Some(r) = op.result {
-                            if !is_pure_value_ty(ty_table, f.func.values[r].ty) {
+                            if !is_pure_value_ty(ty_table, f.pod_flat, f.func.values[r].ty) {
                                 queue.push(r);
                             }
                         }
@@ -119,7 +137,7 @@ fn check_identity_free_param(
                     }
                     OpKind::Field { base, .. } if *base == v => {
                         if let Some(r) = op.result {
-                            if !is_pure_value_ty(ty_table, f.func.values[r].ty) {
+                            if !is_pure_value_ty(ty_table, f.pod_flat, f.func.values[r].ty) {
                                 queue.push(r);
                             }
                         }
@@ -182,7 +200,7 @@ fn check_identity_free_param(
                         from,
                         to,
                         ..
-                    } if same_scalar_ptr_family(ty_table, *from, *to) => {
+                    } if same_scalar_ptr_family(ty_table, f.pod_flat, *from, *to) => {
                         let Some(r) = op.result else { return false };
                         queue.push(r);
                     }
@@ -244,6 +262,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> BTreeMap<JsName, u64> {
     let candidates: Vec<&JsName> = reachable_jir
         .iter()
@@ -334,6 +353,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
             IdFreeFnUses {
                 func,
                 interns,
+                pod_flat,
                 val_uses,
                 cell_uses,
             },
@@ -455,9 +475,13 @@ struct WinChunkCandidate<'a> {
 }
 
 /// Structural chunk-slice parameter shape for a slice pointer `&[[E; N]]` / `&mut [[E; N]]` /
-/// `*const [[E; N]]` / `*mut [[E; N]]` over a flat non-empty scalar array `[E; N]` (`N > 0`,
-/// `!is_indirect(E)`, `!is_zst(E)`, `E` not an array).
-fn chunk_slice_param_shape(table: &TypeTable, ty: TypeId) -> Option<WinChunkTarget> {
+/// `*const [[E; N]]` / `*mut [[E; N]]` over a flat non-empty scalar array `[E; N]` (or `PodFlat`
+/// byte struct/tuple) (`N > 0`, `!is_indirect(E)`, `!is_zst(E)`, `E` not an array/`PodFlat`).
+fn chunk_slice_param_shape(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    ty: TypeId,
+) -> Option<WinChunkTarget> {
     let peeled = table.peeled(ty);
     let pointee = match value::kind(table, peeled)? {
         TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => *pointee,
@@ -467,27 +491,18 @@ fn chunk_slice_param_shape(table: &TypeTable, ty: TypeId) -> Option<WinChunkTarg
         return None;
     };
     let arr_ty = table.peeled(*element);
-    let TypeKind::Array {
-        element: arr_elem,
-        length,
-    } = value::kind(table, arr_ty)?
-    else {
-        return None;
-    };
-    if *length == 0
-        || table.is_indirect(*arr_elem)
-        || table.is_zst(*arr_elem)
-        || matches!(
-            value::kind(table, table.peeled(*arr_elem)),
-            Some(TypeKind::Array { .. })
-        )
+    let (arr_elem, length) = PodFlatPlan::flat_array_shape(table, pod_flat, arr_ty)?;
+    if length == 0
+        || table.is_indirect(arr_elem)
+        || table.is_zst(arr_elem)
+        || PodFlatPlan::flat_array_shape(table, pod_flat, arr_elem).is_some()
     {
         return None;
     }
     Some(WinChunkTarget {
         arr_ty,
-        len: *length,
-        elem_size: value::size_of(table, *arr_elem),
+        len: length,
+        elem_size: value::size_of(table, arr_elem),
     })
 }
 
@@ -500,6 +515,7 @@ fn is_same_chunk_slice(table: &TypeTable, pointee: TypeId, target_arr: TypeId) -
 
 fn is_chunk_elem_deref_index_path(
     table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
     ptr_ty: TypeId,
     p: ValueId,
     path: &[Proj],
@@ -534,15 +550,13 @@ fn is_chunk_elem_deref_index_path(
         }
         cur_ty = ty;
     }
-    matches!(
-        value::kind(table, table.peeled(cur_ty)),
-        Some(TypeKind::Array { .. })
-    )
+    PodFlatPlan::flat_array_shape(table, pod_flat, cur_ty).is_some()
 }
 
 struct WinChunkFnUses<'a> {
     func: &'a Func,
     interns: &'a Interns,
+    pod_flat: Option<&'a PodFlatPlan>,
     val_uses: Vec<Vec<IdFreeUse<'a>>>,
     cell_loads: Vec<Vec<&'a mires_jir_ssa::repr::Op>>,
     cell_addr_taken: Vec<bool>,
@@ -1152,7 +1166,15 @@ fn step_win_chunk_elem(
                 root: Root::Value(v),
                 path,
                 ..
-            } if *v == p && is_chunk_elem_deref_index_path(table, f.func.values[p].ty, p, path) => {
+            } if *v == p
+                && is_chunk_elem_deref_index_path(
+                    table,
+                    f.pod_flat,
+                    f.func.values[p].ty,
+                    p,
+                    path,
+                ) =>
+            {
                 true
             }
             OpKind::Deref(v) if *v == p => true,
@@ -1274,6 +1296,7 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> BTreeMap<JsName, u64> {
     let candidates: Vec<WinChunkCandidate<'_>> = reachable_jir
         .iter()
@@ -1297,7 +1320,7 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
             let mut init_mask = 0u64;
             let mut param_shapes = Vec::with_capacity(n_params);
             for (i, &p) in func.params().iter().take(n_params).enumerate() {
-                let shape = chunk_slice_param_shape(&interns.types, func.values[p].ty);
+                let shape = chunk_slice_param_shape(&interns.types, pod_flat, func.values[p].ty);
                 if shape.is_some() {
                     init_mask |= 1u64 << i;
                 }
@@ -1393,6 +1416,7 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
             WinChunkFnUses {
                 func,
                 interns,
+                pod_flat,
                 val_uses,
                 cell_loads,
                 cell_addr_taken,
@@ -1987,7 +2011,7 @@ mod tests {
         );
 
         let reachable: BTreeSet<JsName> = funcs.keys().cloned().collect();
-        let win = compute_windowed_chunk_slice_params(&table, &funcs, &reachable);
+        let win = compute_windowed_chunk_slice_params(&table, &funcs, &reachable, None);
 
         assert_eq!(
             win.get("iter_ok").copied(),

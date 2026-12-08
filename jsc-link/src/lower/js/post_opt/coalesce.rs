@@ -481,8 +481,7 @@ impl<'a> LivenessScan<'a> {
             | Stmt::FunctionDecl { .. }
             | Stmt::Import { .. }
             | Stmt::Comment(_)
-            | Stmt::Loc(_)
-            | Stmt::Raw(_) => live,
+            | Stmt::Loc(_) => live,
         }
     }
 
@@ -589,7 +588,6 @@ impl<'a> LivenessScan<'a> {
             Expr::Arrow(..)
             | Expr::Raw(_)
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)
@@ -628,7 +626,7 @@ impl ValueBucket {
 fn expr_bucket(expr: &Expr) -> ValueBucket {
     match expr {
         Expr::Bool(_) => ValueBucket::Bool,
-        Expr::Num(_) | Expr::RawNum(_) => ValueBucket::Number,
+        Expr::Num(_) => ValueBucket::Number,
         Expr::Str(_) => ValueBucket::String,
         Expr::Ident(n) if n.starts_with("$r") => ValueBucket::SpillErr,
         Expr::Unary(UnOp::Not, _) => ValueBucket::Bool,

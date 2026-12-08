@@ -142,29 +142,17 @@ jobs:
         if: steps.nightly.outputs.bump == 'yes'
         run: cargo test --workspace
 
-      - name: core and mini-core suites
+      - name: core suite
         if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/test.sh
+        run: bash scripts/test.sh --require-core
 
-      - name: emit suite
+      - name: workspace, runtime, and chunk checks
         if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/emit-test.sh
+        run: bash scripts/check.sh
 
-      - name: module suite
+      - name: unwind mode suite
         if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/module-test.sh
-
-      - name: extern suite
-        if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/extern-test.sh
-
-      - name: async suite
-        if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/async-test.sh
-
-      - name: dts suite
-        if: steps.nightly.outputs.bump == 'yes'
-        run: bash scripts/dts-test.sh
+        run: bash scripts/unwind-mode-test.sh
 
       # Only reachable with every suite above green, because a failing step fails
       # the job. A golden that moved under the new nightly stops the run here,
@@ -204,12 +192,9 @@ jobs:
           - \`scripts/build.sh\`, the backend, release
           - \`scripts/build_sysroot.sh\`, \`core\` and \`alloc\` compiled by it
           - \`cargo test --workspace\`
-          - \`scripts/test.sh\`
-          - \`scripts/emit-test.sh\`
-          - \`scripts/module-test.sh\`
-          - \`scripts/extern-test.sh\`
-          - \`scripts/async-test.sh\`
-          - \`scripts/dts-test.sh\`
+          - \`scripts/test.sh --require-core\`
+          - \`scripts/check.sh\`
+          - \`scripts/unwind-mode-test.sh\`
 
           A bump whose goldens moved never reaches this point: the suite fails and no pull request is opened, because rebaselining is a judgement call.
 

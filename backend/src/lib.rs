@@ -251,9 +251,10 @@ impl CodegenBackend for JsCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        if tcx.sess.codegen_units().as_usize() > 1 {
-            // More than one CGU still codegens fine, but rustc refuses to copy several object
-            // files onto a single `-o` path, so the .js output would go missing.
+        if link::is_standalone_object(tcx.sess) && tcx.sess.codegen_units().as_usize() > 1 {
+            // More than one CGU still codegens fine, but in standalone `--emit=obj` mode rustc
+            // refuses to copy several object files onto a single `-o` path, so the .js output
+            // would go missing.
             tcx.dcx().warn(
                 "rustc_codegen_js expects `-Ccodegen-units=1`; with more than one codegen unit \
                  rustc will not copy the emitted JavaScript to the `-o` path",

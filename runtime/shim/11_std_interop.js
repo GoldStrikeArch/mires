@@ -28,7 +28,6 @@ globalThis.__rt.js_panic_error = (msg) => {
   set.add(error);
   throw error;
 };
-globalThis.__rt.js_throw_error = (msg) => { throw new Error(msg); };
 globalThis.__rt.js_now_ms = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 globalThis.__rt.js_epoch_ms = () => Date.now();
 globalThis.__rt.js_catch_unwind = (fn, arg) => {
@@ -219,14 +218,6 @@ globalThis.__rt.box_drop = (cell) => {
   if (d !== undefined) d(v);
 };
 globalThis.__rt.box_alive = (cell) => !!cell && typeof cell.$b === "number" && cell.$b !== -2;
-globalThis.__rt.cls_reg = (obj, drop, ptr) => {
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null) reg.register(obj, { f: drop, p: ptr }, obj);
-};
-globalThis.__rt.cls_unreg = (obj) => {
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null) reg.unregister(obj);
-};
 
 // Wave 7A: CSPRNG primitive backed by WebCrypto (`globalThis.crypto.getRandomValues`).
 // Append below, do not reorder.

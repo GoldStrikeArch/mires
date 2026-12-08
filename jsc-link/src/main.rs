@@ -1,8 +1,11 @@
 //! The `jsc-link` binary.
 //!
 //! Supported modes:
+//! - `jsc-link --daemon --socket <path>` runs a persistent Unix-socket linker daemon with
+//!   stamp-validated in-RAM object and partition caches;
 //! - `jsc-link --manifest <path> [--test-main <crate>]` runs one link step from a compiler
-//!   manifest (optionally discovering, rooting, and exporting the crate's test `main`);
+//!   manifest (optionally discovering, rooting, and exporting the crate's test `main`),
+//!   transparently forwarding to `MIRES_DAEMON_SOCK` when set and reachable;
 //! - `jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [options]` relinks
 //!   cached `.o` / `.rlib` artifacts directly with link-time options;
 //! - `jsc-link --print-manifest <path>` dumps a manifest for inspection;
@@ -17,6 +20,7 @@ use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
 const USAGE: &str = "\
 usage:
+  jsc-link --daemon --socket <path>
   jsc-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
 [--chunk <name:entry>]... [--profile dev|release|release-speed|release-size] \
@@ -38,6 +42,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("--daemon") => run_daemon_mode(&args[1..]),
         Some("--emit-runtime") => run_emit_runtime(&args[1..]),
         Some("--link") => run_direct_link(&args[1..]),
         Some("--verify-artifacts") => match args.as_slice() {
@@ -115,6 +120,25 @@ fn run_verify_artifacts(path: &Path) -> ExitCode {
     }
 }
 
+fn run_daemon_mode(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let socket_path = match jsc_link::daemon::parse_daemon_args(args) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    jsc_link::daemon::run_daemon_server(&socket_path)
+}
+
 fn run_manifest_mode(args: &[String]) -> ExitCode {
     let parsed = match jsc_link::plan_api::parse_manifest_args(args) {
         Ok(parsed) => parsed,
@@ -124,6 +148,26 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !jsc_link::daemon::is_disabled_in_env() {
+        if let Some(sock_path) = jsc_link::daemon::socket_path_from_env() {
+            match jsc_link::daemon::try_run_manifest_via_daemon(&sock_path, &parsed) {
+                jsc_link::daemon::DaemonAttempt::Handled {
+                    exit_code,
+                    stderr,
+                    stdout,
+                } => {
+                    if !stderr.is_empty() {
+                        eprint!("{stderr}");
+                    }
+                    if !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    return ExitCode::from(exit_code);
+                }
+                jsc_link::daemon::DaemonAttempt::Fallback => {}
+            }
+        }
+    }
     let manifest = match read_manifest(&parsed.manifest) {
         Ok(manifest) => manifest,
         Err(code) => return code,

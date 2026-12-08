@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +14,7 @@ use mires_config::{
 use serde::Deserialize;
 
 use crate::cli::{
-    BuildCliOptions, CfgSpec, DiscoverChunks, MessageFormat, OutputFormat, PanicMode,
+    BuildCliOptions, CfgSpec, DiscoverChunks, MessageFormat, OutputFormat, PanicMode, Profile,
     ResolvedRuntime,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
@@ -264,6 +265,10 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         args.push("js-minify=locals".to_owned());
     }
 
+    if config.dev_esm && config.profile == Profile::Dev && config.format == OutputFormat::Esm {
+        args.push("js-dev-modules=on".to_owned());
+    }
+
     if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
         (config.format, &config.runtime)
     {
@@ -443,6 +448,87 @@ pub(crate) fn build_target_rustflags(
     parts.join(" ")
 }
 
+pub(crate) const ENV_CODEGEN_UNITS: &str = "MIRES_CODEGEN_UNITS";
+pub(crate) const ENV_CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
+pub(crate) const ENV_CACHE_DIR: &str = "MIRES_CACHE_DIR";
+pub(crate) const ENV_CACHE_DISABLE: &str = "MIRES_CACHE_DISABLE";
+pub(crate) const DEFAULT_DEV_CODEGEN_UNITS: u32 = 16;
+pub(crate) const DEFAULT_RELEASE_CODEGEN_UNITS: u32 = 1;
+const MAX_CODEGEN_UNITS: u32 = 256;
+const DEFAULT_CACHE_DIR_NAME: &str = "mires-cache";
+
+pub(crate) fn resolve_codegen_units(profile: Profile) -> u32 {
+    resolve_codegen_units_with_override(profile, env::var(ENV_CODEGEN_UNITS).ok().as_deref())
+}
+
+pub(crate) fn resolve_codegen_units_with_override(
+    profile: Profile,
+    env_override: Option<&str>,
+) -> u32 {
+    if let Some(parsed) = env_override
+        .map(str::trim)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        return parsed.clamp(1, MAX_CODEGEN_UNITS);
+    }
+    match profile {
+        Profile::Dev | Profile::ReleaseFast => DEFAULT_DEV_CODEGEN_UNITS,
+        Profile::ReleaseSpeed | Profile::ReleaseSize => DEFAULT_RELEASE_CODEGEN_UNITS,
+    }
+}
+
+pub(crate) fn default_cargo_incremental(
+    profile: Profile,
+    existing: Option<&OsStr>,
+) -> Option<&'static str> {
+    match profile {
+        Profile::Dev | Profile::ReleaseFast if existing.is_none() => Some("1"),
+        Profile::Dev | Profile::ReleaseFast | Profile::ReleaseSpeed | Profile::ReleaseSize => None,
+    }
+}
+
+pub(crate) fn resolve_default_cache_dir(
+    target_dir: &Path,
+    existing_cache_dir: Option<&OsStr>,
+    cache_disable: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if existing_cache_dir.is_some() || cache_disable.is_some_and(|v| v == OsStr::new("1")) {
+        return None;
+    }
+    Some(target_dir.join(DEFAULT_CACHE_DIR_NAME))
+}
+
+pub(crate) fn apply_default_cargo_env(
+    cmd: &mut Command,
+    profile: Profile,
+    target_dir: Option<&Path>,
+) {
+    if let Some(val) =
+        default_cargo_incremental(profile, env::var_os(ENV_CARGO_INCREMENTAL).as_deref())
+    {
+        cmd.env(ENV_CARGO_INCREMENTAL, val);
+    }
+    if let Some(target_dir) = target_dir {
+        if let Some(cache_dir) = resolve_default_cache_dir(
+            target_dir,
+            env::var_os(ENV_CACHE_DIR).as_deref(),
+            env::var_os(ENV_CACHE_DISABLE).as_deref(),
+        ) {
+            // Cargo spawns `rustc` / `jsc-link` in the workspace root rather than the caller's
+            // CWD, so resolve relative `--target-dir` paths up front.
+            let resolved = if cache_dir.is_relative() {
+                env::current_dir()
+                    .map(|cwd| cwd.join(&cache_dir))
+                    .unwrap_or(cache_dir)
+            } else {
+                cache_dir
+            };
+            cmd.env(ENV_CACHE_DIR, resolved);
+        }
+    }
+}
+
 /// Environment variables that alter `jsc-link`'s linked output or link-time checks.
 ///
 /// Included in `link_fp` (and `cargo mires test`'s build fingerprint) so changing any of
@@ -476,6 +562,7 @@ pub(crate) fn compute_build_fp(
     panic: PanicMode,
     emit_args: &[String],
     cfgs: &[CfgSpec],
+    codegen_units: u32,
 ) -> String {
     let sysroot = toolchain.sysroot_dir.to_string_lossy();
     let emit_joined = emit_args.join("\n");
@@ -484,12 +571,14 @@ pub(crate) fn compute_build_fp(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
+    let cgu = format!("cgu={codegen_units}");
     fingerprint(&[
         toolchain.dylib_sha256.as_str(),
         sysroot.as_ref(),
         panic.as_str(),
         &emit_joined,
         &cfgs_joined,
+        &cgu,
     ])
 }
 
@@ -534,8 +623,15 @@ fn run_cargo_rustc(
         global_rustflags.as_deref(),
     );
 
+    let codegen_units = resolve_codegen_units(ctx.config.profile);
     let link_env_overrides = collect_link_env_overrides();
-    let build_fp = compute_build_fp(toolchain, ctx.config.panic, emit_args, &effective);
+    let build_fp = compute_build_fp(
+        toolchain,
+        ctx.config.panic,
+        emit_args,
+        &effective,
+        codegen_units,
+    );
     let link_fp = compute_link_fp(toolchain, link_args, &link_env_overrides);
 
     let target_rustflags =
@@ -549,6 +645,7 @@ fn run_cargo_rustc(
                 producer: toolchain.dylib_sha256.clone(),
                 overflow_checks: dev_checks,
                 debug_assertions: dev_checks,
+                codegen_units,
                 emit_args: emit_args.to_vec(),
                 link_args: link_args.to_vec(),
                 jsc_link: toolchain.jsc_link_path.clone(),
@@ -597,6 +694,9 @@ fn run_cargo_rustc(
         .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+
+    let target_dir = opts.target_dir.as_deref().unwrap_or(&ctx.target_directory);
+    apply_default_cargo_env(&mut cmd, ctx.config.profile, Some(target_dir));
 
     let output = cmd
         .output()
@@ -731,16 +831,28 @@ fn publish_artifacts(
     let js_bytes = fs::read(artifact_path)
         .map_err(|err| io_err(format!("failed to read `{}`", artifact_path.display()), err))?;
     let raw_artifact = locate_raw_artifact(artifact_path, recorded_raw, &js_bytes);
+    let src_parts_dir = find_parts_dir(&raw_artifact, artifact_path);
+    let out_parts_name = format!("{stem}.parts");
+    let rewrite_parts_from = src_parts_dir
+        .as_deref()
+        .and_then(|dir| dir.file_name().and_then(|n| n.to_str()))
+        .filter(|src_name| *src_name != out_parts_name);
 
     let out_js_path = out_dir.join(&out_js_name);
-    let final_js_bytes = if ctx.config.source_map {
-        let js_text = String::from_utf8(js_bytes).map_err(|err| {
+    let final_js_bytes = if ctx.config.source_map || rewrite_parts_from.is_some() {
+        let mut js_text = String::from_utf8(js_bytes).map_err(|err| {
             MiresError::Build(format!(
                 "emitted JavaScript `{}` is not valid UTF-8: {err}",
                 artifact_path.display()
             ))
         })?;
-        rewrite_source_mapping_url(&js_text, &out_map_name).into_bytes()
+        if let Some(from_dir) = rewrite_parts_from {
+            js_text = rewrite_dev_parts_dir_imports(&js_text, from_dir, &out_parts_name);
+        }
+        if ctx.config.source_map {
+            js_text = rewrite_source_mapping_url(&js_text, &out_map_name);
+        }
+        js_text.into_bytes()
     } else {
         js_bytes
     };
@@ -753,6 +865,16 @@ fn publish_artifacts(
         relative_name: out_js_name.clone(),
         bytes: final_js_bytes.len() as u64,
     }];
+
+    if let Some(src_parts) = src_parts_dir {
+        let out_parts_dir = out_dir.join(&out_parts_name);
+        let parts_bytes = publish_parts_dir(&src_parts, &out_parts_dir)?;
+        emitted.push(EmittedFile {
+            path: out_parts_dir,
+            relative_name: out_parts_name,
+            bytes: parts_bytes,
+        });
+    }
 
     let mut published_map: Option<PathBuf> = None;
     if ctx.config.source_map {
@@ -1069,6 +1191,7 @@ fn locate_raw_artifact(
         || uplifted.with_extension("d.ts").is_file()
         || append_ext(uplifted, ".artifacts.json").is_file()
         || append_ext(uplifted, ".manifest.json").is_file()
+        || parts_dir_for(uplifted).is_some_and(|dir| dir.is_dir())
     {
         return uplifted.to_path_buf();
     }
@@ -1143,6 +1266,158 @@ fn has_any_sidecar(path: &Path) -> bool {
         || path.with_extension("d.ts").is_file()
         || append_ext(path, ".artifacts.json").is_file()
         || append_ext(path, ".manifest.json").is_file()
+        || parts_dir_for(path).is_some_and(|dir| dir.is_dir())
+}
+
+fn parts_dir_for(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())?;
+    Some(parent.join(format!("{stem}.parts")))
+}
+
+fn find_parts_dir(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
+    if let Some(primary) = parts_dir_for(raw) {
+        if primary.is_dir() {
+            return Some(primary);
+        }
+    }
+    if let Some(fallback) = parts_dir_for(uplifted) {
+        if fallback.is_dir() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<u64> {
+    let mut src_files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+    let entries = fs::read_dir(src_dir).map_err(|err| {
+        io_err(
+            format!("failed to read dev parts directory `{}`", src_dir.display()),
+            err,
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            io_err(
+                format!(
+                    "failed to iterate dev parts directory `{}`",
+                    src_dir.display()
+                ),
+                err,
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            io_err(
+                format!("failed to inspect `{}`", entry.path().display()),
+                err,
+            )
+        })?;
+        if file_type.is_file() {
+            src_files.insert(entry.file_name(), entry.path());
+        }
+    }
+
+    if same_existing_file(src_dir, dst_dir) {
+        let mut total_bytes = 0u64;
+        for src_path in src_files.values() {
+            total_bytes += fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+        }
+        return Ok(total_bytes);
+    }
+
+    fs::create_dir_all(dst_dir).map_err(|err| {
+        io_err(
+            format!(
+                "failed to create dev parts directory `{}`",
+                dst_dir.display()
+            ),
+            err,
+        )
+    })?;
+
+    let mut total_bytes = 0u64;
+    for (name, src_path) in &src_files {
+        let dst_path = dst_dir.join(name);
+        total_bytes += copy_if_changed_file(src_path, &dst_path)?;
+    }
+
+    let existing = fs::read_dir(dst_dir).map_err(|err| {
+        io_err(
+            format!("failed to read dev parts directory `{}`", dst_dir.display()),
+            err,
+        )
+    })?;
+    for entry in existing {
+        let entry = entry.map_err(|err| {
+            io_err(
+                format!(
+                    "failed to iterate dev parts directory `{}`",
+                    dst_dir.display()
+                ),
+                err,
+            )
+        })?;
+        if src_files.contains_key(&entry.file_name()) {
+            continue;
+        }
+        let stale = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| io_err(format!("failed to inspect `{}`", stale.display()), err))?;
+        if file_type.is_dir() {
+            fs::remove_dir_all(&stale).map_err(|err| {
+                io_err(
+                    format!("failed to remove stale directory `{}`", stale.display()),
+                    err,
+                )
+            })?;
+        } else {
+            fs::remove_file(&stale).map_err(|err| {
+                io_err(
+                    format!("failed to remove stale file `{}`", stale.display()),
+                    err,
+                )
+            })?;
+        }
+    }
+
+    Ok(total_bytes)
+}
+
+fn copy_if_changed_file(src: &Path, dst: &Path) -> Result<u64> {
+    let src_meta = fs::metadata(src)
+        .map_err(|err| io_err(format!("failed to stat `{}`", src.display()), err))?;
+    let src_len = src_meta.len();
+    if let Ok(dst_meta) = fs::metadata(dst) {
+        if dst_meta.is_file() && dst_meta.len() == src_len {
+            if let (Ok(src_mtime), Ok(dst_mtime)) = (src_meta.modified(), dst_meta.modified()) {
+                if dst_mtime > src_mtime {
+                    return Ok(src_len);
+                }
+            }
+            let src_bytes = fs::read(src)
+                .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
+            let dst_bytes = fs::read(dst)
+                .map_err(|err| io_err(format!("failed to read `{}`", dst.display()), err))?;
+            if src_bytes == dst_bytes {
+                return Ok(src_len);
+            }
+            fs::write(dst, &src_bytes)
+                .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
+            return Ok(src_len);
+        }
+    }
+    fs::copy(src, dst).map_err(|err| {
+        io_err(
+            format!("failed to copy `{}` to `{}`", src.display(), dst.display()),
+            err,
+        )
+    })?;
+    Ok(src_len)
 }
 
 fn find_sidecar<F>(raw: &Path, uplifted: &Path, derive: F) -> Option<PathBuf>
@@ -1239,7 +1514,13 @@ pub fn extract_local_asset_candidates(
             let Some(rel) = external_shim_relative_path_str(specifier) else {
                 continue;
             };
-            if known_emitted.contains(&rel) || doc.artifacts.contains_key(&rel) {
+            if known_emitted.contains(&rel)
+                || rel
+                    .split('/')
+                    .next()
+                    .is_some_and(|first| known_emitted.contains(first))
+                || doc.artifacts.contains_key(&rel)
+            {
                 continue;
             }
             candidates.insert(rel);
@@ -1497,6 +1778,18 @@ fn extract_published_chunks(
     Ok(chunks)
 }
 
+/// Rewrite `./<from_dir>/` specifiers inside a dev-ESM entry barrel to `./<to_dir>/`.
+pub fn rewrite_dev_parts_dir_imports(js: &str, from_dir: &str, to_dir: &str) -> String {
+    if from_dir == to_dir {
+        return js.to_owned();
+    }
+    let dq_from = format!("\"./{from_dir}/");
+    let dq_to = format!("\"./{to_dir}/");
+    let sq_from = format!("'./{from_dir}/");
+    let sq_to = format!("'./{to_dir}/");
+    js.replace(&dq_from, &dq_to).replace(&sq_from, &sq_to)
+}
+
 /// Rewrite a trailing `//# sourceMappingURL=...` comment to point at `new_map_name`.
 pub fn rewrite_source_mapping_url(js: &str, new_map_name: &str) -> String {
     const PREFIX: &str = "//# sourceMappingURL=";
@@ -1706,6 +1999,7 @@ export function add(a, b) { return a + b; }
                 cargo_release: false,
                 debug_names: false,
                 format: OutputFormat::Esm,
+                dev_esm: false,
                 runtime: ResolvedRuntime::Inline,
                 dts: true,
                 source_map: true,
@@ -1770,6 +2064,11 @@ export function add(a, b) { return a + b; }
 
         ctx.config.profile = crate::cli::Profile::ReleaseSize;
         assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseFast;
+        assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+        ctx.config.debug_names = false;
+        assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
     }
 
     #[test]
@@ -1783,6 +2082,15 @@ export function add(a, b) { return a + b; }
         assert!(!dev_args.contains(&"js-boundary-checks=off".to_owned()));
         assert!(dev_args.contains(&"js-reexport-crate=shared_models".to_owned()));
         assert!(dev_args.contains(&"js-reexport-crate=ui_kit".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseFast;
+        assert_eq!(
+            build_emit_args(&ctx.config),
+            vec!["js-profile=release-fast".to_owned()]
+        );
+        let fast_args = build_link_args(&ctx);
+        assert!(fast_args.contains(&"js-boundary-checks=off".to_owned()));
+        assert!(!fast_args.contains(&"js-boundary-checks=on".to_owned()));
 
         ctx.config.profile = crate::cli::Profile::ReleaseSpeed;
         let speed_args = build_link_args(&ctx);
@@ -2068,8 +2376,20 @@ export function add(a, b) { return a + b; }
         ];
         let cfgs = vec![CfgSpec::parse("client").unwrap()];
 
-        let build1 = compute_build_fp(&tc1, PanicMode::Unwind, &emit_args, &cfgs);
-        let build2 = compute_build_fp(&tc2, PanicMode::Unwind, &emit_args, &cfgs);
+        let build1 = compute_build_fp(
+            &tc1,
+            PanicMode::Unwind,
+            &emit_args,
+            &cfgs,
+            DEFAULT_DEV_CODEGEN_UNITS,
+        );
+        let build2 = compute_build_fp(
+            &tc2,
+            PanicMode::Unwind,
+            &emit_args,
+            &cfgs,
+            DEFAULT_DEV_CODEGEN_UNITS,
+        );
         assert_eq!(
             build1, build2,
             "changing only jsc-link must preserve build_fp so Cargo keeps dep rlibs cached"
@@ -2089,7 +2409,13 @@ export function add(a, b) { return a + b; }
         let emit_args = vec!["js-profile=release-speed".to_owned()];
         let link_args = vec!["js-modules=esm".to_owned(), "js-runtime=inline".to_owned()];
 
-        let base_build = compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[]);
+        let base_build = compute_build_fp(
+            &tc,
+            PanicMode::Unwind,
+            &emit_args,
+            &[],
+            DEFAULT_RELEASE_CODEGEN_UNITS,
+        );
         let base_link = compute_link_fp(&tc, &link_args, &[]);
 
         let fat_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())];
@@ -2121,30 +2447,39 @@ export function add(a, b) { return a + b; }
         assert_ne!(disable_loop_link, disable_fn_link);
         assert_eq!(
             base_build,
-            compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[])
+            compute_build_fp(
+                &tc,
+                PanicMode::Unwind,
+                &emit_args,
+                &[],
+                DEFAULT_RELEASE_CODEGEN_UNITS,
+            )
         );
     }
 
     #[test]
-    fn build_fp_invalidates_on_dylib_sysroot_panic_emit_and_cfgs() {
+    fn build_fp_invalidates_on_dylib_sysroot_panic_emit_cfgs_and_codegen_units() {
         let tc = sample_toolchain("dylib-1", "jsc-link-1");
         let emit = vec!["js-profile=dev".to_owned()];
-        let base = compute_build_fp(&tc, PanicMode::Unwind, &emit, &[]);
+        let base = compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 16);
 
         let tc_dylib = sample_toolchain("dylib-2", "jsc-link-1");
         assert_ne!(
             base,
-            compute_build_fp(&tc_dylib, PanicMode::Unwind, &emit, &[])
+            compute_build_fp(&tc_dylib, PanicMode::Unwind, &emit, &[], 16)
         );
 
         let mut tc_sysroot = tc.clone();
         tc_sysroot.sysroot_dir = PathBuf::from("/mires/build/sysroots/xyz");
         assert_ne!(
             base,
-            compute_build_fp(&tc_sysroot, PanicMode::Unwind, &emit, &[])
+            compute_build_fp(&tc_sysroot, PanicMode::Unwind, &emit, &[], 16)
         );
 
-        assert_ne!(base, compute_build_fp(&tc, PanicMode::Abort, &emit, &[]));
+        assert_ne!(
+            base,
+            compute_build_fp(&tc, PanicMode::Abort, &emit, &[], 16)
+        );
         assert_ne!(
             base,
             compute_build_fp(
@@ -2152,6 +2487,7 @@ export function add(a, b) { return a + b; }
                 PanicMode::Unwind,
                 &["js-profile=release-speed".to_owned()],
                 &[],
+                16,
             )
         );
         assert_ne!(
@@ -2161,7 +2497,129 @@ export function add(a, b) { return a + b; }
                 PanicMode::Unwind,
                 &emit,
                 &[CfgSpec::parse("custom_cfg").unwrap()],
+                16,
             )
+        );
+        assert_ne!(
+            base,
+            compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 1)
+        );
+        assert_ne!(
+            base,
+            compute_build_fp(&tc, PanicMode::Unwind, &emit, &[], 8)
+        );
+    }
+
+    #[test]
+    fn codegen_units_defaults_by_profile_and_honors_env_override() {
+        assert_eq!(resolve_codegen_units_with_override(Profile::Dev, None), 16);
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseFast, None),
+            16
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseSpeed, None),
+            1
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseSize, None),
+            1
+        );
+
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::Dev, Some("8")),
+            8
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseFast, Some("4")),
+            4
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(" 8 ")),
+            8
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::Dev, Some("1")),
+            1
+        );
+        assert_eq!(
+            resolve_codegen_units_with_override(Profile::Dev, Some("512")),
+            256
+        );
+
+        for invalid in ["", "0", "-4", "abc"] {
+            assert_eq!(
+                resolve_codegen_units_with_override(Profile::Dev, Some(invalid)),
+                16,
+                "invalid override `{invalid}` should fall back to dev default"
+            );
+            assert_eq!(
+                resolve_codegen_units_with_override(Profile::ReleaseFast, Some(invalid)),
+                16,
+                "invalid override `{invalid}` should fall back to release-fast multi-CGU default"
+            );
+            assert_eq!(
+                resolve_codegen_units_with_override(Profile::ReleaseSpeed, Some(invalid)),
+                1,
+                "invalid override `{invalid}` should fall back to release default"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_incremental_defaults_on_for_dev_and_release_fast_when_unset() {
+        for profile in [Profile::Dev, Profile::ReleaseFast] {
+            assert_eq!(default_cargo_incremental(profile, None), Some("1"));
+            assert_eq!(
+                default_cargo_incremental(profile, Some(OsStr::new("0"))),
+                None
+            );
+            assert_eq!(
+                default_cargo_incremental(profile, Some(OsStr::new("1"))),
+                None
+            );
+            assert_eq!(
+                default_cargo_incremental(profile, Some(OsStr::new(""))),
+                None
+            );
+        }
+        assert_eq!(default_cargo_incremental(Profile::ReleaseSpeed, None), None);
+        assert_eq!(default_cargo_incremental(Profile::ReleaseSize, None), None);
+    }
+
+    #[test]
+    fn default_cache_dir_uses_target_dir_mires_cache_and_respects_overrides() {
+        let target_dir = PathBuf::from("workspace").join("target");
+        let expected = target_dir.join("mires-cache");
+
+        assert_eq!(
+            resolve_default_cache_dir(&target_dir, None, None),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_default_cache_dir(&target_dir, None, Some(OsStr::new("0"))),
+            Some(expected)
+        );
+        assert_eq!(
+            resolve_default_cache_dir(&target_dir, None, Some(OsStr::new("1"))),
+            None
+        );
+        let custom = PathBuf::from("custom").join("cache");
+        assert_eq!(
+            resolve_default_cache_dir(&target_dir, Some(custom.as_os_str()), None),
+            None
+        );
+        assert_eq!(
+            resolve_default_cache_dir(&target_dir, Some(OsStr::new("")), None),
+            None
+        );
+        assert!(
+            !LINK_ENV_VARS.contains(&ENV_CACHE_DIR),
+            "MIRES_CACHE_DIR must not invalidate link_fp"
+        );
+        assert!(
+            !LINK_ENV_VARS.contains(&ENV_CACHE_DISABLE),
+            "MIRES_CACHE_DISABLE must not invalidate link_fp"
         );
     }
 
@@ -2494,6 +2952,122 @@ export function add(a, b) { return a + b; }
             "export const FROM = 'root';\n"
         );
         assert!(in_place.local_assets.contains(&root_helper));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_link_args_emits_dev_modules_only_for_dev_esm_and_updates_link_fp() {
+        let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+
+        ctx.config.profile = Profile::Dev;
+        ctx.config.format = OutputFormat::Esm;
+        ctx.config.dev_esm = false;
+        let off_args = build_link_args(&ctx);
+        assert!(!off_args.contains(&"js-dev-modules=on".to_owned()));
+        let off_fp = compute_link_fp(&toolchain, &off_args, &[]);
+
+        ctx.config.dev_esm = true;
+        let on_args = build_link_args(&ctx);
+        assert!(on_args.contains(&"js-dev-modules=on".to_owned()));
+        let on_fp = compute_link_fp(&toolchain, &on_args, &[]);
+        assert_ne!(off_fp, on_fp);
+
+        // Ignored for non-ESM or non-Dev profiles.
+        ctx.config.format = OutputFormat::Script;
+        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+
+        ctx.config.format = OutputFormat::Esm;
+        ctx.config.profile = Profile::ReleaseFast;
+        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+
+        ctx.config.profile = Profile::ReleaseSpeed;
+        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+
+        ctx.config.profile = Profile::ReleaseSize;
+        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+    }
+
+    #[test]
+    fn publish_artifacts_incrementally_copies_and_prunes_dev_parts_dir() {
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-dev-parts-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let deps = root.join("deps");
+        let out_dir = root.join("dist");
+        let raw_parts = deps.join("demo-9999.parts");
+        fs::create_dir_all(&raw_parts).unwrap();
+
+        let barrel = concat!(
+            "import * as __rt from \"./demo-9999.parts/runtime.mjs\";\n",
+            "import { add } from \"./demo-9999.parts/p_demo_00.mjs\";\n",
+            "export { add };\n",
+        );
+        let raw_artifact = deps.join("demo-9999");
+        let uplifted = root.join("demo.wasm");
+        fs::write(&raw_artifact, barrel).unwrap();
+        fs::write(&uplifted, barrel).unwrap();
+        fs::write(raw_parts.join("runtime.mjs"), "export const rt = 1;\n").unwrap();
+        fs::write(
+            raw_parts.join("p_demo_00.mjs"),
+            "export function add(a, b) { return a + b; }\n",
+        )
+        .unwrap();
+        fs::write(raw_parts.join("p_old_00.mjs"), "export function old() {}\n").unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.config.dev_esm = true;
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+
+        let first = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        let published_js = fs::read_to_string(out_dir.join("demo.mjs")).unwrap();
+        assert!(published_js.contains("\"./demo.parts/runtime.mjs\""));
+        assert!(published_js.contains("\"./demo.parts/p_demo_00.mjs\""));
+        assert!(!published_js.contains("demo-9999.parts"));
+
+        let out_parts = out_dir.join("demo.parts");
+        assert!(out_parts.join("runtime.mjs").is_file());
+        assert!(out_parts.join("p_demo_00.mjs").is_file());
+        assert!(out_parts.join("p_old_00.mjs").is_file());
+        assert!(first
+            .emitted
+            .iter()
+            .any(|file| file.relative_name == "demo.parts" && file.path == out_parts));
+
+        // Ensure subsequent mtime on a changed file is visibly distinct from unchanged files.
+        let unchanged_dst = out_parts.join("runtime.mjs");
+        let unchanged_mtime_before = fs::metadata(&unchanged_dst).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        fs::write(
+            raw_parts.join("p_demo_00.mjs"),
+            "export function add(a, b) { return a + b + 1; }\n",
+        )
+        .unwrap();
+        fs::remove_file(raw_parts.join("p_old_00.mjs")).unwrap();
+        fs::write(
+            raw_parts.join("p_new_00.mjs"),
+            "export function fresh() {}\n",
+        )
+        .unwrap();
+
+        publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        let unchanged_mtime_after = fs::metadata(&unchanged_dst).unwrap().modified().unwrap();
+        assert_eq!(unchanged_mtime_before, unchanged_mtime_after);
+        assert_eq!(
+            fs::read_to_string(out_parts.join("p_demo_00.mjs")).unwrap(),
+            "export function add(a, b) { return a + b + 1; }\n"
+        );
+        assert!(out_parts.join("p_new_00.mjs").is_file());
+        assert!(!out_parts.join("p_old_00.mjs").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

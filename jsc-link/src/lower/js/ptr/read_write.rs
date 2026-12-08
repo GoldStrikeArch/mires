@@ -31,14 +31,19 @@ impl<'a> JsCx<'a> {
         if let Some(layout) = self.soa_layout(pointee) {
             return self.soa_deref_read(layout, pointer.into_expr());
         }
-        if let Some(TypeKind::Array { element, length }) = value::kind(table, pointee) {
+        if let Some((element, length)) = self.flat_array_shape(pointee) {
             if is_slot_pointee(table, pointee) {
+                let pod_flat = self.pod_flat_layout(pointee).map(|l| l.elem);
                 if let Some(inlined) =
-                    self.try_inline_read_array(*element, *length, pointer.as_expr())
+                    self.try_inline_read_array(element, length, pod_flat, pointer.as_expr())
                 {
                     return inlined;
                 }
-                return pointer.into_window_unchecked().read_array(*length);
+                let read = pointer.into_window_unchecked().read_array(length);
+                return match pod_flat {
+                    Some(elem) => self.coerce_pod_flat_typed_array(read, elem),
+                    None => read,
+                };
             }
         }
         if is_slot_pointee(table, pointee) {
@@ -178,9 +183,9 @@ impl<'a> JsCx<'a> {
         if !is_slot_pointee(table, pointee) {
             return self.write_indirect(pointee, pointer.into_expr(), value);
         }
-        if let Some(TypeKind::Array { element, .. }) = value::kind(table, pointee) {
-            let indirect = table.is_indirect(*element);
-            let direct_plain = indirect && self.can_direct_plain_store(*element);
+        if let Some((element, _)) = self.flat_array_shape(pointee) {
+            let indirect = table.is_indirect(element);
+            let direct_plain = indirect && self.can_direct_plain_store(element);
             return Ok(vec![jsast::expr_stmt(
                 pointer
                     .into_window_unchecked()
@@ -250,11 +255,7 @@ impl<'a> JsCx<'a> {
         self.opts.is_optimized()
             && !heap.needs_box_tracking(self.table, pointee)
             && !heap.needs_in_place_overwrite(self.table, pointee)
-            && (!heap.any_boxed
-                || !matches!(
-                    value::kind(self.table, pointee),
-                    Some(TypeKind::Array { .. })
-                ))
+            && (!heap.any_boxed || self.flat_array_shape(pointee).is_none())
             && !self.interns.contains_str("__proto__")
     }
 
@@ -305,11 +306,7 @@ impl<'a> JsCx<'a> {
         let heap = self.heap();
         let direct_plain_store = self.can_direct_plain_store(pointee);
         let track_boxes = heap.needs_box_tracking(self.table, pointee)
-            || (heap.any_boxed
-                && matches!(
-                    value::kind(self.table, pointee),
-                    Some(TypeKind::Array { .. })
-                ));
+            || (heap.any_boxed && self.flat_array_shape(pointee).is_some());
         let put_helper = if heap.is_unregistered_typed_heap() && !heap.non_rc_raw_alloc_reachable {
             ShimHelper::PutTracked
         } else {
@@ -391,7 +388,7 @@ impl<'a> JsCx<'a> {
     ) -> Result<Vec<Stmt>, Box<(Expr, Expr, Expr)>> {
         let table = self.table;
         let peeled = table.peeled(pointee);
-        if table.crosses_transparent_union(pointee) {
+        if table.crosses_transparent_union(pointee) || self.pod_flat_layout(peeled).is_some() {
             return Err(Box::new((base, key, value)));
         }
         let Some(desc) = table.get(peeled) else {
@@ -438,7 +435,6 @@ impl<'a> JsCx<'a> {
                 fv,
                 Expr::Ident(_)
                     | Expr::Num(_)
-                    | Expr::RawNum(_)
                     | Expr::Bool(_)
                     | Expr::Str(_)
                     | Expr::Null
@@ -502,6 +498,22 @@ impl<'a> JsCx<'a> {
         let Some(desc) = table.get(peeled) else {
             return Err((target, value));
         };
+        if let Some((element, length)) = self.flat_array_shape(peeled) {
+            let max_len = if self.pod_flat_layout(peeled).is_some() {
+                65_536
+            } else {
+                64
+            };
+            if (1..=max_len).contains(&length) && !self.table.needs_clone(element) {
+                return self.try_inline_overwrite_scalar_array(
+                    element,
+                    length as usize,
+                    target,
+                    value,
+                );
+            }
+            return Err((target, value));
+        }
         let mut stmts = Vec::new();
         match &desc.kind {
             TypeKind::Adt {
@@ -665,11 +677,6 @@ impl<'a> JsCx<'a> {
                     ));
                 }
                 Ok(stmts)
-            }
-            TypeKind::Array { element, length }
-                if (1..=64).contains(length) && !self.table.needs_clone(*element) =>
-            {
-                self.try_inline_overwrite_scalar_array(*element, *length as usize, target, value)
             }
             _ => Err((target, value)),
         }
@@ -860,12 +867,16 @@ impl<'a> JsCx<'a> {
         &mut self,
         element: TypeId,
         length: u64,
+        pod_flat: Option<crate::plan::pod_flat::PodFlatElem>,
         pointer: &Expr,
     ) -> Option<Expr> {
         if !self.opts.is_optimized() || self.table.is_zst(element) {
             return None;
         }
         if let Some((prefix, arr)) = match_owned_field_array_expr(pointer) {
+            if pod_flat.is_some() {
+                return Some(sequenced_vec(prefix.to_vec(), arr));
+            }
             if (1..=16).contains(&length) && !self.table.is_indirect(element) {
                 if length == 1 {
                     let lit = jsast::array(vec![jsast::index(arr, jsast::num(0.0))]);
@@ -888,6 +899,52 @@ impl<'a> JsCx<'a> {
                 return Some(jsast::seq(seq));
             }
             return Some(sequenced_vec(prefix.to_vec(), arr));
+        }
+        if let Some(pf_elem) = pod_flat {
+            if self.byte_views.raw_byte_derefs() || length == 0 {
+                return None;
+            }
+            let emit_pod_flat_slice =
+                |this: &mut Self, mut seq: Vec<Expr>, buf: Expr, off: Expr| -> Expr {
+                    let buf_expr = if matches!(&buf, Expr::Ident(_))
+                        && !super::super::ast_util::expr_has_side_effect(&off)
+                    {
+                        buf
+                    } else {
+                        let name = this.alloc_temp();
+                        seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
+                        jsast::id(name)
+                    };
+                    let off_expr = if matches!(&off, Expr::Ident(_) | Expr::Num(_)) {
+                        off
+                    } else {
+                        let name = this.alloc_temp();
+                        seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), off));
+                        jsast::id(name)
+                    };
+                    let end = add_const_offset(&off_expr, length);
+                    let sliced = jsast::method_call(buf_expr.clone(), "slice", vec![off_expr, end]);
+                    let is_ta = is_typed_array_of(&buf_expr, pf_elem.ta_ctor());
+                    let wrapped = jsast::new(jsast::id(pf_elem.ta_ctor()), vec![sliced.clone()]);
+                    sequenced_vec(seq, jsast::cond(is_ta, sliced, wrapped))
+                };
+            if let Expr::Ident(name) = pointer {
+                if self.is_proven_window_slot_ident(name, element) {
+                    return Some(emit_pod_flat_slice(
+                        self,
+                        Vec::new(),
+                        ptr::slot_buf(pointer.clone()),
+                        ptr::slot_off(pointer.clone()),
+                    ));
+                }
+            }
+            let (prefix, buf, off) = match_window_slot_parts(pointer)?;
+            return Some(emit_pod_flat_slice(
+                self,
+                prefix.to_vec(),
+                buf.clone(),
+                off.clone(),
+            ));
         }
         if self.byte_views.raw_byte_derefs()
             || !(1..=8).contains(&length)
@@ -942,7 +999,7 @@ impl<'a> JsCx<'a> {
             ));
             jsast::id(name)
         };
-        let off_expr = if matches!(off, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        let off_expr = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
             off.clone()
         } else {
             let name = self.alloc_temp();
@@ -1038,11 +1095,11 @@ impl<'a> JsCx<'a> {
             }
             _ => from_peeled,
         };
-        let Some(TypeKind::Array { element, length }) = value::kind(table, to_peeled) else {
+        let Some((element, length)) = self.flat_array_shape(to_peeled) else {
             return false;
         };
-        *length >= 2
-            && table.peeled(*element) == src_elem
+        length >= 2
+            && table.peeled(element) == src_elem
             && src_elem == table.peeled(expected_elem)
             && size_of(table, src_elem).is_some()
             && size_of(table, to_peeled).is_some()
@@ -1189,7 +1246,7 @@ impl<'a> JsCx<'a> {
             stmts.push(bp);
             id_p
         };
-        let v = if matches!(value, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        let v = if matches!(value, Expr::Ident(_) | Expr::Num(_)) {
             value.clone()
         } else {
             let (bv, id_v) = self.temp(value.clone());
@@ -1243,7 +1300,7 @@ fn match_owned_field_array_expr(expr: &Expr) -> Option<(&[Expr], Expr)> {
     }
     let arr = match slot.off {
         Expr::Str(name) => prop_access(slot.buf.clone(), name),
-        Expr::Num(_) | Expr::RawNum(_) => jsast::index(slot.buf.clone(), slot.off.clone()),
+        Expr::Num(_) => jsast::index(slot.buf.clone(), slot.off.clone()),
         _ => return None,
     };
     Some((prefix, arr))
@@ -1268,14 +1325,14 @@ fn match_window_slot_parts(expr: &Expr) -> Option<(&[Expr], &Expr, &Expr)> {
     let SlotLiteralKind::Window { width } = slot.kind else {
         return None;
     };
-    matches!(width, Expr::Num(_) | Expr::RawNum(_)).then_some((prefix, slot.buf, slot.off))
+    matches!(width, Expr::Num(_)).then_some((prefix, slot.buf, slot.off))
 }
 
 /// Whether `expr` is a cheap, side-effect-free slot buffer/offset expression (`x`, `1`, `c.$b`,
 /// `c.$o + 1`) safe to re-read up to 4 times without introducing a comma-sequence temp.
 fn is_cheap_pure_slot_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Ident(_) | Expr::Num(_) => true,
         Expr::Member(obj, _) => matches!(obj.as_ref(), Expr::Ident(_)),
         Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
             is_cheap_pure_slot_expr(l) && is_cheap_pure_slot_expr(r)
@@ -1290,7 +1347,6 @@ fn is_pure_local_scalar_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_)
         | Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::Bool(_)
         | Expr::Str(_)
         | Expr::Undefined

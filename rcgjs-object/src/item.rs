@@ -528,9 +528,11 @@ pub struct InternsSnapshot {
 impl InternsSnapshot {
     /// The interns active when this snapshot was captured.
     pub fn interns(&self) -> Option<&Interns> {
-        self.linked_interns
-            .as_deref()
-            .or_else(|| self.object.as_ref().map(|object| &object.interns))
+        self.linked_interns.as_deref().or_else(|| {
+            self.object
+                .as_ref()
+                .and_then(|object| object.interns().ok())
+        })
     }
 }
 
@@ -562,13 +564,13 @@ pub enum LinkJir {
         object: Arc<Object>,
         linked_interns: Option<Arc<Interns>>,
     },
-    /// Verified body and origins decoded for `str_repr`.
+    /// Verified body (and optionally origins) decoded for `str_repr`.
     Decoded {
         summary: Box<ItemSummary>,
         object: Option<Arc<Object>>,
         linked_interns: Option<Arc<Interns>>,
         body: Box<Body>,
-        origins: Box<OriginTable>,
+        origins: Option<Box<OriginTable>>,
         str_repr: StrRepr,
     },
 }
@@ -605,7 +607,7 @@ impl LinkJir {
             object: None,
             linked_interns: Some(interns),
             body: Box::new(body),
-            origins: Box::new(origins),
+            origins: Some(Box::new(origins)),
             str_repr,
         }
     }
@@ -656,25 +658,28 @@ impl LinkJir {
         self.body_mut().map(|slot| std::mem::replace(slot, next))
     }
 
-    /// The decoded origin table, once [`LinkJir::decode_for`] has succeeded.
+    /// The decoded origin table, once decoded with origins enabled.
     pub fn origins(&self) -> Option<&OriginTable> {
         match self {
-            LinkJir::Decoded { origins, .. } => Some(origins),
+            LinkJir::Decoded { origins, .. } => origins.as_deref(),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
 
-    /// Mutably borrows the decoded origin table, if decoded.
+    /// Mutably borrows the decoded origin table, if decoded with origins enabled.
     pub fn origins_mut(&mut self) -> Option<&mut OriginTable> {
         match self {
-            LinkJir::Decoded { origins, .. } => Some(origins),
+            LinkJir::Decoded { origins, .. } => origins.as_deref_mut(),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
 
-    /// Replaces the decoded origin table, returning the previous one when decoded.
+    /// Replaces the decoded origin table, returning the previous one when decoded with origins.
     pub fn replace_origins(&mut self, next: OriginTable) -> Option<OriginTable> {
-        self.origins_mut().map(|slot| std::mem::replace(slot, next))
+        match self {
+            LinkJir::Decoded { origins, .. } => origins.replace(Box::new(next)).map(|prev| *prev),
+            LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
+        }
     }
 
     /// The [`StrRepr`] this body was decoded for, when [`LinkJir::Decoded`].
@@ -705,14 +710,14 @@ impl LinkJir {
                 object,
                 linked_interns,
                 ..
-            } => linked_interns.as_deref().or(Some(&object.interns)),
+            } => linked_interns.as_deref().or_else(|| object.interns().ok()),
             LinkJir::Decoded {
                 object,
                 linked_interns,
                 ..
             } => linked_interns
                 .as_deref()
-                .or_else(|| object.as_ref().map(|object| &object.interns)),
+                .or_else(|| object.as_ref().and_then(|object| object.interns().ok())),
         }
     }
 
@@ -794,12 +799,18 @@ impl LinkJir {
         }
     }
 
-    /// Inflates, decodes, and verifies the body and origins for `str_repr`.
+    /// Inflates, decodes, and verifies the body (and optionally origins) for `str_repr`.
     ///
-    /// Returns `Ok(false)` for an item that has no body. Idempotent when already decoded for the
-    /// same `str_repr`; if already decoded for a *different* `str_repr`, re-decodes cleanly from
-    /// the backing `Object` (or returns `Err` when no backing `Object` exists).
-    pub fn decode_for(&mut self, str_repr: StrRepr) -> Result<bool, String> {
+    /// Returns `Ok(false)` for an item that has no body. When `load_origins` is `false`, section
+    /// S5 (`OriginTable`) is not decompressed or decoded and [`LinkJir::origins`] returns `None`.
+    /// Idempotent when already decoded for the same `str_repr` (and origins, if requested); if
+    /// already decoded for a *different* `str_repr` or missing requested origins, re-decodes
+    /// cleanly from the backing `Object` (or returns `Err` when no backing `Object` exists).
+    pub fn decode_for_with_origins(
+        &mut self,
+        str_repr: StrRepr,
+        load_origins: bool,
+    ) -> Result<bool, String> {
         match self {
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => Ok(false),
             LinkJir::Decoded {
@@ -811,6 +822,31 @@ impl LinkJir {
                 ..
             } => {
                 if *prev == str_repr {
+                    if !load_origins || origins.is_some() {
+                        return Ok(true);
+                    }
+                    let Some(obj) = object.as_ref() else {
+                        return Err(format!(
+                            "cannot load origins for synthetic item `{}` without a backing object",
+                            summary.key.link_name,
+                        ));
+                    };
+                    let fresh_origins = obj
+                        .origins(summary)
+                        .map_err(|err| err.to_string())?
+                        .ok_or_else(|| {
+                            format!(
+                                "backing object for `{}` has no origin table",
+                                summary.key.link_name,
+                            )
+                        })?;
+                    body.verify_origins(&fresh_origins).map_err(|err| {
+                        format!(
+                            "rcgjs item `{}`: origin table does not verify: {err}",
+                            summary.key.link_name,
+                        )
+                    })?;
+                    *origins = Some(Box::new(fresh_origins));
                     return Ok(true);
                 }
                 let Some(obj) = object.as_ref() else {
@@ -821,53 +857,92 @@ impl LinkJir {
                         str_repr.as_str(),
                     ));
                 };
-                match obj.decode_verified(summary) {
-                    Ok(Some((mut fresh_body, fresh_origins))) => {
-                        if str_repr != StrRepr::Bytes {
-                            fresh_body.forget_str_calls();
+                if load_origins {
+                    match obj.decode_verified(summary) {
+                        Ok(Some((mut fresh_body, fresh_origins))) => {
+                            if str_repr != StrRepr::Bytes {
+                                fresh_body.forget_str_calls();
+                            }
+                            **body = fresh_body;
+                            *origins = Some(Box::new(fresh_origins));
+                            *prev = str_repr;
+                            Ok(true)
                         }
-                        **body = fresh_body;
-                        **origins = fresh_origins;
-                        *prev = str_repr;
-                        Ok(true)
+                        Ok(None) => Err(format!(
+                            "backing object for `{}` no longer carries a body on re-decode",
+                            summary.key.link_name,
+                        )),
+                        Err(err) => Err(err.to_string()),
                     }
-                    Ok(None) => Err(format!(
-                        "backing object for `{}` no longer carries a body on re-decode",
-                        summary.key.link_name,
-                    )),
-                    Err(err) => Err(err.to_string()),
+                } else {
+                    match obj.decode_verified_body_only(summary) {
+                        Ok(Some(mut fresh_body)) => {
+                            if str_repr != StrRepr::Bytes {
+                                fresh_body.forget_str_calls();
+                            }
+                            **body = fresh_body;
+                            *origins = None;
+                            *prev = str_repr;
+                            Ok(true)
+                        }
+                        Ok(None) => Err(format!(
+                            "backing object for `{}` no longer carries a body on re-decode",
+                            summary.key.link_name,
+                        )),
+                        Err(err) => Err(err.to_string()),
+                    }
                 }
             }
             LinkJir::Encoded {
                 summary, object, ..
-            } => match object.decode_verified(summary) {
-                Ok(Some((mut body, origins))) => {
-                    if str_repr != StrRepr::Bytes {
-                        body.forget_str_calls();
+            } => {
+                let decoded = if load_origins {
+                    object
+                        .decode_verified(summary)
+                        .map(|opt| opt.map(|(body, origins)| (body, Some(Box::new(origins)))))
+                } else {
+                    object
+                        .decode_verified_body_only(summary)
+                        .map(|opt| opt.map(|body| (body, None)))
+                };
+                match decoded {
+                    Ok(Some((mut body, origins))) => {
+                        if str_repr != StrRepr::Bytes {
+                            body.forget_str_calls();
+                        }
+                        let prev = std::mem::take(self);
+                        let LinkJir::Encoded {
+                            summary,
+                            object,
+                            linked_interns,
+                        } = prev
+                        else {
+                            unreachable!("checked Encoded variant above");
+                        };
+                        *self = LinkJir::Decoded {
+                            summary,
+                            object: Some(object),
+                            linked_interns,
+                            body: Box::new(body),
+                            origins,
+                            str_repr,
+                        };
+                        Ok(true)
                     }
-                    let prev = std::mem::take(self);
-                    let LinkJir::Encoded {
-                        summary,
-                        object,
-                        linked_interns,
-                    } = prev
-                    else {
-                        unreachable!("checked Encoded variant above");
-                    };
-                    *self = LinkJir::Decoded {
-                        summary,
-                        object: Some(object),
-                        linked_interns,
-                        body: Box::new(body),
-                        origins: Box::new(origins),
-                        str_repr,
-                    };
-                    Ok(true)
+                    Ok(None) => Ok(false),
+                    Err(err) => Err(err.to_string()),
                 }
-                Ok(None) => Ok(false),
-                Err(err) => Err(err.to_string()),
-            },
+            }
         }
+    }
+
+    /// Inflates, decodes, and verifies the body and origins for `str_repr`.
+    ///
+    /// Returns `Ok(false)` for an item that has no body. Idempotent when already decoded for the
+    /// same `str_repr`; if already decoded for a *different* `str_repr`, re-decodes cleanly from
+    /// the backing `Object` (or returns `Err` when no backing `Object` exists).
+    pub fn decode_for(&mut self, str_repr: StrRepr) -> Result<bool, String> {
+        self.decode_for_with_origins(str_repr, true)
     }
 
     /// Inflates, decodes and verifies the body and origins using [`StrRepr::Bytes`]. Returns
@@ -893,6 +968,23 @@ impl LinkItem {
         };
         if let Some(summary) = self.jir.summary_mut() {
             summary.set_physical(merged);
+        }
+    }
+
+    /// Canonically merges thin summaries for two definitions with one semantic body.
+    ///
+    /// Equal summaries survive. Any disagreement or missing side becomes `None` so Stage 1 fails
+    /// closed rather than picking an archive-order-dependent overclaim.
+    pub fn merge_thin_summary(&mut self, duplicate: &Self) {
+        let merged = match (
+            self.jir.summary().and_then(ItemSummary::thin),
+            duplicate.jir.summary().and_then(ItemSummary::thin),
+        ) {
+            (Some(left), Some(right)) if left == right => Some(left.clone()),
+            _ => None,
+        };
+        if let Some(summary) = self.jir.summary_mut() {
+            summary.set_thin(merged);
         }
     }
 
@@ -1018,6 +1110,20 @@ struct SerBaseline {
     allocator_provider: AllocatorProvider,
 }
 
+fn parse_object_codec(value: Option<&str>) -> Codec {
+    match value {
+        Some("deflate") => Codec::Deflate,
+        Some("none") => Codec::None,
+        _ => Codec::Lz4,
+    }
+}
+
+/// Selects the byte codec for newly written objects: defaults to [`Codec::Lz4`] and honors
+/// `MIRES_OBJECT_CODEC` (`"deflate"`, `"none"`, `"lz4"`).
+pub fn default_object_codec() -> Codec {
+    parse_object_codec(std::env::var("MIRES_OBJECT_CODEC").ok().as_deref())
+}
+
 /// Renders a codegen unit's items as an object file: the printed JavaScript, then the member.
 pub fn write_object(
     prologue: &str,
@@ -1034,7 +1140,7 @@ pub fn write_object(
         data_layout: identity.data_layout.clone(),
         emit_args: identity.emit_args.clone(),
         crate_name: crate_name.to_owned(),
-        codec: Codec::Deflate,
+        codec: default_object_codec(),
         hash: HashAlgorithm::SipHash13x128,
     };
     let mut writer = Writer::new(header, prologue, interns);
@@ -1104,8 +1210,8 @@ impl ReadObject {
     }
 
     /// Object metadata survives even when a generic-only crate has no emitted items.
-    pub fn interns(&self) -> &Interns {
-        &self.object.interns
+    pub fn interns(&self) -> Result<&Interns, String> {
+        self.object.interns().map_err(|error| error.to_string())
     }
 }
 
@@ -1325,6 +1431,7 @@ mod tests {
         assert_eq!(summary.key.item, Some(body.item()));
         assert!(summary.body_hash().is_some());
         assert!(summary.physical().is_some());
+        assert!(summary.thin().is_some());
         assert!(item.jir.has_body());
         assert!(item.jir.body().is_none(), "not decoded until asked");
         assert_eq!(item.jir.decode(), Ok(true));
@@ -1358,6 +1465,32 @@ mod tests {
                 .summary()
                 .is_some_and(|summary| summary.physical().is_none()),
             "disagreement declines canonically"
+        );
+
+        let thin = item
+            .jir
+            .summary()
+            .and_then(ItemSummary::thin)
+            .cloned()
+            .expect("a thin summary");
+        item.merge_thin_summary(&duplicate);
+        assert_eq!(
+            item.jir.summary().and_then(ItemSummary::thin),
+            Some(&thin),
+            "equal duplicate thin summaries survive"
+        );
+        duplicate
+            .jir
+            .summary_mut()
+            .and_then(ItemSummary::thin_mut)
+            .expect("a thin summary")
+            .format += 1;
+        item.merge_thin_summary(&duplicate);
+        assert!(
+            item.jir
+                .summary()
+                .is_some_and(|summary| summary.thin().is_none()),
+            "thin summary disagreement fails closed"
         );
     }
 
@@ -1453,6 +1586,59 @@ mod tests {
         assert_eq!(synthetic.decode_for(StrRepr::Utf16), Ok(true));
         let err = synthetic.decode_for(StrRepr::Bytes).unwrap_err();
         assert!(err.contains("without a backing object"), "{err}");
+    }
+
+    #[test]
+    fn decode_for_with_origins_skips_s5_until_origins_are_requested() {
+        let mut interns = Interns::new();
+        let (body, origins) = crate::item::tests::jir::sample(&mut interns);
+        let item = JsItem::new_jir(
+            JsName::new("f".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate::f".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: body.clone(),
+                origins: origins.clone(),
+            }),
+        );
+        let bytes = write_object(
+            "",
+            &[item],
+            false,
+            "crate",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        let read_obj = read_object(&bytes).unwrap().unwrap();
+        assert_eq!(read_obj.header.codec, default_object_codec());
+        let mut items = read_obj.items;
+        let jir = &mut items[0].jir;
+
+        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, false), Ok(true));
+        assert_eq!(jir.body(), Some(&body));
+        assert_eq!(jir.origins(), None);
+        assert_eq!(jir.str_repr(), Some(StrRepr::Bytes));
+        // Repeated body-only request is idempotent.
+        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, false), Ok(true));
+        assert_eq!(jir.origins(), None);
+
+        // Requesting origins later loads S5 cleanly without dropping the body.
+        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, true), Ok(true));
+        assert_eq!(jir.body(), Some(&body));
+        assert_eq!(jir.origins(), Some(&origins));
+    }
+
+    #[test]
+    fn object_codec_selection_honors_override_names() {
+        assert_eq!(parse_object_codec(None), Codec::Lz4);
+        assert_eq!(parse_object_codec(Some("lz4")), Codec::Lz4);
+        assert_eq!(parse_object_codec(Some("deflate")), Codec::Deflate);
+        assert_eq!(parse_object_codec(Some("none")), Codec::None);
+        assert_eq!(parse_object_codec(Some("unknown")), Codec::Lz4);
     }
 
     #[test]

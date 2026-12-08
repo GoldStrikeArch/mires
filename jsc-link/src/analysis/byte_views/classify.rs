@@ -13,6 +13,7 @@ use rcgjs_object::jir::types::{
 use crate::analysis::std_index::adt_short_name;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
+use crate::plan::pod_flat::PodFlatPlan;
 
 use super::flow::same_byte_ptr_sign;
 use super::origins::{
@@ -62,12 +63,32 @@ pub(super) struct ByteViewFuncCx<'a> {
 }
 
 /// Computes the [`ByteViewHazard`] flags for a single function.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy wrapper preserved for byte_views unit tests without PodFlatPlan"
+    )
+)]
 pub(super) fn analyze_func(
     item: &LinkItem,
     func: &Func,
     interns: &Interns,
     items: &BTreeMap<JsName, LinkItem>,
     std_crate_ids: &BTreeSet<u64>,
+    debug: bool,
+) -> ByteViewHazard {
+    analyze_func_with_pod_flat(item, func, interns, items, std_crate_ids, None, debug)
+}
+
+/// Computes the [`ByteViewHazard`] flags for a single function with optional [`PodFlatPlan`].
+pub(super) fn analyze_func_with_pod_flat(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
+    std_crate_ids: &BTreeSet<u64>,
+    pod_flat: Option<&PodFlatPlan>,
     debug: bool,
 ) -> ByteViewHazard {
     let ty_table = &interns.types;
@@ -93,9 +114,14 @@ pub(super) fn analyze_func(
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { .. } => {
-                    if let Some(CastHazard { kind, reason }) =
-                        classify_cast(ty_table, interns, in_stdlib_alloc, op, &mut cast_hits)
-                    {
+                    if let Some(CastHazard { kind, reason }) = classify_cast(
+                        ty_table,
+                        interns,
+                        in_stdlib_alloc,
+                        pod_flat,
+                        op,
+                        &mut cast_hits,
+                    ) {
                         if debug {
                             eprintln!(
                                 "[bv] {} ({}): {reason}",
@@ -111,7 +137,7 @@ pub(super) fn analyze_func(
                         let res_ty = func.values[res].ty;
                         if is_byte_slice_or_str_ptr(ty_table, res_ty) {
                             let ptr_ty = func.values[*ptr].ty;
-                            if ptr_pointee_is_wide_or_erased(ty_table, ptr_ty) {
+                            if ptr_pointee_is_wide_or_erased(ty_table, pod_flat, ptr_ty) {
                                 if debug {
                                     eprintln!(
                                         "[bv] {} ({}): slice_view",
@@ -131,7 +157,7 @@ pub(super) fn analyze_func(
                             let res_ty = func.values[res].ty;
                             if is_byte_ptr_or_slice_or_str(ty_table, res_ty) {
                                 let data_ty = func.values[*data].ty;
-                                if ptr_pointee_is_wide_or_erased(ty_table, data_ty) {
+                                if ptr_pointee_is_wide_or_erased(ty_table, pod_flat, data_ty) {
                                     if debug {
                                         eprintln!(
                                             "[bv] {} ({}): aggregate_raw_ptr",
@@ -705,7 +731,7 @@ pub(crate) fn find_local_scalar_byte_copies(
         }
         for op in block.all_ops() {
             if matches!(op.kind, OpKind::Cast { .. }) {
-                let _ = classify_cast(ty_table, interns, false, op, &mut cast_hits);
+                let _ = classify_cast(ty_table, interns, false, None, op, &mut cast_hits);
             }
         }
     }
@@ -916,14 +942,26 @@ pub(super) fn is_byte_ptr_or_slice_or_str(table: &TypeTable, ty: TypeId) -> bool
     is_byte_ptr(table, ty) || is_byte_slice_or_str_ptr(table, ty)
 }
 
-pub(super) fn ptr_pointee_is_wide_or_erased(table: &TypeTable, ty: TypeId) -> bool {
+pub(super) fn ptr_pointee_is_wide_or_erased(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    ty: TypeId,
+) -> bool {
     let Some(p) = value::pointee_of(table, ty) else {
         return false;
     };
     let peeled = table.peeled(p);
+    if pod_flat.is_some_and(|pf| pf.contains(table, peeled)) {
+        return false;
+    }
     match value::kind(table, peeled) {
         Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
-            value::size_of(table, *e).is_none_or(|s| s != 1)
+            let ep = table.peeled(*e);
+            if pod_flat.is_some_and(|pf| pf.contains(table, ep)) {
+                false
+            } else {
+                value::size_of(table, ep).is_none_or(|s| s != 1)
+            }
         }
         Some(TypeKind::Str) => false,
         _ => value::size_of(table, peeled).is_none_or(|s| s != 1),
@@ -935,6 +973,7 @@ pub(super) fn classify_cast(
     table: &TypeTable,
     interns: &Interns,
     in_stdlib_alloc: bool,
+    pod_flat: Option<&PodFlatPlan>,
     op: &Op,
     hits: &mut CastHits,
 ) -> Option<CastHazard> {
@@ -946,8 +985,8 @@ pub(super) fn classify_cast(
     else {
         if kind == CastKind::Transmute
             && (is_byte_ptr_or_slice_or_str(table, from) || is_byte_ptr_or_slice_or_str(table, to))
-            && (ptr_pointee_is_wide_or_erased(table, from)
-                || ptr_pointee_is_wide_or_erased(table, to))
+            && (ptr_pointee_is_wide_or_erased(table, pod_flat, from)
+                || ptr_pointee_is_wide_or_erased(table, pod_flat, to))
         {
             return Some(CastHazard {
                 kind: CastHazardKind::RawByteDeref,
@@ -995,41 +1034,102 @@ pub(super) fn classify_cast(
         }
     }
 
-    // Peel nested Slice/Array layers on the source pointee (e.g. `*const [u32; 64] -> *const [u8; 256]`).
+    // Peel nested Slice/Array/`PodFlat` layers on the source pointee (e.g. `*const [u32; 64] ->
+    // *const [u8; 256]` or `*const PodFlatStruct -> *const u8`).
     let mut eff_from = from_p;
-    while let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
-        value::kind(table, eff_from)
-    {
-        eff_from = table.peeled(*e);
+    let mut eff_from_pod_byte: Option<bool> = None;
+    loop {
+        if let Some(layout) = pod_flat.and_then(|pf| pf.get(table, eff_from)) {
+            eff_from_pod_byte = Some(layout.elem.signed());
+            break;
+        }
+        match value::kind(table, eff_from) {
+            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
+                eff_from = table.peeled(*e);
+            }
+            _ => break,
+        }
     }
-    let eff_from_size = value::size_of(table, eff_from);
+    let eff_from_size = if eff_from_pod_byte.is_some() {
+        Some(1)
+    } else {
+        value::size_of(table, eff_from)
+    };
+    let eff_from_byte_signed = eff_from_pod_byte.or_else(|| match value::kind(table, eff_from) {
+        Some(TypeKind::Integer {
+            signed,
+            width: IntWidth::W8,
+        }) => Some(*signed),
+        _ => None,
+    });
 
     // Wide scalar (or array of wide scalars) or homogeneous-byte aggregate -> byte-integer array
-    // (`[u8; N]` / `[i8; N]` / `[MaybeUninit<u8>; N]`): needs `scale_scalar` / `pod_byte_view`
-    // (`elide_scale_scalar = false`) while keeping `raw_byte_derefs = false` and Tier A on.
-    if let Some(TypeKind::Array { element, .. }) = value::kind(table, to_p) {
-        if is_byte_int(table, table.peeled(*element)) {
-            if matches!(
-                crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, from_p),
-                Some((
-                    crate::lower::js::pod_codec::PodByteKind::HomogeneousBytes,
-                    _,
-                    _
-                ))
-            ) {
+    // (`[u8; N]` / `[i8; N]` / `[MaybeUninit<u8>; N]` / `PodFlat`): needs `scale_scalar` /
+    // `pod_byte_view` (`elide_scale_scalar = false`) while keeping `raw_byte_derefs = false` and
+    // Tier A on. When the source is already flat bytes (`u8`/`i8`/`PodFlat`), only opposite
+    // signedness requires `byte_sign`.
+    if let Some((to_signed, _)) = PodFlatPlan::flat_byte_shape(table, pod_flat, to_p) {
+        if let Some(from_signed) = eff_from_byte_signed {
+            if from_signed != to_signed {
                 return Some(CastHazard {
                     kind: CastHazardKind::ScalarByteView,
-                    reason: "pod_byte_to_byte_array",
+                    reason: "byte_sign",
                 });
             }
-            if eff_from_size.is_some_and(|s| s > 1) && scalar_view_origin(table, eff_from).is_some()
-            {
-                return Some(CastHazard {
-                    kind: CastHazardKind::ScalarByteView,
-                    reason: "scale_scalar_to_byte_array",
-                });
-            }
+            return None;
         }
+        if matches!(
+            crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
+                table, interns, from_p, pod_flat
+            ),
+            Some((
+                crate::lower::js::pod_codec::PodByteKind::HomogeneousBytes,
+                _,
+                _
+            ))
+        ) {
+            return Some(CastHazard {
+                kind: CastHazardKind::ScalarByteView,
+                reason: "pod_byte_to_byte_array",
+            });
+        }
+        if eff_from_size.is_some_and(|s| s > 1) && scalar_view_origin(table, eff_from).is_some() {
+            return Some(CastHazard {
+                kind: CastHazardKind::ScalarByteView,
+                reason: "scale_scalar_to_byte_array",
+            });
+        }
+        if pod_flat.is_some_and(|pf| pf.contains(table, to_p)) {
+            if let Some(es) = eff_from_size.filter(|&s| s > 1) {
+                if let Some(res) = result {
+                    hits.non_scalar_scales.push((res, es, eff_from));
+                } else {
+                    return Some(CastHazard {
+                        kind: CastHazardKind::RawByteDeref,
+                        reason: "scale_no_result",
+                    });
+                }
+            }
+            return None;
+        }
+    }
+
+    // Opposite-signedness `PodFlat` -> `u8`/`i8` scalar pointer (`byte_sign`).
+    if let (
+        Some(from_signed),
+        Some(TypeKind::Integer {
+            signed: to_signed,
+            width: IntWidth::W8,
+        }),
+    ) = (eff_from_pod_byte, value::kind(table, to_p))
+    {
+        if from_signed != *to_signed {
+            return Some(CastHazard {
+                kind: CastHazardKind::ScalarByteView,
+                reason: "byte_sign",
+            });
+        }
+        return None;
     }
 
     // User/crate 1-byte pointer -> zero-padding POD-scalar struct (`bytemuck::from_bytes` /
@@ -1039,8 +1139,11 @@ pub(super) fn classify_cast(
         && from_size == Some(1)
         && !table.is_indirect(from_p)
         && is_byte_int(table, from_p)
+        && !pod_flat.is_some_and(|pf| pf.contains(table, to_p))
         && matches!(
-            crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, to_p),
+            crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
+                table, interns, to_p, pod_flat
+            ),
             Some((crate::lower::js::pod_codec::PodByteKind::PodScalars, _, _))
         )
     {

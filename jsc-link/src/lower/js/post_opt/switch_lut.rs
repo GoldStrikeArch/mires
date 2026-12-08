@@ -8,9 +8,9 @@ use mires_jsast::jsast::{
 };
 
 use super::super::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
     exact_f64_lit, exact_i32, exact_u32, exact_u8, has_unlabeled_switch_break, math_member,
-    num_expr_i32, stmts_definitely_exit,
+    num_expr_i32, stmts_definitely_exit, visit_local_writes_expr_with,
+    visit_local_writes_stmts_with, WriteScanMode,
 };
 use super::fold::is_pure_index_expr;
 
@@ -69,30 +69,156 @@ impl VarNumState {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct NumEnv {
     vars: HashMap<String, VarNumState>,
+    undo: Vec<(String, Option<VarNumState>)>,
+    recording_depth: usize,
 }
 
 impl NumEnv {
+    fn set(&mut self, var: &str, state: VarNumState) {
+        if let Some(slot) = self.vars.get_mut(var) {
+            if *slot == state {
+                return;
+            }
+            let old = *slot;
+            *slot = state;
+            if self.recording_depth > 0 {
+                self.undo.push((var.to_owned(), Some(old)));
+            }
+        } else {
+            self.vars.insert(var.to_owned(), state);
+            if self.recording_depth > 0 {
+                self.undo.push((var.to_owned(), None));
+            }
+        }
+    }
+
     fn invalidate(&mut self, var: &str) {
-        self.vars.remove(var);
+        if let Some((key, old)) = self.vars.remove_entry(var) {
+            if self.recording_depth > 0 {
+                self.undo.push((key, Some(old)));
+            }
+        }
+    }
+
+    fn checkpoint(&mut self) -> usize {
+        self.recording_depth += 1;
+        self.undo.len()
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        debug_assert!(self.recording_depth > 0);
+        self.recording_depth -= 1;
+        while self.undo.len() > mark {
+            let (k, prev) = self.undo.pop().expect("invariant: undo len > mark");
+            match prev {
+                Some(v) => {
+                    self.vars.insert(k, v);
+                }
+                None => {
+                    self.vars.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn rollback_capturing_final(&mut self, mark: usize) -> HashMap<String, Option<VarNumState>> {
+        debug_assert!(self.recording_depth > 0);
+        self.recording_depth -= 1;
+        let mut finals: HashMap<String, Option<VarNumState>> = HashMap::new();
+        while self.undo.len() > mark {
+            let (k, prev) = self.undo.pop().expect("invariant: undo len > mark");
+            if !finals.contains_key(&k) {
+                let cur = self.vars.get(&k).copied();
+                finals.insert(k.clone(), cur);
+            }
+            match prev {
+                Some(v) => {
+                    self.vars.insert(k, v);
+                }
+                None => {
+                    self.vars.remove(&k);
+                }
+            }
+        }
+        finals
+    }
+
+    fn commit_checkpoint(&mut self, mark: usize) {
+        debug_assert!(self.recording_depth > 0);
+        self.recording_depth -= 1;
+        if self.recording_depth == 0 {
+            self.undo.truncate(mark);
+        }
+    }
+
+    fn collect_orig_and_commit(&mut self, mark: usize) -> HashMap<String, Option<VarNumState>> {
+        debug_assert!(self.recording_depth > 0);
+        let mut orig: HashMap<String, Option<VarNumState>> = HashMap::new();
+        for (k, prev) in &self.undo[mark..] {
+            if !orig.contains_key(k) {
+                orig.insert(k.clone(), *prev);
+            }
+        }
+        self.commit_checkpoint(mark);
+        orig
+    }
+
+    fn apply_delta(&mut self, delta: HashMap<String, Option<VarNumState>>) {
+        for (k, val) in delta {
+            match val {
+                Some(state) => self.set(&k, state),
+                None => self.invalidate(&k),
+            }
+        }
+    }
+
+    fn join_branch_deltas(
+        &mut self,
+        then_final: &HashMap<String, Option<VarNumState>>,
+        else_orig: HashMap<String, Option<VarNumState>>,
+    ) {
+        for (k, then_val) in then_final {
+            let else_val = self.vars.get(k).copied();
+            match (*then_val, else_val) {
+                (Some(v1), Some(v2)) => self.set(k, v1.join(v2)),
+                _ => self.invalidate(k),
+            }
+        }
+        for (k, orig_val) in else_orig {
+            if then_final.contains_key(&k) {
+                continue;
+            }
+            let else_val = self.vars.get(&k).copied();
+            match (orig_val, else_val) {
+                (Some(v1), Some(v2)) => self.set(&k, v1.join(v2)),
+                _ => self.invalidate(&k),
+            }
+        }
     }
 
     fn invalidate_written_expr(&mut self, expr: &Expr) {
-        let mut written = HashSet::new();
-        collect_written_idents_expr(expr, &mut written);
-        for w in written {
-            self.invalidate(&w);
+        if self.vars.is_empty() {
+            return;
         }
+        visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
+            if ctx.scope.targets_outer() {
+                self.invalidate(name);
+            }
+        });
     }
 
     fn invalidate_written_stmts(&mut self, stmts: &[Stmt]) {
-        let mut written = HashSet::new();
-        collect_written_idents_stmts(stmts, &mut written);
-        for w in written {
-            self.invalidate(&w);
+        if self.vars.is_empty() {
+            return;
         }
+        visit_local_writes_stmts_with(stmts, WriteScanMode::ALL, |name, _kind, ctx| {
+            if ctx.scope.targets_outer() {
+                self.invalidate(name);
+            }
+        });
     }
 
     fn is_nonneg_i31_expr(&self, expr: &Expr) -> bool {
@@ -105,19 +231,17 @@ impl NumEnv {
                 Some(&VarNumState::Num(k)) => Some(k),
                 _ => None,
             },
-            Expr::Num(_) | Expr::RawNum(_) | Expr::Unary(UnOp::Neg, _) => {
-                Some(if let Some(v) = exact_i32(expr) {
-                    if v >= 0 {
-                        NumKind::NonNegI31
-                    } else {
-                        NumKind::I32
-                    }
-                } else if exact_u32(expr).is_some() {
-                    NumKind::U32
+            Expr::Num(_) | Expr::Unary(UnOp::Neg, _) => Some(if let Some(v) = exact_i32(expr) {
+                if v >= 0 {
+                    NumKind::NonNegI31
                 } else {
-                    NumKind::Numeric
-                })
-            }
+                    NumKind::I32
+                }
+            } else if exact_u32(expr).is_some() {
+                NumKind::U32
+            } else {
+                NumKind::Numeric
+            }),
             Expr::Unary(UnOp::BitNot, _) => Some(NumKind::I32),
             Expr::Unary(UnOp::Pos, _) => Some(NumKind::Numeric),
             Expr::Binary(BinOp::UShr, _, r) => {
@@ -195,12 +319,8 @@ impl NumEnv {
             }
         };
         match next {
-            Some(state) => {
-                self.vars.insert(dst.to_owned(), state);
-            }
-            None => {
-                self.vars.remove(dst);
-            }
+            Some(state) => self.set(dst, state),
+            None => self.invalidate(dst),
         }
     }
 
@@ -210,15 +330,11 @@ impl NumEnv {
             _ => return,
         };
         if is_null_branch {
-            self.vars.insert(ident.clone(), VarNumState::KnownNull);
+            self.set(ident, VarNumState::KnownNull);
         } else {
             match self.vars.get(ident).copied() {
-                Some(VarNumState::KnownNull) => {
-                    self.vars.remove(ident);
-                }
-                Some(VarNumState::Nullable(nk)) => {
-                    self.vars.insert(ident.clone(), VarNumState::Num(nk));
-                }
+                Some(VarNumState::KnownNull) => self.invalidate(ident),
+                Some(VarNumState::Nullable(nk)) => self.set(ident, VarNumState::Num(nk)),
                 Some(VarNumState::Num(_)) | None => {}
             }
         }
@@ -245,16 +361,14 @@ impl NumEnv {
                             && (exact_f64_lit(r).is_some_and(|n| !n.is_nan())
                                 || matches!(r.as_ref(), Expr::Ident(v2) if v2 == v))
                         {
-                            self.vars
-                                .insert(v.clone(), VarNumState::Num(NumKind::NonNegI31));
+                            self.set(v, VarNumState::Num(NumKind::NonNegI31));
                         }
                     }
                     if let Expr::Ident(v) = r.as_ref() {
                         if self.vars.get(v) == Some(&VarNumState::Num(NumKind::NonNegI31OrNan))
                             && exact_f64_lit(l).is_some_and(|n| !n.is_nan())
                         {
-                            self.vars
-                                .insert(v.clone(), VarNumState::Num(NumKind::NonNegI31));
+                            self.set(v, VarNumState::Num(NumKind::NonNegI31));
                         }
                     }
                 }
@@ -270,43 +384,6 @@ impl NumEnv {
                 _ => {}
             },
             _ => {}
-        }
-    }
-
-    fn join_with(&mut self, other: &Self) {
-        self.vars.retain(|k, v1| match other.vars.get(k) {
-            Some(&v2) => {
-                *v1 = v1.join(v2);
-                true
-            }
-            None => false,
-        });
-    }
-
-    fn merge_if_branches(
-        &mut self,
-        cond: &Expr,
-        mut then_env: Self,
-        then_exits: bool,
-        else_result: Option<(Self, bool)>,
-    ) {
-        if let Some((else_env, else_exits)) = else_result {
-            match (then_exits, else_exits) {
-                (true, false) => *self = else_env,
-                (false, true) => *self = then_env,
-                (false, false) => {
-                    then_env.join_with(&else_env);
-                    *self = then_env;
-                }
-                (true, true) => {}
-            }
-        } else if then_exits {
-            self.apply_cond_facts(cond, false);
-        } else {
-            let mut fallthrough_env = self.clone();
-            fallthrough_env.apply_cond_facts(cond, false);
-            then_env.join_with(&fallthrough_env);
-            *self = then_env;
         }
     }
 }
@@ -393,15 +470,18 @@ fn extract_byte_eq_term(expr: &Expr, expect_eq: bool) -> Option<(Expr, u8)> {
     }
 }
 
-fn flatten_logical(expr: &Expr, op: BinOp, out: &mut Vec<Expr>) {
-    if let Expr::Binary(eop, l, r) = expr {
-        if *eop == op {
-            flatten_logical(l, op, out);
-            flatten_logical(r, op, out);
-            return;
+fn flatten_logical<'a>(expr: &'a Expr, op: BinOp, out: &mut Vec<&'a Expr>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Binary(eop, l, r) = cur {
+            if *eop == op {
+                stack.push(r);
+                stack.push(l);
+                continue;
+            }
         }
+        out.push(cur);
     }
-    out.push(expr.clone());
 }
 
 /// Extracts `(operand, lo, width)` from `(x - lo >>> 0)` where `0 <= lo <= 255` and `x` is pure.
@@ -532,33 +612,30 @@ fn extract_byte_set_term(
 
 fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr> {
     let expect_eq = op == BinOp::Or;
-    let mut terms = Vec::new();
+    let mut terms: Vec<&Expr> = Vec::new();
     flatten_logical(expr, op, &mut terms);
     if terms.len() < 3 {
         return None;
     }
-    let mut out_terms: Vec<Expr> = Vec::with_capacity(terms.len());
-    let mut changed = false;
+    let mut folded_runs: Vec<(usize, usize, Expr)> = Vec::new();
     let mut i = 0usize;
     while i < terms.len() {
         let Some((cand_x, mut bytes, mut has_range)) =
-            extract_byte_set_term(&terms[i], expect_eq, env)
+            extract_byte_set_term(terms[i], expect_eq, env)
         else {
-            out_terms.push(terms[i].clone());
             i += 1;
             continue;
         };
         // CRITICAL SOUNDNESS: `lut["92"]` is `1` in JS whereas `"92" === 92` is `false`!
         // Only lower when `cand_x` is provably a JS number (never a string/object).
         if env.classify_expr(&cand_x).is_none() {
-            out_terms.push(terms[i].clone());
             i += 1;
             continue;
         }
         let mut distinct: HashSet<u8> = bytes.iter().copied().collect();
         let mut j = i + 1;
         while j < terms.len() {
-            if let Some((x2, b2, is_r)) = extract_byte_set_term(&terms[j], expect_eq, env) {
+            if let Some((x2, b2, is_r)) = extract_byte_set_term(terms[j], expect_eq, env) {
                 if x2 == cand_x {
                     has_range |= is_r;
                     for b in b2 {
@@ -578,17 +655,24 @@ fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr>
             distinct.len() >= MIN_LUT_DISTINCT_BYTES
         };
         if meets_threshold {
-            out_terms.push(build_u8_lut_test(cand_x, &bytes, !expect_eq));
-            changed = true;
-        } else {
-            for t in &terms[i..j] {
-                out_terms.push(t.clone());
-            }
+            folded_runs.push((i, j, build_u8_lut_test(cand_x, &bytes, !expect_eq)));
         }
         i = j;
     }
-    if !changed {
+    if folded_runs.is_empty() {
         return None;
+    }
+    let mut out_terms: Vec<Expr> = Vec::with_capacity(terms.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in folded_runs {
+        for &t in &terms[cursor..start] {
+            out_terms.push(t.clone());
+        }
+        out_terms.push(replacement);
+        cursor = end;
+    }
+    for &t in &terms[cursor..] {
+        out_terms.push(t.clone());
     }
     let mut iter = out_terms.into_iter();
     let first = iter.next()?;
@@ -606,23 +690,27 @@ fn try_lower_ascii_switch_to_lut(
         return None;
     }
 
-    // Group consecutive empty-body non-default `SwitchCase`s into combined arms.
-    let mut arms: Vec<(bool, Vec<Expr>, Vec<Stmt>)> = Vec::new();
-    let mut pending_tests: Vec<Expr> = Vec::new();
+    // Group consecutive empty-body non-default `SwitchCase`s into combined arms without cloning
+    // bodies; bail out immediately once more than 2 arms appear (e.g. giant keyword switches).
+    let mut arms: Vec<(bool, Vec<&Expr>, &[Stmt])> = Vec::with_capacity(2);
+    let mut pending_tests: Vec<&Expr> = Vec::new();
     for (idx, c) in cases.iter().enumerate() {
         match c {
             jsast::SwitchCase::Default { body } => {
-                if !pending_tests.is_empty() {
-                    // Non-default case falling straight into `default:` — bail out.
+                if !pending_tests.is_empty() || arms.len() >= 2 {
+                    // Non-default case falling straight into `default:` or > 2 arms — bail out.
                     return None;
                 }
-                arms.push((true, Vec::new(), body.clone()));
+                arms.push((true, Vec::new(), body.as_slice()));
             }
             jsast::SwitchCase::Cases { body, .. } => {
-                pending_tests.extend(c.tests().cloned());
+                pending_tests.extend(c.tests());
                 let is_last = idx + 1 == cases.len();
                 if !body.is_empty() || is_last {
-                    arms.push((false, std::mem::take(&mut pending_tests), body.clone()));
+                    if arms.len() >= 2 {
+                        return None;
+                    }
+                    arms.push((false, std::mem::take(&mut pending_tests), body.as_slice()));
                 }
             }
         }
@@ -632,13 +720,13 @@ fn try_lower_ascii_switch_to_lut(
     }
 
     let mut arms_iter = arms.into_iter();
-    let (match_tests, mut match_body, mut default_body) =
+    let (match_tests, match_body, default_body) =
         match (arms_iter.next(), arms_iter.next(), arms_iter.next()) {
-            (Some((false, tests, body)), None, None) => (tests, body, Vec::new()),
+            (Some((false, tests, body)), None, None) => (tests, body, [].as_slice()),
             (Some((false, tests, body)), Some((true, _, def_body)), None) => {
                 // Matching arm comes before `default:`: ensure it CANNOT fall through!
                 let exits =
-                    matches!(body.last(), Some(Stmt::Break(None))) || stmts_definitely_exit(&body);
+                    matches!(body.last(), Some(Stmt::Break(None))) || stmts_definitely_exit(body);
                 if !exits {
                     return None;
                 }
@@ -647,7 +735,7 @@ fn try_lower_ascii_switch_to_lut(
             (Some((true, _, def_body)), Some((false, tests, body)), None) => {
                 // `default:` comes before matching arm: ensure `default:` CANNOT fall through!
                 let exits = matches!(def_body.last(), Some(Stmt::Break(None)))
-                    || stmts_definitely_exit(&def_body);
+                    || stmts_definitely_exit(def_body);
                 if !exits {
                     return None;
                 }
@@ -659,7 +747,7 @@ fn try_lower_ascii_switch_to_lut(
     // Every case label must be an exact byte in `0..=255`, with `>= 6` distinct bytes.
     let mut bytes: Vec<u8> = Vec::with_capacity(match_tests.len());
     let mut distinct: HashSet<u8> = HashSet::new();
-    for t in &match_tests {
+    for t in match_tests {
         let b = exact_u8(t)?;
         bytes.push(b);
         distinct.insert(b);
@@ -670,19 +758,22 @@ fn try_lower_ascii_switch_to_lut(
 
     // Strip a single trailing unlabeled `break;` from each arm and reject any interior unlabeled
     // `break;` (which targeted this `switch` and would otherwise target an enclosing loop/switch!).
-    if matches!(match_body.last(), Some(Stmt::Break(None))) {
-        match_body.pop();
+    fn strip_trailing_break(s: &[Stmt]) -> &[Stmt] {
+        if matches!(s.last(), Some(Stmt::Break(None))) {
+            &s[..s.len() - 1]
+        } else {
+            s
+        }
     }
-    if matches!(default_body.last(), Some(Stmt::Break(None))) {
-        default_body.pop();
-    }
-    if has_unlabeled_switch_break(&match_body) || has_unlabeled_switch_break(&default_body) {
+    let match_body = strip_trailing_break(match_body);
+    let default_body = strip_trailing_break(default_body);
+    if has_unlabeled_switch_break(match_body) || has_unlabeled_switch_break(default_body) {
         return None;
     }
 
     // Cleanest lowering for boolean assignment: `case ...: dst = true; break; default: dst = false;`
     if let ([Stmt::ExprStmt(Expr::Assign(l1, r1))], [Stmt::ExprStmt(Expr::Assign(l2, r2))]) =
-        (match_body.as_slice(), default_body.as_slice())
+        (match_body, default_body)
     {
         if let (AssignTarget::Ident(d1), AssignTarget::Ident(d2)) = (l1, l2) {
             if d1 == d2 {
@@ -711,21 +802,21 @@ fn try_lower_ascii_switch_to_lut(
     if match_body.is_empty() {
         return Some(Stmt::If(
             build_u8_lut_test(disc.clone(), &bytes, true),
-            default_body,
+            default_body.to_vec(),
             None,
         ));
     }
     if default_body.is_empty() {
         return Some(Stmt::If(
             build_u8_lut_test(disc.clone(), &bytes, false),
-            match_body,
+            match_body.to_vec(),
             None,
         ));
     }
     Some(Stmt::If(
         build_u8_lut_test(disc.clone(), &bytes, false),
-        match_body,
-        Some(default_body),
+        match_body.to_vec(),
+        Some(default_body.to_vec()),
     ))
 }
 
@@ -943,9 +1034,28 @@ fn count_byte_intervals(bytes: &[u8]) -> usize {
     intervals
 }
 
+fn is_pure_switch_test_lit(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Ident(_)
+    ) || matches!(
+        expr,
+        Expr::Unary(UnOp::Neg, inner)
+            if matches!(inner.as_ref(), Expr::Num(_) | Expr::BigInt(_))
+    )
+}
+
 struct AsciiLutLowerer {
     tail_label_alias: HashMap<String, String>,
     label_stack: Vec<(String, Option<String>)>,
+    written_log: Vec<String>,
+    write_track_depth: usize,
 }
 
 impl AsciiLutLowerer {
@@ -953,7 +1063,80 @@ impl AsciiLutLowerer {
         Self {
             tail_label_alias: HashMap::new(),
             label_stack: Vec::new(),
+            written_log: Vec::new(),
+            write_track_depth: 0,
         }
+    }
+
+    fn enter_write_tracking(&mut self) -> usize {
+        self.write_track_depth += 1;
+        self.written_log.len()
+    }
+
+    fn leave_write_tracking(&mut self) {
+        debug_assert!(self.write_track_depth > 0);
+        self.write_track_depth -= 1;
+    }
+
+    fn record_write(&mut self, name: &str) {
+        if self.write_track_depth > 0 && self.written_log.last().map(String::as_str) != Some(name) {
+            self.written_log.push(name.to_owned());
+        }
+    }
+
+    fn record_written_in_expr(&mut self, expr: &Expr) {
+        if self.write_track_depth == 0 {
+            return;
+        }
+        visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
+            if ctx.scope.targets_outer() {
+                self.record_write(name);
+            }
+        });
+    }
+
+    fn record_written_in_stmt(&mut self, stmt: &Stmt) {
+        if self.write_track_depth == 0 {
+            return;
+        }
+        visit_local_writes_stmts_with(
+            std::slice::from_ref(stmt),
+            WriteScanMode::ALL,
+            |name, _kind, ctx| {
+                if ctx.scope.targets_outer() {
+                    self.record_write(name);
+                }
+            },
+        );
+    }
+
+    fn maybe_compact_written_log(&mut self, mark: usize) {
+        if self.write_track_depth == 0 {
+            self.written_log.truncate(mark);
+        } else if self.written_log.len().saturating_sub(mark) > 32 {
+            let tail = &mut self.written_log[mark..];
+            tail.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..tail.len() {
+                if write == 0 || tail[read] != tail[write - 1] {
+                    if write != read {
+                        tail.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            self.written_log.truncate(mark + write);
+        }
+    }
+
+    fn invalidate_written_since(&mut self, mark: usize, env: &mut NumEnv) {
+        for w in &self.written_log[mark..] {
+            if env.vars.is_empty() {
+                break;
+            }
+            env.invalidate(w);
+        }
+        self.maybe_compact_written_log(mark);
     }
 
     fn canonical_label<'a>(&'a self, label: &'a str) -> &'a str {
@@ -970,14 +1153,10 @@ impl AsciiLutLowerer {
         if !matches!(stmt, Stmt::Labeled(..)) {
             return None;
         }
-        let mut hit_labels: HashSet<&str> = HashSet::new();
         let mut cur = stmt;
         loop {
             match cur {
-                Stmt::Labeled(lbl, inner) => {
-                    hit_labels.insert(lbl.as_str());
-                    cur = inner.as_ref();
-                }
+                Stmt::Labeled(_, inner) => cur = inner.as_ref(),
                 Stmt::Block(b) if b.len() == 1 && matches!(b[0], Stmt::Labeled(..)) => {
                     cur = &b[0];
                 }
@@ -1002,6 +1181,21 @@ impl AsciiLutLowerer {
         let mut budget = 64usize;
         if !validate_ladder_stmts(inner_stmts, &cand_x, &mut budget) {
             return None;
+        }
+
+        let mut hit_labels: HashSet<&str> = HashSet::new();
+        let mut lbl_cur = stmt;
+        loop {
+            match lbl_cur {
+                Stmt::Labeled(lbl, inner) => {
+                    hit_labels.insert(lbl.as_str());
+                    lbl_cur = inner.as_ref();
+                }
+                Stmt::Block(b) if b.len() == 1 && matches!(b[0], Stmt::Labeled(..)) => {
+                    lbl_cur = &b[0];
+                }
+                _ => break,
+            }
         }
 
         // Exact symbolic evaluation over `{-1} ∪ (0..=255) ∪ {256}` (complete for all i32/u32).
@@ -1094,6 +1288,7 @@ impl AsciiLutLowerer {
             Expr::Assign(lhs, rhs) => {
                 self.walk_expr(rhs, env);
                 if let AssignTarget::Ident(id) = lhs {
+                    self.record_write(id);
                     env.update_assign(id, rhs);
                 } else {
                     self.walk_assign_target(lhs, env);
@@ -1103,6 +1298,7 @@ impl AsciiLutLowerer {
                 self.walk_assign_target(lhs, env);
                 self.walk_expr(rhs, env);
                 if let AssignTarget::Ident(id) = lhs {
+                    self.record_write(id);
                     env.invalidate(id);
                 }
             }
@@ -1110,26 +1306,26 @@ impl AsciiLutLowerer {
                 let op = *op;
                 if let Some(folded) = try_fold_byte_lut_chain(expr, op, env) {
                     *expr = folded;
+                    if self.write_track_depth > 0 {
+                        self.record_written_in_expr(expr);
+                    }
                     return;
                 }
-                if let Expr::Binary(_, l, r) = expr {
-                    self.walk_expr(l, env);
-                    let mut r_env = env.clone();
-                    r_env.apply_cond_facts(l, op == BinOp::And);
-                    self.walk_expr(r, &mut r_env);
-                    env.invalidate_written_expr(r);
-                }
+                self.walk_logical_chain_operands(expr, op, env);
             }
             Expr::Cond(c, t, e) => {
                 self.walk_expr(c, env);
-                let mut t_env = env.clone();
-                t_env.apply_cond_facts(c, true);
-                self.walk_expr(t, &mut t_env);
-                let mut e_env = env.clone();
-                e_env.apply_cond_facts(c, false);
-                self.walk_expr(e, &mut e_env);
-                env.invalidate_written_expr(t);
-                env.invalidate_written_expr(e);
+                let wmark = self.enter_write_tracking();
+                let mark_t = env.checkpoint();
+                env.apply_cond_facts(c, true);
+                self.walk_expr(t, env);
+                env.rollback(mark_t);
+                let mark_e = env.checkpoint();
+                env.apply_cond_facts(c, false);
+                self.walk_expr(e, env);
+                env.rollback(mark_e);
+                self.leave_write_tracking();
+                self.invalidate_written_since(wmark, env);
             }
             Expr::Member(o, _) | Expr::Unary(_, o) => self.walk_expr(o, env),
             Expr::Index(o, i) | Expr::Binary(_, o, i) => {
@@ -1157,16 +1353,160 @@ impl AsciiLutLowerer {
                     self.walk_expr(v, env);
                 }
             }
-            Expr::Arrow(_, ArrowBody::Expr(b)) => {
+            Expr::Arrow(_, _) => {
+                if self.write_track_depth > 0 {
+                    self.record_written_in_expr(expr);
+                }
+                let saved_depth = self.write_track_depth;
+                let saved_len = self.written_log.len();
+                self.write_track_depth = 0;
                 let mut inner = NumEnv::default();
-                self.walk_expr(b, &mut inner);
-            }
-            Expr::Arrow(_, ArrowBody::Block(s)) => {
-                let mut inner = NumEnv::default();
-                self.walk_stmts(s, &mut inner, None);
+                if let Expr::Arrow(_, body) = expr {
+                    match body {
+                        ArrowBody::Expr(b) => self.walk_expr(b, &mut inner),
+                        ArrowBody::Block(s) => self.walk_stmts(s, &mut inner, None),
+                    }
+                }
+                self.written_log.truncate(saved_len);
+                self.write_track_depth = saved_depth;
             }
             _ => {}
         }
+    }
+
+    /// Walks the operands of a maximal `op` (`&&`/`||`) chain iteratively along its left spine
+    /// so long chains (e.g. giant enum discriminant `tag_chain` disjunctions) run in O(N) instead
+    /// of re-scanning prefixes quadratically with `try_fold_byte_lut_chain` and `apply_cond_facts`.
+    fn walk_logical_chain_operands(&mut self, expr: &mut Expr, op: BinOp, env: &mut NumEnv) {
+        let mut rights_rev: Vec<&mut Expr> = Vec::new();
+        let mut cur = expr;
+        while matches!(cur, Expr::Binary(eop, _, _) if *eop == op) {
+            let Expr::Binary(_, l, r) = cur else {
+                unreachable!("matched Binary(op, _, _)");
+            };
+            rights_rev.push(r.as_mut());
+            cur = l.as_mut();
+        }
+        self.walk_expr(cur, env);
+        let is_and = op == BinOp::And;
+        let outer_wmark = self.enter_write_tracking();
+        let outer_mark = env.checkpoint();
+        let mut prev: &Expr = cur;
+        let total = rights_rev.len();
+        for (idx, right) in rights_rev.into_iter().rev().enumerate() {
+            let pre_facts_undo = env.undo.len();
+            env.apply_cond_facts(prev, is_and);
+            let facts_changed = env.undo.len() > pre_facts_undo;
+            let is_last = idx + 1 == total;
+            let inner_wmark = (!is_last).then(|| self.enter_write_tracking());
+            let inner_mark = (!is_last).then(|| env.checkpoint());
+            if matches!(right, Expr::Binary(eop, _, _) if *eop == op) && !facts_changed {
+                self.walk_logical_chain_operands(right, op, env);
+            } else {
+                self.walk_expr(right, env);
+            }
+            if let (Some(im), Some(iw)) = (inner_mark, inner_wmark) {
+                env.rollback(im);
+                self.leave_write_tracking();
+                self.invalidate_written_since(iw, env);
+            }
+            prev = right;
+        }
+        env.rollback(outer_mark);
+        self.leave_write_tracking();
+        self.invalidate_written_since(outer_wmark, env);
+    }
+
+    fn walk_if_stmt(
+        &mut self,
+        cond: &mut Expr,
+        then_b: &mut [Stmt],
+        else_b: Option<&mut [Stmt]>,
+        env: &mut NumEnv,
+        stmt_tail_lbl: Option<&str>,
+    ) {
+        self.walk_expr(cond, env);
+        let mark1 = env.checkpoint();
+        env.apply_cond_facts(cond, true);
+        self.walk_stmts(then_b, env, stmt_tail_lbl);
+        let then_exits = stmts_definitely_exit(then_b);
+
+        if let Some(eb) = else_b {
+            if then_exits {
+                env.rollback(mark1);
+                let mark2 = env.checkpoint();
+                env.apply_cond_facts(cond, false);
+                self.walk_stmts(eb, env, stmt_tail_lbl);
+                if stmts_definitely_exit(eb) {
+                    env.rollback(mark2);
+                } else {
+                    env.commit_checkpoint(mark2);
+                }
+            } else {
+                let then_final = env.rollback_capturing_final(mark1);
+                let mark2 = env.checkpoint();
+                env.apply_cond_facts(cond, false);
+                self.walk_stmts(eb, env, stmt_tail_lbl);
+                if stmts_definitely_exit(eb) {
+                    env.rollback(mark2);
+                    env.apply_delta(then_final);
+                } else {
+                    let else_orig = env.collect_orig_and_commit(mark2);
+                    env.join_branch_deltas(&then_final, else_orig);
+                }
+            }
+        } else if then_exits {
+            env.rollback(mark1);
+            env.apply_cond_facts(cond, false);
+        } else {
+            let then_final = env.rollback_capturing_final(mark1);
+            let mark2 = env.checkpoint();
+            env.apply_cond_facts(cond, false);
+            let fall_orig = env.collect_orig_and_commit(mark2);
+            env.join_branch_deltas(&then_final, fall_orig);
+        }
+    }
+
+    fn walk_switch_stmt(
+        &mut self,
+        disc: &mut Expr,
+        cases: &mut [jsast::SwitchCase],
+        env: &mut NumEnv,
+    ) -> Option<Stmt> {
+        self.walk_expr(disc, env);
+        let switch_wmark = self.written_log.len();
+        let mut body_written: HashSet<String> = HashSet::new();
+        for c in cases.iter_mut() {
+            for t in c.tests_mut() {
+                if !is_pure_switch_test_lit(t) {
+                    let mark = env.checkpoint();
+                    self.walk_expr(t, env);
+                    env.rollback(mark);
+                }
+            }
+            let body_wmark = self.enter_write_tracking();
+            let mark = env.checkpoint();
+            self.walk_stmts(c.body_mut(), env, None);
+            env.rollback(mark);
+            self.leave_write_tracking();
+            if body_written.len() < env.vars.len() {
+                for w in &self.written_log[body_wmark..] {
+                    if env.vars.contains_key(w) && !body_written.contains(w) {
+                        body_written.insert(w.clone());
+                        if body_written.len() == env.vars.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.maybe_compact_written_log(body_wmark);
+        }
+        self.maybe_compact_written_log(switch_wmark);
+        let rewritten = try_lower_ascii_switch_to_lut(disc, cases, env);
+        for w in &body_written {
+            env.invalidate(w);
+        }
+        rewritten
     }
 
     fn walk_stmts(
@@ -1190,6 +1530,7 @@ impl AsciiLutLowerer {
                     self.walk_expr(e, env);
                 }
                 Stmt::Let(n, init) => {
+                    self.record_write(n);
                     if let Some(e) = init {
                         self.walk_expr(e, env);
                         env.update_assign(n, e);
@@ -1198,11 +1539,13 @@ impl AsciiLutLowerer {
                     }
                 }
                 Stmt::Const(n, e) => {
+                    self.record_write(n);
                     self.walk_expr(e, env);
                     env.update_assign(n, e);
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
+                        self.record_write(n);
                         if let Some(e) = init {
                             self.walk_expr(e, env);
                             env.update_assign(n, e);
@@ -1212,93 +1555,73 @@ impl AsciiLutLowerer {
                     }
                 }
                 Stmt::If(cond, then_b, else_b) => {
-                    self.walk_expr(cond, env);
-                    let mut then_env = env.clone();
-                    then_env.apply_cond_facts(cond, true);
-                    self.walk_stmts(then_b, &mut then_env, stmt_tail_lbl);
-                    let then_exits = stmts_definitely_exit(then_b);
-                    let else_result = else_b.as_mut().map(|eb| {
-                        let mut else_env = env.clone();
-                        else_env.apply_cond_facts(cond, false);
-                        self.walk_stmts(eb, &mut else_env, stmt_tail_lbl);
-                        let else_exits = stmts_definitely_exit(eb);
-                        (else_env, else_exits)
-                    });
-                    env.merge_if_branches(cond, then_env, then_exits, else_result);
+                    self.walk_if_stmt(cond, then_b, else_b.as_deref_mut(), env, stmt_tail_lbl);
                 }
                 Stmt::Switch(disc, cases) => {
-                    self.walk_expr(disc, env);
-                    let mut written = HashSet::new();
-                    for c in cases.iter_mut() {
-                        for t in c.tests_mut() {
-                            let mut te = env.clone();
-                            self.walk_expr(t, &mut te);
-                        }
-                        let mut ce = env.clone();
-                        self.walk_stmts(c.body_mut(), &mut ce, None);
-                        collect_written_idents_stmts(c.body(), &mut written);
-                    }
-                    if let Some(rewritten) = try_lower_ascii_switch_to_lut(disc, cases, env) {
+                    if let Some(rewritten) = self.walk_switch_stmt(disc, cases, env) {
                         stmts[i] = rewritten;
-                    }
-                    for w in written {
-                        env.invalidate(&w);
                     }
                 }
                 Stmt::Block(b) => self.walk_stmts(b, env, stmt_tail_lbl),
                 Stmt::Labeled(lbl, inner) => {
-                    let lbl_name = lbl.clone();
-                    let mut written = HashSet::new();
-                    collect_written_idents_stmt(inner, &mut written);
-                    let mut ie = env.clone();
-                    let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
-                    let inner_tail = (!matches!(tmp[0], Stmt::LoopForever(..) | Stmt::While(..)))
-                        .then_some(lbl_name.as_str());
-                    self.enter_labeled(&lbl_name, stmt_tail_lbl);
-                    self.walk_stmts(&mut tmp, &mut ie, inner_tail);
+                    let inner_tail =
+                        (!matches!(inner.as_ref(), Stmt::LoopForever(..) | Stmt::While(..)))
+                            .then_some(lbl.as_str());
+                    let wmark = self.enter_write_tracking();
+                    let mark = env.checkpoint();
+                    self.enter_labeled(lbl, stmt_tail_lbl);
+                    self.walk_stmts(std::slice::from_mut(inner.as_mut()), env, inner_tail);
                     self.leave_labeled();
-                    *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
-                        Ok([single]) => single,
-                        Err(stmts) => Stmt::Block(stmts),
-                    };
-                    for w in written {
-                        env.invalidate(&w);
-                    }
+                    env.rollback(mark);
+                    self.leave_write_tracking();
+                    self.invalidate_written_since(wmark, env);
                 }
                 Stmt::LoopForever(b) => {
                     env.invalidate_written_stmts(b);
-                    let mut le = env.clone();
-                    self.walk_stmts(b, &mut le, None);
+                    let mark = env.checkpoint();
+                    self.walk_stmts(b, env, None);
+                    env.rollback(mark);
                 }
                 Stmt::While(cond, b) => {
                     env.invalidate_written_expr(cond);
                     env.invalidate_written_stmts(b);
-                    let mut le = env.clone();
-                    self.walk_expr(cond, &mut le);
-                    let mut body_env = le.clone();
-                    body_env.apply_cond_facts(cond, true);
-                    self.walk_stmts(b, &mut body_env, None);
+                    let mark = env.checkpoint();
+                    self.walk_expr(cond, env);
+                    env.apply_cond_facts(cond, true);
+                    self.walk_stmts(b, env, None);
+                    env.rollback(mark);
                 }
                 Stmt::TryCatch {
                     body,
                     binding,
                     handler,
                 } => {
-                    let mut written = HashSet::new();
-                    collect_written_idents_stmts(body, &mut written);
-                    collect_written_idents_stmts(handler, &mut written);
-                    written.insert(binding.clone());
-                    let mut be = env.clone();
-                    self.walk_stmts(body, &mut be, None);
-                    for w in &written {
-                        env.invalidate(w);
-                    }
-                    let mut he = env.clone();
-                    self.walk_stmts(handler, &mut he, None);
+                    let wmark = self.enter_write_tracking();
+                    let mark = env.checkpoint();
+                    self.walk_stmts(body, env, None);
+                    env.rollback(mark);
+                    self.leave_write_tracking();
+                    self.invalidate_written_since(wmark, env);
+                    self.record_write(binding);
+                    env.invalidate(binding);
+                    env.invalidate_written_stmts(handler);
+                    let hmark = env.checkpoint();
+                    self.walk_stmts(handler, env, None);
+                    env.rollback(hmark);
                 }
-                Stmt::FunctionDecl { body, .. } => {
+                stmt @ Stmt::FunctionDecl { .. } => {
+                    if self.write_track_depth > 0 {
+                        self.record_written_in_stmt(stmt);
+                    }
+                    let saved_depth = self.write_track_depth;
+                    let saved_len = self.written_log.len();
+                    self.write_track_depth = 0;
                     let mut inner = NumEnv::default();
-                    self.walk_stmts(body, &mut inner, None);
+                    if let Stmt::FunctionDecl { body, .. } = stmt {
+                        self.walk_stmts(body, &mut inner, None);
+                    }
+                    self.written_log.truncate(saved_len);
+                    self.write_track_depth = saved_depth;
                 }
                 _ => {}
             }
@@ -1349,43 +1672,82 @@ fn extract_switch_key_lit(expr: &Expr) -> Option<SwitchKey> {
 /// (`x === "A" || x === "B"`, `is_positive = true`) or negated conjunction
 /// (`!(x === "A") && !(x === "B")` / `x !== "A" && x !== "B"`, `is_positive = false`).
 fn extract_eq_keys(cond: &Expr) -> Option<(String, bool, Vec<SwitchKey>)> {
-    match cond {
-        Expr::Unary(UnOp::Not, inner) => {
-            let (id, pos, keys) = extract_eq_keys(inner)?;
-            Some((id, !pos, keys))
-        }
-        Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
-            let is_pos = *op == BinOp::StrictEq;
-            if let (Expr::Ident(id), Some(k)) = (l.as_ref(), extract_switch_key_lit(r)) {
-                return Some((id.clone(), is_pos, vec![k]));
+    let mut keys: Vec<SwitchKey> = Vec::new();
+    let mut expected_id: Option<&str> = None;
+    let mut expected_pos: Option<bool> = None;
+    let mut expected_is_str: Option<bool> = None;
+    // Stack entries carry `(expr, negated_polarity_from_outer_nots)`.
+    let mut stack: Vec<(&Expr, bool)> = vec![(cond, false)];
+
+    while let Some((cur, neg)) = stack.pop() {
+        match cur {
+            Expr::Unary(UnOp::Not, inner) => stack.push((inner, !neg)),
+            Expr::Binary(BinOp::Or, l, r) => {
+                // `!(A || B)` is equivalent to `!A && !B` (negative chain), whereas `A || B` is positive.
+                let is_pos = !neg;
+                if let Some(prev) = expected_pos {
+                    if prev != is_pos {
+                        return None;
+                    }
+                } else {
+                    expected_pos = Some(is_pos);
+                }
+                stack.push((r, neg));
+                stack.push((l, neg));
             }
-            if let (Some(k), Expr::Ident(id)) = (extract_switch_key_lit(l), r.as_ref()) {
-                return Some((id.clone(), is_pos, vec![k]));
+            Expr::Binary(BinOp::And, l, r) => {
+                // `!(A && B)` is equivalent to `!A || !B` (positive chain), whereas `A && B` is negative.
+                let is_pos = neg;
+                if let Some(prev) = expected_pos {
+                    if prev != is_pos {
+                        return None;
+                    }
+                } else {
+                    expected_pos = Some(is_pos);
+                }
+                stack.push((r, neg));
+                stack.push((l, neg));
             }
-            None
-        }
-        Expr::Binary(BinOp::Or, l, r) => {
-            let (id1, pos1, mut k1) = extract_eq_keys(l)?;
-            let (id2, pos2, k2) = extract_eq_keys(r)?;
-            if pos1 && pos2 && id1 == id2 && k1[0].is_str() == k2[0].is_str() {
-                k1.extend(k2);
-                Some((id1, true, k1))
-            } else {
-                None
+            Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
+                let is_pos = (*op == BinOp::StrictEq) ^ neg;
+                if let Some(prev) = expected_pos {
+                    if prev != is_pos {
+                        return None;
+                    }
+                } else {
+                    expected_pos = Some(is_pos);
+                }
+                let (id, k) = if let (Expr::Ident(id), Some(k)) =
+                    (l.as_ref(), extract_switch_key_lit(r))
+                {
+                    (id.as_str(), k)
+                } else if let (Some(k), Expr::Ident(id)) = (extract_switch_key_lit(l), r.as_ref()) {
+                    (id.as_str(), k)
+                } else {
+                    return None;
+                };
+                if let Some(prev_id) = expected_id {
+                    if prev_id != id {
+                        return None;
+                    }
+                } else {
+                    expected_id = Some(id);
+                }
+                let k_is_str = k.is_str();
+                if let Some(prev_str) = expected_is_str {
+                    if prev_str != k_is_str {
+                        return None;
+                    }
+                } else {
+                    expected_is_str = Some(k_is_str);
+                }
+                keys.push(k);
             }
+            _ => return None,
         }
-        Expr::Binary(BinOp::And, l, r) => {
-            let (id1, pos1, mut k1) = extract_eq_keys(l)?;
-            let (id2, pos2, k2) = extract_eq_keys(r)?;
-            if !pos1 && !pos2 && id1 == id2 && k1[0].is_str() == k2[0].is_str() {
-                k1.extend(k2);
-                Some((id1, false, k1))
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
+
+    Some((expected_id?.to_owned(), expected_pos?, keys))
 }
 
 /// Recursively collects switch arms dispatching on `scrut` from `slice`.
@@ -1393,14 +1755,14 @@ fn extract_eq_keys(cond: &Expr) -> Option<(String, bool, Vec<SwitchKey>)> {
 /// When `consume_all == true` (inside an `else` or negated-`then` sub-slice), any unmatched tail
 /// becomes the `default:` body. When `consume_all == false` (at an outer statement list), returns
 /// the prefix count `consumed` of statements absorbed into the `switch`.
-fn collect_switch_arms(
-    slice: &[Stmt],
+fn collect_switch_arms<'a>(
+    slice: &'a [Stmt],
     scrut: &str,
     key_is_str: bool,
     consume_all: bool,
-    arms: &mut Vec<(Vec<SwitchKey>, Vec<Stmt>)>,
+    arms: &mut Vec<(Vec<SwitchKey>, &'a [Stmt])>,
     seen: &mut HashSet<SwitchKey>,
-) -> Option<(usize, Option<Vec<Stmt>>)> {
+) -> Option<(usize, Option<&'a [Stmt]>)> {
     if slice.is_empty() {
         return Some((0, None));
     }
@@ -1425,7 +1787,7 @@ fn collect_switch_arms(
                 match (is_pos, else_opt) {
                     // Subcase A: `if (x === "A" || ...) { then_b } else { else_b }`
                     (true, Some(else_b)) if !consume_all || slice.len() == 1 => {
-                        arms.push((dedup_keys, then_b.clone()));
+                        arms.push((dedup_keys, then_b.as_slice()));
                         let (_, default) =
                             collect_switch_arms(else_b, scrut, key_is_str, true, arms, seen)?;
                         return Some((1, default));
@@ -1433,7 +1795,7 @@ fn collect_switch_arms(
                     // Subcase B: `if (x === "A" || ...) { then_b }` (no `else`)
                     (true, None) => {
                         if stmts_definitely_exit(then_b) {
-                            arms.push((dedup_keys, then_b.clone()));
+                            arms.push((dedup_keys, then_b.as_slice()));
                             let (rest_consumed, default) = collect_switch_arms(
                                 &slice[1..],
                                 scrut,
@@ -1444,13 +1806,13 @@ fn collect_switch_arms(
                             )?;
                             return Some((1 + rest_consumed, default));
                         } else if !consume_all || slice.len() == 1 {
-                            arms.push((dedup_keys, then_b.clone()));
+                            arms.push((dedup_keys, then_b.as_slice()));
                             return Some((1, None));
                         }
                     }
                     // Subcase C: `if (!(x === "A") && ...) { then_b } else { else_b }`
                     (false, Some(else_b)) if !consume_all || slice.len() == 1 => {
-                        arms.push((dedup_keys, else_b.clone()));
+                        arms.push((dedup_keys, else_b.as_slice()));
                         let (_, default) =
                             collect_switch_arms(then_b, scrut, key_is_str, true, arms, seen)?;
                         return Some((1, default));
@@ -1458,7 +1820,7 @@ fn collect_switch_arms(
                     // Subcase D: `if (!(x === "A") && ...) { then_b } tail...` where `then_b`
                     // definitely exits (negated guard chain).
                     (false, None) if slice.len() > 1 && stmts_definitely_exit(then_b) => {
-                        arms.push((dedup_keys, slice[1..].to_vec()));
+                        arms.push((dedup_keys, &slice[1..]));
                         let (_, default) =
                             collect_switch_arms(then_b, scrut, key_is_str, true, arms, seen)?;
                         return Some((slice.len(), default));
@@ -1474,7 +1836,7 @@ fn collect_switch_arms(
         }
     }
     if consume_all {
-        Some((slice.len(), Some(slice.to_vec())))
+        Some((slice.len(), Some(slice)))
     } else {
         Some((0, None))
     }
@@ -1487,7 +1849,7 @@ fn try_build_chained_switch(slice: &[Stmt]) -> Option<(usize, Stmt)> {
     let (scrut, _, first_keys) = extract_eq_keys(first_cond)?;
     let key_is_str = first_keys[0].is_str();
 
-    let mut arms: Vec<(Vec<SwitchKey>, Vec<Stmt>)> = Vec::new();
+    let mut arms: Vec<(Vec<SwitchKey>, &[Stmt])> = Vec::new();
     let mut seen: HashSet<SwitchKey> = HashSet::new();
     let (consumed, default_body) =
         collect_switch_arms(slice, &scrut, key_is_str, false, &mut arms, &mut seen)?;
@@ -1503,17 +1865,18 @@ fn try_build_chained_switch(slice: &[Stmt]) -> Option<(usize, Stmt)> {
             return None;
         }
     }
-    if let Some(ref def) = default_body {
+    if let Some(def) = default_body {
         if has_unlabeled_switch_break(def) {
             return None;
         }
     }
 
-    let has_default = default_body.as_ref().is_some_and(|d| !d.is_empty());
+    let has_default = default_body.is_some_and(|d| !d.is_empty());
     let total_arms = arms.len();
     let mut cases: Vec<jsast::SwitchCase> =
         Vec::with_capacity(total_arms + usize::from(has_default));
-    for (idx, (keys, mut body)) in arms.into_iter().enumerate() {
+    for (idx, (keys, body_slice)) in arms.into_iter().enumerate() {
+        let mut body = body_slice.to_vec();
         let is_last_case = !has_default && idx + 1 == total_arms;
         if !is_last_case && !stmts_definitely_exit(&body) {
             body.push(Stmt::Break(None));
@@ -1524,7 +1887,7 @@ fn try_build_chained_switch(slice: &[Stmt]) -> Option<(usize, Stmt)> {
     }
     if let Some(def) = default_body {
         if !def.is_empty() {
-            cases.push(jsast::SwitchCase::default(def));
+            cases.push(jsast::SwitchCase::default(def.to_vec()));
         }
     }
 
@@ -1550,12 +1913,15 @@ impl VisitMut for ChainedSwitchLowerer {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         if let Stmt::Labeled(_, inner) = stmt {
             // Handle `lbl: if (x === "A") ...` directly while preserving the label `lbl:`.
-            let mut tmp = vec![inner.as_ref().clone()];
-            self.visit_block_mut(&mut tmp);
-            *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
-                Ok([single]) => single,
-                Err(stmts) => Stmt::Block(stmts),
-            };
+            if matches!(inner.as_ref(), Stmt::If(..)) {
+                if let Some((consumed, switch_stmt)) =
+                    try_build_chained_switch(std::slice::from_ref(inner.as_ref()))
+                {
+                    debug_assert_eq!(consumed, 1);
+                    *inner.as_mut() = switch_stmt;
+                }
+            }
+            self.visit_stmt_mut(inner.as_mut());
             return;
         }
         jsast::walk_stmt_mut(self, stmt);
@@ -1810,6 +2176,149 @@ mod tests {
         assert!(
             hex_js.contains("new Uint8Array([") && hex_js.contains("])[b] === 1"),
             "3-range hex check on proven NonNegI31 must lower to 128-byte LUT:\n{hex_js}"
+        );
+    }
+
+    fn make_six_byte_or_chain(var: &str) -> Expr {
+        let mut expr = jsast::binary(BinOp::StrictEq, jsast::id(var), Expr::Num(40.0));
+        for b in [41.0, 44.0, 58.0, 59.0, 91.0] {
+            expr = jsast::binary(
+                BinOp::Or,
+                expr,
+                jsast::binary(BinOp::StrictEq, jsast::id(var), Expr::Num(b)),
+            );
+        }
+        expr
+    }
+
+    #[test]
+    fn num_env_rollback_tracks_labeled_switch_and_if_invalidation_precisely() {
+        // `b` and `c` are both initialized to `x & 255` (NonNegI31).
+        // Inside a nested labeled block containing a switch, `b` is overwritten with an unknown
+        // call in one case, while `c` is untouched. After the block:
+        // - `b` MUST be invalidated (so 6-byte chain on `b` does NOT lower to a LUT).
+        // - `c` MUST remain proven numeric (so 6-byte chain on `c` DOES lower to a LUT).
+        // Also tests `if/else` branch joining where both branches preserve numeric status on `d`
+        // while one branch invalidates `e`.
+        let mut cases = Vec::new();
+        for k in 0..32 {
+            let body = if k == 17 {
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("b"),
+                        jsast::call(jsast::id("unknown"), vec![]),
+                    ),
+                    Stmt::Break(None),
+                ]
+            } else {
+                vec![Stmt::Break(None)]
+            };
+            cases.push(jsast::SwitchCase::single(Expr::Num(f64::from(k)), body));
+        }
+        let mut inner = Stmt::Block(vec![Stmt::Switch(jsast::id("tag"), cases)]);
+        for depth in 0..16 {
+            inner = Stmt::Labeled(format!("l{depth}"), Box::new(inner));
+        }
+        let mut body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("b"),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("e"),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            inner,
+            Stmt::If(
+                jsast::id("flag"),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("d"),
+                        jsast::binary(BinOp::UShr, jsast::id("x"), Expr::Num(0.0)),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("e"),
+                        jsast::call(jsast::id("unknown"), vec![]),
+                    ),
+                ],
+                Some(vec![jsast::assign_stmt(
+                    AssignTarget::ident("d"),
+                    jsast::binary(BinOp::BitOr, jsast::id("x"), Expr::Num(0.0)),
+                )]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("r_b"), make_six_byte_or_chain("b")),
+            jsast::assign_stmt(AssignTarget::ident("r_c"), make_six_byte_or_chain("c")),
+            jsast::assign_stmt(AssignTarget::ident("r_d"), make_six_byte_or_chain("d")),
+            jsast::assign_stmt(AssignTarget::ident("r_e"), make_six_byte_or_chain("e")),
+        ];
+        lower_dense_ascii_luts(&mut body);
+        let js = jsast::stmt_to_string(&jsast::function(
+            "f",
+            vec!["x".into(), "tag".into(), "flag".into()],
+            body,
+        ));
+        assert!(
+            js.contains("r_b = b === 40") && !js.contains("])[b]"),
+            "b overwritten in switch case must NOT lower to LUT:\n{js}"
+        );
+        assert!(
+            js.contains("])[c] === 1"),
+            "unwritten c must stay proven numeric across labeled switch:\n{js}"
+        );
+        assert!(
+            js.contains("])[d] === 1"),
+            "d assigned numeric in both if/else branches must stay numeric:\n{js}"
+        );
+        assert!(
+            js.contains("r_e = e === 40") && !js.contains("])[e]"),
+            "e overwritten with unknown in then-branch must NOT lower to LUT:\n{js}"
+        );
+    }
+
+    #[test]
+    fn chained_eq_handles_labeled_if_and_nested_labeled_blocks() {
+        let mk_chain = |var: &str| -> Stmt {
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id(var), jsast::string("a")),
+                vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                Some(vec![Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id(var), jsast::string("b")),
+                    vec![Stmt::Return(Some(Expr::Num(2.0)))],
+                    Some(vec![Stmt::If(
+                        jsast::binary(BinOp::StrictEq, jsast::id(var), jsast::string("c")),
+                        vec![Stmt::Return(Some(Expr::Num(3.0)))],
+                        Some(vec![Stmt::If(
+                            jsast::binary(BinOp::StrictEq, jsast::id(var), jsast::string("d")),
+                            vec![Stmt::Return(Some(Expr::Num(4.0)))],
+                            Some(vec![Stmt::Return(Some(Expr::Num(0.0)))]),
+                        )]),
+                    )]),
+                )]),
+            )
+        };
+        let mut stmts = vec![
+            Stmt::Labeled("lbl_if".to_owned(), Box::new(mk_chain("x"))),
+            Stmt::Labeled(
+                "outer".to_owned(),
+                Box::new(Stmt::Block(vec![Stmt::Labeled(
+                    "inner".to_owned(),
+                    Box::new(Stmt::Block(vec![mk_chain("y")])),
+                )])),
+            ),
+        ];
+        lower_chained_eq_to_switch(&mut stmts);
+        let js = jsast::stmt_to_string(&jsast::function("f", vec!["x".into(), "y".into()], stmts));
+        assert!(
+            js.contains("lbl_if: switch (x)") && js.contains("switch (y)"),
+            "both direct labeled `if` and nested labeled block chain must lower to switch:\n{js}"
         );
     }
 }

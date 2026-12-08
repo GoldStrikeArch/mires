@@ -157,6 +157,52 @@ console.log(JSON.stringify(report))
 if (!report.passed) process.exitCode = 1
 EOF
 		;;
+	314_* | 315_* | 316_* | 317_*)
+		node - "$program" "$shim" "$name" "$panic_mode" <<'EOF'
+const { readFileSync } = require('node:fs')
+const vm = require('node:vm')
+
+const [program, shim, name, panicMode = 'unwind'] = process.argv.slice(2)
+const context = vm.createContext({ TextDecoder, TextEncoder })
+vm.runInContext(readFileSync(shim, 'utf8'), context)
+const notes = []
+const marker = name.startsWith('316_') ? 'boom-indirect' : 'boom'
+const hostNote = (value) => {
+  const n = Number(value)
+  notes.push(n)
+  if (n === -1) throw marker
+}
+context.host_note = hostNote
+context.__rt.host_note = hostNote
+vm.runInContext(readFileSync(program, 'utf8'), context)
+
+let passed = false
+let detail = {}
+if (name.startsWith('314_')) {
+  const got = context.bench_enum_state(4096)
+  passed = got === 71197732
+  detail = { got, expected: 71197732 }
+} else if (name.startsWith('315_') || name.startsWith('316_')) {
+  const fn = name.startsWith('315_') ? 'run_unwind_observer' : 'run_indirect_observer'
+  let caught = null
+  try {
+    context[fn](true)
+  } catch (error) {
+    caught = error
+  }
+  const expected = panicMode === 'abort' ? [-1] : [-1, 99, 77]
+  passed = caught === marker && JSON.stringify(notes) === JSON.stringify(expected)
+  detail = { caught, expectedMarker: marker, notes, expected }
+} else if (name.startsWith('317_')) {
+  const idRes = context.test_ptr_identity()
+  const aliasRes = context.test_shared_alias()
+  passed = idRes === 7 && aliasRes === 42
+  detail = { idRes, aliasRes }
+}
+console.log(JSON.stringify({ program, fixture: name, passed, ...detail }))
+if (!passed) process.exitCode = 1
+EOF
+		;;
 	*)
 		node "$script_dir/unwind-mode-check.mjs" "$program" "$shim" "$name" "$panic_mode"
 		;;
@@ -187,10 +233,6 @@ for setting in defaults inline-z; do
 		SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >"$work/sysroot-$setting-$mode.log" 2>&1
 		for source in "$root"/examples/unwind-tests/*.rs; do
 			name=$(basename -- "$source" .rs)
-			case "$name" in
-			# 314..317 are owned by scripts/abi-flat-mut-test.sh and expose their own exports.
-			314_* | 315_* | 316_* | 317_*) continue ;;
-			esac
 			tag="$panic/$setting/$mode $name"
 			program="$work/$name-$setting-$mode.js"
 			externs=()

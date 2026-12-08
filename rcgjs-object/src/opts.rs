@@ -30,10 +30,14 @@
 //! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
 //! -Cllvm-args=js-chunk-ext=js      js|mjs            file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
 //! -Cllvm-args=js-opt=off          off|on             whole-program optimizer mode
+//! -Cllvm-args=js-thin-lto=auto    auto|on|off        partitioned ThinLTO linking (link-only)
+//! -Cllvm-args=js-fast-dev=on      on|off             fast dev lowering path (link-only)
+//! -Cllvm-args=js-dev-modules=off  on|off             unbundled per-partition ESM dev output (link-only)
 //! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
 //! -Cllvm-args=js-opt-warnings=on  on|off             warn for reachable workspace misses
 //! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer report
 //! -Cllvm-args=js-workspace-root=PATH a directory     source allowed to produce opt warnings
+//! -Cllvm-args=js-cache-dir=PATH    a directory       persistent linker cache directory
 //! -Cllvm-args=js-cleanup=off      on|off             accepted compatibility no-op
 //! -Cllvm-args=js-jir=on           on                 accepted compatibility no-op
 //! -Cllvm-args=js-lane=jir         jir                accepted compatibility no-op
@@ -48,7 +52,7 @@
 //! -Cllvm-args=js-opt-weight-alloc=24 an integer     the representation cost model's bytes per
 //!                                                   allocation site
 //! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
-//! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-speed|release-size
+//! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-fast|release-speed|release-size
 //!                                                    (see [`Profile`])
 //! ```
 //!
@@ -102,6 +106,37 @@ impl OptimizerMode {
         match value {
             "off" => Some(Self::Off),
             "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// Partitioned ThinLTO linker mode (`js-thin-lto=<auto|on|off>`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ThinLtoMode {
+    /// Enable ThinLTO automatically for [`Profile::ReleaseFast`], and disable it otherwise.
+    #[default]
+    Auto,
+    /// Enable ThinLTO whenever the optimizer is active (`js-opt=on`).
+    On,
+    /// Disable ThinLTO even under [`Profile::ReleaseFast`].
+    Off,
+}
+
+impl ThinLtoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
             _ => None,
         }
     }
@@ -548,6 +583,10 @@ impl OptimizerConfig {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Link-only options that never change emitted object files or sysroot compatibility.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LinkOpts {
@@ -575,10 +614,22 @@ pub struct LinkOpts {
     pub dts: bool,
     /// Whole-program optimizer configuration (`Off` or `On` with passes, warnings, and weights).
     pub optimizer: OptimizerConfig,
+    /// Partitioned ThinLTO linker mode (`auto`, `on`, or `off`).
+    #[serde(default)]
+    pub thin_lto: ThinLtoMode,
+    /// Whether the fast unoptimized dev lowering path is enabled (`js-fast-dev=on|off`).
+    #[serde(default = "default_true")]
+    pub fast_dev: bool,
+    /// Whether unoptimized ESM builds emit unbundled per-partition ES modules (`js-dev-modules=on|off`).
+    #[serde(default)]
+    pub dev_modules: bool,
     /// Where the link step writes its deterministic optimization and size report.
     pub optimization_report: Option<String>,
     /// The source tree whose rejected candidates may produce diagnostics.
     pub workspace_root: Option<PathBuf>,
+    /// Persistent linker cache directory across incremental links.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
     /// Whether the link step writes the `.lane.json` sidecar alongside the output.
     #[serde(default)]
     pub lane_sidecar: bool,
@@ -621,8 +672,12 @@ impl Default for LinkOpts {
             entry_role: crate::artifact::EntryRole::Main,
             dts: false,
             optimizer: OptimizerConfig::default(),
+            thin_lto: ThinLtoMode::Auto,
+            fast_dev: true,
+            dev_modules: false,
             optimization_report: None,
             workspace_root: None,
+            cache_dir: None,
             lane_sidecar: false,
             lane_report: None,
             lane_classes: ItemClass::all(),
@@ -676,6 +731,28 @@ impl Opts {
     /// Whether whole-program optimization is enabled.
     pub const fn is_optimized(&self) -> bool {
         self.link.optimizer.is_enabled()
+    }
+
+    /// Whether partitioned ThinLTO linking is active for this compilation.
+    pub const fn use_thin_lto(&self) -> bool {
+        if !self.is_optimized() {
+            return false;
+        }
+        match self.link.thin_lto {
+            ThinLtoMode::On => true,
+            ThinLtoMode::Off => false,
+            ThinLtoMode::Auto => matches!(self.link.profile, Some(Profile::ReleaseFast)),
+        }
+    }
+
+    /// Whether the fast unoptimized dev lowering path is active for this compilation.
+    pub const fn use_fast_dev(&self) -> bool {
+        !self.is_optimized() && self.link.fast_dev
+    }
+
+    /// Whether unbundled per-partition ES module output is active for this compilation.
+    pub const fn use_dev_modules(&self) -> bool {
+        !self.is_optimized() && self.is_esm() && self.link.dev_modules
     }
 
     /// The optimizer mode (`Off` or `On`).
@@ -817,10 +894,14 @@ pub struct RawOpts {
     pub chunk_ext: ChunkExt,
     pub dts: bool,
     pub optimizer: OptimizerMode,
+    pub thin_lto: ThinLtoMode,
+    pub fast_dev: bool,
+    pub dev_modules: bool,
     pub optimizer_passes: OptimizerPassMask,
     pub optimization_warnings: bool,
     pub optimization_report: Option<String>,
     pub workspace_root: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
     pub lane_sidecar: bool,
     pub lane_report: Option<String>,
     pub lane_classes: ItemClass,
@@ -857,10 +938,14 @@ impl Default for RawOpts {
             discover_chunks: DiscoverChunks::Auto,
             chunk_ext: ChunkExt::Js,
             optimizer: OptimizerMode::Off,
+            thin_lto: ThinLtoMode::Auto,
+            fast_dev: true,
+            dev_modules: false,
             optimizer_passes: OptimizerPassMask::default(),
             optimization_warnings: true,
             optimization_report: None,
             workspace_root: None,
+            cache_dir: None,
             lane_sidecar: false,
             lane_report: None,
             lane_classes: ItemClass::all(),
@@ -887,6 +972,15 @@ impl RawOpts {
                 self.minify = MinifyMode::Off;
                 self.ecma_target = EcmaTarget::Latest;
                 self.str_repr = StrRepr::Bytes;
+                self.comments = true;
+            }
+            Profile::ReleaseFast => {
+                self.optimizer = OptimizerMode::On;
+                self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+                self.minify = MinifyMode::Locals;
+                self.ecma_target = EcmaTarget::Es2018;
+                self.str_repr = StrRepr::Bytes;
+                self.comments = false;
             }
             Profile::ReleaseSpeed => {
                 self.optimizer = OptimizerMode::On;
@@ -1034,8 +1128,12 @@ impl RawOpts {
                 entry_role: self.entry_role,
                 dts: self.dts,
                 optimizer,
+                thin_lto: self.thin_lto,
+                fast_dev: self.fast_dev,
+                dev_modules: self.dev_modules,
                 optimization_report: self.optimization_report,
                 workspace_root: self.workspace_root,
+                cache_dir: self.cache_dir,
                 lane_sidecar: self.lane_sidecar,
                 lane_report: self.lane_report,
                 lane_classes: self.lane_classes,
@@ -1131,7 +1229,7 @@ fn apply_profiles(args: &[String], opts: &mut RawOpts, dcx: &dyn Diagnostics) {
                 dcx,
                 key,
                 value,
-                "dev`, `release`, `release-speed`, `release-size",
+                "dev`, `release`, `release-fast`, `release-speed`, `release-size",
             ),
         }
     }
@@ -1254,6 +1352,12 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
             Some(mode) => opts.optimizer = mode,
             None => bad_value(dcx, key, value, "off`, `on"),
         },
+        "js-thin-lto" => match value.and_then(ThinLtoMode::parse) {
+            Some(mode) => opts.thin_lto = mode,
+            None => bad_value(dcx, key, value, "auto`, `on`, `off"),
+        },
+        "js-fast-dev" => set_on_off(dcx, key, value, &mut opts.fast_dev),
+        "js-dev-modules" => set_on_off(dcx, key, value, &mut opts.dev_modules),
         "js-opt-passes" => match value.and_then(|spec| opts.optimizer_passes.apply_spec(spec)) {
             Some(passes) => opts.optimizer_passes = passes,
             None => bad_value(
@@ -1268,6 +1372,10 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
         "js-opt-report" => set_file_path(dcx, key, value, &mut opts.optimization_report),
         "js-workspace-root" => match value {
             Some(path) if !path.is_empty() => opts.workspace_root = Some(PathBuf::from(path)),
+            other => bad_value(dcx, key, other, "a directory path"),
+        },
+        "js-cache-dir" => match value {
+            Some(path) if !path.is_empty() => opts.cache_dir = Some(PathBuf::from(path)),
             other => bad_value(dcx, key, other, "a directory path"),
         },
         "js-cleanup" => {
@@ -1491,6 +1599,13 @@ mod tests {
         assert_eq!(opts.link.ecma_target, EcmaTarget::Latest);
         assert_eq!(opts.optimizer_mode(), OptimizerMode::Off);
         assert!(!opts.is_optimized());
+        assert_eq!(ThinLtoMode::default(), ThinLtoMode::Auto);
+        assert_eq!(opts.link.thin_lto, ThinLtoMode::Auto);
+        assert!(!opts.use_thin_lto());
+        assert!(opts.link.fast_dev);
+        assert!(opts.use_fast_dev());
+        assert!(!opts.link.dev_modules);
+        assert!(!opts.use_dev_modules());
         assert!(!opts.link.lane_sidecar);
         assert_eq!(opts.link.lane_report, None);
         assert_eq!(opts.link.jir_dump_conflicts, None);
@@ -1601,9 +1716,15 @@ mod tests {
     #[test]
     fn a_profile_expands_to_the_options_it_names() {
         assert!(!Profile::Dev.is_release());
+        assert!(Profile::ReleaseFast.is_release());
         assert!(Profile::ReleaseSpeed.is_release());
         assert!(Profile::ReleaseSize.is_release());
-        for profile in [Profile::Dev, Profile::ReleaseSpeed, Profile::ReleaseSize] {
+        for profile in [
+            Profile::Dev,
+            Profile::ReleaseFast,
+            Profile::ReleaseSpeed,
+            Profile::ReleaseSize,
+        ] {
             assert_eq!(profile.emit_args(), &[] as &[&str]);
         }
 
@@ -1691,6 +1812,8 @@ mod tests {
         for profile in [
             "dev",
             "release",
+            "release-fast",
+            "fast-release",
             "release-speed",
             "release-balanced",
             "release-size",
@@ -2229,5 +2352,199 @@ mod tests {
         let opts = valid_esm.validate().expect("valid ESM chunk opts");
         assert!(opts.is_esm());
         assert_eq!(opts.chunks(), &[("app".to_owned(), "entry".to_owned())]);
+    }
+
+    #[test]
+    fn cache_dir_is_parsed_validated_and_link_only() {
+        assert_eq!(opts_of("").link.cache_dir, None);
+        assert_eq!(
+            opts_of("js-cache-dir=/tmp/cache").link.cache_dir,
+            Some(PathBuf::from("/tmp/cache"))
+        );
+        for line in ["js-cache-dir=", "js-cache-dir"] {
+            let (_, collected) = parse_line(line);
+            assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+        }
+        // Strictly link-only: must never join normalized emit args or sysroot keys.
+        let args = [
+            "js-cache-dir=/tmp/cache".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(crate::item::normalized_emit_args(&args), "js-names=mangled");
+    }
+
+    #[test]
+    fn release_fast_profile_and_thin_lto_flag_are_parsed_validated_and_link_only() {
+        assert_eq!(ThinLtoMode::Auto.as_str(), "auto");
+        assert_eq!(ThinLtoMode::On.as_str(), "on");
+        assert_eq!(ThinLtoMode::Off.as_str(), "off");
+        assert_eq!(ThinLtoMode::parse("auto"), Some(ThinLtoMode::Auto));
+        assert_eq!(ThinLtoMode::parse("on"), Some(ThinLtoMode::On));
+        assert_eq!(ThinLtoMode::parse("off"), Some(ThinLtoMode::Off));
+        assert_eq!(ThinLtoMode::parse("maybe"), None);
+
+        assert_eq!(Profile::parse("release-fast"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
+
+        let expected_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
+        for name in ["release-fast", "fast-release"] {
+            let opts = opts_of(&format!("js-profile={name}"));
+            assert_eq!(opts.link.profile, Some(Profile::ReleaseFast), "{name}");
+            assert_eq!(opts.optimizer_mode(), OptimizerMode::On, "{name}");
+            assert!(opts.is_optimized(), "{name}");
+            assert_eq!(opts.link.optimizer.pass_mask(), expected_passes, "{name}");
+            assert!(!opts.applies(OptimizerPass::LinkDedup), "{name}");
+            assert_eq!(opts.link.minify, MinifyMode::Locals, "{name}");
+            assert!(opts.link.minify.is_enabled(), "{name}");
+            assert!(!opts.link.minify.renames_items(), "{name}");
+            assert_eq!(opts.link.ecma_target, EcmaTarget::Es2018, "{name}");
+            assert_eq!(opts.link.str_repr, StrRepr::Bytes, "{name}");
+            assert!(!opts.link.comments, "{name}");
+            assert!(!opts.esm_var_statics(), "{name}");
+            assert_eq!(opts.link.thin_lto, ThinLtoMode::Auto, "{name}");
+            assert!(opts.use_thin_lto(), "{name}");
+        }
+
+        // `release-fast` explicitly disables comments even if minification is overridden off,
+        // while an explicit `js-comments=on` still wins.
+        assert!(
+            !opts_of("js-profile=release-fast js-minify=off")
+                .link
+                .comments
+        );
+        assert!(
+            opts_of("js-profile=release-fast js-minify=off js-comments=on")
+                .link
+                .comments
+        );
+        assert!(
+            opts_of("js-profile=release-fast js-profile=dev")
+                .link
+                .comments
+        );
+
+        // `use_thin_lto()` requires optimization to be active and respects `auto`/`on`/`off`.
+        assert!(!opts_of("js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=dev js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-fast js-opt=off").use_thin_lto());
+        assert!(!opts_of("js-profile=release-fast js-opt=off js-thin-lto=on").use_thin_lto());
+
+        assert!(opts_of("js-opt=on js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-opt=on js-thin-lto=auto").use_thin_lto());
+        assert!(!opts_of("js-opt=on js-thin-lto=off").use_thin_lto());
+
+        assert!(!opts_of("js-profile=release-speed").use_thin_lto());
+        assert!(opts_of("js-profile=release-speed js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-size").use_thin_lto());
+        assert!(opts_of("js-profile=release-size js-thin-lto=on").use_thin_lto());
+
+        for line in [
+            "js-profile=release-fast js-thin-lto=off",
+            "js-thin-lto=off js-profile=release-fast",
+            "js-profile=fast-release js-thin-lto=off",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.link.thin_lto, ThinLtoMode::Off, "{line}");
+            assert!(!opts.use_thin_lto(), "{line}");
+        }
+
+        for bad in ["js-thin-lto=maybe", "js-thin-lto=", "js-thin-lto"] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
+
+        // Both `js-profile=release-fast`/`fast-release` and `js-thin-lto=...` are strictly
+        // link-only and must never join normalized emit args or sysroot keys.
+        for profile in ["release-fast", "fast-release"] {
+            for mode in ["auto", "on", "off"] {
+                let args = [
+                    format!("js-profile={profile}"),
+                    format!("js-thin-lto={mode}"),
+                ];
+                assert_eq!(
+                    crate::item::normalized_emit_args(&args),
+                    "",
+                    "{profile}/{mode}"
+                );
+            }
+        }
+        let with_names = [
+            "js-profile=release-fast".to_owned(),
+            "js-thin-lto=on".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(
+            crate::item::normalized_emit_args(&with_names),
+            "js-names=mangled"
+        );
+    }
+
+    #[test]
+    fn fast_dev_and_dev_modules_flags_are_parsed_validated_and_link_only() {
+        // Defaults: fast_dev=on, dev_modules=off.
+        let default_opts = opts_of("");
+        assert!(default_opts.link.fast_dev);
+        assert!(default_opts.use_fast_dev());
+        assert!(!default_opts.link.dev_modules);
+        assert!(!default_opts.use_dev_modules());
+
+        // `use_fast_dev()` requires optimization to be off.
+        assert!(opts_of("js-profile=dev").use_fast_dev());
+        assert!(opts_of("js-profile=dev js-fast-dev=on").use_fast_dev());
+        assert!(!opts_of("js-profile=dev js-fast-dev=off").use_fast_dev());
+        assert!(!opts_of("js-fast-dev=off").link.fast_dev);
+        assert!(!opts_of("js-fast-dev=off").use_fast_dev());
+        assert!(!opts_of("js-opt=on").use_fast_dev());
+        assert!(!opts_of("js-opt=on js-fast-dev=on").use_fast_dev());
+        assert!(!opts_of("js-profile=release-fast").use_fast_dev());
+        assert!(!opts_of("js-profile=release-speed").use_fast_dev());
+        assert!(!opts_of("js-profile=release-size").use_fast_dev());
+
+        // `use_dev_modules()` requires unoptimized ESM mode plus `js-dev-modules=on`.
+        assert!(!opts_of("js-dev-modules=on").use_dev_modules());
+        assert!(opts_of("js-dev-modules=on").link.dev_modules);
+        assert!(!opts_of("js-modules=script js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-modules=esm js-dev-modules=off").use_dev_modules());
+        assert!(opts_of("js-modules=esm js-dev-modules=on").use_dev_modules());
+        assert!(opts_of("js-profile=dev js-modules=esm js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-opt=on js-modules=esm js-dev-modules=on").use_dev_modules());
+        assert!(
+            !opts_of("js-profile=release-fast js-modules=esm js-dev-modules=on").use_dev_modules()
+        );
+        assert!(
+            !opts_of("js-profile=release-speed js-modules=esm js-dev-modules=on").use_dev_modules()
+        );
+
+        for bad in [
+            "js-fast-dev=auto",
+            "js-fast-dev=",
+            "js-fast-dev",
+            "js-dev-modules=auto",
+            "js-dev-modules=",
+            "js-dev-modules",
+        ] {
+            let (_, collected) = parse_line(bad);
+            assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
+        }
+
+        // Both flags are strictly link-only and never join normalized emit args.
+        for args in [
+            vec!["js-fast-dev=on".to_owned(), "js-dev-modules=on".to_owned()],
+            vec![
+                "js-fast-dev=off".to_owned(),
+                "js-dev-modules=off".to_owned(),
+            ],
+        ] {
+            assert_eq!(crate::item::normalized_emit_args(&args), "");
+        }
+        let with_names = [
+            "js-fast-dev=off".to_owned(),
+            "js-dev-modules=on".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(
+            crate::item::normalized_emit_args(&with_names),
+            "js-names=mangled"
+        );
     }
 }

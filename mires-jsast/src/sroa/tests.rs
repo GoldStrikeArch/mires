@@ -4,9 +4,13 @@ use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
 use super::alias::{forward_stable_aliases, rewrite_expr, rewrite_stmt, FreshAllocations};
 use super::rewrite::split_locals;
 use super::{
-    analyze_jir, has_sroa_candidates, optimize_jir_for_inline_probe_tracked,
-    optimize_jir_for_probe_tracked, optimize_jir_for_speed_tracked,
+    has_sroa_candidates, optimize_jir_for_inline_probe_tracked, optimize_jir_for_probe_tracked,
+    optimize_jir_for_speed_tracked,
 };
+
+fn optimize_jir_default(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
+    optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, StrRepr::Bytes, false)
+}
 
 fn rewrite(expr: Expr) -> Expr {
     rewrite_expr(expr)
@@ -709,7 +713,7 @@ fn verbatim_javascript_blocks_every_split() {
         &[],
         vec![
             pair("v", jsast::id("a"), jsast::id("b")),
-            Stmt::Raw("v.high = 1;".to_owned()),
+            jsast::expr_stmt(jsast::raw_expr("v.high = 1")),
             Stmt::Return(Some(jsast::member(jsast::id("v"), "high"))),
         ],
     );
@@ -790,7 +794,7 @@ fn a_store_through_a_second_name_reaches_the_object() {
         assert!(printed.contains("return a.f;"), "{printed}");
         assert!(!printed.contains("a$f"), "{printed}");
         // The bounded JIR rounds pick among split candidates by size; none may lose the store.
-        let printed = analyze_jir(decl, OptimizerMode::On).decl.to_string();
+        let printed = optimize_jir_default(decl, OptimizerMode::On).0.to_string();
         assert!(printed.contains(spelled), "{printed}");
         assert!(printed.contains("return a.f;"), "{printed}");
     }
@@ -898,7 +902,7 @@ fn a_local_that_is_only_read_is_kept() {
 }
 
 #[test]
-fn optimize_jir_tracked_matches_analyze_jir_across_noop_alias_and_split() {
+fn optimize_jir_tracked_reports_noop_and_split() {
     let noop = jsast::function(
         "noop",
         vec!["x".to_owned()],
@@ -908,17 +912,9 @@ fn optimize_jir_tracked_matches_analyze_jir_across_noop_alias_and_split() {
             jsast::num(1.0),
         ))],
     );
-    let (noop_opt, noop_changed) = optimize_jir_for_speed_tracked(
-        noop.clone(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        false,
-    );
-    let noop_ana = analyze_jir(noop, OptimizerMode::On);
-    assert_eq!(noop_opt, noop_ana.decl);
+    let (noop_opt, noop_changed) = optimize_jir_default(noop.clone(), OptimizerMode::On);
+    assert_eq!(noop_opt, noop);
     assert!(!noop_changed);
-    assert!(!noop_ana.changed);
 
     let split_case = jsast::function(
         "split_case",
@@ -940,17 +936,8 @@ fn optimize_jir_tracked_matches_analyze_jir_across_noop_alias_and_split() {
             )),
         ],
     );
-    let (split_opt, split_changed) = optimize_jir_for_speed_tracked(
-        split_case.clone(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        false,
-    );
-    let split_ana = analyze_jir(split_case, OptimizerMode::On);
-    assert_eq!(split_opt, split_ana.decl);
+    let (split_opt, split_changed) = optimize_jir_default(split_case, OptimizerMode::On);
     assert!(split_changed);
-    assert!(split_ana.changed);
     let printed = split_opt.to_string();
     assert!(!printed.contains("{ x:"), "{printed}");
 }
@@ -1450,7 +1437,7 @@ fn value_position_alias_assignment_substitutes_source_not_undefined() {
             Stmt::Return(Some(jsast::index(jsast::id("m"), jsast::num(0.0)))),
         ],
     };
-    let printed = analyze_jir(decl, OptimizerMode::On).decl.to_string();
+    let printed = optimize_jir_default(decl, OptimizerMode::On).0.to_string();
     assert!(
         !printed.contains("undefined"),
         "value-position alias assignment must never produce `undefined`: {printed}"

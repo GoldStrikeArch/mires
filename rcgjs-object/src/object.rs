@@ -1,4 +1,4 @@
-//! The object file: format 32.
+//! The object file: format 34.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib. It
 //! has two halves. The **text section** comes first: the codegen unit's prologue and every item's
@@ -18,12 +18,12 @@
 //!
 //! | id | section | contents |
 //! | --- | --- | --- |
-//! | S1 | interns | `postcard(Packed { ulen, deflate(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`. |
+//! | S1 | interns | `postcard(Packed { ulen, compress(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`, decoded lazily on first access. |
 //! | S2 | summaries | `postcard(Vec<ItemSummary>)`, uncompressed, decoded eagerly. |
-//! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently deflated `postcard(Body)` blobs; two items with one body share one blob. |
+//! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently compressed `postcard(Body)` blobs; two items with one body share one blob. |
 //! | S4 | baseline | Per-item baseline records (zombies, debug path, source map, TypeScript signature, optimization info, allocator provider). |
-//! | S5 | origins | Independently deflated `postcard(OriginTable)` blobs, one per item that has a body. |
-//! | S7 | sources | Independently deflated source text, retained for later source-map emission. |
+//! | S5 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
+//! | S7 | sources | Independently compressed source text, retained for later source-map emission. |
 //!
 //! [`ItemSummary::fallback`] addresses the text section (`offset` from the start of the file),
 //! [`ItemSummary::body_blob`] a blob in S3 and [`ItemSummary::origin_blob`] a blob in S5, both
@@ -39,6 +39,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +54,7 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 32;
+pub const FORMAT_VERSION: u16 = 34;
 
 /// The marker that opens the member and the trailer.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -565,6 +566,7 @@ impl Writer {
                 };
                 let normalized = summary::semantic_hash(body, &self.interns);
                 let physical = summary::PhysicalSummary::of(body, &self.interns.types, normalized);
+                let thin = Some(summary::ThinSummary::of(body, &self.interns));
                 let body_ref = self.blobs[index].blob_ref();
 
                 let origin_plain = codec::encode_origins(origins);
@@ -583,6 +585,7 @@ impl Writer {
                     semantic_hash: normalized,
                     abi,
                     physical,
+                    thin,
                     body: body_ref,
                     origin: origin_ref,
                     class,
@@ -702,15 +705,15 @@ impl Writer {
 // Reading
 // -------------------------------------------------------------------------------------------
 
-/// The shared, immutable object backing retained inside `Arc<Object>` for lazy body, origin, and
-/// source decoding.
+/// The shared, immutable object backing retained inside `Arc<Object>` for lazy interns, body,
+/// origin, and source decoding.
 ///
 /// Unlike [`RawObject`], `Object` never holds the one-shot `text`, `baseline`, or `summaries`
 /// buffers, so sharing an `Arc<Object>` across items can never retain hollowed buffers.
-#[derive(Clone, Debug)]
 pub struct Object {
     pub header: Header,
-    pub interns: Interns,
+    interns_section: Vec<u8>,
+    interns_cache: OnceLock<Result<Interns, ObjectError>>,
     /// The S3 blob table.
     pub blobs: Vec<BlobEntry>,
     /// The section table, for size reports.
@@ -718,6 +721,40 @@ pub struct Object {
     bodies: Vec<u8>,
     origins: Vec<u8>,
     sources: Vec<u8>,
+}
+
+impl Clone for Object {
+    fn clone(&self) -> Self {
+        let interns_cache = match self.interns_cache.get() {
+            Some(decoded) => OnceLock::from(decoded.clone()),
+            None => OnceLock::new(),
+        };
+        Self {
+            header: self.header.clone(),
+            interns_section: self.interns_section.clone(),
+            interns_cache,
+            blobs: self.blobs.clone(),
+            sections: self.sections.clone(),
+            bodies: self.bodies.clone(),
+            origins: self.origins.clone(),
+            sources: self.sources.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Object")
+            .field("header", &self.header)
+            .field("interns_decoded", &self.interns_cache.get().is_some())
+            .field("interns_section_len", &self.interns_section.len())
+            .field("blobs", &self.blobs)
+            .field("sections", &self.sections)
+            .field("bodies_len", &self.bodies.len())
+            .field("origins_len", &self.origins.len())
+            .field("sources_len", &self.sources.len())
+            .finish()
+    }
 }
 
 /// The one-shot eagerly read tables and text section separated from [`RawObject`] by
@@ -869,11 +906,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
             .ok_or_else(|| ObjectError::Corrupt(format!("{} is missing", id.name())))
     };
 
-    let packed: Packed = codec::decode(section(SectionId::Interns)?, "interns section")?;
-    let interns_plain = header
-        .codec
-        .decompress(&packed.data, packed.ulen as usize)?;
-    let interns: Interns = codec::decode(&interns_plain, "interns")?;
+    let interns_section = section(SectionId::Interns)?.to_vec();
 
     let summaries: Vec<ItemSummary> =
         codec::decode(section(SectionId::Summaries)?, "summary index")?;
@@ -886,7 +919,8 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
     Ok(Some(RawObject {
         object: Object {
             header,
-            interns,
+            interns_section,
+            interns_cache: OnceLock::new(),
             blobs,
             sections,
             bodies: s3.to_vec(),
@@ -900,6 +934,21 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
 }
 
 impl Object {
+    /// Lazily decompresses and decodes section S1 (`Interns`) on first access.
+    pub fn interns(&self) -> Result<&Interns, ObjectError> {
+        self.interns_cache
+            .get_or_init(|| {
+                let packed: Packed = codec::decode(&self.interns_section, "interns section")?;
+                let interns_plain = self
+                    .header
+                    .codec
+                    .decompress(&packed.data, packed.ulen as usize)?;
+                Ok(codec::decode(&interns_plain, "interns")?)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Source text captured when this object was compiled, decoded only for map emission.
     pub fn sources(&self) -> Result<BTreeMap<String, String>, ObjectError> {
         let packed: Packed = codec::decode(&self.sources, "source text section")?;
@@ -961,20 +1010,33 @@ impl Object {
             })
     }
 
+    /// Decodes and verifies the item's body against the interns without decompressing or decoding
+    /// section S5 (`OriginTable`).
+    pub fn decode_verified_body_only(
+        &self,
+        item: &ItemSummary,
+    ) -> Result<Option<Body>, ObjectError> {
+        let Some(body) = self.body(item)? else {
+            return Ok(None);
+        };
+        let interns = self.interns()?;
+        body.verify(&interns.types, interns)
+            .map_err(|err| ObjectError::Item {
+                name: item.key.link_name.clone(),
+                message: format!("body does not verify: {err}"),
+            })?;
+        Ok(Some(body))
+    }
+
     /// Decodes the item's body and origins and verifies both against the interns: the one entry
     /// point the link step uses, so that no decoded body escapes unverified.
     pub fn decode_verified(
         &self,
         item: &ItemSummary,
     ) -> Result<Option<(Body, OriginTable)>, ObjectError> {
-        let Some(body) = self.body(item)? else {
+        let Some(body) = self.decode_verified_body_only(item)? else {
             return Ok(None);
         };
-        body.verify(&self.interns.types, &self.interns)
-            .map_err(|err| ObjectError::Item {
-                name: item.key.link_name.clone(),
-                message: format!("body does not verify: {err}"),
-            })?;
         let origins = self.origins(item)?.ok_or_else(|| ObjectError::Item {
             name: item.key.link_name.clone(),
             message: "has a body but no origin table".to_owned(),
@@ -1322,7 +1384,9 @@ mod tests {
         );
         assert!(object.summaries[3].body_blob().is_none());
         assert!(object.summaries[3].physical().is_none());
+        assert!(object.summaries[3].thin().is_none());
         assert!(!object.summaries[3].is_available());
+        assert!(object.summaries[0].thin().is_some());
         assert_eq!(object.summaries[0].class(), ItemClass::SCALAR_LEAF);
         assert_eq!(object.summaries[1].class(), ItemClass::REFS);
         assert_eq!(
@@ -1337,6 +1401,7 @@ mod tests {
 
         let (shared_object, tables) = object.into_parts();
         assert_eq!(tables.baseline, b"S4");
+        let decoded_interns = shared_object.interns().unwrap();
         for (summary, expected) in tables.summaries.iter().zip(&bodies) {
             let (body, origins) = shared_object.decode_verified(summary).unwrap().unwrap();
             assert_eq!(&body, expected);
@@ -1345,8 +1410,8 @@ mod tests {
             let validated = physical
                 .validate(
                     &body,
-                    &shared_object.interns.types,
-                    summary::semantic_hash(&body, &shared_object.interns),
+                    &decoded_interns.types,
+                    summary::semantic_hash(&body, decoded_interns),
                 )
                 .expect("physical summary validates");
             assert_eq!(validated.summary(), physical);
@@ -1355,6 +1420,73 @@ mod tests {
             .decode_verified(&tables.summaries[3])
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn read_defers_s1_interns_decoding_until_first_access() {
+        let (bytes, bodies) = sample();
+        let raw = read(&bytes).unwrap().unwrap();
+        assert!(
+            raw.object.interns_cache.get().is_none(),
+            "object::read must not eagerly decode S1 interns"
+        );
+
+        // Cloning an unread object keeps its cache uninitialized.
+        let cloned_unread = raw.object.clone();
+        assert!(cloned_unread.interns_cache.get().is_none());
+
+        // Decoding an unavailable item does not force S1 decoding either.
+        assert!(raw
+            .object
+            .decode_verified_body_only(&raw.summaries[3])
+            .unwrap()
+            .is_none());
+        assert!(raw.object.interns_cache.get().is_none());
+
+        // `decode_verified_body_only` decodes and verifies the body (loading S1) without S5.
+        let body = raw
+            .object
+            .decode_verified_body_only(&raw.summaries[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(body, bodies[0]);
+        assert!(raw.object.interns_cache.get().is_some());
+
+        // Explicit `interns()` on the unread clone loads S1 on demand.
+        assert!(cloned_unread.interns_cache.get().is_none());
+        let interns = cloned_unread.interns().unwrap();
+        assert!(cloned_unread.interns_cache.get().is_some());
+        assert!(interns.types.get(I32).is_some());
+
+        // Cloning an already-decoded object preserves the cached interns.
+        let cloned_read = cloned_unread.clone();
+        assert!(cloned_read.interns_cache.get().is_some());
+    }
+
+    #[test]
+    fn objects_round_trip_with_all_codecs() {
+        for codec in [Codec::Deflate, Codec::None, Codec::Lz4] {
+            let mut interns = interns();
+            let body = scalar_body(1, false);
+            let origins = origins_for(&body, &mut interns);
+            let mut header = test_header("codec_test");
+            header.codec = codec;
+            let mut writer = Writer::new(header.clone(), "// prologue\n", interns);
+            writer.push_item(
+                "function a(x) { return x + 1; }\n",
+                input("a", &[], Some((&body, &origins))),
+            );
+            let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn a() {}\n".to_owned())]);
+            let bytes = writer.finish(b"S4", &sources);
+            let raw = read(&bytes).unwrap().unwrap();
+            assert_eq!(raw.header.codec, codec);
+            assert!(raw.object.interns_cache.get().is_none());
+            let (decoded_body, decoded_origins) =
+                raw.decode_verified(&raw.summaries[0]).unwrap().unwrap();
+            assert_eq!(decoded_body, body);
+            assert_eq!(decoded_origins, origins);
+            assert_eq!(raw.sources().unwrap(), sources);
+        }
     }
 
     #[test]

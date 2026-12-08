@@ -36,11 +36,13 @@ pub(super) fn elide_ascii_passes(
     body: &mut Vec<Stmt>,
     scope: &FnScope,
     ascii_statics: &BTreeSet<String>,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, bool) {
+    let mut changed = false;
     if !scope.locals.is_empty() {
-        elide_bstr_in(body, scope, ascii_statics);
+        changed |= elide_bstr_in(body, scope, ascii_statics);
     }
-    elide_bstr_out(body, scope)
+    let (known_ascii, out_changed) = elide_bstr_out(body, scope);
+    (known_ascii, changed | out_changed)
 }
 
 #[cfg(test)]
@@ -57,14 +59,14 @@ pub(in crate::lower::bstr) fn elide_ascii_only_bstr_in_with_statics(
 ) {
     let scope = FnScope::scan(params, body);
     if !scope.locals.is_empty() {
-        elide_bstr_in(body, &scope, ascii_statics);
+        let _ = elide_bstr_in(body, &scope, ascii_statics);
     }
 }
 
 #[cfg(test)]
 pub(in crate::lower::bstr) fn elide_known_ascii_bstr_out(body: &mut [Stmt]) -> BTreeSet<String> {
     let scope = FnScope::scan(&[], body);
-    elide_bstr_out(body, &scope)
+    elide_bstr_out(body, &scope).0
 }
 
 // =================================================================================================
@@ -390,35 +392,42 @@ impl Visit for AsciiInScan<'_> {
     }
 }
 
-fn unwrap_bstr_in_rhs(rhs: &mut Expr) {
+fn unwrap_bstr_in_rhs(rhs: &mut Expr) -> bool {
     if let Some(arg) = unwrap_rt_unary(rhs, ShimHelper::BstrIn).cloned() {
         *rhs = arg;
-        return;
+        return true;
     }
+    let mut changed = false;
     if let Expr::Cond(_, t, f) = rhs {
         if let Some(arg) = unwrap_rt_unary(t, ShimHelper::BstrIn).cloned() {
             **t = arg;
+            changed = true;
         }
         if let Some(arg) = unwrap_rt_unary(f, ShimHelper::BstrIn).cloned() {
             **f = arg;
+            changed = true;
         }
     }
+    changed
 }
 
-struct AsciiInRewriter<'a>(&'a BTreeSet<String>);
+struct AsciiInRewriter<'a> {
+    elided: &'a BTreeSet<String>,
+    changed: bool,
+}
 
 impl VisitMut for AsciiInRewriter<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) if self.0.contains(n) => {
-                unwrap_bstr_in_rhs(init);
+            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) if self.elided.contains(n) => {
+                self.changed |= unwrap_bstr_in_rhs(init);
                 self.visit_expr_mut(init);
             }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
                     if let Some(init) = init {
-                        if self.0.contains(n) {
-                            unwrap_bstr_in_rhs(init);
+                        if self.elided.contains(n) {
+                            self.changed |= unwrap_bstr_in_rhs(init);
                         }
                         self.visit_expr_mut(init);
                     }
@@ -433,8 +442,8 @@ impl VisitMut for AsciiInRewriter<'_> {
         match e {
             Expr::Assign(lhs, rhs) => {
                 if let AssignTarget::Ident(n) = lhs {
-                    if self.0.contains(n) {
-                        unwrap_bstr_in_rhs(rhs);
+                    if self.elided.contains(n) {
+                        self.changed |= unwrap_bstr_in_rhs(rhs);
                         self.visit_expr_mut(rhs);
                         return;
                     }
@@ -615,6 +624,7 @@ fn elide_live_range_bstr_in_block(
     ctx: &AsciiInCtx<'_>,
     in_loop: bool,
     outer_tail_safe: bool,
+    changed: &mut bool,
 ) {
     let mut flow = BTreeSet::new();
     let mut i = 0;
@@ -644,6 +654,7 @@ fn elide_live_range_bstr_in_block(
             }
         }
         if let Some(replacement) = elide_action {
+            *changed = true;
             match replacement {
                 None => {
                     stmts.remove(i);
@@ -665,29 +676,29 @@ fn elide_live_range_bstr_in_block(
         kill_written(&mut flow, std::slice::from_ref(&stmts[i]));
         match &mut stmts[i] {
             Stmt::If(_, then_b, else_b) => {
-                elide_live_range_bstr_in_block(then_b, ctx, in_loop, next_outer_safe);
+                elide_live_range_bstr_in_block(then_b, ctx, in_loop, next_outer_safe, changed);
                 if let Some(eb) = else_b {
-                    elide_live_range_bstr_in_block(eb, ctx, in_loop, next_outer_safe);
+                    elide_live_range_bstr_in_block(eb, ctx, in_loop, next_outer_safe, changed);
                 }
             }
             Stmt::Block(inner) => {
-                elide_live_range_bstr_in_block(inner, ctx, in_loop, next_outer_safe);
+                elide_live_range_bstr_in_block(inner, ctx, in_loop, next_outer_safe, changed);
             }
             Stmt::Labeled(_, inner) => match inner.as_mut() {
                 Stmt::Block(block) => {
-                    elide_live_range_bstr_in_block(block, ctx, in_loop, next_outer_safe);
+                    elide_live_range_bstr_in_block(block, ctx, in_loop, next_outer_safe, changed);
                 }
                 Stmt::While(_, body) | Stmt::LoopForever(body) => {
-                    elide_live_range_bstr_in_block(body, ctx, true, false);
+                    elide_live_range_bstr_in_block(body, ctx, true, false, changed);
                 }
                 _ => {}
             },
             Stmt::While(_, body) | Stmt::LoopForever(body) => {
-                elide_live_range_bstr_in_block(body, ctx, true, false);
+                elide_live_range_bstr_in_block(body, ctx, true, false, changed);
             }
             Stmt::Switch(_, cases) => {
                 for c in cases.iter_mut() {
-                    elide_live_range_bstr_in_block(c.body_mut(), ctx, in_loop, false);
+                    elide_live_range_bstr_in_block(c.body_mut(), ctx, in_loop, false, changed);
                 }
             }
             _ => {}
@@ -696,7 +707,7 @@ fn elide_live_range_bstr_in_block(
     }
 }
 
-fn elide_bstr_in(body: &mut Vec<Stmt>, scope: &FnScope, ascii_statics: &BTreeSet<String>) {
+fn elide_bstr_in(body: &mut Vec<Stmt>, scope: &FnScope, ascii_statics: &BTreeSet<String>) -> bool {
     let ctx = AsciiInCtx {
         scope,
         const_ascii: collect_const_ascii_locals(body, scope, ascii_statics),
@@ -732,10 +743,17 @@ fn elide_bstr_in(body: &mut Vec<Stmt>, scope: &FnScope, ascii_statics: &BTreeSet
         .filter(|(_, v)| !v.bad && v.bstr_in_writes >= 1)
         .map(|(k, _)| k)
         .collect();
+    let mut changed = false;
     if !elided.is_empty() {
-        AsciiInRewriter(&elided).visit_stmts_mut(body);
+        let mut rewriter = AsciiInRewriter {
+            elided: &elided,
+            changed: false,
+        };
+        rewriter.visit_stmts_mut(body);
+        changed |= rewriter.changed;
     }
-    elide_live_range_bstr_in_block(body, &ctx, false, true);
+    elide_live_range_bstr_in_block(body, &ctx, false, true, &mut changed);
+    changed
 }
 
 // =================================================================================================
@@ -828,7 +846,7 @@ fn is_numeric_or_bool(e: &Expr, depth: u8) -> bool {
         return false;
     }
     match e {
-        Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::BigInt(_) => true,
+        Expr::Num(_) | Expr::Bool(_) | Expr::BigInt(_) => true,
         Expr::Unary(UnOp::Neg | UnOp::Pos | UnOp::Not | UnOp::BitNot, _) => true,
         Expr::Binary(BinOp::Add | BinOp::And | BinOp::Or, l, r) => {
             is_numeric_or_bool(l, depth + 1) && is_numeric_or_bool(r, depth + 1)
@@ -1139,6 +1157,7 @@ fn solve_known_ascii(infos: &[BTreeMap<String, AsciiTrackInfo>; 2]) -> [BTreeSet
 
 struct AsciiOutRewriter<'a> {
     known: &'a [BTreeSet<String>; 2],
+    changed: bool,
 }
 
 impl VisitMut for AsciiOutRewriter<'_> {
@@ -1172,6 +1191,7 @@ impl VisitMut for AsciiOutRewriter<'_> {
                     .pop()
                     .and_then(ArgOrElem::into_value)
                     .expect("one value argument");
+                self.changed = true;
             }
             (ShimHelper::BstrIsAscii, [ArgOrElem::Value(_)])
             | (
@@ -1189,6 +1209,7 @@ impl VisitMut for AsciiOutRewriter<'_> {
                     seq.push(Expr::Bool(true));
                     Expr::Seq(seq)
                 };
+                self.changed = true;
             }
             (ShimHelper::BstrToLowercase, [ArgOrElem::Value(_)]) => {
                 *expr = jsast::method_call(
@@ -1198,6 +1219,7 @@ impl VisitMut for AsciiOutRewriter<'_> {
                     "toLowerCase",
                     vec![],
                 );
+                self.changed = true;
             }
             (ShimHelper::BstrToUppercase, [ArgOrElem::Value(_)]) => {
                 *expr = jsast::method_call(
@@ -1207,13 +1229,14 @@ impl VisitMut for AsciiOutRewriter<'_> {
                     "toUpperCase",
                     vec![],
                 );
+                self.changed = true;
             }
             _ => {}
         }
     }
 }
 
-fn elide_bstr_out(body: &mut [Stmt], scope: &FnScope) -> BTreeSet<String> {
+fn elide_bstr_out(body: &mut [Stmt], scope: &FnScope) -> (BTreeSet<String>, bool) {
     let mut collector = AsciiOutCollector {
         locals: &scope.locals,
         infos: Default::default(),
@@ -1225,9 +1248,14 @@ fn elide_bstr_out(body: &mut [Stmt], scope: &FnScope) -> BTreeSet<String> {
         infos[OBJ].entry(c.clone()).or_default().bad = true;
     }
     let grounded = solve_known_ascii(&infos);
-    AsciiOutRewriter { known: &grounded }.visit_stmts_mut(body);
+    let mut rewriter = AsciiOutRewriter {
+        known: &grounded,
+        changed: false,
+    };
+    rewriter.visit_stmts_mut(body);
+    let changed = rewriter.changed;
     let [scalars, _] = grounded;
-    scalars
+    (scalars, changed)
 }
 
 #[cfg(test)]

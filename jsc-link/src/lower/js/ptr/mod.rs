@@ -270,7 +270,6 @@ fn is_non_object_literal(expr: &Expr) -> bool {
         Expr::Null
             | Expr::Undefined
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::Bool(_)
             | Expr::Str(_)
             | Expr::BigInt(_)

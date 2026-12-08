@@ -21,12 +21,15 @@ use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::lower::js::PassGroup;
-use crate::lower::{lower_item, ActiveAbi, LowerInput, LoweredItem, LoweringPhase, StrWireRepr};
+use crate::lower::{
+    lower_item_with_pod_flat, ActiveAbi, LowerInput, LoweredItem, LoweringPhase, StrWireRepr,
+};
 use crate::opt::OptStats;
 use crate::opts::{OptimizerPass, Opts};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::{EnumReprPlan, EnumSpecialization, EnumUndoSnapshot};
 use crate::plan::native_types::{NativeBody, ReprOutcome};
+use crate::plan::pod_flat::{PodFlatPlan, POD_FLAT_LOWERING_READY};
 use crate::plan::soa_vec::SoaPlan;
 use crate::sourcemap::item_map;
 
@@ -61,8 +64,1575 @@ pub(crate) fn run(
     reachable: &[JsName],
     opts: &Opts,
 ) -> LaneRun {
+    if opts.use_thin_lto() {
+        return run_thin_lto_lane(dcx, table, reachable, opts);
+    }
+    if let Some(cache_dir) = crate::link::partition::active_cache_dir(opts) {
+        return run_partitioned_baseline(dcx, table, reachable, opts, &cache_dir);
+    }
     let fault = abi_fault();
     run_with_opts(dcx, table, reachable, opts, fault.as_deref())
+}
+
+pub(super) fn run_thin_lto_lane(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+) -> LaneRun {
+    use crate::link::thin_lto::stage2::{run_thin_lto, ThinLtoItemOutcome};
+
+    let _lane_scope = crate::profile::scope("lane.total");
+    let runner = DriverThinLtoRunner;
+    let res = run_thin_lto(dcx, table, reachable, opts, &runner);
+
+    let o = OGroup {
+        inline: res.inline_stats,
+        devirt: res.devirt_stats,
+        dce_items: res.dce_items,
+        ..OGroup::default()
+    };
+    let mut passes = Passes::default();
+    let mut outcomes = BTreeMap::new();
+    for (name, outcome) in res.outcomes {
+        match outcome {
+            ThinLtoItemOutcome::Applied {
+                class,
+                bytes_baseline,
+                bytes_jir,
+                bytes_min,
+                refs_changed,
+                stats,
+                alloc_json,
+                js_alloc_json,
+            } => {
+                let mut host_args = stats.host_args.clone();
+                let mut slice_iterator_final_emitted = 0;
+                if opts.applies(OptimizerPass::AstDce) {
+                    host_args.final_emitted = stats.host_args.would_lower;
+                    slice_iterator_final_emitted = stats.slice_iterator_loops_would_lower;
+                }
+                if let Some(item) = table.get_mut(&name) {
+                    record_applied_passes(&mut passes, item, &name, &stats, &o, opts);
+                }
+                outcomes.insert(
+                    name.clone(),
+                    LaneOutcome {
+                        name,
+                        class,
+                        disposition: LaneDisposition::Jir {
+                            bytes_jir,
+                            bytes_min,
+                            refs_equal: !refs_changed,
+                        },
+                        bytes_baseline,
+                        alloc_json,
+                        js_alloc_json,
+                        host_args,
+                        slice_iterator_would_lower: stats.slice_iterator_loops_would_lower,
+                        slice_iterator_final_emitted,
+                    },
+                );
+            }
+            ThinLtoItemOutcome::Declined {
+                class,
+                bytes_baseline,
+                decline,
+                refs_equal,
+            } => {
+                outcomes.insert(
+                    name.clone(),
+                    LaneOutcome {
+                        name,
+                        class,
+                        disposition: LaneDisposition::Fallback {
+                            decline,
+                            refs_equal,
+                        },
+                        bytes_baseline,
+                        alloc_json: None,
+                        js_alloc_json: None,
+                        host_args: Default::default(),
+                        slice_iterator_would_lower: 0,
+                        slice_iterator_final_emitted: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    LaneRun {
+        outcomes,
+        passes,
+        o,
+        range_asserts: res.range_asserts,
+        range_comparisons: res.range_comparisons,
+        witnesses_recorded: res.witnesses_recorded,
+        witnesses_failed: res.witnesses_failed,
+        abi_json: AbiPlan::default().json(true),
+        repr: None,
+        plan_retries: 0,
+        added_items: res.added_items,
+        byte_views: res.byte_views,
+        heap: res.heap,
+    }
+}
+
+struct DriverThinLtoRunner;
+
+impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
+    fn build_indexes(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        summary_vtables: &BTreeMap<
+            (
+                rcgjs_object::jir::types::TypeId,
+                Option<rcgjs_object::jir::semantic::DefinitionId>,
+            ),
+            JsName,
+        >,
+        summary_drop_glues: &BTreeMap<rcgjs_object::jir::types::TypeId, JsName>,
+    ) -> (ItemIndex, DropGlueIndex, VtableIndex) {
+        let (items, mut drop_glue) = item_index(table);
+        for (&ty, name) in summary_drop_glues {
+            drop_glue
+                .entry(ty)
+                .or_insert_with(|| name.as_str().to_owned());
+        }
+        let mut vtables = vtable_index(table);
+        for (&key, name) in summary_vtables {
+            vtables
+                .entry(key)
+                .or_insert_with(|| name.as_str().to_owned());
+        }
+        (items, drop_glue, vtables)
+    }
+
+    fn build_funcs(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        names: &[JsName],
+        env: &crate::link::thin_lto::stage2::ThinLtoLowerEnv<'_>,
+    ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
+        let ctx = Ctx {
+            opts: env.opts,
+            items: env.items,
+            drop_glue: env.drop_glue,
+            vtables: env.vtables,
+            byte_views: env.byte_views,
+            heap: env.heap,
+            fat_str: env.fat_str,
+            track_panic_unwind: env.track_panic_unwind,
+        };
+        build_funcs(table, names, &ctx)
+    }
+
+    fn lower_miss_batch(
+        &self,
+        input: crate::link::thin_lto::stage2::ThinLtoLowerBatchInput<'_>,
+    ) -> crate::link::thin_lto::stage2::ThinLtoLowerBatchOutput {
+        lower_thin_lto_batch(input)
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ThinLTO miss batch executes partition-independent Phase C, Stage 6 synthesis, and Stage 7 parallel commit in one cohesive sequence"
+)]
+fn lower_thin_lto_batch(
+    input: crate::link::thin_lto::stage2::ThinLtoLowerBatchInput<'_>,
+) -> crate::link::thin_lto::stage2::ThinLtoLowerBatchOutput {
+    use crate::link::partition::body_needs_box_sym_non_enum;
+    use crate::link::partition::cache::{CachedItem, CachedZombie};
+    use crate::link::thin_lto::stage2::{
+        ThinLtoItemOutcome, ThinLtoLowerBatchInput, ThinLtoLowerBatchOutput,
+    };
+
+    let ThinLtoLowerBatchInput {
+        dcx,
+        table,
+        defined,
+        live,
+        miss_offered,
+        miss_partition_groups,
+        mut funcs,
+        env,
+        has_int_to_ptr,
+        bigint_names,
+        bstr_const_items,
+        all_bigints,
+    } = input;
+
+    let opts = env.opts;
+    let fat_str = env.fat_str;
+    let miss_set: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
+
+    // Register helper names before Phase C and Stage 7 refusal validation.
+    for helper in crate::lower::js::i64_pair::HELPER_NAMES {
+        if !table.contains_key(*helper) {
+            let name = JsName::new((*helper).to_owned());
+            defined.insert(name.clone());
+            live.insert(name);
+        }
+    }
+    for helper in crate::lower::js::value::all_large_enum_clone_helper_names(table, miss_offered) {
+        if !table.contains_key(&helper) {
+            defined.insert(helper.clone());
+            live.insert(helper);
+        }
+    }
+
+    let empty_abi = AbiPlan::default();
+    let empty_repr = ReprOutcome::default();
+    let empty_soa = SoaPlan::default();
+    let empty_pod_flat = PodFlatPlan::default();
+    let empty_fat_region = InstalledFatRegion::default();
+    let empty_windowed: BTreeMap<JsName, u64> = BTreeMap::new();
+
+    let ctx = Ctx {
+        opts,
+        items: env.items,
+        drop_glue: env.drop_glue,
+        vtables: env.vtables,
+        byte_views: env.byte_views,
+        heap: env.heap,
+        fat_str,
+        track_panic_unwind: env.track_panic_unwind,
+    };
+
+    // Phase C: LPT-sorted per-item SSA optimization + JS lowering with strictly
+    // partition-independent analyses (no whole-program arena/ascii/erased-cast cross-talk).
+    let mut lowered: Vec<Lowered> = {
+        let lcx = LowerAllCx {
+            table,
+            names: miss_offered,
+            ctx: &ctx,
+            plan: &empty_abi,
+            repr: &empty_repr,
+            soa: &empty_soa,
+            pod_flat: &empty_pod_flat,
+            fat_region: &empty_fat_region,
+            effects: None,
+            windowed_chunk_slice_params: &empty_windowed,
+            has_int_to_ptr,
+            defined,
+            live,
+            fault: None,
+            bigints: bigint_names,
+        };
+        let opt_cx = OptFuncCx {
+            opts,
+            bounds_facts: None,
+            effects: None,
+        };
+        let mut work: Vec<LowerWorkItem<'_>> = Vec::with_capacity(miss_offered.len());
+        for name in miss_offered {
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            if item.jir.interns().is_none()
+                || item.jir.summary().is_none()
+                || item.jir.body().is_none()
+            {
+                continue;
+            }
+            let func = funcs.remove(name);
+            let idx = work.len();
+            work.push(LowerWorkItem {
+                idx,
+                name,
+                item,
+                func,
+                prepared: None,
+            });
+        }
+        let total = work.len();
+        work.sort_by(|a, b| {
+            let blocks = |w: &LowerWorkItem<'_>| {
+                w.func
+                    .as_ref()
+                    .and_then(|res| res.as_ref().ok())
+                    .map_or(0, |f| f.blocks.len())
+            };
+            blocks(b).cmp(&blocks(a)).then_with(|| a.idx.cmp(&b.idx))
+        });
+        let results = crate::par::map_owned(work, |item_work| {
+            lower_one_item(&lcx, &opt_cx, None, None, None, item_work)
+        });
+        let mut ordered: Vec<Option<Lowered>> = (0..total).map(|_| None).collect();
+        for (idx, entry, _) in results {
+            ordered[idx] = Some(entry);
+        }
+        ordered
+            .into_iter()
+            .map(|slot| slot.expect("every ThinLTO miss item populated"))
+            .collect()
+    };
+
+    // Snapshot per-item hoisted const keys and `box_sym` flags before Stage 6 drains them.
+    let mut hoisted_consts_by_item: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    let mut needs_box_sym_by_item: BTreeMap<JsName, bool> = BTreeMap::new();
+    for (name, res, _, _) in &lowered {
+        needs_box_sym_by_item.insert(
+            name.clone(),
+            body_needs_box_sym_non_enum(table.get(name).and_then(|it| it.jir.body())),
+        );
+        if let Ok(lowering) = res {
+            if !lowering.hoisted_consts.is_empty() {
+                hoisted_consts_by_item.insert(
+                    name.clone(),
+                    lowering.hoisted_consts.keys().cloned().collect(),
+                );
+            }
+        }
+    }
+
+    // Stage 6 synthesis for MISS items (content-hashed clone helpers, `$cr$h*` const refs,
+    // ES2018 BigInt hoisting + bindings, and `bs$h*` byte-string consts). Counter-based
+    // `hoist_consts::run` is intentionally skipped so cached partitions never collide on `$hc_*`.
+    let mut added_items = false;
+    let mut synthesized_names: BTreeSet<JsName> = BTreeSet::new();
+
+    let mut clone_referenced: BTreeSet<JsName> = lowered
+        .iter()
+        .filter_map(|(_, res, _, _)| res.as_ref().ok())
+        .flat_map(|lowering| lowering.refs.iter().cloned())
+        .collect();
+    for item in table.values() {
+        clone_referenced.extend(item.refs.iter().cloned());
+    }
+    let existing_names: BTreeSet<JsName> = table.keys().cloned().collect();
+    for (helper_name, helper_lowering) in
+        crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
+            table,
+            miss_offered,
+            &clone_referenced,
+            &existing_names,
+            Some(&empty_pod_flat),
+        )
+    {
+        defined.insert(helper_name.clone());
+        live.insert(helper_name.clone());
+        synthesized_names.insert(helper_name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper_name.clone()) {
+            slot.insert(LinkItem {
+                name: helper_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: helper_lowering.refs.clone(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "large enum clone helper".to_owned(),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            });
+            lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+            added_items = true;
+        }
+    }
+
+    let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
+    for (_, res, _, _) in lowered.iter_mut() {
+        if let Ok(lowering) = res {
+            for (const_name, expr) in std::mem::take(&mut lowering.hoisted_consts) {
+                const_refs.entry(const_name).or_insert(expr);
+            }
+        }
+    }
+    let rewrite_fat_str_consts = fat_str
+        && opts.is_optimized()
+        && crate::lower::bstr::enabled_for(opts)
+        && !PassGroup::BstrOpt.is_disabled();
+    let es2018_target = opts.link.ecma_target == crate::opts::EcmaTarget::Es2018;
+    let mut fat_str_opt = FatStrOptCtx::default();
+    for (const_name, mut expr) in const_refs {
+        if rewrite_fat_str_consts {
+            if let jsast::Expr::Call(callee, args) = &mut expr {
+                if args.len() == 1
+                    && matches!(
+                        callee.as_ref(),
+                        jsast::Expr::Member(obj, member)
+                            if member == "str_bytes"
+                                && matches!(obj.as_ref(), jsast::Expr::Ident(id) if id == "__rt")
+                    )
+                {
+                    if let jsast::ArgOrElem::Value(jsast::Expr::Str(text)) = &args[0] {
+                        let encoded = crate::lower::bstr::byte_string(text);
+                        fat_str_opt
+                            .const_bytes
+                            .insert(const_name.as_str().to_owned(), encoded.clone());
+                        **callee = jsast::member(jsast::id("__rt"), "bstr_bytes");
+                        args[0] = jsast::ArgOrElem::Value(jsast::Expr::Str(encoded));
+                    }
+                }
+            }
+        }
+        if es2018_target && expr_contains_bigint(&expr) {
+            let fallback = match &expr {
+                jsast::Expr::Array(_) => jsast::array(Vec::new()),
+                jsast::Expr::Object(_) => jsast::object(Vec::new()),
+                _ => jsast::undefined(),
+            };
+            let has_bigint = jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
+                jsast::string("function"),
+            );
+            expr = jsast::cond(has_bigint, expr, fallback);
+        }
+        let decl = jsast::const_(const_name.as_str(), expr);
+        let refs = refs_of(&decl, &const_name);
+        defined.insert(const_name.clone());
+        live.insert(const_name.clone());
+        synthesized_names.insert(const_name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(const_name.clone()) {
+            slot.insert(LinkItem {
+                name: const_name.clone(),
+                kind: ItemKind::Const,
+                js: String::new(),
+                refs: refs.clone(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "hoisted constant reference".to_owned(),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            });
+            lowered.push((
+                const_name,
+                Ok(LoweredItem {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                OptStats::default(),
+                None,
+            ));
+            added_items = true;
+        }
+    }
+
+    // `lower_func` skips BigInt hoisting when `opts.is_optimized()` is true, expecting Stage 6 to
+    // run it on every lowered function declaration.
+    if opts.is_optimized() {
+        if let Some(names) = bigint_names {
+            for (item_name, result, _, _) in lowered.iter_mut() {
+                let Ok(lowering) = result else { continue };
+                if !matches!(lowering.decl, jsast::Stmt::FunctionDecl { .. }) {
+                    continue;
+                }
+                crate::lower::bigint::hoist(&mut lowering.decl, names, &mut lowering.bigints);
+                lowering.refs = refs_of(&lowering.decl, item_name);
+            }
+        }
+    }
+
+    let mut bigints_by_item: BTreeMap<JsName, Vec<String>> = BTreeMap::new();
+    for (name, res, _, _) in &lowered {
+        if let Ok(lowering) = res {
+            if !lowering.bigints.is_empty() {
+                let list: Vec<String> = lowering.bigints.iter().cloned().collect();
+                all_bigints.extend(list.iter().cloned());
+                bigints_by_item.insert(name.clone(), list);
+            }
+        }
+    }
+
+    if let Some(names) = bigint_names {
+        if !all_bigints.is_empty() {
+            for constant in names.support(opts).into_iter().chain(
+                all_bigints
+                    .iter()
+                    .filter_map(|digits| names.item(digits, opts)),
+            ) {
+                defined.insert(constant.name.clone());
+                live.insert(constant.name.clone());
+                match table.entry(constant.name.clone()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(constant);
+                        added_items = true;
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        dcx.err(format!(
+                            "rustc_codegen_js: the BigInt constant hoist allocated the name \
+                             `{}`, which the program already defines; this is a compiler bug, \
+                             please report it",
+                            slot.key().as_str()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for bs_item in bstr_const_items {
+        defined.insert(bs_item.name.clone());
+        live.insert(bs_item.name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(bs_item.name.clone())
+        {
+            slot.insert(bs_item);
+            added_items = true;
+        }
+    }
+
+    // Stage 7: parallel `prepare_apply` with per-partition speed-coalescing recursion detection.
+    let needs_telemetry = opts.needs_lane_telemetry();
+    let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
+    let run_post_opt = !PassGroup::PostOpt.is_disabled();
+    let ascii_statics = if run_bstr_opt && !fat_str && crate::lower::bstr::enabled_for(opts) {
+        let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
+        for (_, res, _, _) in &lowered {
+            if let Ok(item) = res {
+                if let jsast::Stmt::Const(name, init) = &item.decl {
+                    let is_ascii_const = match init {
+                        jsast::Expr::Str(s) => s.is_ascii(),
+                        jsast::Expr::Array(elems) if elems.len() == 1 => {
+                            matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
+                        }
+                        _ => false,
+                    };
+                    if is_ascii_const {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        names
+    } else {
+        BTreeSet::new()
+    };
+
+    let is_size_mode = opts.link.profile == Some(crate::opts::Profile::ReleaseSize);
+    let needs_speed_coalesce = !is_size_mode
+        && run_post_opt
+        && opts.is_optimized()
+        && lowered.iter().any(|(_, res, _, _)| {
+            res.as_ref().is_ok_and(|item| {
+                has_coalesce_uninit_threshold(
+                    &item.decl,
+                    crate::lower::js::post_opt::CoalescePolicy::Speed { is_recursive: true },
+                )
+            })
+        });
+    let recursive_fns: Option<BTreeSet<String>> = needs_speed_coalesce.then(|| {
+        let decl_by_name: BTreeMap<&JsName, &jsast::Stmt> = lowered
+            .iter()
+            .filter_map(|(name, res, _, _)| res.as_ref().ok().map(|item| (name, &item.decl)))
+            .collect();
+        let mut combined = BTreeSet::new();
+        for group in miss_partition_groups {
+            let group_decls: Vec<&jsast::Stmt> = group
+                .iter()
+                .filter_map(|name| decl_by_name.get(name).copied())
+                .collect();
+            if !group_decls.is_empty() {
+                combined.extend(crate::lower::js::post_opt::recursive_function_names(
+                    group_decls,
+                ));
+            }
+        }
+        combined
+    });
+
+    let verify_cfg = crate::opt::witness::enabled().then(|| {
+        let known_globals: BTreeSet<&str> = defined.iter().map(JsName::as_str).collect();
+        crate::lower::js::verify_ast::VerifyConfig {
+            spills: &[],
+            spills_exact: true,
+            known_globals,
+        }
+    });
+    let apply_ctx = ApplyCtx {
+        defined,
+        live,
+        opts,
+        ascii_statics: &ascii_statics,
+        fat_str_opt: &fat_str_opt,
+        plain_box_only: false,
+        verify_cfg: verify_cfg.as_ref(),
+    };
+
+    let total = lowered.len();
+    let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
+    work.sort_by(|(a_idx, a), (b_idx, b)| {
+        let weight = |entry: &Lowered| entry.1.as_ref().ok().map_or(0, decl_work_weight);
+        weight(b).cmp(&weight(a)).then_with(|| a_idx.cmp(b_idx))
+    });
+    let prepared = crate::par::map_owned(work, |(idx, (name, lowering_res, stats, alloc))| {
+        let js_alloc_json = if needs_telemetry {
+            lowering_res.as_ref().ok().map(|lowered_item| {
+                crate::analysis::js_alloc::JsAllocSites::of_with_origins(
+                    &lowered_item.decl,
+                    &lowered_item.js_alloc_origins,
+                )
+                .to_json()
+            })
+        } else {
+            None
+        };
+        let is_recursive = recursive_fns
+            .as_ref()
+            .is_some_and(|set| set.contains(name.as_str()));
+        let action = match table.get(&name) {
+            None => CommitAction::Missing,
+            Some(item) => match lowering_res {
+                Err(decline) => CommitAction::Declined(decline),
+                Ok(lowered_item) => {
+                    match prepare_apply(item, lowered_item, &apply_ctx, fat_str, is_recursive) {
+                        Ok(ready) => CommitAction::Applied(Box::new(ready)),
+                        Err((message, decline)) => CommitAction::Refused { message, decline },
+                    }
+                }
+            },
+        };
+        (
+            idx,
+            PreparedCommit {
+                name,
+                stats,
+                alloc,
+                js_alloc_json,
+                action,
+            },
+        )
+    });
+    let mut ordered_commits: Vec<Option<PreparedCommit>> = (0..total).map(|_| None).collect();
+    for (idx, commit) in prepared {
+        ordered_commits[idx] = Some(commit);
+    }
+
+    let mut cached_items: BTreeMap<JsName, CachedItem> = BTreeMap::new();
+    let mut outcomes: BTreeMap<JsName, ThinLtoItemOutcome> = BTreeMap::new();
+    let mut declined_items: BTreeSet<JsName> = BTreeSet::new();
+    let mut item_witnesses: BTreeMap<JsName, (u32, u32)> = BTreeMap::new();
+
+    for prepared in ordered_commits
+        .into_iter()
+        .map(|slot| slot.expect("every ThinLTO commit item prepared"))
+    {
+        let Some(item) = table.get_mut(&prepared.name) else {
+            continue;
+        };
+        let is_miss_offered = miss_set.contains(&prepared.name);
+        let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
+        let bytes_baseline = item.js.len();
+        let mut rec = prepared.stats.witnesses_recorded;
+        let mut fail = prepared.stats.witnesses_failed;
+        match prepared.action {
+            CommitAction::Missing => continue,
+            CommitAction::Applied(ready) => {
+                let dts_override = ready.dts.clone();
+                let zombies_cached: Vec<CachedZombie> =
+                    ready.zombies.iter().map(CachedZombie::from).collect();
+                let applied = ready.install(item);
+                if is_miss_offered {
+                    cached_items.insert(
+                        prepared.name.clone(),
+                        CachedItem {
+                            name: prepared.name.clone(),
+                            js: item.js.clone(),
+                            refs: item.refs.iter().cloned().collect(),
+                            map: item.map.clone(),
+                            dts: dts_override,
+                            zombies: zombies_cached,
+                            bigints: bigints_by_item.remove(&prepared.name).unwrap_or_default(),
+                            refs_changed: applied.refs_changed,
+                            needs_box_sym_non_enum: needs_box_sym_by_item
+                                .get(&prepared.name)
+                                .copied()
+                                .unwrap_or(false),
+                        },
+                    );
+                }
+                if rec > 0 || fail > 0 {
+                    item_witnesses.insert(prepared.name.clone(), (rec, fail));
+                }
+                outcomes.insert(
+                    prepared.name,
+                    ThinLtoItemOutcome::Applied {
+                        class,
+                        bytes_baseline,
+                        bytes_jir: applied.bytes,
+                        bytes_min: applied.bytes_min,
+                        refs_changed: applied.refs_changed,
+                        stats: prepared.stats,
+                        alloc_json: prepared.alloc,
+                        js_alloc_json: prepared.js_alloc_json,
+                    },
+                );
+            }
+            CommitAction::Declined(decline) => {
+                if matches!(decline, Decline::Proof(_)) {
+                    fail = fail.max(1);
+                }
+                if rec > 0 || fail > 0 {
+                    item_witnesses.insert(prepared.name.clone(), (rec, fail));
+                }
+                let mut diag = dcx.struct_err(format!(
+                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
+                    prepared.name.as_str(),
+                    Some(&decline),
+                ));
+                diag.note(format!("in `{}`", item.debug_path));
+                diag.emit();
+                if is_miss_offered {
+                    declined_items.insert(prepared.name.clone());
+                }
+                outcomes.insert(
+                    prepared.name,
+                    ThinLtoItemOutcome::Declined {
+                        class,
+                        bytes_baseline,
+                        decline,
+                        refs_equal: true,
+                    },
+                );
+            }
+            CommitAction::Refused { message, decline } => {
+                if matches!(decline, Decline::Proof(_)) {
+                    rec = rec.saturating_add(1);
+                    fail = fail.max(1);
+                }
+                if rec > 0 || fail > 0 {
+                    item_witnesses.insert(prepared.name.clone(), (rec, fail));
+                }
+                dcx.err(message);
+                let mut diag = dcx.struct_err(format!(
+                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
+                    prepared.name.as_str(),
+                    Some(&decline),
+                ));
+                diag.note(format!("in `{}`", item.debug_path));
+                diag.emit();
+                if is_miss_offered {
+                    declined_items.insert(prepared.name.clone());
+                }
+                outcomes.insert(
+                    prepared.name,
+                    ThinLtoItemOutcome::Declined {
+                        class,
+                        bytes_baseline,
+                        decline,
+                        refs_equal: false,
+                    },
+                );
+            }
+        }
+    }
+
+    ThinLtoLowerBatchOutput {
+        cached_items,
+        outcomes,
+        declined_items,
+        synthesized_names,
+        hoisted_consts_by_item,
+        item_witnesses,
+        added_items,
+    }
+}
+
+pub(super) fn run_partitioned_baseline(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    cache_dir: &std::path::Path,
+) -> LaneRun {
+    let _lane_scope = crate::profile::scope("lane.total");
+    let runner = DriverBaselineRunner;
+    let res = crate::link::partition::run_baseline(dcx, table, reachable, opts, cache_dir, &runner);
+    let mut outcomes = BTreeMap::new();
+    for (name, outcome) in res.outcomes {
+        let (class, bytes_baseline, disposition) = match outcome {
+            crate::link::partition::BaselineItemOutcome::Applied {
+                class,
+                bytes_baseline,
+                bytes_jir,
+                refs_changed,
+            } => (
+                class,
+                bytes_baseline,
+                LaneDisposition::Jir {
+                    bytes_jir,
+                    bytes_min: 0,
+                    refs_equal: !refs_changed,
+                },
+            ),
+            crate::link::partition::BaselineItemOutcome::Declined {
+                class,
+                bytes_baseline,
+                decline,
+                refs_equal,
+            } => (
+                class,
+                bytes_baseline,
+                LaneDisposition::Fallback {
+                    decline,
+                    refs_equal,
+                },
+            ),
+        };
+        outcomes.insert(
+            name.clone(),
+            LaneOutcome {
+                name,
+                class,
+                disposition,
+                bytes_baseline,
+                alloc_json: None,
+                js_alloc_json: None,
+                host_args: Default::default(),
+                slice_iterator_would_lower: 0,
+                slice_iterator_final_emitted: 0,
+            },
+        );
+    }
+    let snapshot = HeapSnapshot::conservative_dev(res.fat_str);
+    LaneRun {
+        outcomes,
+        passes: Passes::default(),
+        o: OGroup::default(),
+        range_asserts: 0,
+        range_comparisons: 0,
+        witnesses_recorded: 0,
+        witnesses_failed: 0,
+        abi_json: AbiPlan::default().json(true),
+        repr: None,
+        plan_retries: 0,
+        added_items: res.added_items,
+        byte_views: snapshot.byte_views,
+        heap: snapshot.heap,
+    }
+}
+
+struct DriverBaselineRunner;
+
+impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
+    fn analyze_stage1_full(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        live: &BTreeSet<JsName>,
+        offered_names: &[JsName],
+        opts: &Opts,
+    ) -> crate::link::partition::Stage1FullAnalysis {
+        let (items, drop_glue) = item_index(table);
+        let vtables = vtable_index(table);
+        let default_heap = HeapPlan::default();
+        let phase_a_ctx = Ctx {
+            opts,
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &default_heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let mut funcs = build_funcs(table, offered_names, &phase_a_ctx);
+        crate::opt::type_id_fold::fold_const_type_id_branches(table, live, &mut funcs);
+        let empty_native_bodies = BTreeMap::new();
+        let plan = crate::analysis::str_provenance::analyze_plan(
+            table,
+            &funcs,
+            &empty_native_bodies,
+            &opts.link.roots,
+        );
+        let (fat_str, trigger_funcs) = match plan {
+            StrProvenancePlan::Primitive => (false, BTreeSet::new()),
+            StrProvenancePlan::FatDecoupled { trigger_funcs }
+            | StrProvenancePlan::FatObserved { trigger_funcs } => (true, trigger_funcs),
+        };
+        let track_panic_unwind =
+            crate::opt::prune_invoke::program_uses_js_panic_error(table, &funcs);
+        crate::link::partition::Stage1FullAnalysis {
+            funcs,
+            fat_str,
+            trigger_funcs,
+            track_panic_unwind,
+        }
+    }
+
+    fn probe_item_meta_facts(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        names: &[JsName],
+        opts: &Opts,
+    ) -> BTreeMap<JsName, Option<crate::link::partition::ItemMetaFacts>> {
+        let (items, drop_glue) = item_index(table);
+        let vtables = vtable_index(table);
+        let default_heap = HeapPlan::default();
+        let ctx = Ctx {
+            opts,
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &default_heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let funcs = build_funcs(table, names, &ctx);
+        let mut out = BTreeMap::new();
+        for (name, res) in funcs {
+            let facts = res.ok().zip(table.get(&name)).and_then(|(func, item)| {
+                item.jir.interns().map(|interns| {
+                    crate::link::partition::compute_item_meta_facts(item, &func, interns)
+                })
+            });
+            out.insert(name, facts);
+        }
+        out
+    }
+
+    fn lower_miss_batch(
+        &self,
+        input: crate::link::partition::MissBatchInput<'_>,
+    ) -> crate::link::partition::MissBatchOutput {
+        lower_partition_miss_batch(input)
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "baseline miss batch executes Phase A/C, Stage 6 synthesis, and Stage 7 commit in one cohesive sequence"
+)]
+fn lower_partition_miss_batch(
+    input: crate::link::partition::MissBatchInput<'_>,
+) -> crate::link::partition::MissBatchOutput {
+    use crate::link::partition::cache::{CachedItem, CachedZombie};
+    use crate::link::partition::{
+        body_needs_box_sym_non_enum, compute_fn_body_meta_facts, compute_item_meta_facts,
+        func_uses_type_id, BaselineItemOutcome, ItemMetaFacts, MissBatchOutput,
+    };
+    use crate::lower::fast_dev::{try_lower_fn, FastDevInput, FastDevItem, FastDevOutcome};
+
+    let crate::link::partition::MissBatchInput {
+        dcx,
+        table,
+        defined,
+        live,
+        miss_offered,
+        opts,
+        plan,
+        bigint_names,
+        bstr_const_items,
+        pre_built_funcs,
+        all_bigints,
+        need_type_id_fold,
+    } = input;
+
+    let miss_set: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
+    let (items_idx, drop_glue_idx) = item_index(table);
+    let vtables_idx = vtable_index(table);
+    let heap_state = HeapSnapshot::conservative_dev(plan.fat_str);
+    let ctx = Ctx {
+        opts,
+        items: &items_idx,
+        drop_glue: &drop_glue_idx,
+        vtables: &vtables_idx,
+        byte_views: heap_state.byte_views,
+        heap: &heap_state.heap,
+        fat_str: plan.fat_str,
+        track_panic_unwind: plan.track_panic_unwind,
+    };
+
+    // Register helper names before Phase C and Stage 7 refusal validation.
+    for helper in crate::lower::js::i64_pair::HELPER_NAMES {
+        if !table.contains_key(*helper) {
+            let name = JsName::new((*helper).to_owned());
+            defined.insert(name.clone());
+            live.insert(name);
+        }
+    }
+
+    let mut fast_dev_hits: Vec<(JsName, FastDevItem, ItemMetaFacts)> = Vec::new();
+    let fallback_offered: Vec<JsName>;
+    let allow_fast_dev = opts.use_fast_dev()
+        && !opts.link.lane_sidecar
+        && opts.link.lane_report.is_none()
+        && opts.link.optimization_report.is_none()
+        && !std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
+        && !crate::opt::witness::enabled();
+    if allow_fast_dev && !miss_offered.is_empty() {
+        let pre_built_ref = pre_built_funcs.as_ref();
+        let results: Vec<Option<(FastDevItem, ItemMetaFacts)>> =
+            crate::profile::time("lane.C.fast_dev", || {
+                crate::par::map(miss_offered, |name| {
+                    let item = table.get(name)?;
+                    let body = item.jir.body()?.as_fn()?;
+                    let interns = item.jir.interns()?;
+                    if let Some(pre) = pre_built_ref {
+                        if let Some(Ok(func)) = pre.get(name) {
+                            if func_uses_type_id(func, interns) {
+                                return None;
+                            }
+                        }
+                    }
+                    let meta = compute_fn_body_meta_facts(item, body, interns);
+                    if meta.uses_type_id || (need_type_id_fold && meta.has_zero_arg_bool_or_tid) {
+                        return None;
+                    }
+                    let FastDevOutcome::Emitted(fast_item) = try_lower_fn(&FastDevInput {
+                        name,
+                        body,
+                        interns,
+                        origins: item.jir.origins(),
+                        table: &interns.types,
+                        items: &items_idx,
+                        drop_glue: &drop_glue_idx,
+                        opts,
+                        fat_str: plan.fat_str,
+                        track_panic_unwind: plan.track_panic_unwind,
+                        link_table: table,
+                    }) else {
+                        return None;
+                    };
+                    let refs_valid = fast_item.refs.iter().all(|r| {
+                        let s = r.as_str();
+                        if defined.contains(r) || crate::link::is_namer_name(s) {
+                            live.contains(r)
+                        } else {
+                            s == crate::link::SHIM_NAMESPACE
+                                || matches!(
+                                    s,
+                                    "Error"
+                                        | "Object"
+                                        | "Math"
+                                        | "BigInt"
+                                        | "Array"
+                                        | "Number"
+                                        | "Float32Array"
+                                        | "Float64Array"
+                                        | "Uint32Array"
+                                        | "Int32Array"
+                                        | "Uint8Array"
+                                        | "globalThis"
+                                        | "undefined"
+                                        | "NaN"
+                                        | "Infinity"
+                                )
+                        }
+                    });
+                    if !refs_valid {
+                        return None;
+                    }
+                    Some((fast_item, meta))
+                })
+            });
+        let mut fallback = Vec::new();
+        for (name, res) in miss_offered.iter().zip(results) {
+            match res {
+                Some((fast_item, meta)) => fast_dev_hits.push((name.clone(), fast_item, meta)),
+                None => fallback.push(name.clone()),
+            }
+        }
+        fallback_offered = fallback;
+    } else {
+        fallback_offered = miss_offered.to_vec();
+    }
+
+    let fallback_set: BTreeSet<JsName> = fallback_offered.iter().cloned().collect();
+
+    let mut funcs = if fallback_offered.is_empty() {
+        BTreeMap::new()
+    } else if let Some(mut all_funcs) = pre_built_funcs {
+        all_funcs.retain(|name, _| fallback_set.contains(name));
+        all_funcs
+    } else {
+        let mut built = build_funcs(table, &fallback_offered, &ctx);
+        let any_miss_type_id = built.iter().any(|(name, res)| {
+            res.as_ref()
+                .ok()
+                .zip(table.get(name).and_then(|it| it.jir.interns()))
+                .is_some_and(|(func, interns)| func_uses_type_id(func, interns))
+        });
+        if need_type_id_fold || any_miss_type_id {
+            let helper_names = collect_zero_arg_callees(table, &fallback_offered);
+            let mut extra_to_decode = Vec::new();
+            for h in &helper_names {
+                if !built.contains_key(h) && table.get(h).is_some_and(|it| it.jir.body().is_none())
+                {
+                    extra_to_decode.push(h.clone());
+                }
+            }
+            for h in &extra_to_decode {
+                if let Some(item) = table.get_mut(h) {
+                    if let Err(err) = item.jir.decode_for(opts.link.str_repr) {
+                        dcx.err(format!(
+                            "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                             (`scripts/build_sysroot.sh --clean`)"
+                        ));
+                    }
+                }
+            }
+            if !helper_names.is_empty() {
+                let extra_ctx_items = item_index(table);
+                let extra_vtables = vtable_index(table);
+                let extra_ctx = Ctx {
+                    opts,
+                    items: &extra_ctx_items.0,
+                    drop_glue: &extra_ctx_items.1,
+                    vtables: &extra_vtables,
+                    byte_views: heap_state.byte_views,
+                    heap: &heap_state.heap,
+                    fat_str: plan.fat_str,
+                    track_panic_unwind: plan.track_panic_unwind,
+                };
+                let extra_funcs = build_funcs(table, &helper_names, &extra_ctx);
+                for (k, v) in extra_funcs {
+                    built.entry(k).or_insert(v);
+                }
+            }
+            crate::opt::type_id_fold::fold_const_type_id_branches(table, live, &mut built);
+            built.retain(|name, _| fallback_set.contains(name));
+        }
+        built
+    };
+
+    let mut meta_by_item: BTreeMap<JsName, ItemMetaFacts> = BTreeMap::new();
+    for (name, res) in &funcs {
+        let (Ok(func), Some(item)) = (res, table.get(name)) else {
+            continue;
+        };
+        if let Some(interns) = item.jir.interns() {
+            meta_by_item.insert(name.clone(), compute_item_meta_facts(item, func, interns));
+        }
+    }
+
+    let empty_abi = AbiPlan::default();
+    let empty_repr = ReprOutcome::default();
+    let empty_soa = SoaPlan::default();
+    let empty_pod_flat = PodFlatPlan::default();
+    let empty_fat_region = InstalledFatRegion::default();
+    let empty_fat_str_opt = FatStrOptCtx::default();
+
+    let rewritten_funcs = if funcs.is_empty() {
+        BTreeMap::new()
+    } else {
+        empty_abi.rewrite_verified(std::mem::take(&mut funcs), table)
+    };
+
+    for helper in
+        crate::lower::js::value::all_large_enum_clone_helper_names(table, &fallback_offered)
+    {
+        if !table.contains_key(&helper) {
+            defined.insert(helper.clone());
+            live.insert(helper);
+        }
+    }
+
+    let (mut lowered, _retry) = if fallback_offered.is_empty() {
+        (Vec::new(), false)
+    } else {
+        let lcx = LowerAllCx {
+            table,
+            names: &fallback_offered,
+            ctx: &ctx,
+            plan: &empty_abi,
+            repr: &empty_repr,
+            soa: &empty_soa,
+            pod_flat: &empty_pod_flat,
+            fat_region: &empty_fat_region,
+            effects: None,
+            windowed_chunk_slice_params: &heap_state.windowed_chunk_slice_params,
+            has_int_to_ptr: heap_state.has_int_to_ptr,
+            defined,
+            live,
+            fault: None,
+            bigints: bigint_names,
+        };
+        lower_all(&lcx, rewritten_funcs)
+    };
+
+    // Snapshot per-item BigInts, hoisted const keys, and box_sym flags before Stage 6 drains them.
+    let mut bigints_by_item: BTreeMap<JsName, Vec<String>> = BTreeMap::new();
+    let mut hoisted_consts_by_item: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    let mut needs_box_sym_by_item: BTreeMap<JsName, bool> = BTreeMap::new();
+    for (name, res, _, _) in &lowered {
+        needs_box_sym_by_item.insert(
+            name.clone(),
+            body_needs_box_sym_non_enum(table.get(name).and_then(|it| it.jir.body())),
+        );
+        if let Ok(lowering) = res {
+            if !lowering.bigints.is_empty() {
+                let list: Vec<String> = lowering.bigints.iter().cloned().collect();
+                all_bigints.extend(list.iter().cloned());
+                bigints_by_item.insert(name.clone(), list);
+            }
+            if !lowering.hoisted_consts.is_empty() {
+                hoisted_consts_by_item.insert(
+                    name.clone(),
+                    lowering.hoisted_consts.keys().cloned().collect(),
+                );
+            }
+        }
+    }
+
+    // Stage 6 synthesis for MISS items (large-enum clone helpers, promoted const refs, ES2018
+    // BigInt bindings, and `bs$h*` byte-string consts).
+    let mut added_items = false;
+    let mut synthesized_names: BTreeSet<JsName> = BTreeSet::new();
+
+    let mut clone_referenced: BTreeSet<JsName> = lowered
+        .iter()
+        .filter_map(|(_, res, _, _)| res.as_ref().ok())
+        .flat_map(|lowering| lowering.refs.iter().cloned())
+        .collect();
+    for item in table.values() {
+        clone_referenced.extend(item.refs.iter().cloned());
+    }
+    let existing_names: BTreeSet<JsName> = table.keys().cloned().collect();
+    for (helper_name, helper_lowering) in
+        crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
+            table,
+            miss_offered,
+            &clone_referenced,
+            &existing_names,
+            Some(&empty_pod_flat),
+        )
+    {
+        defined.insert(helper_name.clone());
+        live.insert(helper_name.clone());
+        synthesized_names.insert(helper_name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper_name.clone()) {
+            slot.insert(LinkItem {
+                name: helper_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: helper_lowering.refs.clone(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "large enum clone helper".to_owned(),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            });
+            lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+            added_items = true;
+        }
+    }
+
+    let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
+    for (_, res, _, _) in lowered.iter_mut() {
+        if let Ok(lowering) = res {
+            for (const_name, expr) in std::mem::take(&mut lowering.hoisted_consts) {
+                const_refs.entry(const_name).or_insert(expr);
+            }
+        }
+    }
+    let es2018_target = opts.link.ecma_target == crate::opts::EcmaTarget::Es2018;
+    for (const_name, mut expr) in const_refs {
+        if es2018_target && expr_contains_bigint(&expr) {
+            let fallback = match &expr {
+                jsast::Expr::Array(_) => jsast::array(Vec::new()),
+                jsast::Expr::Object(_) => jsast::object(Vec::new()),
+                _ => jsast::undefined(),
+            };
+            let has_bigint = jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
+                jsast::string("function"),
+            );
+            expr = jsast::cond(has_bigint, expr, fallback);
+        }
+        let decl = jsast::const_(const_name.as_str(), expr);
+        let refs = refs_of(&decl, &const_name);
+        defined.insert(const_name.clone());
+        live.insert(const_name.clone());
+        synthesized_names.insert(const_name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(const_name.clone()) {
+            slot.insert(LinkItem {
+                name: const_name.clone(),
+                kind: ItemKind::Const,
+                js: String::new(),
+                refs: refs.clone(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "hoisted constant reference".to_owned(),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            });
+            lowered.push((
+                const_name,
+                Ok(LoweredItem {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                OptStats::default(),
+                None,
+            ));
+            added_items = true;
+        }
+    }
+
+    for (_, fast_item, _) in &fast_dev_hits {
+        if !fast_item.bigints.is_empty() {
+            all_bigints.extend(fast_item.bigints.iter().cloned());
+        }
+    }
+
+    if let Some(names) = bigint_names {
+        if !all_bigints.is_empty() {
+            for constant in names.support(opts).into_iter().chain(
+                all_bigints
+                    .iter()
+                    .filter_map(|digits| names.item(digits, opts)),
+            ) {
+                defined.insert(constant.name.clone());
+                live.insert(constant.name.clone());
+                match table.entry(constant.name.clone()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(constant);
+                        added_items = true;
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        dcx.err(format!(
+                            "rustc_codegen_js: the BigInt constant hoist allocated the name \
+                             `{}`, which the program already defines; this is a compiler bug, \
+                             please report it",
+                            slot.key().as_str()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for bs_item in bstr_const_items {
+        defined.insert(bs_item.name.clone());
+        live.insert(bs_item.name.clone());
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(bs_item.name.clone())
+        {
+            slot.insert(bs_item);
+            added_items = true;
+        }
+    }
+
+    let prepared_commits = prepare_commits(
+        table,
+        defined,
+        live,
+        opts,
+        plan.fat_str,
+        false,
+        &empty_fat_region,
+        &empty_abi,
+        &empty_fat_str_opt,
+        lowered,
+    );
+
+    let mut cached_items: BTreeMap<JsName, CachedItem> = BTreeMap::new();
+    let mut outcomes: BTreeMap<JsName, BaselineItemOutcome> = BTreeMap::new();
+    let mut declined_items: BTreeSet<JsName> = BTreeSet::new();
+
+    for (name, fast_item, meta) in fast_dev_hits {
+        meta_by_item.insert(name.clone(), meta);
+        let Some(item) = table.get_mut(&name) else {
+            continue;
+        };
+        let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
+        let bytes_baseline = item.js.len();
+        let bytes_jir = fast_item.js.len();
+        let refs_changed = item.refs != fast_item.refs;
+        let needs_box_sym = body_needs_box_sym_non_enum(item.jir.body());
+        let zombies_cached: Vec<CachedZombie> =
+            fast_item.zombies.iter().map(CachedZombie::from).collect();
+        let bigints_list: Vec<String> = fast_item.bigints.into_iter().collect();
+        item.js = fast_item.js;
+        item.refs = fast_item.refs;
+        item.map = fast_item.map;
+        item.zombies = fast_item.zombies;
+        cached_items.insert(
+            name.clone(),
+            CachedItem {
+                name: name.clone(),
+                js: item.js.clone(),
+                refs: item.refs.iter().cloned().collect(),
+                map: item.map.clone(),
+                dts: None,
+                zombies: zombies_cached,
+                bigints: bigints_list,
+                refs_changed,
+                needs_box_sym_non_enum: needs_box_sym,
+            },
+        );
+        outcomes.insert(
+            name,
+            BaselineItemOutcome::Applied {
+                class,
+                bytes_baseline,
+                bytes_jir,
+                refs_changed,
+            },
+        );
+    }
+
+    for prepared in prepared_commits {
+        let Some(item) = table.get_mut(&prepared.name) else {
+            continue;
+        };
+        let is_miss_offered = miss_set.contains(&prepared.name);
+        let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
+        let bytes_baseline = item.js.len();
+        match prepared.action {
+            CommitAction::Missing => continue,
+            CommitAction::Applied(ready) => {
+                let dts_override = ready.dts.clone();
+                let zombies_cached: Vec<CachedZombie> =
+                    ready.zombies.iter().map(CachedZombie::from).collect();
+                let applied = ready.install(item);
+                if is_miss_offered {
+                    cached_items.insert(
+                        prepared.name.clone(),
+                        CachedItem {
+                            name: prepared.name.clone(),
+                            js: item.js.clone(),
+                            refs: item.refs.iter().cloned().collect(),
+                            map: item.map.clone(),
+                            dts: dts_override,
+                            zombies: zombies_cached,
+                            bigints: bigints_by_item.remove(&prepared.name).unwrap_or_default(),
+                            refs_changed: applied.refs_changed,
+                            needs_box_sym_non_enum: needs_box_sym_by_item
+                                .get(&prepared.name)
+                                .copied()
+                                .unwrap_or(false),
+                        },
+                    );
+                }
+                outcomes.insert(
+                    prepared.name,
+                    BaselineItemOutcome::Applied {
+                        class,
+                        bytes_baseline,
+                        bytes_jir: applied.bytes,
+                        refs_changed: applied.refs_changed,
+                    },
+                );
+            }
+            CommitAction::Declined(decline) => {
+                let mut diag = dcx.struct_err(format!(
+                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
+                    prepared.name.as_str(),
+                    Some(&decline),
+                ));
+                diag.note(format!("in `{}`", item.debug_path));
+                diag.emit();
+                if is_miss_offered {
+                    declined_items.insert(prepared.name.clone());
+                }
+                outcomes.insert(
+                    prepared.name,
+                    BaselineItemOutcome::Declined {
+                        class,
+                        bytes_baseline,
+                        decline,
+                        refs_equal: true,
+                    },
+                );
+            }
+            CommitAction::Refused { message, decline } => {
+                dcx.err(message);
+                let mut diag = dcx.struct_err(format!(
+                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
+                    prepared.name.as_str(),
+                    Some(&decline),
+                ));
+                diag.note(format!("in `{}`", item.debug_path));
+                diag.emit();
+                if is_miss_offered {
+                    declined_items.insert(prepared.name.clone());
+                }
+                outcomes.insert(
+                    prepared.name,
+                    BaselineItemOutcome::Declined {
+                        class,
+                        bytes_baseline,
+                        decline,
+                        refs_equal: false,
+                    },
+                );
+            }
+        }
+    }
+
+    MissBatchOutput {
+        cached_items,
+        outcomes,
+        declined_items,
+        synthesized_names,
+        hoisted_consts_by_item,
+        meta_by_item,
+        added_items,
+    }
+}
+
+/// Collects reachable zero-argument callee functions up to 6 hops from `seeds` so `type_id_fold`
+/// on cache-miss partitions observes the exact same pure 0-arg `TypeId`/`bool` summaries as an
+/// uncached build.
+fn collect_zero_arg_callees(table: &BTreeMap<JsName, LinkItem>, seeds: &[JsName]) -> Vec<JsName> {
+    let mut frontier: Vec<JsName> = seeds.to_vec();
+    let mut visited: BTreeSet<JsName> = seeds.iter().cloned().collect();
+    let mut zero_arg: BTreeSet<JsName> = BTreeSet::new();
+    for _ in 0..6 {
+        let mut next_frontier = Vec::new();
+        for name in frontier {
+            let Some(item) = table.get(&name) else {
+                continue;
+            };
+            for dep in &item.refs {
+                if !visited.insert(dep.clone()) {
+                    continue;
+                }
+                let Some(dep_item) = table.get(dep) else {
+                    continue;
+                };
+                if dep_item.kind == ItemKind::Fn
+                    && dep_item
+                        .jir
+                        .summary()
+                        .is_some_and(|s| s.has_body() && s.abi().is_some_and(|a| a.parameters == 0))
+                {
+                    zero_arg.insert(dep.clone());
+                    next_frontier.push(dep.clone());
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+    zero_arg.into_iter().collect()
 }
 
 pub(super) fn run_with_opts(
@@ -147,6 +1717,24 @@ impl Default for HeapSnapshot {
     }
 }
 
+impl HeapSnapshot {
+    /// Sound conservative snapshot for unoptimized (`dev`) builds, avoiding 3× whole-program
+    /// byte-view and heap reachability scans whose optimizations are all disabled in `dev`.
+    pub(super) fn conservative_dev(fat_str: bool) -> Self {
+        let heap = HeapPlan {
+            fat_str,
+            ..HeapPlan::default()
+        };
+        Self {
+            byte_views: ByteViewPlan::RawByteDerefs,
+            heap,
+            plain_box_only: false,
+            windowed_chunk_slice_params: BTreeMap::new(),
+            has_int_to_ptr: true,
+        }
+    }
+}
+
 /// Monotone [`HeapPlan`] assumptions relied upon by [`crate::opt::prune_drops::run`].
 ///
 /// If a post-repr heap refresh revokes any assumption from `true` to `false` (for example
@@ -218,6 +1806,7 @@ struct LaneIndexes<'a> {
     drop_glue: DropGlueIndex,
     vtables: VtableIndex,
     heap_state: HeapSnapshot,
+    pod_flat: PodFlatPlan,
     str_prov: StrProvState,
     track_panic_unwind: bool,
 }
@@ -225,6 +1814,10 @@ struct LaneIndexes<'a> {
 impl LaneIndexes<'_> {
     fn heap(&self) -> &HeapPlan {
         &self.heap_state.heap
+    }
+
+    fn pod_flat(&self) -> &PodFlatPlan {
+        &self.pod_flat
     }
 
     fn windowed_chunk_slice_params(&self) -> &BTreeMap<JsName, u64> {
@@ -672,6 +2265,35 @@ struct StageB1 {
     fat_region: InstalledFatRegion,
 }
 
+/// Post-Phase-C projection of [`StageB1`], retaining only the metadata needed by Stages 6–7 so
+/// retry-only rollback state (`table_undo`, `effects`, and `repr` native bodies) is freed
+/// immediately once Phase C succeeds.
+struct StageB1Committed {
+    o_stats: OGroup,
+    o_range_asserts: u64,
+    o_range_comparisons: u64,
+    repr_report: Option<super::report::ReprBlock>,
+    fat_str_opt: FatStrOptCtx,
+    fat_region: InstalledFatRegion,
+}
+
+impl StageB1 {
+    fn into_committed(self) -> StageB1Committed {
+        let repr_report = self.repr.report_block();
+        drop(self.table_undo);
+        drop(self.effects);
+        drop(self.repr);
+        StageB1Committed {
+            o_stats: self.o_stats,
+            o_range_asserts: self.o_range_asserts,
+            o_range_comparisons: self.o_range_comparisons,
+            repr_report,
+            fat_str_opt: self.fat_str_opt,
+            fat_region: self.fat_region,
+        }
+    }
+}
+
 /// Outputs of Phase B2 physical ABI planning and pricing.
 struct StageB2 {
     plan: AbiPlan,
@@ -757,12 +2379,13 @@ struct PhaseB2Ready<'a> {
     funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 }
 
-/// Phase C output: every function lowered from [`AbiRewritten`] JIR-R (or retried to fixed point)
-/// and any failed tentative clones already pruned from `core.table`.
+/// Phase C output: every function lowered from [`AbiRewritten`] JIR-R (or retried to fixed point),
+/// any failed tentative clones pruned from `core.table`, and retry-only rollback state already
+/// dropped.
 struct PhaseCLowered<'a> {
     core: LaneCore<'a>,
-    stage_a: StageA,
-    stage_b1: StageB1,
+    has_enum_sentinel: bool,
+    stage_b1: StageB1Committed,
     stage_b2: StageB2,
     synth: SyntheticNames,
     result: LoweringResult,
@@ -771,7 +2394,7 @@ struct PhaseCLowered<'a> {
 /// Stage 6 output: synthesized spill/BigInt/const/clone-helper items installed into `core.table`.
 struct PhaseInstalled<'a> {
     core: LaneCore<'a>,
-    stage_b1: StageB1,
+    stage_b1: StageB1Committed,
     stage_b2: StageB2,
     result: LoweringResult,
     added_items: bool,
@@ -896,16 +2519,21 @@ impl<'a> LaneSession<'a> {
             )
         });
         let str_prov = StrProvState::from_plan(&str_prov_plan);
-        let heap_state = crate::profile::time("lane.A.heap", || {
-            refresh_heap_analyses(
-                table,
-                &pristine_funcs,
-                &empty_native_bodies,
-                opts,
-                enum_spec.plan(),
-                str_prov,
-            )
-        });
+        let heap_state = if opts.is_optimized() {
+            crate::profile::time("lane.A.heap", || {
+                refresh_heap_analyses(
+                    table,
+                    &pristine_funcs,
+                    &empty_native_bodies,
+                    opts,
+                    enum_spec.plan(),
+                    str_prov,
+                    None,
+                )
+            })
+        } else {
+            HeapSnapshot::conservative_dev(str_prov.is_fat())
+        };
         // Effects-summary coverage: analysis only, stderr only, computed on demand.
         if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
             crate::analysis::effects::print_report(table, &pristine_funcs);
@@ -931,6 +2559,7 @@ impl<'a> LaneSession<'a> {
                 drop_glue,
                 vtables,
                 heap_state,
+                pod_flat: PodFlatPlan::default(),
                 str_prov,
                 track_panic_unwind,
             },
@@ -956,6 +2585,23 @@ impl<'a> PhaseABuilt<'a> {
         reason = "stage 2 sequences O-group, native container planning, region partitioning, and fmt kernel"
     )]
     fn run_phase_o_and_b1(mut self) -> PhaseB1Planned<'a> {
+        if !self.core.opts.is_optimized() {
+            return PhaseB1Planned {
+                core: self.core,
+                stage_a: self.stage_a,
+                stage_b1: StageB1 {
+                    table_undo: TableUndoLog::default(),
+                    o_stats: OGroup::default(),
+                    effects: EffectsState::Absent,
+                    o_range_asserts: 0,
+                    o_range_comparisons: 0,
+                    repr: ReprState::Skipped(ReprOutcome::default()),
+                    fat_str_opt: FatStrOptCtx::default(),
+                    fat_region: InstalledFatRegion::default(),
+                },
+                funcs: self.funcs,
+            };
+        }
         let mut table_undo = TableUndoLog::default();
         let empty_native_bodies = BTreeMap::new();
         let initial_str_prov = self.core.indexes.str_prov;
@@ -969,6 +2615,22 @@ impl<'a> PhaseABuilt<'a> {
             });
             self.core
                 .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
+            self.core.indexes.pod_flat = if POD_FLAT_LOWERING_READY
+                && self.core.opts.is_optimized()
+                && !PassGroup::PodFlat.is_disabled()
+            {
+                crate::profile::time("lane.B1.pod_flat", || {
+                    PodFlatPlan::analyze(
+                        self.core.table,
+                        &self.funcs,
+                        &empty_native_bodies,
+                        &self.core.live,
+                        self.core.opts,
+                    )
+                })
+            } else {
+                PodFlatPlan::default()
+            };
             self.core.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
                 refresh_heap_analyses(
                     self.core.table,
@@ -977,6 +2639,7 @@ impl<'a> PhaseABuilt<'a> {
                     self.core.opts,
                     self.stage_a.enum_spec.plan(),
                     self.core.indexes.str_prov,
+                    Some(&self.core.indexes.pod_flat),
                 )
             });
             let pre_repr_native_modes = NativeContainerModes::from_heap(self.core.indexes.heap());
@@ -1049,14 +2712,14 @@ impl<'a> PhaseABuilt<'a> {
                 };
             self.core
                 .refresh_str_prov_string_obs(&self.funcs, &repr.outcome().bodies);
-            if repr.can_upgrade_modes() {
+            let post_o_snapshot = if repr.can_upgrade_modes() {
                 // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
                 // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
                 // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
                 // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
                 // that happens so native bodies and lowered items stay in lockstep instead of
                 // clamping the post-O upgrade back down to the stale pre-repr flags.
-                let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
+                let snapshot = crate::profile::time("lane.B1.heap_post_o_check", || {
                     refresh_heap_analyses(
                         self.core.table,
                         &self.funcs,
@@ -1064,21 +2727,21 @@ impl<'a> PhaseABuilt<'a> {
                         self.core.opts,
                         self.stage_a.enum_spec.plan(),
                         self.core.indexes.str_prov,
+                        Some(&self.core.indexes.pod_flat),
                     )
-                })
-                .heap;
-                if repr.modes_upgraded_by(&post_o_heap) {
+                });
+                if repr.modes_upgraded_by(&snapshot.heap) {
                     let repr_live = crate::analysis::heap::filter_live_for_repr(
                         self.core.table,
                         &self.funcs,
                         &self.core.live,
                         self.core.opts,
-                        &post_o_heap,
+                        &snapshot.heap,
                     );
                     let repr_cx = crate::plan::native_types::ReprCx {
                         opts: self.core.opts,
                         drop_glue: &self.core.indexes.drop_glue,
-                        heap: &post_o_heap,
+                        heap: &snapshot.heap,
                     };
                     let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
                         crate::plan::native_types::plan_and_commit(
@@ -1088,25 +2751,42 @@ impl<'a> PhaseABuilt<'a> {
                             &repr_cx,
                         )
                     });
-                    let verify_heap = refresh_heap_analyses(
-                        self.core.table,
-                        &self.funcs,
-                        &new_repr.bodies,
-                        self.core.opts,
-                        self.stage_a.enum_spec.plan(),
-                        self.core.indexes.str_prov,
-                    )
-                    .heap;
-                    let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
-                    if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
+                    let verify_snapshot =
+                        crate::profile::time("lane.B1.heap_post_o_verify", || {
+                            refresh_heap_analyses(
+                                self.core.table,
+                                &self.funcs,
+                                &new_repr.bodies,
+                                self.core.opts,
+                                self.stage_a.enum_spec.plan(),
+                                self.core.indexes.str_prov,
+                                Some(&self.core.indexes.pod_flat),
+                            )
+                        });
+                    let upgraded_modes = NativeContainerModes::from_heap(&snapshot.heap);
+                    if NativeContainerModes::from_heap(&verify_snapshot.heap) == upgraded_modes {
                         repr.replace_applied(new_repr, upgraded_modes);
+                        Some(verify_snapshot)
+                    } else {
+                        Some(snapshot)
                     }
+                } else {
+                    Some(snapshot)
                 }
+            } else {
+                None
+            };
+            if let Some(snapshot) = post_o_snapshot {
+                self.core.install_heap_post_repr(snapshot, &repr);
+            } else {
+                crate::profile::time("lane.B1.heap_post_repr", || {
+                    self.core.refresh_heap_post_repr(
+                        &self.funcs,
+                        &repr,
+                        self.stage_a.enum_spec.plan(),
+                    );
+                });
             }
-            crate::profile::time("lane.B1.heap_post_repr", || {
-                self.core
-                    .refresh_heap_post_repr(&self.funcs, &repr, self.stage_a.enum_spec.plan());
-            });
             let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
             if had_pre_o_pruned_drops && pre_prune_assumptions.downgraded_by(post_repr_assumptions)
             {
@@ -1133,6 +2813,7 @@ impl<'a> PhaseABuilt<'a> {
                     );
                 }
                 self.core.indexes.str_prov = initial_str_prov;
+                self.core.indexes.pod_flat = PodFlatPlan::default();
                 self.core.indexes.heap_state = refresh_heap_analyses(
                     self.core.table,
                     &self.funcs,
@@ -1140,6 +2821,7 @@ impl<'a> PhaseABuilt<'a> {
                     self.core.opts,
                     self.stage_a.enum_spec.plan(),
                     self.core.indexes.str_prov,
+                    None,
                 );
                 allow_pre_o_prune_drops = false;
                 continue;
@@ -1274,6 +2956,23 @@ impl<'a> PhaseB1Planned<'a> {
     /// clones into `core.table` / `funcs`, and prepare synthetic spill/sentinel/helper/BigInt
     /// names before transactional Phase C lowering.
     fn plan_abi_phase_b2(mut self) -> PhaseB2Ready<'a> {
+        if !self.core.opts.is_optimized() {
+            let plan = AbiPlan::default();
+            let synth =
+                self.core
+                    .prepare_synthetic_names(&plan, false, &mut self.stage_b1.table_undo);
+            return PhaseB2Ready {
+                core: self.core,
+                stage_a: self.stage_a,
+                stage_b1: self.stage_b1,
+                stage_b2: StageB2 {
+                    plan,
+                    abi_clone_names: BTreeSet::new(),
+                },
+                synth,
+                funcs: self.funcs,
+            };
+        }
         let repr_outcome = self.stage_b1.repr.outcome();
         let mut abi_excluded: BTreeSet<crate::jir::semantic::ItemId> = repr_outcome
             .bodies
@@ -1301,6 +3000,14 @@ impl<'a> PhaseB1Planned<'a> {
                 abi_excluded.insert(func.item);
             }
         }
+        let mut abi_opaque_types;
+        let opaque_types = if self.core.indexes.pod_flat.is_empty() {
+            Some(&repr_outcome.committed_native_types)
+        } else {
+            abi_opaque_types = repr_outcome.committed_native_types.clone();
+            abi_opaque_types.extend(self.core.indexes.pod_flat.types());
+            Some(&abi_opaque_types)
+        };
         let precomputed_effects = self.stage_b1.effects.fresh();
         let mut plan = if PassGroup::AbiFlat.is_disabled() {
             AbiPlan::default()
@@ -1312,7 +3019,7 @@ impl<'a> PhaseB1Planned<'a> {
                     self.core.opts,
                     &abi_excluded,
                     self.core.indexes.op_policy(),
-                    Some(&repr_outcome.committed_native_types),
+                    opaque_types,
                     precomputed_effects,
                 )
             })
@@ -1324,6 +3031,7 @@ impl<'a> PhaseB1Planned<'a> {
                 self.core.table,
                 &self.funcs,
                 &ctx,
+                self.core.indexes.pod_flat(),
                 repr_outcome.has_native_map(),
                 &self.stage_b1.fat_region,
                 &plan,
@@ -1380,13 +3088,14 @@ impl<'a> PhaseB2Ready<'a> {
             active_soa_helpers.clear(&mut self.core.defined, &mut self.core.live);
             let soa_plan = if soa_allowed && emitting_plans {
                 crate::profile::time("lane.C.soa_plan", || {
-                    Arc::new(crate::plan::soa_vec::plan(
+                    Arc::new(crate::plan::soa_vec::plan_with_pod_flat(
                         self.core.table,
                         &rewritten_funcs,
                         &self.stage_b1.repr.outcome().bodies,
                         &self.core.live,
                         self.core.opts,
                         self.core.indexes.heap(),
+                        Some(self.core.indexes.pod_flat()),
                     ))
                 })
             } else {
@@ -1404,6 +3113,7 @@ impl<'a> PhaseB2Ready<'a> {
                     plan: &self.stage_b2.plan,
                     repr: self.stage_b1.repr.outcome(),
                     soa: &soa_plan,
+                    pod_flat: self.core.indexes.pod_flat(),
                     fat_region: &self.stage_b1.fat_region,
                     effects: self.stage_b1.effects.latest(),
                     windowed_chunk_slice_params: self.core.indexes.windowed_chunk_slice_params(),
@@ -1423,7 +3133,8 @@ impl<'a> PhaseB2Ready<'a> {
                 || (retry
                     && (!self.stage_b2.plan.is_empty()
                         || !self.stage_b1.repr.outcome().touched.is_empty()
-                        || !soa_plan.is_empty()))
+                        || !soa_plan.is_empty()
+                        || !self.core.indexes.pod_flat.is_empty()))
             {
                 LowerAttemptOutcome::Retry {
                     enum_conflict_items,
@@ -1482,10 +3193,16 @@ impl<'a> PhaseB2Ready<'a> {
             }
         }
 
+        // Retry can only happen inside Stage 5; release pre-specialization shells, enum body undo,
+        // `TableUndoLog`, Phase O effects cache, and native repr bodies before Stage 6/7 allocate
+        // hoisted constants and rendered JS strings.
+        let has_enum_sentinel = self.stage_a.enum_spec.has_sentinel();
+        drop(self.stage_a);
+        let stage_b1 = self.stage_b1.into_committed();
         PhaseCLowered {
             core: self.core,
-            stage_a: self.stage_a,
-            stage_b1: self.stage_b1,
+            has_enum_sentinel,
+            stage_b1,
             stage_b2: self.stage_b2,
             synth: self.synth,
             result,
@@ -1500,7 +3217,7 @@ impl<'a> PhaseCLowered<'a> {
         let added_items = self.core.install_synthesized_items(
             &mut self.result.lowered,
             &self.stage_b2.plan,
-            &self.stage_a.enum_spec,
+            self.has_enum_sentinel,
             &self.stage_b2.abi_clone_names,
             &self.stage_b1.fat_region,
             self.synth,
@@ -1519,12 +3236,8 @@ impl PhaseInstalled<'_> {
     /// Stage 7: apply every lowered declaration into `core.table`, emit diagnostics for any
     /// declined item, install required runtime helper items, and assemble the final [`LaneRun`].
     fn commit(self) -> LaneRun {
-        self.core.commit_outcomes(
-            self.result,
-            &self.stage_b1,
-            &self.stage_b2,
-            self.added_items,
-        )
+        self.core
+            .commit_outcomes(self.result, self.stage_b1, &self.stage_b2, self.added_items)
     }
 }
 
@@ -1670,24 +3383,34 @@ impl LaneCore<'_> {
         install_fat_region_and_bodies(&mut env, funcs, repr_bodies, region_plan, table_undo)
     }
 
+    fn install_heap_post_repr(&mut self, mut snapshot: HeapSnapshot, repr: &ReprState) {
+        // `repr.bodies` were emitted against `repr`'s locked container modes; keep the post-repr
+        // heap plan in lockstep so native bodies and lowered items agree.
+        repr.clamp_heap_if_locked(&mut snapshot.heap);
+        self.indexes.heap_state = snapshot;
+    }
+
     fn refresh_heap_post_repr<F: Borrow<Func> + Sync>(
         &mut self,
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr: &ReprState,
         enum_plan: Option<&EnumReprPlan>,
     ) {
-        let mut snapshot = refresh_heap_analyses(
+        if !self.opts.is_optimized() {
+            self.indexes.heap_state =
+                HeapSnapshot::conservative_dev(self.indexes.str_prov.is_fat());
+            return;
+        }
+        let snapshot = refresh_heap_analyses(
             self.table,
             funcs,
             &repr.outcome().bodies,
             self.opts,
             enum_plan,
             self.indexes.str_prov,
+            Some(&self.indexes.pod_flat),
         );
-        // `repr.bodies` were emitted against `repr`'s locked container modes; keep the post-repr
-        // heap plan in lockstep so native bodies and lowered items agree.
-        repr.clamp_heap_if_locked(&mut snapshot.heap);
-        self.indexes.heap_state = snapshot;
+        self.install_heap_post_repr(snapshot, repr);
     }
 
     /// Stage 4: register planned spill/sentinel/helper names, rewrite byte-string const items, and
@@ -1807,6 +3530,7 @@ impl LaneCore<'_> {
         // says what was considered on a run that kept none of it.
         stage_b2.plan = stage_b2.plan.emptied();
         stage_b1.repr.clear_for_retry();
+        self.indexes.pod_flat = PodFlatPlan::default();
         for clone in &stage_b2.abi_clone_names {
             self.remove_synthetic_item(clone);
         }
@@ -1893,7 +3617,7 @@ impl LaneCore<'_> {
         &mut self,
         lowered: &mut Vec<Lowered>,
         plan: &AbiPlan,
-        enum_spec: &EnumSpecState,
+        has_enum_sentinel: bool,
         abi_clone_names: &BTreeSet<JsName>,
         fat_region: &InstalledFatRegion,
         synth: SyntheticNames,
@@ -1902,7 +3626,7 @@ impl LaneCore<'_> {
         // table and reachable before a lowering that names them is checked against either.
         let spills = plan.spill_items();
         let mut added_items = !spills.is_empty()
-            || enum_spec.has_sentinel()
+            || has_enum_sentinel
             || !abi_clone_names.is_empty()
             || fat_region.has_added_items();
         // Synthesize deduplicated deep-clone helpers for large enums BEFORE `hoist_consts::run`
@@ -1916,12 +3640,15 @@ impl LaneCore<'_> {
             clone_referenced.extend(item.refs.iter().cloned());
         }
         let existing_names: BTreeSet<JsName> = self.table.keys().cloned().collect();
-        for (helper_name, helper_lowering) in crate::lower::js::value::needed_enum_clone_lowerings(
-            self.table,
-            self.reachable,
-            &clone_referenced,
-            &existing_names,
-        ) {
+        for (helper_name, helper_lowering) in
+            crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
+                self.table,
+                self.reachable,
+                &clone_referenced,
+                &existing_names,
+                Some(self.indexes.pod_flat()),
+            )
+        {
             let inserted = self.try_insert_generated_item(LinkItem {
                 name: helper_name.clone(),
                 kind: ItemKind::Fn,
@@ -2114,7 +3841,7 @@ impl LaneCore<'_> {
     fn commit_outcomes(
         self,
         result: LoweringResult,
-        stage_b1: &StageB1,
+        stage_b1: StageB1Committed,
         stage_b2: &StageB2,
         added_items: bool,
     ) -> LaneRun {
@@ -2270,14 +3997,14 @@ impl LaneCore<'_> {
         LaneRun {
             outcomes,
             passes,
-            o: stage_b1.o_stats.clone(),
+            o: stage_b1.o_stats,
             range_asserts,
             range_comparisons,
             witnesses_recorded,
             witnesses_failed,
             abi_json: stage_b2.plan.json(true),
             // The representation plan's accounting: present whenever its analysis ran.
-            repr: stage_b1.repr.report_block(),
+            repr: stage_b1.repr_report,
             plan_retries: result.plan_retries,
             added_items,
             byte_views: self.indexes.heap_state.byte_views,
@@ -2350,14 +4077,16 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
     opts: &Opts,
     enum_plan: Option<&EnumReprPlan>,
     str_prov: StrProvState,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> HeapSnapshot {
     let byte_views = crate::analysis::byte_views::analyze_reachable(
         table,
         funcs,
         native_bodies,
         &opts.link.roots,
+        pod_flat,
     );
-    let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_ex(
+    let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_and_pod_flat_ex(
         table,
         funcs,
         native_bodies,
@@ -2365,6 +4094,7 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
         byte_views,
         str_prov.is_fat(),
         str_prov.string_observed(),
+        pod_flat,
     );
     let mut heap = analysis.plan;
     heap.smi_u32_fields = if byte_views.mode() == ByteViewMode::RawByteDerefs {
@@ -2477,7 +4207,8 @@ fn lower_input_with_retargets<'a>(
     })
 }
 
-/// Compact local measurements for one lowered function during Phase B2 ABI screening.
+/// Compact local measurements for one function during Phase B2 ABI screening.
+#[derive(Debug, Eq, PartialEq)]
 struct LocalLowering {
     bytes: u64,
     alloc: (u64, u64, u64),
@@ -2504,6 +4235,15 @@ impl LocalLowering {
             alloc: (sites.total(), sites.in_loop(), measured.alloc_term),
             direct_calls: to_names(sites.direct_calls()),
             loop_calls: to_names(sites.loop_calls()),
+        }
+    }
+
+    fn from_ir_estimate(estimate: crate::plan::ir_cost::AbiIrEstimate) -> Self {
+        Self {
+            bytes: estimate.bytes,
+            alloc: estimate.alloc,
+            direct_calls: estimate.direct_calls,
+            loop_calls: estimate.loop_calls,
         }
     }
 }
@@ -2577,14 +4317,54 @@ fn affected_non_clone_names(abi: &AbiPlan) -> BTreeSet<JsName> {
     affected
 }
 
-/// Local-delta physical ABI screener: precomputes untouched baseline lowerings in parallel and
-/// then lowers only the functions touched by each economic group after its ABI rewrite.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact speculative Phase B2 cost-trial lowering helper shares all screening inputs"
+)]
+fn lower_exact_for_screening<S>(
+    name: &JsName,
+    item: &LinkItem,
+    ctx: &Ctx<'_>,
+    pod_flat: &PodFlatPlan,
+    has_native_map: bool,
+    fat_region: &InstalledFatRegion,
+    fat_abi: Option<&AbiPlan>,
+    active_abi: &AbiPlan,
+    func: &VerifiedFunc<S>,
+) -> Option<Result<LocalLowering, Decline>> {
+    let is_fat = fat_region.is_fat(name, ctx.fat_str, fat_abi);
+    let plan_retargets = active_abi.call_retargets(name);
+    let merged = fat_region.merged_retargets(is_fat, plan_retargets);
+    let retargets = merged.as_ref().unwrap_or(plan_retargets);
+    let mut input = lower_input_with_retargets(
+        name,
+        item,
+        ctx,
+        LoweringPhase::CostTrial {
+            abi: Some(ActiveAbi::new(active_abi)),
+        },
+        retargets,
+    )?;
+    input.str_repr = StrWireRepr::from_opts_and_fat(ctx.opts, is_fat);
+    input.vtables = fat_region.vtables_for(is_fat, ctx.vtables);
+    input.nested_clone.map = has_native_map;
+    crate::profile::bump(crate::profile::Counter::LowerPhysical);
+    Some(
+        crate::plan::cost::lower_item(&input, func, Some(pod_flat))
+            .map(|measured| LocalLowering::from_measured(measured, ctx.opts)),
+    )
+}
+
+/// Local-delta physical ABI screener: precomputes untouched baseline measurements and then
+/// measures only the functions touched by each economic group after its ABI rewrite.
 struct LocalAbiScreener<'a> {
     source_table: &'a BTreeMap<JsName, LinkItem>,
     source_funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &'a Ctx<'a>,
+    pod_flat: &'a PodFlatPlan,
     has_native_map: bool,
     fat_region: &'a InstalledFatRegion,
+    cost_mode: crate::plan::ir_cost::AnalyticalCostMode,
     hot_items: BTreeSet<JsName>,
     baseline_cache: BTreeMap<JsName, Option<LocalLowering>>,
 }
@@ -2594,9 +4374,36 @@ impl<'a> LocalAbiScreener<'a> {
         source_table: &'a BTreeMap<JsName, LinkItem>,
         source_funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         ctx: &'a Ctx<'a>,
+        pod_flat: &'a PodFlatPlan,
         has_native_map: bool,
         fat_region: &'a InstalledFatRegion,
         candidate: &AbiPlan,
+    ) -> Self {
+        Self::new_with_mode(
+            source_table,
+            source_funcs,
+            ctx,
+            pod_flat,
+            has_native_map,
+            fat_region,
+            candidate,
+            crate::plan::ir_cost::cost_mode(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors LocalAbiScreener::new with an explicit AnalyticalCostMode for deterministic A/B testing"
+    )]
+    fn new_with_mode(
+        source_table: &'a BTreeMap<JsName, LinkItem>,
+        source_funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        ctx: &'a Ctx<'a>,
+        pod_flat: &'a PodFlatPlan,
+        has_native_map: bool,
+        fat_region: &'a InstalledFatRegion,
+        candidate: &AbiPlan,
+        cost_mode: crate::plan::ir_cost::AnalyticalCostMode,
     ) -> Self {
         let hot_items = compute_hot_items(source_table, source_funcs);
         let mut ordered: Vec<JsName> = affected_non_clone_names(candidate).into_iter().collect();
@@ -2609,42 +4416,64 @@ impl<'a> LocalAbiScreener<'a> {
             };
             blocks(b).cmp(&blocks(a)).then_with(|| a.cmp(b))
         });
-        let empty_abi = AbiPlan::default();
-        let lowered = crate::par::map(&ordered, |name| {
-            source_funcs
-                .get(name)
-                .and_then(|entry| entry.as_ref().ok())
-                .and_then(|func| {
-                    let item = source_table.get(name)?;
-                    let is_fat = fat_region.is_fat(name, ctx.fat_str, None);
-                    let plan_retargets = empty_abi.call_retargets(name);
-                    let merged = fat_region.merged_retargets(is_fat, plan_retargets);
-                    let retargets = merged.as_ref().unwrap_or(plan_retargets);
-                    let mut input = lower_input_with_retargets(
-                        name,
-                        item,
-                        ctx,
-                        LoweringPhase::CostTrial {
-                            abi: Some(ActiveAbi::new(&empty_abi)),
-                        },
-                        retargets,
-                    )?;
-                    input.str_repr = StrWireRepr::from_opts_and_fat(ctx.opts, is_fat);
-                    input.vtables = fat_region.vtables_for(is_fat, ctx.vtables);
-                    input.nested_clone.map = has_native_map;
-                    crate::profile::bump(crate::profile::Counter::LowerPhysical);
-                    crate::plan::cost::lower_item(&input, func)
-                        .ok()
-                        .map(|m| LocalLowering::from_measured(m, ctx.opts))
+        let lowered = match &cost_mode {
+            crate::plan::ir_cost::AnalyticalCostMode::Analytical => {
+                let weight_alloc = ctx.opts.weight_alloc();
+                let measure = |name: &JsName| {
+                    source_funcs
+                        .get(name)
+                        .and_then(|entry| entry.as_ref().ok())
+                        .and_then(|func| {
+                            let interns = source_table.get(name)?.jir.interns()?;
+                            Some(LocalLowering::from_ir_estimate(
+                                crate::plan::ir_cost::estimate_abi_cost(
+                                    func.as_func(),
+                                    interns,
+                                    ctx.opts,
+                                    weight_alloc,
+                                ),
+                            ))
+                        })
+                };
+                if ordered.len() >= 64 && crate::par::num_threads() > 1 {
+                    crate::par::map(&ordered, measure)
+                } else {
+                    ordered.iter().map(measure).collect()
+                }
+            }
+            crate::plan::ir_cost::AnalyticalCostMode::Exact => {
+                let empty_abi = AbiPlan::default();
+                crate::par::map(&ordered, |name| {
+                    source_funcs
+                        .get(name)
+                        .and_then(|entry| entry.as_ref().ok())
+                        .and_then(|func| {
+                            let item = source_table.get(name)?;
+                            lower_exact_for_screening(
+                                name,
+                                item,
+                                ctx,
+                                pod_flat,
+                                has_native_map,
+                                fat_region,
+                                None,
+                                &empty_abi,
+                                func,
+                            )
+                            .and_then(Result::ok)
+                        })
                 })
-        });
+            }
+        };
         let baseline_cache = ordered.into_iter().zip(lowered).collect();
         Self {
             source_table,
             source_funcs,
             ctx,
+            pod_flat,
             has_native_map,
             fat_region,
+            cost_mode,
             hot_items,
             baseline_cache,
         }
@@ -2680,9 +4509,10 @@ impl<'a> LocalAbiScreener<'a> {
         );
         let trial_funcs = abi.rewrite_subset_verified(trial_funcs, self.source_table, &clone_items);
 
-        let mut after_lowerings: BTreeMap<JsName, LocalLowering> = BTreeMap::new();
-        let lower_one = |name: &JsName,
-                         entry: &Result<VerifiedFunc<AbiRewritten>, Decline>|
+        let weight_alloc = self.ctx.opts.weight_alloc();
+        let mut after_lowerings: BTreeMap<&JsName, LocalLowering> = BTreeMap::new();
+        let measure_one = |name: &JsName,
+                           entry: &Result<VerifiedFunc<AbiRewritten>, Decline>|
          -> Result<Option<LocalLowering>, ()> {
             let Ok(func) = entry else {
                 return if abi.touches(name) { Err(()) } else { Ok(None) };
@@ -2693,34 +4523,43 @@ impl<'a> LocalAbiScreener<'a> {
             else {
                 return Err(());
             };
-            let is_fat = self.fat_region.is_fat(name, self.ctx.fat_str, Some(abi));
-            let plan_retargets = abi.call_retargets(name);
-            let merged = self.fat_region.merged_retargets(is_fat, plan_retargets);
-            let retargets = merged.as_ref().unwrap_or(plan_retargets);
-            let Some(mut input) = lower_input_with_retargets(
-                name,
-                item,
-                self.ctx,
-                LoweringPhase::CostTrial {
-                    abi: Some(ActiveAbi::new(abi)),
-                },
-                retargets,
-            ) else {
-                return Err(());
-            };
-            input.str_repr = StrWireRepr::from_opts_and_fat(self.ctx.opts, is_fat);
-            input.vtables = self.fat_region.vtables_for(is_fat, self.ctx.vtables);
-            input.nested_clone.map = self.has_native_map;
-            crate::profile::bump(crate::profile::Counter::LowerPhysical);
-            match crate::plan::cost::lower_item(&input, func) {
-                Ok(measured) => Ok(Some(LocalLowering::from_measured(measured, self.ctx.opts))),
-                Err(_) if abi.touches(name) => Err(()),
-                Err(_) => Ok(None),
+            match &self.cost_mode {
+                crate::plan::ir_cost::AnalyticalCostMode::Analytical => {
+                    let Some(interns) = item.jir.interns() else {
+                        return Err(());
+                    };
+                    Ok(Some(LocalLowering::from_ir_estimate(
+                        crate::plan::ir_cost::estimate_abi_cost(
+                            func.as_func(),
+                            interns,
+                            self.ctx.opts,
+                            weight_alloc,
+                        ),
+                    )))
+                }
+                crate::plan::ir_cost::AnalyticalCostMode::Exact => {
+                    match lower_exact_for_screening(
+                        name,
+                        item,
+                        self.ctx,
+                        self.pod_flat,
+                        self.has_native_map,
+                        self.fat_region,
+                        Some(abi),
+                        abi,
+                        func,
+                    ) {
+                        None => Err(()),
+                        Some(Ok(lowering)) => Ok(Some(lowering)),
+                        Some(Err(_)) if abi.touches(name) => Err(()),
+                        Some(Err(_)) => Ok(None),
+                    }
+                }
             }
         };
         if trial_funcs.len() >= 64 && crate::par::num_threads() > 1 {
             // Giant ABI-connected parser clusters (hundreds of mutually recursive functions)
-            // would otherwise serialize all of `lane.B2.physical` on a single core. Lower them
+            // would otherwise serialize all of `lane.B2.physical` on a single core. Measure them
             // heaviest-first across all cores with early abort on any touched-item decline.
             let mut work: Vec<(&JsName, &Result<VerifiedFunc<AbiRewritten>, Decline>)> =
                 trial_funcs.iter().collect();
@@ -2735,7 +4574,7 @@ impl<'a> LocalAbiScreener<'a> {
                 if aborted.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(());
                 }
-                let res = lower_one(name, entry);
+                let res = measure_one(name, entry);
                 if res.is_err() {
                     aborted.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2744,7 +4583,7 @@ impl<'a> LocalAbiScreener<'a> {
             for ((name, _), res) in work.into_iter().zip(results) {
                 match res {
                     Ok(Some(lowering)) => {
-                        after_lowerings.insert(name.clone(), lowering);
+                        after_lowerings.insert(name, lowering);
                     }
                     Ok(None) => {}
                     Err(()) => return None,
@@ -2752,9 +4591,9 @@ impl<'a> LocalAbiScreener<'a> {
             }
         } else {
             for (name, entry) in &trial_funcs {
-                match lower_one(name, entry) {
+                match measure_one(name, entry) {
                     Ok(Some(lowering)) => {
-                        after_lowerings.insert(name.clone(), lowering);
+                        after_lowerings.insert(name, lowering);
                     }
                     Ok(None) => {}
                     Err(()) => return None,
@@ -2762,7 +4601,6 @@ impl<'a> LocalAbiScreener<'a> {
             }
         }
 
-        let weight_alloc = self.ctx.opts.weight_alloc();
         let mut before_min: u64 = 0;
         let mut delta_min: i64 = abi
             .spill_items()
@@ -2774,7 +4612,7 @@ impl<'a> LocalAbiScreener<'a> {
         let mut delta_alloc_term: i64 = 0;
         let mut call_graph_changed = false;
 
-        for (name, after) in &after_lowerings {
+        for (&name, after) in &after_lowerings {
             let is_clone = clone_items.contains_key(name);
             let hot = self.hot_items.contains(name);
             let (after_alloc, after_lex_loops, after_lex_term) = after.alloc;
@@ -3097,6 +4935,7 @@ struct LowerAllCx<'a> {
     plan: &'a AbiPlan,
     repr: &'a ReprOutcome,
     soa: &'a SoaPlan,
+    pod_flat: &'a PodFlatPlan,
     fat_region: &'a InstalledFatRegion,
     effects: Option<&'a EffectsSummaries>,
     windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
@@ -3346,7 +5185,7 @@ fn lower_one_item(
         )),
         None => match func {
             // A `static` or a vtable: no `Func`, no passes, lowered from its own tree.
-            None => lower_item(&input),
+            None => lower_item_with_pod_flat(&input, Some(lcx.pod_flat)),
             Some(Err(decline)) => Err(decline),
             Some(Ok(func)) => {
                 let prepared = match prepared {
@@ -3364,6 +5203,7 @@ fn lower_one_item(
                             crate::lower::LowerPassPlans {
                                 ascii: (!is_fat).then(|| ascii.map(|a| a.for_item(name))).flatten(),
                                 soa: Some(lcx.soa),
+                                pod_flat: Some(lcx.pod_flat),
                                 windowed_chunk_slice_params: Some(lcx.windowed_chunk_slice_params),
                                 has_int_to_ptr: lcx.has_int_to_ptr,
                                 readonly_callees,
@@ -3393,7 +5233,8 @@ fn lower_one_item(
         }
     }
     let soa_touched = !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
-    let item_retry = (touched || soa_touched)
+    let pod_flat_touched = !lcx.pod_flat.is_empty();
+    let item_retry = (touched || soa_touched || pod_flat_touched)
         && match &result {
             Err(_) => true,
             Ok(lowering) => refusal(
@@ -3979,35 +5820,41 @@ fn prepare_apply(
     // byte-string ones (`lower/bstr.rs`).
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
+    let has_rt = lowered.refs.contains(crate::link::SHIM_NAMESPACE);
     let mut rewrote_decl = false;
     if !fat_str && crate::lower::bstr::enabled_for(opts) {
-        if run_bstr_opt {
-            crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, ascii_statics);
-            if run_fn_opt {
-                crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
+        if has_rt {
+            if run_bstr_opt {
+                rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
+                    &mut lowered.decl,
+                    opts,
+                    ascii_statics,
+                );
+                if run_fn_opt {
+                    // `fold_bstr_in_bytes_decl` only folds `__rt.{str,bstr}_bytes(__rt.bstr_in(x))`
+                    // into `__rt.bstr_utf8_bytes(x)`, keeping the free-identifier set invariant.
+                    crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
+                }
+            } else {
+                let mut unopt = opts.clone();
+                unopt.link.optimizer = unopt.link.optimizer.disabled();
+                let empty_statics = BTreeSet::new();
+                rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
+                    &mut lowered.decl,
+                    &unopt,
+                    &empty_statics,
+                );
             }
-        } else {
-            let mut unopt = opts.clone();
-            unopt.link.optimizer = unopt.link.optimizer.disabled();
-            let empty_statics = BTreeSet::new();
-            crate::lower::bstr::rewrite_with_ascii_statics(
-                &mut lowered.decl,
-                &unopt,
-                &empty_statics,
-            );
         }
-        rewrote_decl = true;
     } else if run_bstr_opt
         && fat_str
         && opts.is_optimized()
         && crate::lower::bstr::enabled_for(opts)
     {
-        crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
-        rewrote_decl = true;
+        rewrote_decl |= crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
     }
-    if run_bstr_opt && opts.is_optimized() && plain_box_only {
-        crate::lower::bstr::rewrite_plain_boxes(&mut lowered.decl);
-        rewrote_decl = true;
+    if run_bstr_opt && opts.is_optimized() && plain_box_only && (has_rt || rewrote_decl) {
+        rewrote_decl |= crate::lower::bstr::rewrite_plain_boxes(&mut lowered.decl);
     }
     if rewrote_decl {
         lowered.refs = refs_of(&lowered.decl, &item.name);
@@ -4054,9 +5901,7 @@ fn prepare_apply(
     // What the item costs minified, measured only when lane telemetry is requested so ordinary
     // links skip cloning, local-shortening, and compact-printing every item a second time.
     let bytes_min = if opts.needs_lane_telemetry() {
-        let mut measured = decl.clone();
-        crate::minify::shorten_locals_for_measurement(&mut measured);
-        jsast::decl_compact_len_with_str_repr(&measured, opts.link.ecma_target, opts.link.str_repr)
+        measure_bytes_min(&decl, opts)
     } else {
         0
     };
@@ -4082,6 +5927,22 @@ fn prepare_apply(
             refs_changed,
         },
     })
+}
+
+fn measure_bytes_min(decl: &jsast::Stmt, opts: &Opts) -> usize {
+    let target = opts.link.ecma_target;
+    let str_repr = opts.link.str_repr;
+    if opts.link.minify.is_enabled() {
+        return jsast::decl_compact_len_with_str_repr(decl, target, str_repr);
+    }
+    if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
+        let base = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
+        return usize::try_from(base + delta)
+            .expect("shortened compact byte length stays nonnegative");
+    }
+    let mut measured = decl.clone();
+    crate::minify::shorten_locals_for_measurement(&mut measured);
+    jsast::decl_compact_len_with_str_repr(&measured, target, str_repr)
 }
 
 /// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
@@ -4367,5 +6228,958 @@ mod phase_state_tests {
         assert!(!a_off.downgraded_by(a_blk));
         assert!(!a_blk.downgraded_by(a_unreg));
         assert!(!a_off.downgraded_by(a_unreg));
+    }
+
+    #[test]
+    fn conservative_dev_heap_snapshot_keeps_sound_defaults() {
+        for fat_str in [false, true] {
+            let snap = super::HeapSnapshot::conservative_dev(fat_str);
+            assert_eq!(
+                snap.byte_views,
+                crate::analysis::byte_views::ByteViewPlan::RawByteDerefs
+            );
+            assert!(!snap.heap.typed_heap_enabled);
+            assert!(!snap.heap.native_string_enabled);
+            assert!(!snap.heap.native_vec_enabled);
+            assert!(snap.heap.raw_alloc_reachable);
+            assert!(snap.heap.non_rc_raw_alloc_reachable);
+            assert!(snap.heap.any_boxed);
+            assert!(snap.heap.all_adts_boxed);
+            assert!(snap.heap.all_non_adt_boxed);
+            assert!(snap.heap.all_zst_fields_observed);
+            assert_eq!(snap.heap.fat_str, fat_str);
+            assert!(!snap.plain_box_only);
+            assert!(snap.windowed_chunk_slice_params.is_empty());
+            assert!(snap.has_int_to_ptr);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end partition cache test builds two real JIR objects and checks cold/warm/corrupt/edit/opts invariants"
+    )]
+    fn partitioned_baseline_cold_warm_corrupt_and_invalidation_are_bit_identical() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{
+            read_object, write_object, ItemKind, JirItem, LinkItem, Linkage, ObjectIdentity,
+        };
+        use rcgjs_object::jir::interns::Interns;
+        use rcgjs_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable};
+        use rcgjs_object::jir::semantic::*;
+        use rcgjs_object::jir::types::*;
+        use rcgjs_object::jir::CallerLocation;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let cache_dir = std::env::temp_dir().join(format!(
+            "mires-driver-part-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if cache_dir.exists() {
+            fs::remove_dir_all(&cache_dir).expect("clean stale temp dir");
+        }
+        fs::create_dir_all(&cache_dir).expect("create temp dir");
+
+        const U32: TypeId = TypeId(10);
+        let u32_desc = || TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let make_origins = |item_path, body: &Body| {
+            let stmt_count: usize = body
+                .function_blocks()
+                .iter()
+                .map(|b| b.statements.len())
+                .sum();
+            let mk = |kind| Origin {
+                kind,
+                source: None,
+                local_name: None,
+                inline_stack: Vec::new(),
+            };
+            OriginTable {
+                origins: IndexVec::from(vec![
+                    mk(OriginKind::Statement),
+                    mk(OriginKind::Terminator),
+                    mk(OriginKind::Local),
+                ]),
+                statements: vec![OriginId(0); stmt_count],
+                terminators: IndexVec::from(vec![OriginId(1); body.function_blocks().len()]),
+                locals: IndexVec::from(vec![OriginId(2); body.function_locals().len()]),
+                item_path,
+                root: None,
+            }
+        };
+        let u32_const = |v: u128| Operand {
+            kind: OperandKind::Constant(Constant::Scalar { bits: v, bytes: 4 }),
+            ty: U32,
+        };
+        let copy_u32 = |local: u32| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: Vec::new(),
+                ty: U32,
+            }),
+            ty: U32,
+        };
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            instantiation: 0,
+        };
+        let entry_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        };
+
+        let build_helper_bytes = || -> Vec<u8> {
+            let mut interns = Interns::new();
+            interns.intern_type(u32_desc());
+            let path = interns.intern_str("crate_lib::math::helper");
+            let body = Body::Function(FnBody {
+                item: helper_id,
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy_u32(1),
+                                right: u32_const(7),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            });
+            let origins = make_origins(path, &body);
+            let decl = crate::jsast::function("helper$h2", vec!["x".to_owned()], vec![]);
+            let item = crate::jsast::js_item_from_stmt(
+                JsName::new("helper$h2".to_owned()),
+                ItemKind::Fn,
+                &decl,
+                Vec::new(),
+                Linkage::internal(),
+                "crate_lib::math::helper".to_owned(),
+            )
+            .with_jir(JirItem { body, origins });
+            write_object(
+                "",
+                &[item],
+                false,
+                "crate_lib",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        let build_entry_bytes = |add_const: u128| -> Vec<u8> {
+            let mut interns = Interns::new();
+            interns.intern_type(u32_desc());
+            let path = interns.intern_str("crate_app::main::entry");
+            let helper_link = interns.intern_str("helper$h2");
+            let body = Body::Function(FnBody {
+                item: entry_id,
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: helper_id,
+                                link_name: helper_link,
+                            }),
+                            semantic: CallSemantic::Ordinary,
+                            arguments: vec![copy_u32(1)],
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_u32(2),
+                                    right: u32_const(add_const),
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            });
+            let origins = make_origins(path, &body);
+            let decl = crate::jsast::function(
+                "entry$h1",
+                vec!["x".to_owned()],
+                vec![crate::jsast::ret(crate::jsast::call(
+                    crate::jsast::id("helper$h2"),
+                    vec![crate::jsast::id("x")],
+                ))],
+            );
+            let item = crate::jsast::js_item_from_stmt(
+                JsName::new("entry$h1".to_owned()),
+                ItemKind::Fn,
+                &decl,
+                Vec::new(),
+                Linkage::exported("entry$h1".into()),
+                "crate_app::main::entry".to_owned(),
+            )
+            .with_jir(JirItem { body, origins });
+            write_object(
+                "",
+                &[item],
+                false,
+                "crate_app",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        let helper_bytes = build_helper_bytes();
+        let entry_v1_bytes = build_entry_bytes(42);
+        let entry_v2_bytes = build_entry_bytes(99);
+
+        let load_fresh = |entry_bytes: &[u8]| -> BTreeMap<JsName, LinkItem> {
+            let mut table = BTreeMap::new();
+            for bytes in [entry_bytes, helper_bytes.as_slice()] {
+                let read = read_object(bytes)
+                    .expect("valid object")
+                    .expect("rcgjs object");
+                for item in read.items {
+                    table.insert(item.name.clone(), item);
+                }
+            }
+            table
+        };
+
+        let reachable = vec![
+            JsName::new("entry$h1".to_owned()),
+            JsName::new("helper$h2".to_owned()),
+        ];
+        let opts = crate::opts::Opts::default();
+
+        let render_table = |table: &BTreeMap<JsName, LinkItem>| -> String {
+            let mut out = String::new();
+            for name in &reachable {
+                out.push_str(&table[name].js);
+            }
+            out
+        };
+
+        // 1. Uncached dev baseline reference.
+        let mut uncached_table = load_fresh(&entry_v1_bytes);
+        for item in uncached_table.values_mut() {
+            assert!(item.jir.decode_for(opts.link.str_repr).expect("decode"));
+        }
+        let dcx_uncached = crate::diag::Sink::new();
+        let uncached_run =
+            super::run_with_opts(&dcx_uncached, &mut uncached_table, &reachable, &opts, None);
+        assert_eq!(dcx_uncached.errors(), 0);
+        let uncached_js = render_table(&uncached_table);
+
+        // 2. Cold partitioned baseline cache run.
+        let mut cold_table = load_fresh(&entry_v1_bytes);
+        let dcx_cold = crate::diag::Sink::new();
+        let cold_run = super::run_partitioned_baseline(
+            &dcx_cold,
+            &mut cold_table,
+            &reachable,
+            &opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_cold.errors(), 0);
+        assert_eq!(render_table(&cold_table), uncached_js);
+        assert_eq!(cold_run.wide_byte_views(), uncached_run.wide_byte_views());
+        assert_eq!(cold_run.fat_str(), uncached_run.fat_str());
+        for name in &reachable {
+            assert_eq!(cold_table[name].refs, uncached_table[name].refs);
+            assert_eq!(cold_table[name].map, uncached_table[name].map);
+        }
+
+        // 3. Warm partitioned baseline cache run: bit-identical AND skips decoding non-exported helper!
+        let mut warm_table = load_fresh(&entry_v1_bytes);
+        assert!(warm_table["helper$h2"].jir.body().is_none());
+        let dcx_warm = crate::diag::Sink::new();
+        let warm_run = super::run_partitioned_baseline(
+            &dcx_warm,
+            &mut warm_table,
+            &reachable,
+            &opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(render_table(&warm_table), uncached_js);
+        assert_eq!(warm_run.wide_byte_views(), uncached_run.wide_byte_views());
+        assert_eq!(warm_run.fat_str(), uncached_run.fat_str());
+        assert!(
+            warm_table["helper$h2"].jir.body().is_none(),
+            "cache-HIT non-exported partition item must not decode its JIR body"
+        );
+
+        // 4. Truncate/corrupt every `.part` file -> fail closed, recover bit-identically, and overwrite cache.
+        let parts_dir = cache_dir.join("parts");
+        let mut corrupted = 0usize;
+        for entry in fs::read_dir(&parts_dir).expect("read parts dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                let bytes = fs::read(&path).expect("read part");
+                fs::write(&path, &bytes[..bytes.len() / 2]).expect("truncate part");
+                corrupted += 1;
+            }
+        }
+        assert!(corrupted >= 2, "expected at least 2 cached partition files");
+
+        let mut recovered_table = load_fresh(&entry_v1_bytes);
+        let dcx_rec = crate::diag::Sink::new();
+        let _rec_run = super::run_partitioned_baseline(
+            &dcx_rec,
+            &mut recovered_table,
+            &reachable,
+            &opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_rec.errors(), 0);
+        assert_eq!(render_table(&recovered_table), uncached_js);
+
+        // Confirm overwritten cache heals cleanly into a zero-decode warm hit again.
+        let mut healed_table = load_fresh(&entry_v1_bytes);
+        let dcx_healed = crate::diag::Sink::new();
+        let _healed_run = super::run_partitioned_baseline(
+            &dcx_healed,
+            &mut healed_table,
+            &reachable,
+            &opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_healed.errors(), 0);
+        assert_eq!(render_table(&healed_table), uncached_js);
+        assert!(healed_table["helper$h2"].jir.body().is_none());
+
+        // 5. Semantic edit in `crate_app::entry$h1` invalidates only entry and matches uncached v2.
+        let mut uncached_v2 = load_fresh(&entry_v2_bytes);
+        for item in uncached_v2.values_mut() {
+            assert!(item.jir.decode_for(opts.link.str_repr).expect("decode v2"));
+        }
+        let dcx_u2 = crate::diag::Sink::new();
+        let _u2_run = super::run_with_opts(&dcx_u2, &mut uncached_v2, &reachable, &opts, None);
+        assert_eq!(dcx_u2.errors(), 0);
+        let uncached_v2_js = render_table(&uncached_v2);
+        assert_ne!(uncached_v2_js, uncached_js);
+
+        let mut edited_table = load_fresh(&entry_v2_bytes);
+        let dcx_edit = crate::diag::Sink::new();
+        let _edit_run = super::run_partitioned_baseline(
+            &dcx_edit,
+            &mut edited_table,
+            &reachable,
+            &opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_edit.errors(), 0);
+        assert_eq!(render_table(&edited_table), uncached_v2_js);
+
+        // 6. Option change (`minify = Locals`) invalidates cache and matches uncached minified JS.
+        let mut min_opts = opts.clone();
+        min_opts.link.minify = crate::opts::MinifyMode::Locals;
+        let mut uncached_min = load_fresh(&entry_v2_bytes);
+        for item in uncached_min.values_mut() {
+            assert!(item
+                .jir
+                .decode_for(min_opts.link.str_repr)
+                .expect("decode min"));
+        }
+        let dcx_umin = crate::diag::Sink::new();
+        let _umin = super::run_with_opts(&dcx_umin, &mut uncached_min, &reachable, &min_opts, None);
+        assert_eq!(dcx_umin.errors(), 0);
+
+        let mut cached_min = load_fresh(&entry_v2_bytes);
+        let dcx_cmin = crate::diag::Sink::new();
+        let _cmin = super::run_partitioned_baseline(
+            &dcx_cmin,
+            &mut cached_min,
+            &reachable,
+            &min_opts,
+            &cache_dir,
+        );
+        assert_eq!(dcx_cmin.errors(), 0);
+        assert_eq!(render_table(&cached_min), render_table(&uncached_min));
+
+        fs::remove_dir_all(&cache_dir).expect("clean temp cache dir");
+    }
+
+    #[test]
+    fn local_lowering_from_ir_estimate_preserves_fields() {
+        use std::collections::BTreeSet;
+
+        let direct_calls: BTreeSet<JsName> = [
+            JsName::new("callee_a$h1".to_owned()),
+            JsName::new("callee_b$h2".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let loop_calls: BTreeSet<JsName> = [JsName::new("callee_b$h2".to_owned())]
+            .into_iter()
+            .collect();
+        let estimate = crate::plan::ir_cost::AbiIrEstimate {
+            bytes: 384,
+            alloc: (5, 2, 144),
+            direct_calls: direct_calls.clone(),
+            loop_calls: loop_calls.clone(),
+        };
+
+        let lowering = super::LocalLowering::from_ir_estimate(estimate);
+        assert_eq!(lowering.bytes, 384);
+        assert_eq!(lowering.alloc, (5, 2, 144));
+        assert_eq!(lowering.direct_calls, direct_calls);
+        assert_eq!(lowering.loop_calls, loop_calls);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds a real two-function JIR object to verify LocalAbiScreener under both Analytical and Exact cost modes plus fail-closed handling"
+    )]
+    fn local_abi_screener_supports_analytical_and_exact_modes_and_fails_closed() {
+        use std::collections::BTreeMap;
+
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{
+            read_object, write_object, ItemKind, JirItem, Linkage, ObjectIdentity,
+        };
+        use rcgjs_object::jir::interns::Interns;
+        use rcgjs_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable};
+        use rcgjs_object::jir::semantic::*;
+        use rcgjs_object::jir::types::*;
+        use rcgjs_object::jir::CallerLocation;
+
+        const U32: TypeId = TypeId(10);
+        const PAIR: TypeId = TypeId(11);
+
+        let u32_desc = TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+        let pair_desc = TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: PAIR,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ],
+            },
+        };
+
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc);
+        interns.intern_type(pair_desc);
+        let caller_path = interns.intern_str("crate_app::caller");
+        let callee_path = interns.intern_str("crate_app::callee");
+        let callee_link = interns.intern_str("callee$h2");
+
+        let make_origins = |item_path, body: &Body| {
+            let stmt_count: usize = body
+                .function_blocks()
+                .iter()
+                .map(|b| b.statements.len())
+                .sum();
+            let mk = |kind| Origin {
+                kind,
+                source: None,
+                local_name: None,
+                inline_stack: Vec::new(),
+            };
+            OriginTable {
+                origins: IndexVec::from(vec![
+                    mk(OriginKind::Statement),
+                    mk(OriginKind::Terminator),
+                    mk(OriginKind::Local),
+                ]),
+                statements: vec![OriginId(0); stmt_count],
+                terminators: IndexVec::from(vec![OriginId(1); body.function_blocks().len()]),
+                locals: IndexVec::from(vec![OriginId(2); body.function_locals().len()]),
+                item_path,
+                root: None,
+            }
+        };
+        let copy = |local: u32, ty: TypeId| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: Vec::new(),
+                ty,
+            }),
+            ty,
+        };
+        let callee_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+
+        let callee_body = Body::Function(FnBody {
+            item: callee_id,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: PAIR,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: vec![Projection::Field { field: 0, ty: U32 }],
+                                    ty: U32,
+                                }),
+                                ty: U32,
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(3),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: vec![Projection::Field { field: 1, ty: U32 }],
+                                    ty: U32,
+                                }),
+                                ty: U32,
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: copy(2, U32),
+                                right: copy(3, U32),
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![PAIR],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let caller_body = Body::Function(FnBody {
+            item: caller_id,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: PAIR,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: PAIR,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                result: PAIR,
+                                operands: vec![
+                                    copy(1, U32),
+                                    Operand {
+                                        kind: OperandKind::Constant(Constant::Scalar {
+                                            bits: 9,
+                                            bytes: 4,
+                                        }),
+                                        ty: U32,
+                                    },
+                                ],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: callee_id,
+                            link_name: callee_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: PAIR,
+                            }),
+                            ty: PAIR,
+                        }],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+
+        let caller_name = JsName::new("caller$h1".to_owned());
+        let callee_name = JsName::new("callee$h2".to_owned());
+        let caller_origins = make_origins(caller_path, &caller_body);
+        let callee_origins = make_origins(callee_path, &callee_body);
+        let caller_decl = crate::jsast::function("caller$h1", vec!["x".to_owned()], vec![]);
+        let callee_decl = crate::jsast::function("callee$h2", vec!["p".to_owned()], vec![]);
+        let caller_item = crate::jsast::js_item_from_stmt(
+            caller_name.clone(),
+            ItemKind::Fn,
+            &caller_decl,
+            Vec::new(),
+            Linkage::exported("caller$h1".into()),
+            "crate_app::caller".to_owned(),
+        )
+        .with_jir(JirItem {
+            body: caller_body,
+            origins: caller_origins,
+        });
+        let callee_item = crate::jsast::js_item_from_stmt(
+            callee_name.clone(),
+            ItemKind::Fn,
+            &callee_decl,
+            Vec::new(),
+            Linkage::internal(),
+            "crate_app::callee".to_owned(),
+        )
+        .with_jir(JirItem {
+            body: callee_body,
+            origins: callee_origins,
+        });
+        let bytes = write_object(
+            "",
+            &[caller_item, callee_item],
+            false,
+            "crate_app",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        let read = read_object(&bytes)
+            .expect("valid object")
+            .expect("rcgjs object");
+        let mut table = BTreeMap::new();
+        for mut item in read.items {
+            assert!(item.jir.decode().expect("decode"));
+            table.insert(item.name.clone(), item);
+        }
+
+        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            flat_abi: true,
+            ..crate::opts::LinkOpts::default()
+        });
+        let (items, drop_glue) = super::item_index(&table);
+        let vtables = crate::lower::js::unsize::VtableIndex::new();
+        let heap = HeapPlan::default();
+        let ctx = super::Ctx {
+            opts: &opts,
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+            heap: &heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let names = vec![caller_name.clone(), callee_name.clone()];
+        let funcs = super::build_funcs(&table, &names, &ctx);
+        let pod_flat = crate::plan::pod_flat::PodFlatPlan::default();
+        let fat_region = crate::link::lane::fat_region::InstalledFatRegion::default();
+
+        let mut candidate = crate::plan::abi_flat::AbiPlan::for_target_test(
+            callee_id,
+            callee_name.clone(),
+            crate::plan::abi_flat::FlatSig {
+                params: vec![Some(crate::plan::abi_flat::FlatParam::aggregate(
+                    PAIR,
+                    vec![U32, U32],
+                    vec![0, 1],
+                    crate::plan::abi_flat::ParamAccess::ByValue,
+                ))],
+                ..crate::plan::abi_flat::FlatSig::default()
+            },
+        );
+        candidate.add_test_callers(callee_id, [caller_name.clone()]);
+
+        for mode in [
+            crate::plan::ir_cost::AnalyticalCostMode::Analytical,
+            crate::plan::ir_cost::AnalyticalCostMode::Exact,
+        ] {
+            let screener = super::LocalAbiScreener::new_with_mode(
+                &table,
+                &funcs,
+                &ctx,
+                &pod_flat,
+                false,
+                &fat_region,
+                &candidate,
+                mode,
+            );
+            assert!(screener.baseline_lowering(&caller_name).is_some());
+            assert!(screener.baseline_lowering(&callee_name).is_some());
+            assert_eq!(
+                screener.screen_local(&crate::plan::abi_flat::AbiPlan::default()),
+                Some(crate::plan::physical_cost::LocalDelta::default())
+            );
+            let delta = screener
+                .screen_local(&candidate)
+                .expect("valid flat aggregate rewrite should measure cleanly");
+            assert!(delta.before_min > 0);
+            assert!(
+                delta.delta_alloc < 0,
+                "flattening freshly constructed (u32, u32) pair must eliminate its allocation under {mode:?}: {delta:?}"
+            );
+        }
+
+        let mut declined_funcs = funcs;
+        declined_funcs.insert(
+            caller_name,
+            Err(crate::jir::decline::Decline::Lower(
+                crate::jir::decline::LowerDecline::Other {
+                    op: crate::jir::decline::OpClass::Region,
+                    detail: "injected decline".to_owned(),
+                },
+            )),
+        );
+        for mode in [
+            crate::plan::ir_cost::AnalyticalCostMode::Analytical,
+            crate::plan::ir_cost::AnalyticalCostMode::Exact,
+        ] {
+            let screener = super::LocalAbiScreener::new_with_mode(
+                &table,
+                &declined_funcs,
+                &ctx,
+                &pod_flat,
+                false,
+                &fat_region,
+                &candidate,
+                mode,
+            );
+            assert_eq!(
+                screener.screen_local(&candidate),
+                None,
+                "touched declined function must fail closed"
+            );
+        }
     }
 }

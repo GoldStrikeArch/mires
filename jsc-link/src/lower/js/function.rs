@@ -403,6 +403,7 @@ fn build_js_cx<'a>(
             windowed_chunk_slice_params: pass_plans.windowed_chunk_slice_params,
             has_int_to_ptr: pass_plans.has_int_to_ptr,
             soa: pass_plans.soa,
+            pod_flat: pass_plans.pod_flat,
             nested_clone: input.nested_clone,
             ascii: pass_plans.ascii,
             str_repr: input.str_repr,
@@ -1540,7 +1541,11 @@ fn is_standard_partial_ord_lt(
 }
 
 /// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct.
-pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, Decline> {
+pub fn lower_static(
+    input: &LowerInput<'_>,
+    plan: &Plan,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Result<LoweredItem, Decline> {
     let Some(static_body) = input.body.as_static() else {
         return Err(decline(OpClass::Static, "not a static"));
     };
@@ -1559,6 +1564,7 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
             vtables: input.vtables,
             active_abi: input.phase.abi(),
             call_retargets: input.call_retargets,
+            pod_flat,
             str_repr: input.str_repr,
             ..ProgramPlans::default()
         },

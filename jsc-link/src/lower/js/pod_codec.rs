@@ -114,6 +114,11 @@ pub(crate) enum PodNode {
         tag_bytes: u8,
         variants: Vec<(u32, u128)>,
     },
+    /// Homogeneous-byte `PodFlat` struct/tuple lowered to a flat `Uint8Array`/`Int8Array`.
+    FlatBytes {
+        signed: bool,
+        length: u64,
+    },
 }
 
 /// Controls which thin-pointer leaf kinds are accepted by [`classify_pod`].
@@ -163,7 +168,8 @@ impl PodNode {
             PodNode::Scalar(PodScalar::Float { .. } | PodScalar::ThinPtr { .. })
             | PodNode::Array { .. }
             | PodNode::Tuple { .. }
-            | PodNode::Struct { .. } => false,
+            | PodNode::Struct { .. }
+            | PodNode::FlatBytes { .. } => false,
         }
     }
 }
@@ -281,13 +287,23 @@ fn niche_field_offset_and_width_at(
 /// Classifies `ty` into a recursive [`PodNode`] layout tree, or `None` if `ty` has an
 /// unrepresentable / non-POD shape (unsized, fat pointer, non-transparent union, multi-payload
 /// enum, native `Vec`/`String`/`BTreeMap` carrier, or missing field offsets).
+pub(crate) fn classify_pod_with_pod_flat(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    policy: ThinPtrPolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Option<PodNode> {
+    classify_pod_at(table, interns, ty, policy, 0, pod_flat)
+}
+
 pub(crate) fn classify_pod(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     policy: ThinPtrPolicy,
 ) -> Option<PodNode> {
-    classify_pod_at(table, interns, ty, policy, 0)
+    classify_pod_with_pod_flat(table, interns, ty, policy, None)
 }
 
 fn classify_pod_at(
@@ -296,6 +312,7 @@ fn classify_pod_at(
     ty: TypeId,
     policy: ThinPtrPolicy,
     depth: usize,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<PodNode> {
     if depth >= MAX_POD_DEPTH {
         return None;
@@ -313,6 +330,16 @@ fn classify_pod_at(
     // Never reinterpret a type whose JS shape may be replaced by a native host/typed carrier.
     if desc.candidate().is_special_repr() {
         return None;
+    }
+
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+        if layout.len != total_size {
+            return None;
+        }
+        return Some(PodNode::FlatBytes {
+            signed: layout.elem.signed(),
+            length: layout.len,
+        });
     }
 
     if let Some((signed, bits)) = table.int_info(peeled) {
@@ -360,7 +387,7 @@ fn classify_pod_at(
             if elem_size.checked_mul(*length) != Some(total_size) {
                 return None;
             }
-            let elem = classify_pod_at(table, interns, *element, policy, depth + 1)?;
+            let elem = classify_pod_at(table, interns, *element, policy, depth + 1, pod_flat)?;
             Some(PodNode::Array {
                 elem: Box::new(elem),
                 elem_size,
@@ -387,7 +414,7 @@ fn classify_pod_at(
                     FieldKey::Index(idx) => idx,
                     _ => i as u32,
                 };
-                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1)?;
+                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
                 fields.push(PodField {
                     access: PodFieldAccess::Index(idx),
                     offset: fdesc.offset,
@@ -417,7 +444,7 @@ fn classify_pod_at(
                 if fdesc.offset.checked_add(fsize)? > total_size {
                     return None;
                 }
-                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1)?;
+                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
                 fields.push(PodField {
                     access: PodFieldAccess::Name(key),
                     offset: fdesc.offset,
@@ -434,103 +461,119 @@ fn classify_pod_at(
                     ..
                 },
             ..
-        } => {
-            let enum_repr = table.enum_repr(peeled);
-            if let Some(EnumRepr::Number { width, signed }) = enum_repr {
-                if u64::from(width.bytes()) == total_size {
-                    return Some(PodNode::Scalar(PodScalar::NumberEnum {
-                        signed,
-                        bits: width.bits(),
-                    }));
-                }
-            }
-            // Fieldless enum with physical direct tags on every variant.
-            if let (
-                Some(EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }),
-                EnumTagLayout::Direct(tag_width),
-            ) = (enum_repr, tag_layout)
-            {
-                let tag_bytes = tag_width.bytes();
-                if !variants.is_empty()
-                    && matches!(tag_bytes, 1 | 2 | 4)
-                    && u64::from(tag_bytes) == total_size
-                {
-                    let entries = variants
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| (i as u32, tag_width.truncate(v.logical_discr as u128)))
-                        .collect();
-                    return Some(PodNode::FieldlessEnum {
-                        ty: peeled,
-                        tag_bytes,
-                        variants: entries,
-                    });
-                }
-            }
-            // Niche-encoded enum with ZST niche variants and one or more non-ZST POD payload fields.
-            let EnumTagLayout::Niche(niche) = tag_layout else {
-                return None;
-            };
-            let repr = enum_repr?;
-            let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
-            if niche_offset.checked_add(u64::from(niche_bits / 8))? > total_size {
-                return None;
-            }
-            let tags = value::niche_variant_tags(table, variants, niche, niche_bits)?;
-            for &(vi, _) in &tags {
-                let empty = variants.get(vi as usize)?;
-                if empty.fields.iter().any(|f| !table.is_zst(f.ty)) {
-                    return None;
-                }
-                value::variant_tag(table, interns, peeled, vi)?;
-                value::enum_value(table, interns, peeled, vi, Vec::new())?;
-            }
-            let untagged = variants.get(niche.untagged_variant as usize)?;
-            let mut untagged_fields = Vec::with_capacity(untagged.fields.len());
-            let mut untagged_zst_keys = Vec::new();
-            for fdesc in &untagged.fields {
-                if table.is_zst(fdesc.ty) {
-                    if !repr.is_null_or_sentinel_niche() {
-                        if let Some(key) = value::key_name(interns, fdesc.key) {
-                            untagged_zst_keys.push(key);
-                        }
-                    }
-                    continue;
-                }
-                if !repr.is_null_or_sentinel_niche()
-                    && value::key_name(interns, fdesc.key).is_none()
-                {
-                    return None;
-                }
-                let fsize = value::size_of(table, fdesc.ty)?;
-                if fdesc.offset.checked_add(fsize)? > total_size {
-                    return None;
-                }
-                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1)?;
-                untagged_fields.push(PodNicheField {
-                    key: fdesc.key,
-                    offset: fdesc.offset,
-                    node,
-                });
-            }
-            if untagged_fields.is_empty()
-                || (repr.is_null_or_sentinel_niche() && untagged_fields.len() != 1)
-            {
-                return None;
-            }
-            Some(PodNode::NicheEnum {
-                ty: peeled,
-                repr,
-                niche_bits,
-                niche_offset,
-                niche_variants: tags,
-                untagged_variant: niche.untagged_variant,
-                untagged_zst_keys,
-                untagged_fields,
-            })
-        }
+        } => classify_pod_enum(
+            table, interns, peeled, total_size, variants, tag_layout, policy, depth, pod_flat,
+        ),
         _ => None,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "enum POD classifier factored out of classify_pod_at to keep both concise"
+)]
+fn classify_pod_enum(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled: TypeId,
+    total_size: u64,
+    variants: &[VariantDescriptor],
+    tag_layout: &EnumTagLayout,
+    policy: ThinPtrPolicy,
+    depth: usize,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Option<PodNode> {
+    let enum_repr = table.enum_repr(peeled);
+    if let Some(EnumRepr::Number { width, signed }) = enum_repr {
+        if u64::from(width.bytes()) == total_size {
+            return Some(PodNode::Scalar(PodScalar::NumberEnum {
+                signed,
+                bits: width.bits(),
+            }));
+        }
+    }
+    // Fieldless enum with physical direct tags on every variant.
+    if let (
+        Some(EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }),
+        EnumTagLayout::Direct(tag_width),
+    ) = (enum_repr, tag_layout)
+    {
+        let tag_bytes = tag_width.bytes();
+        if !variants.is_empty()
+            && matches!(tag_bytes, 1 | 2 | 4)
+            && u64::from(tag_bytes) == total_size
+        {
+            let entries = variants
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, tag_width.truncate(v.logical_discr as u128)))
+                .collect();
+            return Some(PodNode::FieldlessEnum {
+                ty: peeled,
+                tag_bytes,
+                variants: entries,
+            });
+        }
+    }
+    // Niche-encoded enum with ZST niche variants and one or more non-ZST POD payload fields.
+    let EnumTagLayout::Niche(niche) = tag_layout else {
+        return None;
+    };
+    let repr = enum_repr?;
+    let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
+    if niche_offset.checked_add(u64::from(niche_bits / 8))? > total_size {
+        return None;
+    }
+    let tags = value::niche_variant_tags(table, variants, niche, niche_bits)?;
+    for &(vi, _) in &tags {
+        let empty = variants.get(vi as usize)?;
+        if empty.fields.iter().any(|f| !table.is_zst(f.ty)) {
+            return None;
+        }
+        value::variant_tag(table, interns, peeled, vi)?;
+        value::enum_value(table, interns, peeled, vi, Vec::new())?;
+    }
+    let untagged = variants.get(niche.untagged_variant as usize)?;
+    let mut untagged_fields = Vec::with_capacity(untagged.fields.len());
+    let mut untagged_zst_keys = Vec::new();
+    for fdesc in &untagged.fields {
+        if table.is_zst(fdesc.ty) {
+            if !repr.is_null_or_sentinel_niche() {
+                if let Some(key) = value::key_name(interns, fdesc.key) {
+                    untagged_zst_keys.push(key);
+                }
+            }
+            continue;
+        }
+        if !repr.is_null_or_sentinel_niche() && value::key_name(interns, fdesc.key).is_none() {
+            return None;
+        }
+        let fsize = value::size_of(table, fdesc.ty)?;
+        if fdesc.offset.checked_add(fsize)? > total_size {
+            return None;
+        }
+        let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
+        untagged_fields.push(PodNicheField {
+            key: fdesc.key,
+            offset: fdesc.offset,
+            node,
+        });
+    }
+    if untagged_fields.is_empty()
+        || (repr.is_null_or_sentinel_niche() && untagged_fields.len() != 1)
+    {
+        return None;
+    }
+    Some(PodNode::NicheEnum {
+        ty: peeled,
+        repr,
+        niche_bits,
+        niche_offset,
+        niche_variants: tags,
+        untagged_variant: niche.untagged_variant,
+        untagged_zst_keys,
+        untagged_fields,
+    })
 }
 
 /// Byte offset expression inside a `DataView`: either a compile-time constant or `dyn_expr + add`.
@@ -771,6 +814,33 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                     cur = vec![jsast::if_else(test, then_stmts, cur)];
                 }
                 stmts.extend(cur);
+            }
+            PodNode::FlatBytes { signed, length } => {
+                if *length == 0 {
+                    return;
+                }
+                let arr = self.bind_if_needed("pa", val, stmts);
+                let idx_name = self.fresh("i");
+                let idx = jsast::id(idx_name.clone());
+                stmts.push(jsast::let_(idx_name.clone(), jsast::num(0)));
+                let elem_off = off.add_scaled(idx.clone(), 1);
+                let mut body = Vec::new();
+                self.emit_pack_int(
+                    &mut body,
+                    &elem_off,
+                    *signed,
+                    8,
+                    jsast::index(arr, idx.clone()),
+                );
+                body.push(jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident(idx_name),
+                    jsast::num(1),
+                )));
+                stmts.push(jsast::while_(
+                    jsast::binary(BinOp::Lt, idx, jsast::num(*length as f64)),
+                    body,
+                ));
             }
         }
     }
@@ -1077,7 +1147,47 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                 stmts.extend(cur);
                 jsast::id(res_name)
             }
+            PodNode::FlatBytes { signed, length } => {
+                self.emit_unpack_flat_bytes(stmts, off, *signed, *length)
+            }
         }
+    }
+
+    fn emit_unpack_flat_bytes(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        off: &OffExpr,
+        signed: bool,
+        length: u64,
+    ) -> Expr {
+        let ctor = if signed { "Int8Array" } else { "Uint8Array" };
+        let arr_name = self.fresh("a");
+        let arr = jsast::id(arr_name.clone());
+        stmts.push(jsast::const_(
+            arr_name,
+            jsast::new(jsast::id(ctor), vec![jsast::num(length as f64)]),
+        ));
+        if length == 0 {
+            return arr;
+        }
+        let idx_name = self.fresh("j");
+        let idx = jsast::id(idx_name.clone());
+        stmts.push(jsast::let_(idx_name.clone(), jsast::num(0)));
+        let elem_off = off.add_scaled(idx.clone(), 1);
+        let val = self.emit_unpack_int(&elem_off, signed, 8);
+        let body = vec![
+            jsast::assign_stmt(jsast::AssignTarget::index(arr.clone(), idx.clone()), val),
+            jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                jsast::AssignTarget::ident(idx_name),
+                jsast::num(1),
+            )),
+        ];
+        stmts.push(jsast::while_(
+            jsast::binary(BinOp::Lt, idx, jsast::num(length as f64)),
+            body,
+        ));
+        arr
     }
 
     fn emit_unpack_int(&self, off: &OffExpr, signed: bool, bits: u32) -> Expr {
@@ -1182,6 +1292,7 @@ fn pod_node_dense_size(node: &PodNode) -> Option<u64> {
             let psize = pod_node_dense_size(&untagged_fields[0].node)?;
             (*niche_offset == 0 && u64::from(*niche_bits / 8) == psize).then_some(psize)
         }
+        PodNode::FlatBytes { length, .. } => Some(*length),
     }
 }
 
@@ -1209,8 +1320,9 @@ pub(crate) fn pod_transmute_arrow(
     } else {
         ThinPtrPolicy::Forbid
     };
-    let from_node = classify_pod(table, cx.interns, from_ty, from_policy)?;
-    let to_node = classify_pod(table, cx.interns, to_ty, to_policy)?;
+    let from_node =
+        classify_pod_with_pod_flat(table, cx.interns, from_ty, from_policy, cx.env.pod_flat)?;
+    let to_node = classify_pod_with_pod_flat(table, cx.interns, to_ty, to_policy, cx.env.pod_flat)?;
     let mut gen = CodecGen::new(cx);
     let mut body = Vec::new();
     let dv_init =
@@ -1248,7 +1360,13 @@ pub(crate) fn pod_pack_unpack_arrows(cx: &JsCx<'_>, ty: TypeId) -> Option<(Expr,
     if size <= 1 {
         return None;
     }
-    let node = classify_pod(table, cx.interns, peeled, ThinPtrPolicy::Forbid)?;
+    let node = classify_pod_with_pod_flat(
+        table,
+        cx.interns,
+        peeled,
+        ThinPtrPolicy::Forbid,
+        cx.env.pod_flat,
+    )?;
     if matches!(node, PodNode::Zst) {
         return None;
     }
@@ -1399,42 +1517,9 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
         }
         PodNode::Scalar(PodScalar::ThinPtr { ty, .. }) => cx.ptr_eq(*ty, lhs, rhs),
         PodNode::Array { elem, length, .. } => {
-            if *length == 0 {
-                return jsast::boolean(true);
-            }
-            let e_param = if depth == 0 {
-                "$e".to_owned()
-            } else {
-                format!("$e{depth}")
-            };
-            let i_param = if depth == 0 {
-                "$i".to_owned()
-            } else {
-                format!("$i{depth}")
-            };
-            let make_every = |lhs_arr: Expr, rhs_arr: Expr| {
-                let elem_eq = emit_raw_eq_node(
-                    cx,
-                    elem,
-                    jsast::id(e_param.clone()),
-                    jsast::index(rhs_arr, jsast::id(i_param.clone())),
-                    depth + 1,
-                );
-                jsast::method_call(
-                    lhs_arr,
-                    "every",
-                    vec![jsast::arrow(vec![e_param, i_param], elem_eq)],
-                )
-            };
-            if is_cheap_ref(&rhs) {
-                make_every(lhs, rhs)
-            } else {
-                let r_name = format!("$r{depth}");
-                jsast::call(
-                    jsast::arrow(vec![r_name.clone()], make_every(lhs, jsast::id(r_name))),
-                    vec![rhs],
-                )
-            }
+            emit_raw_eq_every(lhs, rhs, *length, depth, |e_id, r_elem| {
+                emit_raw_eq_node(cx, elem, e_id, r_elem, depth + 1)
+            })
         }
         PodNode::Tuple { fields, .. } | PodNode::Struct { fields, .. } => {
             if fields.is_empty() {
@@ -1532,6 +1617,53 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
             };
             jsast::call(jsast::arrow(vec![l_name, r_name], body), vec![lhs, rhs])
         }
+        PodNode::FlatBytes { length, .. } => {
+            emit_raw_eq_every(lhs, rhs, *length, depth, |e_id, r_elem| {
+                jsast::binary(BinOp::StrictEq, e_id, r_elem)
+            })
+        }
+    }
+}
+
+fn emit_raw_eq_every(
+    lhs: Expr,
+    rhs: Expr,
+    length: u64,
+    depth: usize,
+    cmp_elem: impl FnOnce(Expr, Expr) -> Expr,
+) -> Expr {
+    if length == 0 {
+        return jsast::boolean(true);
+    }
+    let e_param = if depth == 0 {
+        "$e".to_owned()
+    } else {
+        format!("$e{depth}")
+    };
+    let i_param = if depth == 0 {
+        "$i".to_owned()
+    } else {
+        format!("$i{depth}")
+    };
+    let make_every = |lhs_arr: Expr, rhs_arr: Expr| {
+        let elem_eq = cmp_elem(
+            jsast::id(e_param.clone()),
+            jsast::index(rhs_arr, jsast::id(i_param.clone())),
+        );
+        jsast::method_call(
+            lhs_arr,
+            "every",
+            vec![jsast::arrow(vec![e_param, i_param], elem_eq)],
+        )
+    };
+    if is_cheap_ref(&rhs) {
+        make_every(lhs, rhs)
+    } else {
+        let r_name = format!("$r{depth}");
+        jsast::call(
+            jsast::arrow(vec![r_name.clone()], make_every(lhs, jsast::id(r_name))),
+            vec![rhs],
+        )
     }
 }
 
@@ -1615,6 +1747,7 @@ pub(crate) enum PodByteKind {
 struct PodByteDagBuilder<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
+    pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     nodes: Vec<Expr>,
     memo: BTreeMap<TypeId, usize>,
     has_byte_leaf: bool,
@@ -1625,10 +1758,15 @@ struct PodByteDagBuilder<'a> {
 const MAX_POD_BYTE_DAG_NODES: usize = 64;
 
 impl<'a> PodByteDagBuilder<'a> {
-    fn new(table: &'a TypeTable, interns: &'a Interns) -> Self {
+    fn new(
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    ) -> Self {
         Self {
             table,
             interns,
+            pod_flat,
             nodes: Vec::new(),
             memo: BTreeMap::new(),
             has_byte_leaf: false,
@@ -1637,12 +1775,17 @@ impl<'a> PodByteDagBuilder<'a> {
         }
     }
 
-    fn push_node(&mut self, ty: TypeId, expr: Expr) -> Option<usize> {
+    fn push_anon_node(&mut self, expr: Expr) -> Option<usize> {
         if self.nodes.len() >= MAX_POD_BYTE_DAG_NODES {
             return None;
         }
         let id = self.nodes.len();
         self.nodes.push(expr);
+        Some(id)
+    }
+
+    fn push_node(&mut self, ty: TypeId, expr: Expr) -> Option<usize> {
+        let id = self.push_anon_node(expr)?;
         self.memo.insert(ty, id);
         Some(id)
     }
@@ -1665,6 +1808,26 @@ impl<'a> PodByteDagBuilder<'a> {
         let total_size = desc.layout.size()?;
         if total_size == 0 {
             return None;
+        }
+        if let Some(layout) = self.pod_flat.and_then(|p| p.get(self.table, peeled)) {
+            if layout.len != total_size {
+                return None;
+            }
+            let elem_id = if let Some(byte_ty) =
+                crate::plan::pod_flat::PodFlatPlan::find_byte_type_id(self.table, layout.elem)
+            {
+                self.build(byte_ty, depth + 1)?
+            } else {
+                self.has_byte_leaf = true;
+                self.push_anon_node(jsast::num(if layout.elem.signed() { 1 } else { 0 }))?
+            };
+            let node = jsast::array(vec![
+                jsast::string("a"),
+                jsast::num(elem_id as f64),
+                jsast::num(1.0),
+                jsast::num(layout.len as f64),
+            ]);
+            return self.push_node(peeled, node);
         }
         match &desc.kind {
             TypeKind::Integer {
@@ -1822,12 +1985,16 @@ impl<'a> PodByteDagBuilder<'a> {
 /// Explicitly rejects structs with padding, structs mixing wide scalars with pointers, structs
 /// containing references, `bool`/`char`, multi-byte enums, unions, and native carriers
 /// (`Vec`/`String`/`BTreeMap`) so all fail-closed non-POD byte-view guards remain intact.
-pub(crate) fn classify_pod_byte_dag(
+pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<(PodByteKind, u64, Expr)> {
     let peeled = table.peeled(ty);
+    if pod_flat.is_some_and(|p| p.contains(table, peeled)) {
+        return None;
+    }
     let desc = table.get(peeled)?;
     if !desc.layout.is_sized() || desc.layout.is_zst() || !table.is_indirect(peeled) {
         return None;
@@ -1848,7 +2015,7 @@ pub(crate) fn classify_pod_byte_dag(
     if total_size == 0 {
         return None;
     }
-    let mut builder = PodByteDagBuilder::new(table, interns);
+    let mut builder = PodByteDagBuilder::new(table, interns, pod_flat);
     let root = builder.build(peeled, 0)?;
     if root + 1 != builder.nodes.len() {
         return None;
@@ -1868,6 +2035,14 @@ pub(crate) fn classify_pod_byte_dag(
     Some((kind, total_size, jsast::array(builder.nodes)))
 }
 
+pub(crate) fn classify_pod_byte_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(PodByteKind, u64, Expr)> {
+    classify_pod_byte_dag_with_pod_flat(table, interns, ty, None)
+}
+
 /// Compact deduplicated DAG descriptor for homogeneous-element zero-padding aggregates
 /// (e.g. `generic_array::GenericArray<i32, U4>` <-> `[i32; 4]` / `&[i32]`).
 ///
@@ -1881,6 +2056,7 @@ pub(crate) fn classify_pod_byte_dag(
 struct PodElemDagBuilder<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
+    pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     elem_ty: TypeId,
     elem_size: u64,
     leaf_code: u8,
@@ -1897,6 +2073,7 @@ impl<'a> PodElemDagBuilder<'a> {
         elem_ty: TypeId,
         elem_size: u64,
         require_array_like: bool,
+        pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     ) -> Self {
         let leaf_code = match value::kind(table, elem_ty) {
             Some(TypeKind::Integer { width, .. }) if width.bits() > 32 => 3,
@@ -1911,6 +2088,7 @@ impl<'a> PodElemDagBuilder<'a> {
         Self {
             table,
             interns,
+            pod_flat,
             elem_ty,
             elem_size,
             leaf_code,
@@ -1953,6 +2131,29 @@ impl<'a> PodElemDagBuilder<'a> {
         let total_size = desc.layout.size()?;
         if total_size == 0 || !total_size.is_multiple_of(self.elem_size) {
             return None;
+        }
+        if let Some(layout) = self.pod_flat.and_then(|p| p.get(self.table, peeled)) {
+            if layout.len != total_size || self.elem_size != 1 {
+                return None;
+            }
+            let elem_matches = matches!(
+                value::kind(self.table, self.elem_ty),
+                Some(TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W8,
+                }) if *signed == layout.elem.signed()
+            );
+            if !elem_matches {
+                return None;
+            }
+            let elem_id = self.build(self.elem_ty, depth + 1)?;
+            let node = jsast::array(vec![
+                jsast::string("a"),
+                jsast::num(elem_id as f64),
+                jsast::num(1.0),
+                jsast::num(layout.len as f64),
+            ]);
+            return self.push_node(peeled, node);
         }
         match &desc.kind {
             TypeKind::Array { element, length } => {
@@ -2093,14 +2294,18 @@ impl<'a> PodElemDagBuilder<'a> {
 /// types (`GenericArrayImplEven`, `Vec3`, `Quad`) or an odd-split triple `(U, U, elem_ty)`
 /// (`GenericArrayImplOdd`), so asymmetric structs like `Outer { inner: Inner, tag: u32 }` stay on
 /// nested offset-0 `__rt.prefix` projection for `*const Outer -> *const u32`.
-pub(crate) fn classify_pod_elem_dag(
+pub(crate) fn classify_pod_elem_dag_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     agg_ty: TypeId,
     elem_ty: TypeId,
     require_array_like: bool,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<(u64, Expr)> {
     let agg = table.peeled(agg_ty);
+    if pod_flat.is_some_and(|p| p.contains(table, agg)) {
+        return None;
+    }
     let elem = table.peeled(elem_ty);
     if agg == elem {
         return None;
@@ -2126,12 +2331,29 @@ pub(crate) fn classify_pod_elem_dag(
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
     }
-    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, require_array_like);
+    let mut builder = PodElemDagBuilder::new(
+        table,
+        interns,
+        elem,
+        elem_size,
+        require_array_like,
+        pod_flat,
+    );
     let root = builder.build(agg, 0)?;
     if root + 1 != builder.nodes.len() || !builder.has_leaf {
         return None;
     }
     Some((total_size / elem_size, jsast::array(builder.nodes)))
+}
+
+pub(crate) fn classify_pod_elem_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    agg_ty: TypeId,
+    elem_ty: TypeId,
+    require_array_like: bool,
+) -> Option<(u64, Expr)> {
+    classify_pod_elem_dag_with_pod_flat(table, interns, agg_ty, elem_ty, require_array_like, None)
 }
 
 /// Builds an element-indexed POD DAG for a fixed-length (possibly nested) array type
@@ -2160,7 +2382,7 @@ pub(crate) fn classify_nested_array_elem_dag(
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
     }
-    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, false);
+    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, false, None);
     let root = builder.build(arr, 0)?;
     if root + 1 != builder.nodes.len() || !builder.has_leaf {
         return None;
@@ -2170,12 +2392,16 @@ pub(crate) fn classify_nested_array_elem_dag(
 
 /// Finds the unique non-ZST direct leaf scalar type of a zero-padding homogeneous aggregate
 /// (`Struct` or `Tuple`) and returns `(leaf_ty, count, dag)`.
-pub(crate) fn classify_pod_elem_dag_auto(
+pub(crate) fn classify_pod_elem_dag_auto_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     agg_ty: TypeId,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<(TypeId, u64, Expr)> {
     let agg = table.peeled(agg_ty);
+    if pod_flat.is_some_and(|p| p.contains(table, agg)) {
+        return None;
+    }
     let mut cur = agg;
     for _ in 0..MAX_POD_DEPTH {
         let desc = table.get(cur)?;
@@ -2190,7 +2416,8 @@ pub(crate) fn classify_pod_elem_dag_auto(
             if elem_size <= 1 {
                 return None;
             }
-            let (count, dag) = classify_pod_elem_dag(table, interns, agg, cur, true)?;
+            let (count, dag) =
+                classify_pod_elem_dag_with_pod_flat(table, interns, agg, cur, true, pod_flat)?;
             return Some((cur, count, dag));
         }
         match &desc.kind {
@@ -2220,6 +2447,14 @@ pub(crate) fn classify_pod_elem_dag_auto(
         }
     }
     None
+}
+
+pub(crate) fn classify_pod_elem_dag_auto(
+    table: &TypeTable,
+    interns: &Interns,
+    agg_ty: TypeId,
+) -> Option<(TypeId, u64, Expr)> {
+    classify_pod_elem_dag_auto_with_pod_flat(table, interns, agg_ty, None)
 }
 
 /// Finds a common zero-padding POD leaf element type shared by two distinct aggregates `from_ty`
@@ -3069,5 +3304,309 @@ mod tests {
                 && !eq_f64.contains("Float64Array.of"),
             "optimized f64 raw_eq must use shared _bc_f64/_bc_i32 scratch views:\n{eq_f64}"
         );
+    }
+
+    fn build_pod_flat_codec_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPlan) {
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(3);
+        let flat4_ty = TypeId(4);
+
+        let k_a = interns.intern_str("a");
+        let k_b = interns.intern_str("b");
+        let k_hdr = interns.intern_str("hdr");
+        let k_buf = interns.intern_str("buf");
+        let n_flat = interns.intern_str("Flat4");
+        let n_outer = interns.intern_str("OuterMixed");
+        let n_pair = interns.intern_str("OuterPair");
+
+        interns.intern_type(mk_int(1, false, 8));
+        interns.intern_type(mk_int(2, true, 8));
+        interns.intern_type(mk_int(3, false, 32));
+
+        let mut d_flat = mk_base(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_flat,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_a),
+                            ty: u8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_b),
+                            ty: u8_ty,
+                            offset: 1,
+                        },
+                    ],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            4,
+        );
+        d_flat.js.is_indirect = true;
+        d_flat.js.needs_clone = true;
+        interns.intern_type(d_flat);
+
+        let mut d_outer = mk_base(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_outer,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_hdr),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_buf),
+                            ty: flat4_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            8,
+        );
+        d_outer.js.is_indirect = true;
+        d_outer.js.needs_clone = true;
+        interns.intern_type(d_outer);
+
+        let mut d_pair = mk_base(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_pair,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_a),
+                            ty: flat4_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_b),
+                            ty: flat4_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            8,
+        );
+        d_pair.js.is_indirect = true;
+        d_pair.js.needs_clone = true;
+        interns.intern_type(d_pair);
+
+        let mut d_arr = mk_base(
+            7,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 2,
+            },
+            8,
+        );
+        d_arr.js.is_indirect = true;
+        interns.intern_type(d_arr);
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            flat4_ty,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 1,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                    PodFlatFieldKind::ByteLeaf { offset: 1 },
+                    PodFlatFieldKind::ByteLeaf { offset: 2 },
+                    PodFlatFieldKind::ByteLeaf { offset: 3 },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        (interns, PodFlatPlan::from_layouts(layouts))
+    }
+
+    #[test]
+    fn pod_flat_codec_and_byte_elem_dags_handle_flat_root_and_nested_fields() {
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{ItemSummary, JsName};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+
+        use crate::lower::js::{host, ProgramPlans};
+        use crate::lower::plan::Plan;
+
+        let (interns, pf) = build_pod_flat_codec_fixture();
+        let u8_ty = TypeId(1);
+        let i8_ty = TypeId(2);
+        let flat4_ty = TypeId(4);
+        let outer_mixed_ty = TypeId(5);
+        let outer_pair_ty = TypeId(6);
+        let arr_u32_2 = TypeId(7);
+
+        // 1. Root PodFlat MUST return `None` for byte & elem DAGs (never wrapped in a Proxy).
+        assert!(
+            classify_pod_byte_dag_with_pod_flat(&interns.types, &interns, flat4_ty, Some(&pf))
+                .is_none()
+        );
+        assert!(classify_pod_elem_dag_with_pod_flat(
+            &interns.types,
+            &interns,
+            flat4_ty,
+            u8_ty,
+            true,
+            Some(&pf),
+        )
+        .is_none());
+        assert!(classify_pod_elem_dag_auto_with_pod_flat(
+            &interns.types,
+            &interns,
+            flat4_ty,
+            Some(&pf),
+        )
+        .is_none());
+
+        // 2. Outer struct containing a PodFlat field gets an `"a"` array node in byte DAG!
+        let (kind, size, dag) = classify_pod_byte_dag_with_pod_flat(
+            &interns.types,
+            &interns,
+            outer_mixed_ty,
+            Some(&pf),
+        )
+        .expect("outer mixed byte DAG");
+        assert_eq!(kind, PodByteKind::PodScalars);
+        assert_eq!(size, 8);
+        let dag_js = jsast::expr_to_string(&dag);
+        assert!(
+            dag_js.contains("[\"a\",")
+                && dag_js.contains(", 1, 4]")
+                && !dag_js.contains("\"a\", \"b\""),
+            "PodFlat field inside outer struct must emit byte array DAG node: {dag_js}"
+        );
+
+        // 3. Outer struct of two PodFlat fields gets an `"a"` node for matching `u8` elem DAG,
+        //    and rejects mismatched signedness `i8`.
+        let (cnt, elem_dag) = classify_pod_elem_dag_with_pod_flat(
+            &interns.types,
+            &interns,
+            outer_pair_ty,
+            u8_ty,
+            true,
+            Some(&pf),
+        )
+        .expect("outer pair elem DAG");
+        assert_eq!(cnt, 8);
+        let elem_dag_js = jsast::expr_to_string(&elem_dag);
+        assert!(
+            elem_dag_js.contains("[\"a\",") && elem_dag_js.contains(", 1, 4]"),
+            "PodFlat field in outer elem DAG must emit array node: {elem_dag_js}"
+        );
+        assert!(classify_pod_elem_dag_with_pod_flat(
+            &interns.types,
+            &interns,
+            outer_pair_ty,
+            i8_ty,
+            true,
+            Some(&pf),
+        )
+        .is_none());
+
+        // 4. `classify_pod_with_pod_flat` yields `PodNode::FlatBytes`, dense_size == 4,
+        //    `pod_transmute_arrow` unpacks `new Uint8Array(4)`, and `emit_pod_raw_eq` uses `.every`.
+        let flat_node = classify_pod_with_pod_flat(
+            &interns.types,
+            &interns,
+            flat4_ty,
+            ThinPtrPolicy::Forbid,
+            Some(&pf),
+        )
+        .expect("FlatBytes node");
+        assert!(matches!(
+            flat_node,
+            PodNode::FlatBytes {
+                signed: false,
+                length: 4
+            }
+        ));
+        assert_eq!(pod_node_dense_size(&flat_node), Some(4));
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: u8_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
+        let opts = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
+            ..LinkOpts::default()
+        });
+        let cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: host::EMPTY_ITEMS,
+                pod_flat: Some(&pf),
+                ..ProgramPlans::default()
+            },
+        );
+        let arrow = pod_transmute_arrow(&cx, arr_u32_2, outer_mixed_ty, false)
+            .expect("transmute to outer struct with PodFlat field");
+        let arrow_js = jsast::expr_to_string(&arrow);
+        assert!(
+            arrow_js.contains("new Uint8Array(4)") && arrow_js.contains("__rt._pod_dv"),
+            "transmute into outer struct with PodFlat must unpack Uint8Array(4) via _pod_dv:\n{arrow_js}"
+        );
+        let eq_js = jsast::expr_to_string(&emit_pod_raw_eq(
+            &cx,
+            &flat_node,
+            jsast::id("x"),
+            jsast::id("y"),
+        ));
+        assert_eq!(eq_js, "x.every(($e, $i) => $e === y[$i])");
     }
 }

@@ -17,7 +17,7 @@ use crate::lower::js::host::ItemIndex;
 
 use super::super::cfg::collapse_forwarders;
 use super::super::{candidates, observed_carriers, partial_escape};
-use super::remap::{InternsView, Metadata};
+use super::remap::{InternsView, MetaRef, WorkMeta};
 use super::{InlineDecline, Site};
 
 /// Counts direct non-host call sites per callee link name inside `func`.
@@ -199,13 +199,13 @@ pub(super) fn is_optional_assert(_kind: &OpKind) -> bool {
 /// Merges the panic lang-item dependency required by a callee `Assert` into the caller's
 /// `ItemSummary::deps` when both sides have summaries and the lang item resolves unambiguously.
 pub(super) fn try_import_assert_panic_dep(
-    imported: &mut Metadata<'_>,
-    provider: &Metadata<'_>,
+    imported: &mut WorkMeta<'_>,
+    provider: MetaRef<'_>,
     msg: &RAssertMessage,
 ) -> bool {
     let lang_fn = crate::lower::js::emit::panic_function(msg);
     let (Some(provider_summary), Some(caller_summary)) =
-        (provider.summary.as_deref(), imported.summary.as_deref())
+        (provider.summary, imported.summary.as_deref())
     else {
         return false;
     };

@@ -6,6 +6,7 @@
 //! (`jsc-runtime`), chunk splitting, source maps, `.d.ts` output, and reports. The sole seam with
 //! `rustc_codegen_mires` is [`rcgjs_object::manifest`].
 
+pub mod daemon;
 pub mod diag;
 pub mod plan_api;
 

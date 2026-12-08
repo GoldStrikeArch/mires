@@ -1284,7 +1284,16 @@ fn elide_ascii_in_recognizes_hoisted_ascii_statics_and_respects_shadowing() {
             )),
         ],
     };
-    rewrite_with_ascii_statics(&mut f_hoisted_local, &speed_opts, &statics);
+    assert!(rewrite_with_ascii_statics(
+        &mut f_hoisted_local,
+        &speed_opts,
+        &statics
+    ));
+    assert!(!rewrite_with_ascii_statics(
+        &mut f_hoisted_local,
+        &speed_opts,
+        &statics
+    ));
     let out1 = jsast::stmt_to_string(&f_hoisted_local);
     assert!(
         !out1.contains("bstr_in"),
@@ -1731,8 +1740,24 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
             jsast::ret(jsast::id("boxed")),
         ],
     };
-    rewrite_fat_str_decl(&mut decl, &ctx);
-    rewrite_plain_boxes(&mut decl);
+    assert!(rewrite_fat_str_decl(&mut decl, &ctx));
+    assert!(!rewrite_fat_str_decl(&mut decl, &ctx));
+    assert!(rewrite_plain_boxes(&mut decl));
+    assert!(!rewrite_plain_boxes(&mut decl));
+    let mut untouched = Stmt::FunctionDecl {
+        name: "noop".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![jsast::ret(jsast::id("x"))],
+    };
+    let speed_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..Default::default()
+    });
+    assert!(!rewrite_with_ascii_statics(
+        &mut untouched,
+        &speed_opts,
+        &std::collections::BTreeSet::new(),
+    ));
     let printed = jsast::stmt_to_string(&decl);
     assert!(
         printed.contains("dst.s += src.s") && !printed.contains("as_str("),

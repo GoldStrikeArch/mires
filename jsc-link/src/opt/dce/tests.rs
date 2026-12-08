@@ -3825,8 +3825,8 @@ mod corpus {
         let Ok(Some(object)) = object::read(&bytes) else {
             return;
         };
-        let table = &object.interns.types;
-        let interns = &object.interns;
+        let interns = object.interns().expect("object interns should decode");
+        let table = &interns.types;
         // The result type of every function in the object, so a stubbed call can return a value
         // of the type the caller reads back rather than one opaque token for all of them.
         let mut decoded = Vec::new();

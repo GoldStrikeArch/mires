@@ -11,6 +11,14 @@ use super::{
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SMALL_SOLE_CALLER_CAP,
 };
 
+/// Non-looping, non-recursive caller growth cap under `ReleaseSpeed`, keeping straight-line cold
+/// functions within V8 TurboFan's fast tier-up size range (~4.5 KiB) while preserving loop-nested,
+/// recursive, `repr_sole_exempt`, shrinking, and tiny-delta (`<= 128 B`) inlines.
+pub(super) const SPEED_NON_LOOP_GROWTH_CAP: u64 = 4_608;
+pub(super) const SPEED_NON_LOOP_TINY_DELTA: i64 = 128;
+
+const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 1_024;
+
 /// Inlining cost policy: compact size-first vs TurboFan speed-first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CostPolicy {
@@ -51,6 +59,27 @@ pub(super) struct SiteCostInput<'a> {
     pub(super) callee_func: &'a Func,
 }
 
+pub(super) struct SpeedExemptQuery<'a> {
+    pub(super) callee_func: &'a Func,
+    pub(super) callee_bytes: u64,
+    pub(super) is_sole: bool,
+    pub(super) caller_recursive: bool,
+    pub(super) in_loop: bool,
+    pub(super) has_track_caller: bool,
+    pub(super) trivial_leaf: bool,
+    pub(super) repr_sole_exempt: bool,
+    pub(super) caller_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SpeedExemptFacts {
+    pub(super) speed_tiny_exempt: bool,
+    pub(super) speed_tiny_leaf: bool,
+    pub(super) speed_sole_loop: bool,
+    pub(super) repr_sole_exempt: bool,
+    pub(super) speed_budget_free: bool,
+}
+
 /// How an accepted inline affects the whole-program growth ledger and parallel-commit check.
 ///
 /// The impossible `(charge_growth = false, used_budget_check = true)` combination is
@@ -87,6 +116,44 @@ impl CostModel {
 
     pub(super) const fn is_speed(&self) -> bool {
         self.policy.is_speed()
+    }
+
+    /// True under `SpeedFirst` once `growth` has strictly exceeded `budget` (e.g. via
+    /// `GrowthOnly` hot-loop inlines), guaranteeing every non-exempt `charge >= 0` site will fail
+    /// the program-budget gate regardless of post-clean byte count.
+    pub(super) const fn speed_budget_exceeded(&self) -> bool {
+        self.is_speed() && self.growth > self.budget as i64
+    }
+
+    pub(super) fn speed_exempt_facts(&self, q: &SpeedExemptQuery<'_>) -> SpeedExemptFacts {
+        if !self.is_speed() {
+            return SpeedExemptFacts::default();
+        }
+        let callee_is_leaf = callee_is_inline_leaf(q.callee_func);
+        let speed_tiny_exempt = is_speed_tiny_exempt(q.callee_func, q.callee_bytes, q.trivial_leaf);
+        let speed_hot_loop =
+            q.in_loop && callee_is_leaf && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+        let speed_tiny_leaf = speed_tiny_exempt
+            || (callee_is_leaf
+                && (q.callee_bytes <= 180
+                    || ((q.callee_func.sig.abi.inline.wants_inline() || q.has_track_caller)
+                        && q.callee_bytes <= 384)));
+        let speed_sole_loop = q.is_sole
+            && ((q.in_loop && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
+                || (q.caller_recursive && q.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT));
+        let repr_sole_exempt = q.repr_sole_exempt
+            && q.is_sole
+            && q.callee_bytes <= SPEED_REPR_SOLE_CALLEE_FOOTPRINT
+            && q.caller_bytes <= SPEED_REPR_SOLE_CALLER_CAP;
+        let speed_budget_free =
+            speed_hot_loop || speed_tiny_leaf || speed_sole_loop || repr_sole_exempt;
+        SpeedExemptFacts {
+            speed_tiny_exempt,
+            speed_tiny_leaf,
+            speed_sole_loop,
+            repr_sole_exempt,
+            speed_budget_free,
+        }
     }
 
     pub(super) fn caller_limit(&self, entry_bytes: u64) -> u64 {
@@ -170,33 +237,23 @@ impl CostModel {
         // Under speed-first mode, never let earlier cold callees starve tiny leaf helpers
         // called inside loops (e.g., `Word::add` inside SHA-512's 80-round compression loop,
         // `Range::into_iter`, `Ord::min`, `Vec::len`, `Vec::index`, `compare$closure_1`).
-        let callee_is_leaf = callee_is_inline_leaf(input.callee_func);
-        let speed_tiny_exempt = speed
-            && is_speed_tiny_exempt(input.callee_func, input.callee_bytes, input.trivial_leaf);
-        let speed_hot_loop = speed
-            && input.in_loop
-            && callee_is_leaf
-            && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
-        let speed_tiny_leaf = speed_tiny_exempt
-            || (speed
-                && callee_is_leaf
-                && (input.callee_bytes <= 180
-                    || ((input.callee_func.sig.abi.inline.wants_inline()
-                        || input.site.has_track_caller)
-                        && input.callee_bytes <= 384)));
-        const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 1_024;
-        let speed_sole_loop = speed
-            && input.is_sole
-            && ((input.in_loop && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
-                || (input.caller_recursive
-                    && input.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT));
-        let repr_sole_exempt = speed
-            && input.repr_sole_exempt
-            && input.is_sole
-            && input.callee_bytes <= SPEED_REPR_SOLE_CALLEE_FOOTPRINT
-            && input.bytes <= SPEED_REPR_SOLE_CALLER_CAP;
-        let speed_budget_free =
-            speed_hot_loop || speed_tiny_leaf || speed_sole_loop || repr_sole_exempt;
+        let SpeedExemptFacts {
+            speed_tiny_exempt,
+            speed_tiny_leaf,
+            speed_sole_loop,
+            repr_sole_exempt,
+            speed_budget_free,
+        } = self.speed_exempt_facts(&SpeedExemptQuery {
+            callee_func: input.callee_func,
+            callee_bytes: input.callee_bytes,
+            is_sole: input.is_sole,
+            caller_recursive: input.caller_recursive,
+            in_loop: input.in_loop,
+            has_track_caller: input.site.has_track_caller,
+            trivial_leaf: input.trivial_leaf,
+            repr_sole_exempt: input.repr_sole_exempt,
+            caller_bytes: input.bytes,
+        });
         // Inlining a `#[track_caller]` callee substitutes a `{filename,line,col}` literal
         // (~70-96 B pre-hoist) before `hoist_consts` shrinks it, and inlining a sole-caller,
         // loop-virtualizable, or tiny leaf helper into a large caller may add temporary
@@ -214,10 +271,21 @@ impl CostModel {
         } else {
             input.callee_bytes
         };
+
         let small_sole_exempt = speed
             && input.is_sole
+            && (input.in_loop
+                || input.caller_recursive
+                || delta <= SPEED_NON_LOOP_TINY_DELTA
+                || input.after <= SPEED_NON_LOOP_GROWTH_CAP)
             && input.callee_bytes <= 512
             && input.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
+        let non_loop_growth_capped = speed
+            && !input.in_loop
+            && !input.caller_recursive
+            && !repr_sole_exempt
+            && delta > SPEED_NON_LOOP_TINY_DELTA
+            && input.after > SPEED_NON_LOOP_GROWTH_CAP;
         let size_limit = if speed_tiny_exempt || small_sole_exempt || repr_sole_exempt {
             input
                 .limit
@@ -236,7 +304,8 @@ impl CostModel {
         } else {
             input.limit
         };
-        if input.after > size_limit
+        if non_loop_growth_capped
+            || input.after > size_limit
             || input.after > input.bytes.saturating_add(effective_callee_bytes)
             || (!bounded_loop_virtualization
                 && !speed_budget_free
@@ -300,5 +369,113 @@ impl CostModel {
                 self.growth += charge;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::{FuncBuilder, RBlockId, RTerm};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature, TypeId};
+
+    fn dummy_leaf_func() -> Func {
+        let ty = TypeId(1);
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 901,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ty],
+            result: ty,
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let p = b.param(ty, OriginId(0));
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+        b.finish()
+    }
+
+    #[test]
+    fn speed_non_looping_caller_caps_non_tiny_growth_while_preserving_loops_and_tiny_deltas() {
+        let callee_func = dummy_leaf_func();
+        let caller = JsName::new("run_once".to_owned());
+        let site = Site {
+            block: RBlockId(0),
+            op: 0,
+            callee: JsName::new("cold_branch".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 100_000);
+        let size_cost = CostModel::new(CostPolicy::SizeFirst, 100_000);
+
+        let mk = |cost: &CostModel,
+                  bytes: u64,
+                  after: u64,
+                  callee_bytes: u64,
+                  in_loop: bool,
+                  caller_recursive: bool,
+                  repr_sole_exempt: bool| SiteCostInput {
+            caller: &caller,
+            site: &site,
+            criterion: Criterion::SoleCaller,
+            is_sole: true,
+            caller_recursive,
+            in_loop,
+            limit: cost.caller_limit(bytes),
+            bytes,
+            after,
+            callee_bytes,
+            removed: callee_bytes,
+            trivial_leaf: false,
+            iterator_step: false,
+            repr_sole_exempt,
+            cold_diverging: false,
+            callee_func: &callee_func,
+        };
+
+        // 1. Non-looping caller at 4,025 B rejects +600 B cold-branch bloat (4,625 B > 4,608 B),
+        //    even when `is_sole && callee_bytes <= 512` (would otherwise hit `small_sole_exempt`).
+        assert_eq!(
+            speed_cost
+                .evaluate_site(&mk(&speed_cost, 4_025, 4_625, 512, false, false, false))
+                .err(),
+            Some(InlineDecline::CostRejected)
+        );
+        // 2. Non-looping caller still allows tiny-delta (<= 128 B) and size-shrinking (delta <= 0)
+        //    inlines above 4,608 B.
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 4_600, 4_728, 300, false, false, false))
+            .is_ok());
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 5_000, 4_950, 300, false, false, false))
+            .is_ok());
+        // 3. Non-looping caller staying <= 4,608 B still accepts SpeedFirst growth.
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 3_800, 4_300, 500, false, false, false))
+            .is_ok());
+        // 4. Loop-nested site, recursive caller, and `repr_sole_exempt` stay fully aggressive.
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 4_025, 4_625, 600, true, false, false))
+            .is_ok());
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 4_025, 4_625, 600, false, true, false))
+            .is_ok());
+        assert!(speed_cost
+            .evaluate_site(&mk(&speed_cost, 60_000, 60_600, 600, false, false, true))
+            .is_ok());
+        // 5. SizeFirst is unaffected for net <= 0 sole-caller compression.
+        assert!(size_cost
+            .evaluate_site(&mk(&size_cost, 4_025, 4_600, 600, false, false, false))
+            .is_ok());
     }
 }

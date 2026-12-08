@@ -56,11 +56,6 @@ pub fn f64_from_bits(bits: u64) -> Expr {
     num(value)
 }
 
-/// A number literal spelled exactly as given.
-pub fn raw_num(text: impl Into<String>) -> Expr {
-    Expr::RawNum(text.into())
-}
-
 /// A `BigInt` literal, printed with the trailing `n`. Accepts `i128` and `u128` alike.
 pub fn bigint(value: impl fmt::Display) -> Expr {
     Expr::BigInt(value.to_string())
@@ -151,7 +146,6 @@ fn fold_property(entries: &[(String, Expr)], name: &str) -> Option<Expr> {
 pub fn is_droppable(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -660,11 +654,6 @@ pub fn import_named(names: Vec<(String, String)>, source: impl Into<String>) -> 
 /// A `//` line comment.
 pub fn comment(text: impl Into<String>) -> Stmt {
     Stmt::Comment(text.into())
-}
-
-/// Verbatim JavaScript in statement position.
-pub fn raw_stmt(text: impl Into<String>) -> Stmt {
-    Stmt::Raw(text.into())
 }
 
 /// A source location marker, which prints nothing. See [`Stmt::Loc`].

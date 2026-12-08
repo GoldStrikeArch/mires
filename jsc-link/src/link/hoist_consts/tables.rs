@@ -60,12 +60,7 @@ impl ReadOnlyKind {
 
 pub(super) fn is_pure_scalar_lit(expr: &Expr, allow_bigint: bool) -> bool {
     match expr {
-        Expr::Num(_)
-        | Expr::RawNum(_)
-        | Expr::Str(_)
-        | Expr::Bool(_)
-        | Expr::Undefined
-        | Expr::Null => true,
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Undefined | Expr::Null => true,
         Expr::BigInt(_) => allow_bigint,
         Expr::Unary(op, inner) => {
             matches!(op, UnOp::Neg | UnOp::Pos | UnOp::Not | UnOp::BitNot)
@@ -160,9 +155,7 @@ fn is_pure_const_slice_lit(
     if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || k2 != mires_jsast::ptr::LEN {
         return None;
     }
-    if !matches!(off, Expr::Num(_) | Expr::RawNum(_))
-        || !matches!(len, Expr::Num(_) | Expr::RawNum(_))
-    {
+    if !matches!(off, Expr::Num(_)) || !matches!(len, Expr::Num(_)) {
         return None;
     }
     let Expr::Array(elems) = buf else {
@@ -837,7 +830,6 @@ impl Visit for LocalInitScan<'_> {
                 }
                 self.visit_stmts(body);
             }
-            Stmt::Raw(_) => self.disqualify(),
             _ => walk_stmt(self, s),
         }
     }
@@ -1245,7 +1237,6 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
                 }
                 self.visit_stmts(body);
             }
-            Stmt::Raw(_) => self.bad = true,
             _ => walk_stmt(self, s),
         }
     }
@@ -1521,10 +1512,6 @@ pub(super) fn exact_int_lit(expr: &Expr) -> Option<i64> {
             let neg = v.checked_neg()?;
             (neg >= i64::from(i32::MIN) && neg <= i64::from(u32::MAX)).then_some(neg)
         }
-        Expr::RawNum(s) => s
-            .parse::<i64>()
-            .ok()
-            .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(u32::MAX)),
         _ => None,
     }
 }
@@ -1534,7 +1521,6 @@ fn exact_f64_lit(expr: &Expr) -> Option<f64> {
         Expr::Num(n) if n.is_finite() => Some(*n),
         Expr::Unary(UnOp::Neg, inner) => exact_f64_lit(inner).map(|v| -v),
         Expr::Unary(UnOp::Pos, inner) => exact_f64_lit(inner),
-        Expr::RawNum(s) => s.parse::<f64>().ok().filter(|v| v.is_finite()),
         _ => None,
     }
 }
@@ -2038,10 +2024,6 @@ fn exact_u64_bigint_lit(expr: &Expr, ecma_target: EcmaTarget) -> Option<(u64, us
                 {
                     let val = *n as u64;
                     Some((val, 8 + decimal_u64_len(val)))
-                }
-                [ArgOrElem::Value(Expr::RawNum(s))] => {
-                    let val = parse_u64_str(s)?;
-                    Some((val, 8 + s.len()))
                 }
                 _ => None,
             }

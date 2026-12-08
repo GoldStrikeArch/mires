@@ -259,8 +259,8 @@ impl JsCx<'_> {
                 self, stmts, src,
             ));
         }
-        if byte_array_len(table, from_ty) == Some(8) {
-            if self.is_inline(operand) {
+        if self.flat_byte_shape(from_ty) == Some((false, 8)) {
+            if self.pod_flat_layout(from_ty).is_none() && self.is_inline(operand) {
                 if let Some(op) = self.def_of(operand) {
                     if let OpKind::Aggregate { fields, .. } = &op.kind {
                         if fields.len() == 8 {
@@ -279,7 +279,7 @@ impl JsCx<'_> {
             let arr = self.expr_of(operand)?;
             return Ok(super::i64_pair::bytes_expr_to_i64_pair(self, stmts, arr));
         }
-        if let Some(info) = scalar_array_info(table, from_ty) {
+        if let Some(info) = self.scalar_array_info(from_ty) {
             if info.count == 2 && info.elem_bits == 32 {
                 if self.is_inline(operand) {
                     if let Some(op) = self.def_of(operand) {
@@ -333,11 +333,18 @@ impl JsCx<'_> {
                 ));
             }
         }
-        if byte_array_len(table, to_ty) == Some(8) {
-            let pair = self.pair_of(operand)?;
-            return Ok(super::i64_pair::i64_pair_to_bytes_expr(self, stmts, pair));
+        if let Some((signed, 8)) = self.flat_byte_shape(to_ty) {
+            if let Some(layout) = self.pod_flat_layout(to_ty) {
+                let pair = self.pair_of(operand)?;
+                let bytes = super::i64_pair::i64_pair_to_bytes_expr(self, stmts, pair);
+                return Ok(jsast::new(jsast::id(layout.elem.ta_ctor()), vec![bytes]));
+            }
+            if !signed {
+                let pair = self.pair_of(operand)?;
+                return Ok(super::i64_pair::i64_pair_to_bytes_expr(self, stmts, pair));
+            }
         }
-        if let Some(info) = scalar_array_info(table, to_ty) {
+        if let Some(info) = self.scalar_array_info(to_ty) {
             if info.count == 2 && info.elem_bits == 32 {
                 let (lo, hi) = self.pair_of(operand)?;
                 let elems = if info.elem_signed {
@@ -374,6 +381,11 @@ impl JsCx<'_> {
         // A zero sized value carries no bits, and is `undefined`.
         if table.is_zst(to) {
             return Ok(Some(jsast::undefined()));
+        }
+        // Flat byte buffers (`PodFlat` structs/tuples and `[u8; N]` / `[i8; N]` arrays) of
+        // matching length transmute directly without `DataView` pack/unpack.
+        if let Some(expr) = self.try_transmute_flat_bytes(from, to, &value) {
+            return Ok(Some(expr));
         }
         // Two arrays of the same length whose elements have the same JavaScript representation
         // *are* the same array (`[T; N]` to `[MaybeUninit<T>; N]`, which `array::IntoIter` is
@@ -488,14 +500,8 @@ impl JsCx<'_> {
                             value
                         } else {
                             let unwindowing_array_ref = from_is_ref
-                                && matches!(
-                                    value::kind(table, from_shape),
-                                    Some(TypeKind::Array { .. })
-                                )
-                                && !matches!(
-                                    value::kind(table, to_shape),
-                                    Some(TypeKind::Array { .. })
-                                )
+                                && self.flat_array_shape(from_shape).is_some()
+                                && self.flat_array_shape(to_shape).is_none()
                                 && !table.is_zst(to_pointee);
                             let raw_in = if from_is_ref && !unwindowing_array_ref {
                                 self.ref_value_to_raw(from_pointee, value)
@@ -540,7 +546,8 @@ impl JsCx<'_> {
             // A thin pointer and a pointer-sized scalar array (`*const () <-> [u8; 4]`, reached
             // when MIR folds `ptr.addr().to_ne_bytes()` in `core::any::TypeId::as_u128`).
             (ReprClass::Pointer(PtrWidth::Thin), ReprClass::Other) => {
-                if let Some(info) = scalar_array_info(table, to)
+                if let Some(info) = self
+                    .scalar_array_info(to)
                     .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
                 {
                     let addr = jsast::u32_wrap(self.thin_ptr_addr(from, value));
@@ -558,7 +565,8 @@ impl JsCx<'_> {
                 }
             }
             (ReprClass::Other, ReprClass::Pointer(PtrWidth::Thin)) => {
-                if let Some(info) = scalar_array_info(table, from)
+                if let Some(info) = self
+                    .scalar_array_info(from)
                     .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
                 {
                     self.array_to_int(
@@ -578,11 +586,12 @@ impl JsCx<'_> {
                     return self.try_transmute_fallback(from, to, value, depth);
                 }
             }
-            // `[E; N]` (little endian, e.g. `[u8; 8] <-> u64`, `[*const (); 4] <-> u128`) or a
-            // fieldless enum with an integer `repr`, and an integer of matching width.
+            // `[E; N]` / `PodFlat` (little endian, e.g. `[u8; 8] <-> u64`, `[*const (); 4] <-> u128`)
+            // or a fieldless enum with an integer `repr`, and an integer of matching width.
             (ReprClass::Other, ReprClass::Int(b)) => {
-                if let Some(info) = scalar_array_info(table, from).filter(|info| {
-                    matches!(b.bits, 16 | 32 | 64 | 128)
+                if let Some(info) = self.scalar_array_info(from).filter(|info| {
+                    (matches!(b.bits, 16 | 32 | 64 | 128)
+                        || (b.bits == 8 && info.ta_ctor.is_some()))
                         && info.count.checked_mul(info.elem_bits) == Some(b.bits)
                 }) {
                     self.array_to_int(info, b, value)
@@ -599,8 +608,9 @@ impl JsCx<'_> {
                 }
             }
             (ReprClass::Int(a), ReprClass::Other) => {
-                if let Some(info) = scalar_array_info(table, to).filter(|info| {
-                    matches!(a.bits, 16 | 32 | 64 | 128)
+                if let Some(info) = self.scalar_array_info(to).filter(|info| {
+                    (matches!(a.bits, 16 | 32 | 64 | 128)
+                        || (a.bits == 8 && info.ta_ctor.is_some()))
                         && info.count.checked_mul(info.elem_bits) == Some(a.bits)
                 }) {
                     int_to_array(a, info, value)
@@ -628,6 +638,36 @@ impl JsCx<'_> {
             }
             _ => return self.try_transmute_fallback(from, to, value, depth),
         }))
+    }
+
+    /// Direct transmute between equal-length flat byte buffers when at least one side is a
+    /// `PodFlat` struct/tuple (`PodFlat <-> PodFlat`, `PodFlat <-> [u8|i8; N]`).
+    fn try_transmute_flat_bytes(&self, from: TypeId, to: TypeId, value: &Expr) -> Option<Expr> {
+        let (from_signed, from_len) = self.flat_byte_shape(from)?;
+        let (to_signed, to_len) = self.flat_byte_shape(to)?;
+        if from_len != to_len {
+            return None;
+        }
+        let from_pf = self.pod_flat_layout(from);
+        let to_pf = self.pod_flat_layout(to);
+        if from_pf.is_none() && to_pf.is_none() {
+            return None;
+        }
+        let to_ctor = if to_signed { "Int8Array" } else { "Uint8Array" };
+        if to_pf.is_some() {
+            if from_pf.is_some() && from_signed == to_signed {
+                return Some(value.clone());
+            }
+            if from_signed != to_signed {
+                return Some(jsast::new(jsast::id(to_ctor), vec![value.clone()]));
+            }
+            return Some(coerce_to_byte_typed_array(to_ctor, value.clone()));
+        }
+        if from_signed == to_signed {
+            Some(value.clone())
+        } else {
+            Some(jsast::new(jsast::id(to_ctor), vec![value.clone()]))
+        }
     }
 
     /// Fallback transmute strategies when no direct scalar/array/pointer rule matched.
@@ -685,7 +725,11 @@ impl JsCx<'_> {
                     | RepresentationCandidate::BTreeMap
             )
         };
-        if is_native_carrier(from_desc.candidate()) || is_native_carrier(to_desc.candidate()) {
+        if is_native_carrier(from_desc.candidate())
+            || is_native_carrier(to_desc.candidate())
+            || self.pod_flat_layout(from_p).is_some()
+            || self.pod_flat_layout(to_p).is_some()
+        {
             return Ok(None);
         }
 
@@ -1110,6 +1154,9 @@ impl JsCx<'_> {
     fn unwrap_wrappers(&self, ty: TypeId, value: Expr) -> (TypeId, Expr) {
         let (mut ty, mut value) = (ty, value);
         for _ in 0..16 {
+            if self.pod_flat_layout(ty).is_some() {
+                break;
+            }
             let Some((inner, key)) = self.sole_field(ty) else {
                 break;
             };
@@ -1125,6 +1172,9 @@ impl JsCx<'_> {
         let mut ty = ty;
         let mut wrappers = Vec::new();
         for _ in 0..16 {
+            if self.pod_flat_layout(ty).is_some() {
+                break;
+            }
             let Some((inner, key, arity)) = self.sole_field_with_arity(ty) else {
                 break;
             };
@@ -1611,22 +1661,62 @@ enum ScalarElemKind {
     },
 }
 
-/// Element width, signedness, and length of `[E; N]` when `E` is a plain scalar integer, `bool`,
-/// `char`, fieldless integer-`repr` enum, or thin pointer.
+/// Element width, signedness, length, and optional TypedArray constructor of `[E; N]` or a
+/// `PodFlat` struct/tuple when `E` is a plain scalar integer, `bool`, `char`, fieldless
+/// integer-`repr` enum, or thin pointer.
 #[derive(Clone, Copy)]
 struct ScalarArrayInfo {
     count: u32,
     elem_bits: u32,
     elem_signed: bool,
     elem_kind: ScalarElemKind,
+    ta_ctor: Option<&'static str>,
 }
 
-/// The length of `ty` if it is an array of bytes, and `None` otherwise.
-fn byte_array_len(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> Option<u64> {
-    let TypeKind::Array { element, length } = value::kind(table, table.peeled(ty))? else {
-        return None;
-    };
-    value::is_u8(table, table.peeled(*element)).then_some(*length)
+/// Coerces a byte-array expression (either a plain JS `Array` or an already-typed `Uint8Array` /
+/// `Int8Array`) to the target TypedArray constructor without copying when already an instance.
+fn coerce_to_byte_typed_array(ctor: &str, value: Expr) -> Expr {
+    match &value {
+        Expr::Array(_) => jsast::new(jsast::id(ctor), vec![value]),
+        Expr::New(callee, _) if matches!(callee.as_ref(), Expr::Ident(id) if id == ctor) => value,
+        Expr::Ident(_) => {
+            let is_ta = jsast::binary(
+                BinOp::And,
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![value.clone()]),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(value.clone(), "constructor"),
+                    jsast::id(ctor),
+                ),
+            );
+            jsast::cond(
+                is_ta,
+                value.clone(),
+                jsast::new(jsast::id(ctor), vec![value]),
+            )
+        }
+        _ => {
+            let bound = jsast::id(BYTES_PARAM);
+            let is_ta = jsast::binary(
+                BinOp::And,
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![bound.clone()]),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(bound.clone(), "constructor"),
+                    jsast::id(ctor),
+                ),
+            );
+            let body = jsast::cond(
+                is_ta,
+                bound.clone(),
+                jsast::new(jsast::id(ctor), vec![bound]),
+            );
+            jsast::call(
+                jsast::arrow(vec![BYTES_PARAM.to_owned()], body),
+                vec![value],
+            )
+        }
+    }
 }
 
 /// Element layout of `[E; N]` for scalar array <-> integer transmutations.
@@ -1648,6 +1738,7 @@ fn scalar_array_info(
             elem_bits: bits,
             elem_signed: signed,
             elem_kind: ScalarElemKind::Int,
+            ta_ctor: None,
         });
     }
     match value::kind(table, elem)? {
@@ -1656,12 +1747,14 @@ fn scalar_array_info(
             elem_bits: 8,
             elem_signed: false,
             elem_kind: ScalarElemKind::Bool,
+            ta_ctor: None,
         }),
         TypeKind::Char => Some(ScalarArrayInfo {
             count,
             elem_bits: 32,
             elem_signed: false,
             elem_kind: ScalarElemKind::Int,
+            ta_ctor: None,
         }),
         TypeKind::FnPtr { .. } => Some(ScalarArrayInfo {
             count,
@@ -1671,6 +1764,7 @@ fn scalar_array_info(
                 pointee: None,
                 is_ref: false,
             },
+            ta_ctor: None,
         }),
         TypeKind::RawPointer { pointee, .. }
             if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
@@ -1683,6 +1777,7 @@ fn scalar_array_info(
                     pointee: Some(*pointee),
                     is_ref: false,
                 },
+                ta_ctor: None,
             })
         }
         TypeKind::Reference { pointee, .. }
@@ -1696,6 +1791,7 @@ fn scalar_array_info(
                     pointee: Some(*pointee),
                     is_ref: true,
                 },
+                ta_ctor: None,
             })
         }
         _ => direct_tag(table, elem).and_then(|(bits, signed)| {
@@ -1704,6 +1800,7 @@ fn scalar_array_info(
                 elem_bits: bits,
                 elem_signed: signed,
                 elem_kind: ScalarElemKind::Int,
+                ta_ctor: None,
             })
         }),
     }
@@ -1784,6 +1881,23 @@ fn int_array(int: Repr) -> &'static str {
 }
 
 impl JsCx<'_> {
+    fn scalar_array_info(&self, ty: TypeId) -> Option<ScalarArrayInfo> {
+        if let Some(layout) = self.pod_flat_layout(ty) {
+            let count = u32::try_from(layout.len).ok()?;
+            if count == 0 {
+                return None;
+            }
+            return Some(ScalarArrayInfo {
+                count,
+                elem_bits: 8,
+                elem_signed: layout.elem.signed(),
+                elem_kind: ScalarElemKind::Int,
+                ta_ctor: Some(layout.elem.ta_ctor()),
+            });
+        }
+        scalar_array_info(self.table, ty)
+    }
+
     /// Exposes thin-pointer address extraction to [`super::pod_codec`].
     pub(super) fn pod_thin_ptr_addr(
         &self,
@@ -1875,7 +1989,7 @@ impl JsCx<'_> {
     fn transmute_scalar_composites(&self, from: TypeId, to: TypeId, value: &Expr) -> Option<Expr> {
         let table = self.table;
         if let (Some(from_arr), Some(to_arr)) =
-            (scalar_array_info(table, from), scalar_array_info(table, to))
+            (self.scalar_array_info(from), self.scalar_array_info(to))
         {
             if from_arr.count == to_arr.count
                 && from_arr.elem_bits == POINTER_BITS
@@ -1926,7 +2040,7 @@ impl JsCx<'_> {
             bits: 128,
         };
         if let (Some(from_arr), Some((s0, s1))) =
-            (scalar_array_info(table, from), int64_pair_tuple(table, to))
+            (self.scalar_array_info(from), int64_pair_tuple(table, to))
         {
             if from_arr.count.checked_mul(from_arr.elem_bits) == Some(128) {
                 let wide = self.array_to_int(from_arr, u128_repr, value.clone());
@@ -1944,8 +2058,7 @@ impl JsCx<'_> {
                 ));
             }
         }
-        if let (Some(_), Some(to_arr)) =
-            (int64_pair_tuple(table, from), scalar_array_info(table, to))
+        if let (Some(_), Some(to_arr)) = (int64_pair_tuple(table, from), self.scalar_array_info(to))
         {
             if to_arr.count.checked_mul(to_arr.elem_bits) == Some(128) {
                 let bound = jsast::id(BYTES_PARAM);
@@ -2018,8 +2131,12 @@ fn int_to_array(int: Repr, arr: ScalarArrayInfo, value: Expr) -> Expr {
             }
         })
         .collect();
+    let arr_expr = match arr.ta_ctor {
+        Some(ctor) => jsast::new(jsast::id(ctor), vec![jsast::array(elems)]),
+        None => jsast::array(elems),
+    };
     jsast::call(
-        jsast::arrow(vec![BYTES_PARAM.to_owned()], jsast::array(elems)),
+        jsast::arrow(vec![BYTES_PARAM.to_owned()], arr_expr),
         vec![value],
     )
 }
@@ -3886,6 +4003,250 @@ mod type_id_tests {
                 false
             )),
             "new Uint32Array(Float32Array.of(x).buffer)[0]"
+        );
+    }
+
+    #[test]
+    fn pod_flat_transmutes_handle_byte_arrays_signedness_scalars_and_single_field_structs() {
+        use std::collections::BTreeMap;
+
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::types::AdtMeta;
+
+        use crate::lower::js::{JsCx, ProgramPlans};
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+
+        let mut interns = type_id_world();
+        let i8_ty = TypeId(40);
+        let arr_i8_4 = TypeId(41);
+        let flat_u8_4_a = TypeId(42);
+        let flat_u8_4_b = TypeId(43);
+        let flat_i8_4 = TypeId(44);
+        let flat_u8_1 = TypeId(45);
+
+        let k_data = interns.intern_str("data");
+        let n_a = interns.intern_str("FlatA");
+        let n_b = interns.intern_str("FlatB");
+        let n_i = interns.intern_str("FlatI");
+        let n_1 = interns.intern_str("FlatOne");
+
+        let mut i8_d = int_desc(i8_ty, true, 8);
+        i8_d.js.byte_element = true;
+        interns.intern_type(i8_d);
+
+        let mut arr_i8 = base_desc(
+            arr_i8_4,
+            TypeKind::Array {
+                element: i8_ty,
+                length: 4,
+            },
+            4,
+        );
+        arr_i8.js.is_indirect = true;
+        arr_i8.js.needs_clone = true;
+        interns.intern_type(arr_i8);
+
+        let mk_single_field_flat =
+            |id: TypeId, hash: u64, name: rcgjs_object::jir::StrId, fty: TypeId, size: u64| {
+                let mut d = base_desc(
+                    id,
+                    TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 5,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        kind: rcgjs_object::jir::types::AdtKind::Struct {
+                            name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(k_data),
+                                ty: fty,
+                                offset: 0,
+                            }],
+                        },
+                        meta: AdtMeta::default(),
+                    },
+                    size,
+                );
+                d.js.is_indirect = true;
+                d.js.needs_clone = true;
+                d
+            };
+
+        interns.intern_type(mk_single_field_flat(flat_u8_4_a, 1, n_a, U8_ARRAY_4, 4));
+        interns.intern_type(mk_single_field_flat(flat_u8_4_b, 2, n_b, U8_ARRAY_4, 4));
+        interns.intern_type(mk_single_field_flat(flat_i8_4, 3, n_i, arr_i8_4, 4));
+        interns.intern_type(mk_single_field_flat(flat_u8_1, 4, n_1, U8, 1));
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            flat_u8_4_a,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 2,
+                fields: vec![PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 4,
+                    ty: U8_ARRAY_4,
+                }],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        layouts.insert(
+            flat_u8_4_b,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 2,
+                fields: vec![PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 4,
+                    ty: U8_ARRAY_4,
+                }],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        layouts.insert(
+            flat_i8_4,
+            PodFlatLayout {
+                elem: PodFlatElem::I8,
+                len: 4,
+                depth: 2,
+                fields: vec![PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 4,
+                    ty: arr_i8_4,
+                }],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        layouts.insert(
+            flat_u8_1,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 1,
+                depth: 1,
+                fields: vec![PodFlatFieldKind::ByteLeaf { offset: 0 }],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        let pf = PodFlatPlan::from_layouts(layouts);
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 5,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            sig: sig(Vec::new(), UNIT),
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("pf_tx"), None);
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: host::EMPTY_ITEMS,
+                pod_flat: Some(&pf),
+                ..ProgramPlans::default()
+            },
+        );
+
+        // 1. PodFlat(U8, 4) -> PodFlat(U8, 4) is identity (MUST NOT unwrap `.data`!).
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(flat_u8_4_a, flat_u8_4_b, jsast::id("v"))
+                    .unwrap()
+            ),
+            "v"
+        );
+        // 2. PodFlat(U8, 4) <-> PodFlat(I8, 4) reinterprets signedness via `new TargetTA(v)`.
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(flat_u8_4_a, flat_i8_4, jsast::id("v"))
+                    .unwrap()
+            ),
+            "new Int8Array(v)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(flat_i8_4, flat_u8_4_a, jsast::id("v"))
+                    .unwrap()
+            ),
+            "new Uint8Array(v)"
+        );
+        // 3. PodFlat(U8, 4) -> [u8; 4] is identity; [u8; 4] -> PodFlat(U8, 4) coerces to Uint8Array.
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(flat_u8_4_a, U8_ARRAY_4, jsast::id("v"))
+                    .unwrap()
+            ),
+            "v"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(U8_ARRAY_4, flat_u8_4_a, jsast::id("v"))
+                    .unwrap()
+            ),
+            "ArrayBuffer.isView(v) && v.constructor === Uint8Array ? v : new Uint8Array(v)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.transmute(
+                    U8_ARRAY_4,
+                    flat_u8_4_a,
+                    jsast::array(vec![
+                        jsast::num(1),
+                        jsast::num(2),
+                        jsast::num(3),
+                        jsast::num(4),
+                    ]),
+                )
+                .unwrap()
+            ),
+            "new Uint8Array([1, 2, 3, 4])"
+        );
+        // 4. PodFlat(I8, 4) -> u32 masks signed bytes with `& 255`; u32 -> PodFlat(I8, 4) builds Int8Array.
+        let i8_to_u32 =
+            jsast::expr_to_string(&cx.transmute(flat_i8_4, U32, jsast::id("v")).unwrap());
+        assert!(
+            i8_to_u32.contains("$b[0] & 255") && !i8_to_u32.contains(".data"),
+            "signed PodFlat -> u32 must mask bytes without unwrapping .data: {i8_to_u32}"
+        );
+        let u32_to_i8 =
+            jsast::expr_to_string(&cx.transmute(U32, flat_i8_4, jsast::id("x")).unwrap());
+        assert!(
+            u32_to_i8.contains("new Int8Array([") && !u32_to_i8.contains("data:"),
+            "u32 -> signed PodFlat must construct Int8Array without object wrapper: {u32_to_i8}"
+        );
+        // 5. 1-byte PodFlat <-> u8 MUST NOT unwrap `.data` or construct `{ data: ... }`.
+        let one_to_u8 =
+            jsast::expr_to_string(&cx.transmute(flat_u8_1, U8, jsast::id("v")).unwrap());
+        assert!(
+            one_to_u8.contains("$b[0]") && !one_to_u8.contains(".data"),
+            "1-byte PodFlat -> u8 must index byte 0, not .data: {one_to_u8}"
+        );
+        let u8_to_one =
+            jsast::expr_to_string(&cx.transmute(U8, flat_u8_1, jsast::id("x")).unwrap());
+        assert!(
+            u8_to_one.contains("new Uint8Array([") && !u8_to_one.contains("data:"),
+            "u8 -> 1-byte PodFlat must build Uint8Array, not object: {u8_to_one}"
         );
     }
 }

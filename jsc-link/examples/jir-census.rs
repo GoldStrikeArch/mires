@@ -94,7 +94,7 @@ fn emit(
     archive_hash: &str,
     object: &RawObject,
 ) -> Result<(), Box<dyn Error>> {
-    let interns = &object.interns;
+    let interns = object.interns()?;
     let mut rows = Vec::new();
     for item in &object.summaries {
         let body = object.body(item)?;

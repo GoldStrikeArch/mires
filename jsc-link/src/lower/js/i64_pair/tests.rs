@@ -3128,4 +3128,430 @@ for (const s of [0n, 1n, 0xfffffff8n, 0xfffffffffffffff8n, 0x0123456789abcdefn])
         );
         run_node("raw_view_and_cast_pair_array", &script);
     }
+
+    #[test]
+    fn non_escaping_slice_unsizing_pointer_coercion_scalarizes_pair_array() {
+        let mut interns = test_interns();
+        let ref_mut_arr16 = TypeId(80);
+        let slice_u64 = TypeId(81);
+        let ref_mut_slice_u64 = TypeId(82);
+        let ref_mut_u64 = TypeId(83);
+        let ref_const_u64 = TypeId(84);
+
+        let ref_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
+            let mut d = base_desc(id, TypeKind::Reference { pointee, mutable }, 4);
+            d.js.pointer_form = Some(form);
+            d
+        };
+        interns.intern_type(ref_desc(ref_mut_arr16, ARR_U64_16, true, PointerForm::Thin));
+        interns.intern_type(base_desc(slice_u64, TypeKind::Slice(U64), 0));
+        interns.intern_type(ref_desc(
+            ref_mut_slice_u64,
+            slice_u64,
+            true,
+            PointerForm::FatSlice,
+        ));
+        interns.intern_type(ref_desc(ref_mut_u64, U64, true, PointerForm::Slot));
+        interns.intern_type(ref_desc(ref_const_u64, U64, false, PointerForm::Slot));
+
+        // Function: `let mut w = [seed; 16]; let s: &mut [u64] = &mut w; for i in 0..16 { s[i] ^= i as u64; } s[idx]`
+        let mut b = FuncBuilder::new(item(80), sig(vec![U64, USIZE], U64));
+        let seed = b.param(U64, NO_ORIGIN);
+        let out_idx = b.param(USIZE, NO_ORIGIN);
+        let cell = b.cell(ARR_U64_16, false, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let init_arr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: seed, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: init_arr },
+            NO_ORIGIN,
+        );
+        let arr_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            ref_mut_arr16,
+            NO_ORIGIN,
+        );
+        let slice_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_ref,
+                from: ref_mut_arr16,
+                to: ref_mut_slice_u64,
+            },
+            ref_mut_slice_u64,
+            NO_ORIGIN,
+        );
+        let zero = usize_const(&mut b, FuncBuilder::ENTRY, 0);
+        let limit = usize_const(&mut b, FuncBuilder::ENTRY, 16);
+        let one = usize_const(&mut b, FuncBuilder::ENTRY, 1);
+
+        let bb_hdr = b.block();
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        let idx = b.block_param(bb_hdr, USIZE, NO_ORIGIN);
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_hdr, vec![zero])),
+        );
+        let cond = b.op(
+            bb_hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: limit,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, bb_body)],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        let ep_mut = b.op(
+            bb_body,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: true,
+            },
+            ref_mut_u64,
+            NO_ORIGIN,
+        );
+        let cur = b.op(bb_body, OpKind::Deref(ep_mut), U64, NO_ORIGIN);
+        let idx_u64 = b.op(
+            bb_body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: idx,
+                from: USIZE,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let xored = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: cur,
+                r: idx_u64,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            bb_body,
+            OpKind::StoreThrough {
+                ptr: ep_mut,
+                v: xored,
+            },
+            NO_ORIGIN,
+        );
+        let next = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_body, RTerm::Goto(BlockTarget::new(bb_hdr, vec![next])));
+
+        let ep_out = b.op(
+            bb_exit,
+            OpKind::BorrowView {
+                root: Root::Value(slice_ref),
+                path: vec![Proj::Deref, Proj::Index(out_idx)],
+                mutable: false,
+            },
+            ref_const_u64,
+            NO_ORIGIN,
+        );
+        let ret = b.op(bb_exit, OpKind::Deref(ep_out), U64, NO_ORIGIN);
+        b.terminate(bb_exit, RTerm::Return(Some(ret)));
+
+        let js = lower_fn(
+            "slice_unsize_arr",
+            &b.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            js.contains("new Int32Array(16)"),
+            "non-escaping `&mut [u64; 16] -> &mut [u64]` slice unsizing must scalarize into Int32Array(16):\n{js}"
+        );
+        assert!(
+            !js.contains("$b:"),
+            "unsized slice pointer must not materialize a fat-slice object:\n{js}"
+        );
+
+        let script = format!(
+            r#"{js}
+for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
+  for (let i = 0; i < 16; i++) {{
+    const got = slice_unsize_arr(seed, i);
+    const want = seed ^ BigInt(i);
+    if (got !== want) throw new Error("mismatch at i=" + i + ": got " + got + ", want " + want);
+  }}
+}}"#
+        );
+        run_node("slice_unsize_pair_array", &script);
+    }
+
+    #[test]
+    fn bigint_native_admits_u128_u64_casts_and_keeps_pure_u64_arith_as_pair() {
+        let mut interns = test_interns();
+        const U128: TypeId = TypeId(100);
+        const I128: TypeId = TypeId(101);
+        const U32: TypeId = TypeId(102);
+        interns.intern_type(int_desc(U128, false, 128, IntRepr::BigInt));
+        interns.intern_type(int_desc(I128, true, 128, IntRepr::BigInt));
+        interns.intern_type(int_desc(U32, false, 32, IntRepr::Number));
+
+        let analyze = |func: &Func| {
+            let opts = Opts::from_link(LinkOpts {
+                optimizer: OptimizerConfig::on(),
+                profile: Some(Profile::ReleaseSpeed),
+                ..LinkOpts::default()
+            });
+            let plan = fuse::plan(func, None, &interns.types, &interns, &opts);
+            let mut defs: IndexVec<ValueId, Option<(u32, u32)>> =
+                IndexVec::from_elem(None, func.values.len());
+            for (bi, block) in func.blocks.iter_enumerated() {
+                for (oi, op) in block.all_ops().enumerate() {
+                    if let Some(r) = op.result {
+                        defs[r] = Some((bi.0, oi as u32));
+                    }
+                }
+            }
+            let carried = std::collections::BTreeMap::new();
+            analyze_i64_function(func, &plan, &interns.types, &defs, &carried, None, None)
+        };
+
+        // 1. Strength-reduction shape: `let y: u128 = (x as u128) * m; let z: u64 = (y >> 64) as u64;`
+        //    Both `x` and `z` stay canonical BigInt (`bigint_native == true`).
+        let mut b1 = FuncBuilder::new(item(300), sig(vec![U64, U128], U64));
+        let x = b1.param(U64, NO_ORIGIN);
+        let m = b1.param(U128, NO_ORIGIN);
+        let x_wide = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: x,
+                from: U64,
+                to: U128,
+            },
+            U128,
+            NO_ORIGIN,
+        );
+        let prod = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: x_wide,
+                r: m,
+                ty: U128,
+            },
+            U128,
+            NO_ORIGIN,
+        );
+        let sh64 = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let hi = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Shr,
+                l: prod,
+                r: sh64,
+                ty: U128,
+            },
+            U128,
+            NO_ORIGIN,
+        );
+        let z = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: hi,
+                from: U128,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+        let f1 = b1.finish();
+        let a1 = analyze(&f1);
+        assert!(
+            a1.bigint_native.get(x).copied().unwrap_or(false),
+            "u64 param feeding `as u128` must stay bigint_native"
+        );
+        assert!(
+            a1.bigint_native.get(z).copied().unwrap_or(false),
+            "u64 result of `u128 as u64` must stay bigint_native"
+        );
+
+        // 2. Signed i64 <-> i128 loop-carried cast chain also stays bigint_native across phis.
+        let mut b2 = FuncBuilder::new(item(301), sig(vec![I64, I128, BOOL], I64));
+        let init = b2.param(I64, NO_ORIGIN);
+        let mult = b2.param(I128, NO_ORIGIN);
+        let cond = b2.param(BOOL, NO_ORIGIN);
+        let bb_hdr = b2.block();
+        let bb_exit = b2.block();
+        let acc = b2.block_param(bb_hdr, I64, NO_ORIGIN);
+        b2.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_hdr, vec![init])),
+        );
+        let acc_wide = b2.op(
+            bb_hdr,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: acc,
+                from: I64,
+                to: I128,
+            },
+            I128,
+            NO_ORIGIN,
+        );
+        let p2 = b2.op(
+            bb_hdr,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: acc_wide,
+                r: mult,
+                ty: I128,
+            },
+            I128,
+            NO_ORIGIN,
+        );
+        let next = b2.op(
+            bb_hdr,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: p2,
+                from: I128,
+                to: I64,
+            },
+            I64,
+            NO_ORIGIN,
+        );
+        b2.terminate(
+            bb_hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::new(bb_hdr, vec![next]))],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        b2.terminate(bb_exit, RTerm::Return(Some(next)));
+        let f2 = b2.finish();
+        let a2 = analyze(&f2);
+        assert!(a2.bigint_native.get(init).copied().unwrap_or(false));
+        assert!(a2.bigint_native.get(acc).copied().unwrap_or(false));
+        assert!(a2.bigint_native.get(next).copied().unwrap_or(false));
+
+        // 3. Negative: pure u64 bitwise/add arithmetic (sha2-like) MUST remain i64_pair.
+        let mut b3 = FuncBuilder::new(item(302), sig(vec![U64, U64], U64));
+        let p_a = b3.param(U64, NO_ORIGIN);
+        let p_b = b3.param(U64, NO_ORIGIN);
+        let xored = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: p_a,
+                r: p_b,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let added = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: xored,
+                r: p_b,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(added)));
+        let f3 = b3.finish();
+        let a3 = analyze(&f3);
+        assert!(!a3.bigint_native.get(p_a).copied().unwrap_or(false));
+        assert!(!a3.bigint_native.get(p_b).copied().unwrap_or(false));
+        assert!(!a3.bigint_native.get(xored).copied().unwrap_or(false));
+        assert!(!a3.bigint_native.get(added).copied().unwrap_or(false));
+
+        // 4. Negative: u64 used by BOTH `as u128` AND `u64` arithmetic stays i64_pair.
+        let mut b4 = FuncBuilder::new(item(303), sig(vec![U64], U64));
+        let u = b4.param(U64, NO_ORIGIN);
+        let u_wide = b4.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: u,
+                from: U64,
+                to: U128,
+            },
+            U128,
+            NO_ORIGIN,
+        );
+        let u_back = b4.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: u_wide,
+                from: U128,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let mixed = b4.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: u,
+                r: u_back,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b4.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(mixed)));
+        let f4 = b4.finish();
+        let a4 = analyze(&f4);
+        assert!(!a4.bigint_native.get(u).copied().unwrap_or(false));
+        assert!(!a4.bigint_native.get(u_back).copied().unwrap_or(false));
+        assert!(!a4.bigint_native.get(mixed).copied().unwrap_or(false));
+    }
 }

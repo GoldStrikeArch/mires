@@ -298,6 +298,15 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                         && !cx.null_niche_i64.values.contains_key(base)
                 }
                 OpKind::Copy(_) | OpKind::Move(_) => true,
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    from,
+                    to,
+                    ..
+                } => {
+                    matches!(table.int_info(*from), Some((_, 128)))
+                        && matches!(table.int_info(*to), Some((_, 64)))
+                }
                 OpKind::Aggregate { ty, .. } => {
                     table.get(*ty).and_then(|d| d.js.transparent).is_some()
                 }
@@ -471,6 +480,17 @@ fn bigint_native_op_consumer_ok(
     let in_set = |v: ValueId| set.get(v).copied().unwrap_or(false);
     match &op.kind {
         OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(in_set),
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v,
+            from,
+            to,
+        } if *v == u
+            && matches!(table.int_info(*from), Some((_, 64)))
+            && matches!(table.int_info(*to), Some((_, 128))) =>
+        {
+            true
+        }
         OpKind::Field { base, .. } if *base == u => op.result.is_some_and(in_set),
         OpKind::Aggregate { ty, .. } => {
             if let Some(res) = op.result {

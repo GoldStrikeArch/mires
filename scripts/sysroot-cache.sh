@@ -62,7 +62,7 @@ jsc_normalize_opt_passes() {
 # The compilation refuses it anyway; this only stops it from silently sharing a cache entry.
 jsc_profile_emit_args() {
 	case "${1:-}" in
-	dev | release | release-speed | release-size | release-balanced) printf '' ;;
+	dev | release | release-fast | fast-release | release-speed | release-size | release-balanced) printf '' ;;
 	*) printf 'js-profile=%s' "${1:-}" ;;
 	esac
 }

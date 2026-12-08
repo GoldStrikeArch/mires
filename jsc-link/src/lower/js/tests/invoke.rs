@@ -206,7 +206,7 @@ fn check_emission(
     label: &str,
 ) {
     use mires_jsast::{minify, optimizer, sroa};
-    use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
+    use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
     let summary = summary(&[]);
     let name = JsName::new("entry".to_owned());
     for dispatch in [false, true] {
@@ -340,8 +340,14 @@ fn check_emission(
                         track_panic_unwind: false,
                     };
                     let lowered = function::lower(&input, func, &plan, structured.region).unwrap();
-                    let mut decl =
-                        sroa::analyze_jir(optimizer::analyze(lowered.decl, mode).decl, mode).decl;
+                    let (decl, _) = optimizer::optimize_tracked(lowered.decl, mode);
+                    let (mut decl, _) = sroa::optimize_jir_for_speed_tracked(
+                        decl,
+                        mode,
+                        EcmaTarget::Es2018,
+                        StrRepr::Bytes,
+                        false,
+                    );
                     if rename {
                         minify::shorten_locals_for_measurement(&mut decl);
                     }

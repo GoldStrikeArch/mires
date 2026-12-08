@@ -483,7 +483,6 @@ pub(super) fn sink_boxed_array_inits_in_place(
                 return;
             }
             match stmt {
-                Stmt::Raw(_) => self.saw_raw = true,
                 Stmt::Let(n, init) => {
                     if !self.scope.is_top_level() {
                         self.mark_bad(n);

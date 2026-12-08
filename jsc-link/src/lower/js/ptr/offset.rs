@@ -35,10 +35,7 @@ impl<'a> JsCx<'a> {
             return pointer;
         }
         let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
-        let is_array = matches!(
-            value::kind(self.table, self.table.peeled(pointee)),
-            Some(TypeKind::Array { .. })
-        );
+        let is_array = self.flat_array_shape(pointee).is_some();
         let keep_scale = size == Some(1) && !self.byte_views.elide_scale_scalar();
         let reads: &[&str] = if is_array {
             &[BUF, OFF, ptr::WINDOW]
@@ -123,12 +120,7 @@ impl<'a> JsCx<'a> {
                 jsast::num(size as f64),
             ));
         }
-        if size > 0
-            && matches!(
-                value::kind(self.table, self.table.peeled(pointee)),
-                Some(TypeKind::Array { .. })
-            )
-        {
+        if size > 0 && self.flat_array_shape(pointee).is_some() {
             let (p_setup, p) = self.reread(pointer.into_expr(), &[BUF, OFF, ptr::WINDOW]);
             let (c_setup, c) = self.reread(count, &[]);
             let is_win = jsast::binary(
@@ -240,10 +232,7 @@ impl<'a> JsCx<'a> {
             && !self.interns.contains_str("__proto__")
             && self.soa_layout(pointee).is_none()
             && is_slot_pointee(self.table, pointee)
-            && !matches!(
-                value::kind(self.table, pointee),
-                Some(TypeKind::Array { .. })
-            )
+            && self.flat_array_shape(pointee).is_none()
     }
 
     /// Lowers a single-element `copy`/`copy_nonoverlapping` whose `src` is a bare indirect
@@ -264,7 +253,7 @@ impl<'a> JsCx<'a> {
         let src_val = if self.table.needs_clone(pointee) {
             let (bind, tmp) = self.temp(src_ref);
             stmts.push(bind);
-            value::clone_expr_with(self.table, self.interns, pointee, tmp, self.nested_clone)
+            self.clone_value(pointee, tmp)
         } else {
             src_ref
         };
@@ -302,13 +291,7 @@ impl<'a> JsCx<'a> {
             let (mut dst_stmts, dst_target) = SlotExpr::from_expr(dst).element_target(self);
             if self.table.needs_clone(pointee) {
                 let (bind, val) = self.temp(src_elem);
-                let cloned = value::clone_expr_with(
-                    self.table,
-                    self.interns,
-                    pointee,
-                    val,
-                    self.nested_clone,
-                );
+                let cloned = self.clone_value(pointee, val);
                 let mut out = Vec::with_capacity(dst_stmts.len() + 2);
                 out.push(bind);
                 out.extend(dst_stmts);
@@ -327,13 +310,7 @@ impl<'a> JsCx<'a> {
         if self.table.needs_clone(pointee) {
             args.push(jsast::arrow(
                 vec![CLONE_PARAM.to_string()],
-                value::clone_expr_with(
-                    self.table,
-                    self.interns,
-                    pointee,
-                    jsast::id(CLONE_PARAM),
-                    self.nested_clone,
-                ),
+                self.clone_value(pointee, jsast::id(CLONE_PARAM)),
             ));
             if self.can_direct_plain_store(pointee) {
                 args.push(Expr::Bool(true));
@@ -432,11 +409,11 @@ impl<'a> JsCx<'a> {
         if !is_slot_pointee(self.table, pointee) || !self.table.is_indirect(pointee) {
             return RefExpr::from_expr(raw.into_expr());
         }
-        if let Some(TypeKind::Array { element, length }) = value::kind(self.table, pointee) {
+        if let Some((element, length)) = self.flat_array_shape(pointee) {
             return RefExpr::from_expr(self.raw_array_to_ref(
                 pointee,
-                *element,
-                *length,
+                element,
+                length,
                 raw.into_expr(),
             ));
         }
@@ -446,7 +423,7 @@ impl<'a> JsCx<'a> {
         // skeleton in the slot when reading `undefined` so downstream `box`/`pod_byte_view`
         // aliases the slot in place.
         if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
-            super::super::pod_codec::classify_pod_byte_dag(self.table, self.interns, pointee)
+            self.classify_pod_byte_dag(pointee)
         {
             match unwrap_rt_box(unwrap_offset_cond(raw.into_expr())) {
                 Ok((prefix, inner)) => return RefExpr::from_expr(sequenced_vec(prefix, inner)),
@@ -455,9 +432,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if let Some((_, _, dag)) =
-            super::super::pod_codec::classify_pod_elem_dag_auto(self.table, self.interns, pointee)
-        {
+        if let Some((_, _, dag)) = self.classify_pod_elem_dag_auto(pointee) {
             match unwrap_rt_box(unwrap_offset_cond(raw.into_expr())) {
                 Ok((prefix, inner)) => return RefExpr::from_expr(sequenced_vec(prefix, inner)),
                 Err(raw) => {
@@ -470,9 +445,7 @@ impl<'a> JsCx<'a> {
 
     /// The zero element factory `__rt.unscale`/`retype` take (`alloc_support.rs::zero_factory`).
     pub(in super::super) fn zero_factory(&self, ty: TypeId) -> Expr {
-        match value::zero_value_for_heap(
-            self.table,
-            self.interns,
+        match self.zero_value_for_heap(
             ty,
             self.heap().native_string_enabled,
             self.heap().native_vec_enabled,
@@ -498,9 +471,7 @@ impl<'a> JsCx<'a> {
                 continue;
             }
             let (Some(zero), Some(key)) = (
-                value::zero_value_for_heap(
-                    table,
-                    self.interns,
+                self.zero_value_for_heap(
                     field.ty,
                     self.heap().native_string_enabled,
                     self.heap().native_vec_enabled,
@@ -555,10 +526,7 @@ impl<'a> JsCx<'a> {
             && !self.byte_views.raw_byte_derefs()
             && !table.is_indirect(arr_elem)
             && !table.is_zst(arr_elem)
-            && !matches!(
-                value::kind(table, table.peeled(arr_elem)),
-                Some(TypeKind::Array { .. })
-            ))
+            && self.flat_array_shape(arr_elem).is_none())
         {
             return None;
         }
@@ -635,9 +603,10 @@ impl<'a> JsCx<'a> {
         let raw_data = |data: Expr| -> Expr {
             if let (Some(dt), Some(fp)) = (data_ty, from_pointee) {
                 if matches!(value::kind(table, dt), Some(TypeKind::Reference { .. }))
+                    && self.flat_array_shape(fp).is_none()
                     && !matches!(
                         value::kind(table, fp),
-                        Some(TypeKind::Array { .. } | TypeKind::Slice(_) | TypeKind::Str)
+                        Some(TypeKind::Slice(_) | TypeKind::Str)
                     )
                 {
                     return self.ref_to_raw(fp, data);
@@ -647,38 +616,32 @@ impl<'a> JsCx<'a> {
         };
         match value::kind(table, pointee) {
             Some(TypeKind::Dynamic { .. }) => Ok(ptr::fat_dyn(data, meta)),
-            Some(TypeKind::Slice(element)) => match value::kind(table, *element) {
+            Some(TypeKind::Slice(element)) => {
                 // Zero-sized elements are stored nowhere, so the record keeps the data pointer
                 // itself as its `buf`: what `as_ptr` and every element pointer answer, exactly as
                 // a `SliceView` over a thin pointer spells it. Nothing is normalized or asked.
-                _ if table.is_zst(*element) => Ok(ptr::fat_slice(data, jsast::num(0), meta)),
-                Some(TypeKind::Array {
-                    element: arr_elem,
-                    length,
-                }) => {
+                if table.is_zst(*element) {
+                    Ok(ptr::fat_slice(data, jsast::num(0), meta))
+                } else if let Some((arr_elem, length)) = self.flat_array_shape(*element) {
                     let data = match from_pointee {
                         Some(fp)
                             if table.peeled(fp) != table.peeled(*element)
-                                && matches!(
-                                    value::kind(table, fp),
-                                    Some(TypeKind::Array { .. })
-                                ) =>
+                                && self.flat_array_shape(fp).is_some() =>
                         {
                             self.cast_pointer(fp, *element, data)?
                         }
                         _ => data,
                     };
                     if let Some(windowed) = self.try_build_windowed_chunk_slice(
-                        result_val, data_val, pointee, *element, *arr_elem, *length, &data, &meta,
+                        result_val, data_val, pointee, *element, arr_elem, length, &data, &meta,
                     ) {
                         return Ok(windowed);
                     }
                     Ok(shim_call(
                         ShimHelper::ChunkSlice,
-                        vec![data, meta, jsast::num(*length as f64)],
+                        vec![data, meta, jsast::num(length as f64)],
                     ))
-                }
-                _ => {
+                } else {
                     let byte_tag = match value::kind(table, *element) {
                         Some(TypeKind::Integer {
                             signed: false,
@@ -755,7 +718,7 @@ impl<'a> JsCx<'a> {
                         Ok(sequenced_vec(prefix, slice.into_expr()))
                     }
                 }
-            },
+            }
             Some(TypeKind::Str) => {
                 let data = match from_pointee {
                     Some(fp) => self.cast_to_byte_ptr(fp, raw_data(data), 0)?,
@@ -888,7 +851,7 @@ impl<'a> JsCx<'a> {
             match slot.kind {
                 // 1. Window slot `{ $b: buf, $o: off, $w: N }` -> `{ $b: buf, $o: off }`.
                 SlotLiteralKind::Window {
-                    width: Expr::Num(_) | Expr::RawNum(_),
+                    width: Expr::Num(_),
                 } => {
                     return SlotExpr::from_expr(sequenced_vec(
                         prefix,
@@ -905,7 +868,7 @@ impl<'a> JsCx<'a> {
                             SlotExpr::new(arr, jsast::num(0.0)).into_expr(),
                         ));
                     }
-                    if matches!(slot.off, Expr::Num(_) | Expr::RawNum(_)) {
+                    if matches!(slot.off, Expr::Num(_)) {
                         let arr = jsast::index(slot.buf.clone(), slot.off.clone());
                         return SlotExpr::from_expr(sequenced_vec(
                             prefix,
@@ -934,6 +897,58 @@ impl<'a> JsCx<'a> {
             vec![orig]
         };
         SlotExpr::from_expr(shim_call(ShimHelper::Unwindow, args))
+    }
+
+    /// Context-aware [`Self::lower_unwindow`] that additionally folds bare standalone arrays /
+    /// `PodFlat` buffers and `__rt.box(inner)` on provably non-`_element_view` / non-`_boxes`
+    /// standalone buffers directly to `{ $b: inner, $o: 0 }`.
+    pub(in super::super) fn lower_unwindow_cx(
+        &self,
+        value: WindowSlotExpr,
+        length: u64,
+    ) -> SlotExpr {
+        let (prefix, tail) = peel_seq(value.into_expr());
+        let is_standalone_flat_buf = |expr: &Expr| -> bool {
+            match expr {
+                Expr::Array(_) | Expr::New(..) => true,
+                Expr::Ident(name) if !self.heap().any_boxed => {
+                    let mut found = None;
+                    for (&cell, cname) in &self.plan.cell_names {
+                        if cname == name {
+                            if found.is_some() || self.func.cells[cell].boxed {
+                                return false;
+                            }
+                            found = Some(self.func.cells[cell].ty);
+                        }
+                    }
+                    found.is_some_and(|ty| self.flat_array_shape(ty).is_some())
+                }
+                Expr::Member(obj, prop) if !self.heap().any_boxed => {
+                    self.is_proven_array_struct_field_expr(obj, prop, 0)
+                }
+                _ => false,
+            }
+        };
+        if is_standalone_flat_buf(&tail) {
+            return SlotExpr::from_expr(sequenced_vec(
+                prefix,
+                SlotExpr::new(tail, jsast::num(0.0)).into_expr(),
+            ));
+        }
+        let orig = sequenced_vec(prefix, tail);
+        match unwrap_rt_box(orig) {
+            Ok((box_prefix, inner)) if is_standalone_flat_buf(&inner) => {
+                SlotExpr::from_expr(sequenced_vec(
+                    box_prefix,
+                    SlotExpr::new(inner, jsast::num(0.0)).into_expr(),
+                ))
+            }
+            Ok((box_prefix, inner)) => {
+                let rebuilt = sequenced_vec(box_prefix, shim_call(ShimHelper::Box, vec![inner]));
+                Self::lower_unwindow(WindowSlotExpr::from_expr(rebuilt), length)
+            }
+            Err(orig) => Self::lower_unwindow(WindowSlotExpr::from_expr(orig), length),
+        }
     }
 
     fn is_proven_zero_ptr_value(&self, mut val: mires_jir_ssa::repr::ValueId) -> bool {
@@ -977,7 +992,6 @@ impl<'a> JsCx<'a> {
     fn is_proven_zero_ptr_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Num(n) => *n == 0.0,
-            Expr::RawNum(s) => s == "0",
             Expr::Ident(name) => self
                 .unique_ssa_ident_value(name)
                 .is_some_and(|v| self.is_proven_zero_ptr_value(v)),
@@ -1050,12 +1064,9 @@ impl<'a> JsCx<'a> {
         match expr {
             Expr::Array(_) | Expr::New(..) => true,
             Expr::Member(obj, prop) if prop == "buf" => !is_non_object_literal(obj),
-            Expr::Ident(name) => self.unique_ssa_ident_value(name).is_some_and(|v| {
-                matches!(
-                    value::kind(self.table, self.table.peeled(self.func.values[v].ty)),
-                    Some(TypeKind::Array { .. })
-                )
-            }),
+            Expr::Ident(name) => self
+                .unique_ssa_ident_value(name)
+                .is_some_and(|v| self.flat_array_shape(self.func.values[v].ty).is_some()),
             Expr::Member(obj, prop) if prop == BUF => {
                 let Expr::Ident(name) = obj.as_ref() else {
                     return false;
@@ -1101,12 +1112,14 @@ impl<'a> JsCx<'a> {
                             return None;
                         }
                         let pt = table.peeled(*pointee);
-                        table.is_indirect(pt).then_some(pt)
+                        (table.is_indirect(pt) && self.pod_flat_layout(pt).is_none()).then_some(pt)
                     }
                     TypeKind::Adt {
                         kind: rcgjs_object::jir::types::AdtKind::Struct { .. },
                         ..
-                    } if table.is_indirect(peeled) => Some(peeled),
+                    } if table.is_indirect(peeled) && self.pod_flat_layout(peeled).is_none() => {
+                        Some(peeled)
+                    }
                     _ => None,
                 }
             }
@@ -1120,14 +1133,14 @@ impl<'a> JsCx<'a> {
                     return None;
                 }
                 let fty = table.peeled(field.ty);
-                table.is_indirect(fty).then_some(fty)
+                (table.is_indirect(fty) && self.pod_flat_layout(fty).is_none()).then_some(fty)
             }
             _ => None,
         }
     }
 
-    /// True iff `obj.prop` accesses a non-union `TypeKind::Array` field of a bare indirect struct
-    /// (guaranteed to hold a genuine JS `Array`/`TypedArray` buffer).
+    /// True iff `obj.prop` accesses a non-union `TypeKind::Array` or `PodFlat` field of a bare
+    /// indirect struct (guaranteed to hold a genuine JS `Array`/`TypedArray` buffer).
     fn is_proven_array_struct_field_expr(&self, obj: &Expr, prop: &str, depth: u8) -> bool {
         let Some(struct_ty) = self.resolve_bare_struct_ty(obj, depth) else {
             return false;
@@ -1144,14 +1157,11 @@ impl<'a> JsCx<'a> {
         if self.table.crosses_transparent_union(field.ty) {
             return false;
         }
-        matches!(
-            value::kind(self.table, self.table.peeled(field.ty)),
-            Some(TypeKind::Array { .. })
-        )
+        self.flat_array_shape(field.ty).is_some()
     }
 
     /// True iff `v` traces through pure slice/pointer forwarding ops to a guaranteed object buffer
-    /// (a Rust array value, `NativeVec::as_slice`, or constant slice).
+    /// (a Rust array value, `PodFlat` value, `NativeVec::as_slice`, or constant slice).
     fn is_proven_object_slice_val(&self, mut v: ValueId) -> bool {
         let table = self.table;
         for _ in 0..8 {
@@ -1163,8 +1173,8 @@ impl<'a> JsCx<'a> {
                 OpKind::Const(_) => {
                     return matches!(
                         value::kind(table, table.peeled(self.func.values[v].ty)),
-                        Some(TypeKind::Reference { .. } | TypeKind::Array { .. })
-                    );
+                        Some(TypeKind::Reference { .. })
+                    ) || self.flat_array_shape(self.func.values[v].ty).is_some();
                 }
                 OpKind::Cast {
                     kind: CastKind::PointerCoercion | CastKind::Subtype,
@@ -1176,22 +1186,16 @@ impl<'a> JsCx<'a> {
                     path,
                     ..
                 } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
-                    if matches!(
-                        value::kind(table, table.peeled(self.func.values[*src].ty)),
-                        Some(TypeKind::Array { .. })
-                    ) {
+                    if self.flat_array_shape(self.func.values[*src].ty).is_some() {
                         return true;
                     }
                     v = *src;
                 }
                 OpKind::SliceView { ptr, .. } => {
                     let ptr_ty = self.func.values[*ptr].ty;
-                    if value::pointee_of(table, ptr_ty).is_some_and(|pt| {
-                        matches!(
-                            value::kind(table, table.peeled(pt)),
-                            Some(TypeKind::Array { .. })
-                        )
-                    }) {
+                    if value::pointee_of(table, ptr_ty)
+                        .is_some_and(|pt| self.flat_array_shape(pt).is_some())
+                    {
                         return true;
                     }
                     v = *ptr;
@@ -1268,7 +1272,7 @@ impl<'a> JsCx<'a> {
 
 fn is_definitely_number_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Num(_) => true,
         Expr::Unary(UnOp::Neg | UnOp::BitNot, _) => true,
         Expr::Binary(
             BinOp::Sub

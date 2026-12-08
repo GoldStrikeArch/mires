@@ -1465,3 +1465,346 @@ fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
         "BigInt.asUintN(128, a >> (BigInt(64) & 127n))"
     );
 }
+
+#[test]
+fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_narrowing() {
+    use crate::lower::js::{ItemSummary, Plan};
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+    let interns = Interns::default();
+    let t_u64 = TypeId(1);
+    let t_i64 = TypeId(2);
+    let t_u128 = TypeId(3);
+    let t_i128 = TypeId(4);
+    let mut table = TypeTable::new();
+    for (id, signed, width, size) in [
+        (1, false, IntWidth::W64, 8),
+        (2, true, IntWidth::W64, 8),
+        (3, false, IntWidth::W128, 16),
+        (4, true, IntWidth::W128, 16),
+    ] {
+        let mut d = scalar_desc(id, TypeKind::Integer { signed, width }, size, None);
+        d.js.int = Some(IntFacts { signed, width });
+        table.insert(d);
+    }
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 203,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_u64,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = Plan::default();
+    let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+    let cast = |cx: &mut JsCx<'_>, from: TypeId, to: TypeId| {
+        jsast::expr_to_string(
+            &cx.cast(CastKind::IntToInt, from, to, jsast::id("a"))
+                .unwrap(),
+        )
+    };
+    // Strictly lossless BigInt widenings elide redundant BigInt.asUintN/asIntN wrappers.
+    assert_eq!(cast(&mut cx, t_u64, t_u128), "a");
+    assert_eq!(cast(&mut cx, t_i64, t_i128), "a");
+    assert_eq!(cast(&mut cx, t_u64, t_i128), "a");
+    // Signed-to-unsigned widening MUST NOT elide: negative i64 wraps modulo 2^128.
+    assert_eq!(cast(&mut cx, t_i64, t_u128), "BigInt.asUintN(128, a)");
+    // Narrowing and same-width sign flips MUST keep wrapping masks.
+    assert_eq!(cast(&mut cx, t_u128, t_u64), "BigInt.asUintN(64, a)");
+    assert_eq!(cast(&mut cx, t_i128, t_i64), "BigInt.asIntN(64, a)");
+    assert_eq!(cast(&mut cx, t_u64, t_i64), "BigInt.asIntN(64, a)");
+    assert_eq!(cast(&mut cx, t_i64, t_u64), "BigInt.asUintN(64, a)");
+}
+
+#[test]
+fn pod_flat_aggregate_respects_offsets_and_field_order() {
+    use crate::lower::js::{ItemSummary, Plan, ProgramPlans};
+    use crate::opts::Opts;
+    use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use std::collections::BTreeMap;
+
+    let mut interns = Interns::default();
+    let f_hi = interns.intern_str("hi");
+    let f_lo = interns.intern_str("lo");
+    let f_head = interns.intern_str("head");
+    let f_tail = interns.intern_str("tail");
+    let s_pair = interns.intern_str("Pair");
+    let s_outer = interns.intern_str("Outer");
+
+    let t_u8 = TypeId(1);
+    let t_arr4 = TypeId(2);
+    let t_pair = TypeId(3);
+    let t_outer = TypeId(4);
+    let mut table = TypeTable::new();
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    table.insert(TypeDescriptor {
+        id: t_arr4,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_u8,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            peeled: t_arr4,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    });
+    let pair_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(f_hi),
+            ty: t_u8,
+            offset: 1,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(f_lo),
+            ty: t_u8,
+            offset: 0,
+        },
+    ];
+    table.insert(TypeDescriptor {
+        id: t_pair,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 301,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: s_pair,
+                fields: pair_fields.clone(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(2, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            peeled: t_pair,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: pair_fields,
+        },
+    });
+    let outer_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(f_head),
+            ty: t_pair,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(f_tail),
+            ty: t_arr4,
+            offset: 2,
+        },
+    ];
+    table.insert(TypeDescriptor {
+        id: t_outer,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 302,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: s_outer,
+                fields: outer_fields.clone(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(6, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            peeled: t_outer,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: outer_fields,
+        },
+    });
+
+    let mut layouts = BTreeMap::new();
+    layouts.insert(
+        t_pair,
+        PodFlatLayout {
+            elem: PodFlatElem::U8,
+            len: 2,
+            depth: 1,
+            fields: vec![
+                PodFlatFieldKind::ByteLeaf { offset: 1 },
+                PodFlatFieldKind::ByteLeaf { offset: 0 },
+            ],
+            nested_pod_flat: Vec::new(),
+        },
+    );
+    layouts.insert(
+        t_outer,
+        PodFlatLayout {
+            elem: PodFlatElem::U8,
+            len: 6,
+            depth: 2,
+            fields: vec![
+                PodFlatFieldKind::SubBytes {
+                    offset: 0,
+                    len: 2,
+                    ty: t_pair,
+                },
+                PodFlatFieldKind::SubBytes {
+                    offset: 2,
+                    len: 4,
+                    ty: t_arr4,
+                },
+            ],
+            nested_pod_flat: vec![t_pair],
+        },
+    );
+    let pod_flat = PodFlatPlan::from_layouts(layouts);
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 303,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_u8,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = Plan::default();
+    let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+    let opts = Opts::default();
+    let mut cx = JsCx::with_plans(
+        &func,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        ProgramPlans {
+            pod_flat: Some(&pod_flat),
+            ..ProgramPlans::default()
+        },
+    );
+
+    // Pure idents with permuted offsets place `lo` at index 0 and `hi` at index 1.
+    let pair_pure = cx
+        .aggregate(
+            t_pair,
+            0,
+            None,
+            vec![jsast::id("hi"), jsast::id("lo")],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&pair_pure),
+        "new Uint8Array([lo, hi])"
+    );
+
+    // Effectful fields with permuted offsets preserve declaration evaluation order (`f1()` before `f2()`).
+    let pair_eff = cx
+        .aggregate(
+            t_pair,
+            0,
+            None,
+            vec![
+                jsast::call(jsast::id("f1"), Vec::new()),
+                jsast::call(jsast::id("f2"), Vec::new()),
+            ],
+            None,
+        )
+        .unwrap();
+    let eff_js = jsast::expr_to_string(&pair_eff);
+    let pos1 = eff_js.find("f1()").expect("f1() present");
+    let pos2 = eff_js.find("f2()").expect("f2() present");
+    assert!(
+        pos1 < pos2,
+        "effectful fields must evaluate in declaration order: {eff_js}"
+    );
+    assert!(
+        eff_js.contains("new Uint8Array("),
+        "must construct Uint8Array: {eff_js}"
+    );
+
+    // Nested SubBytes struct constructs a flat `new Uint8Array(6)` and fills with `.set(...)`.
+    let outer_agg = cx
+        .aggregate(
+            t_outer,
+            0,
+            None,
+            vec![jsast::id("hd"), jsast::id("tl")],
+            None,
+        )
+        .unwrap();
+    let outer_js = jsast::expr_to_string(&outer_agg);
+    assert!(outer_js.contains("new Uint8Array(6)"), "{outer_js}");
+    assert!(outer_js.contains(".set(hd)"), "{outer_js}");
+    assert!(outer_js.contains(".set(tl, 2)"), "{outer_js}");
+    assert!(!outer_js.contains("head:"), "{outer_js}");
+}

@@ -9,35 +9,33 @@ export async function checkActivePollCleanup(program) {
     { name: "replacement-rhs", throwAt: 85, normal: [85, 84, 40, 85, 80], thrown: [85, 84, 80] },
   ];
   const rows = [];
-  for (const native of [false, true]) {
-    for (const [index, spec] of cases.entries()) {
-      for (const throwing of [false, true]) {
-        const trace = [], value = {}, error = {};
-        let injected = false, outcome;
-        globalThis.activePollNote = event => {
-          trace.push(event);
-          if (throwing && !injected && event === spec.throwAt) {
-            injected = true;
-            throw error;
-          }
-        };
-        try {
-          const promise = program.start(index, value, native);
-          promise.then(
-            result => { trace.push("resolve"); outcome = { ok: true, value: result }; },
-            result => { trace.push("reject"); outcome = { ok: false, value: result }; },
-          );
-        } catch (result) {
-          trace.push("throw");
-          outcome = { ok: false, value: result };
+  for (const [index, spec] of cases.entries()) {
+    for (const throwing of [false, true]) {
+      const trace = [], value = {}, error = {};
+      let injected = false, outcome;
+      globalThis.activePollNote = event => {
+        trace.push(event);
+        if (throwing && !injected && event === spec.throwAt) {
+          injected = true;
+          throw error;
         }
-        for (let step = 0; step < 40; step++) await Promise.resolve();
-        const expected = [...(throwing ? spec.thrown : spec.normal), throwing ? "reject" : "resolve"];
-        const identity = outcome?.value === (throwing ? error : value);
-        const passed = JSON.stringify(trace) === JSON.stringify(expected)
-          && identity && outcome?.ok === !throwing && injected === throwing;
-        rows.push({ case: spec.name, native, throwing, passed, trace, expected, identity, injected });
+      };
+      try {
+        const promise = program.start(index, value);
+        promise.then(
+          result => { trace.push("resolve"); outcome = { ok: true, value: result }; },
+          result => { trace.push("reject"); outcome = { ok: false, value: result }; },
+        );
+      } catch (result) {
+        trace.push("throw");
+        outcome = { ok: false, value: result };
       }
+      for (let step = 0; step < 40; step++) await Promise.resolve();
+      const expected = [...(throwing ? spec.thrown : spec.normal), throwing ? "reject" : "resolve"];
+      const identity = outcome?.value === (throwing ? error : value);
+      const passed = JSON.stringify(trace) === JSON.stringify(expected)
+        && identity && outcome?.ok === !throwing && injected === throwing;
+      rows.push({ case: spec.name, throwing, passed, trace, expected, identity, injected });
     }
   }
   return { passed: rows.every(row => row.passed), rows };

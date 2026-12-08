@@ -84,7 +84,6 @@ pub(crate) fn captured(value: &Expr) -> bool {
         value,
         Expr::Ident(_)
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)

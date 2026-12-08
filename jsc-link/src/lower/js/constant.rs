@@ -186,7 +186,15 @@ impl<'a> JsCx<'a> {
             return self.const_expr_at(tree, base, depth + 1);
         }
         match tree {
-            ConstTree::Unit => Ok(jsast::undefined()),
+            ConstTree::Unit => {
+                if let Some(layout) = self.pod_flat_layout(ty) {
+                    return Ok(jsast::new(
+                        jsast::id(layout.elem.ta_ctor()),
+                        vec![jsast::num(layout.len as f64)],
+                    ));
+                }
+                Ok(jsast::undefined())
+            }
             ConstTree::Scalar { bits, .. } => self.scalar_expr(*bits, ty),
             ConstTree::Str(id) => {
                 let text = interns.str(*id).unwrap_or("");
@@ -369,6 +377,9 @@ impl<'a> JsCx<'a> {
         }
         if let TypeKind::Pattern(base) = descriptor.kind {
             return self.scalar_expr_at(bits, base, depth + 1);
+        }
+        if let Some(layout) = self.pod_flat_layout(ty) {
+            return pod_flat_scalar_expr(bits, layout);
         }
         match &descriptor.kind {
             TypeKind::Bool => Ok(jsast::boolean(bits != 0)),
@@ -587,6 +598,9 @@ impl<'a> JsCx<'a> {
                 return Ok(empty);
             }
         }
+        if let Some(layout) = self.pod_flat_layout(ty) {
+            return self.pod_flat_aggregate_expr(fields, ty, layout, depth);
+        }
         match &descriptor.kind {
             TypeKind::Adt {
                 kind: AdtKind::Struct {
@@ -668,6 +682,262 @@ impl<'a> JsCx<'a> {
             other => Err(decline(
                 OpClass::Constant,
                 format!("aggregate constant at a `{other:?}` type"),
+            )),
+        }
+    }
+
+    /// Flattens a `ConstTree::Aggregate` of a `PodFlat` struct/tuple into a compact
+    /// `new Uint8Array(N)` / `new Uint8Array([...])` (or `Int8Array`) literal.
+    fn pod_flat_aggregate_expr(
+        &self,
+        fields: &[ConstTree],
+        ty: TypeId,
+        layout: &crate::plan::pod_flat::PodFlatLayout,
+        depth: u32,
+    ) -> Res<Expr> {
+        let len = usize::try_from(layout.len).map_err(|_| {
+            decline(
+                OpClass::Constant,
+                "PodFlat aggregate constant length overflows usize",
+            )
+        })?;
+        let mut out = vec![None; len];
+        self.flatten_pod_flat_aggregate_into(fields, ty, layout, 0, &mut out, depth)?;
+        let bytes: Vec<u8> = out
+            .into_iter()
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(|| {
+                decline(
+                    OpClass::Constant,
+                    "PodFlat aggregate constant did not initialize all bytes",
+                )
+            })?;
+        Ok(pod_flat_bytes_expr(&bytes, layout.elem))
+    }
+
+    fn flatten_pod_flat_aggregate_into(
+        &self,
+        fields: &[ConstTree],
+        ty: TypeId,
+        layout: &crate::plan::pod_flat::PodFlatLayout,
+        base_off: usize,
+        out: &mut [Option<u8>],
+        depth: u32,
+    ) -> Res<()> {
+        if depth > 256 {
+            return Err(decline(
+                OpClass::Constant,
+                "PodFlat constant tree deeper than 256 levels",
+            ));
+        }
+        let Some(desc) = self.table.get(ty) else {
+            return Err(decline(
+                OpClass::Constant,
+                "PodFlat aggregate constant at an unknown type",
+            ));
+        };
+        if fields.len() != layout.fields.len() {
+            return Err(decline(
+                OpClass::Constant,
+                format!(
+                    "PodFlat aggregate constant field count mismatch: got {}, expected {}",
+                    fields.len(),
+                    layout.fields.len()
+                ),
+            ));
+        }
+        let field_ty_at = |idx: usize| -> Option<TypeId> {
+            match &desc.kind {
+                TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                } => sfields.get(idx).map(|f| f.ty),
+                TypeKind::Tuple(elems) => elems.get(idx).copied(),
+                _ => None,
+            }
+        };
+        for (idx, (kind, tree)) in layout.fields.iter().zip(fields).enumerate() {
+            match *kind {
+                crate::plan::pod_flat::PodFlatFieldKind::Zst => {}
+                crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset }
+                | crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, .. } => {
+                    let field_ty = field_ty_at(idx).ok_or_else(|| {
+                        decline(
+                            OpClass::Constant,
+                            "PodFlat aggregate constant field descriptor missing",
+                        )
+                    })?;
+                    let off = usize::try_from(offset)
+                        .ok()
+                        .and_then(|o| base_off.checked_add(o))
+                        .ok_or_else(|| {
+                            decline(OpClass::Constant, "PodFlat constant field offset overflow")
+                        })?;
+                    self.flatten_pod_flat_tree_into(tree, field_ty, off, out, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flatten_pod_flat_tree_into(
+        &self,
+        tree: &ConstTree,
+        ty: TypeId,
+        base_off: usize,
+        out: &mut [Option<u8>],
+        depth: u32,
+    ) -> Res<()> {
+        if depth > 256 {
+            return Err(decline(
+                OpClass::Constant,
+                "PodFlat constant tree deeper than 256 levels",
+            ));
+        }
+        let Some(desc) = self.table.get(ty) else {
+            return Err(decline(
+                OpClass::Constant,
+                "PodFlat constant leaf type missing from the type table",
+            ));
+        };
+        if desc.layout.is_zst() {
+            return Ok(());
+        }
+        if let Some(inner) = desc.js.transparent {
+            if let ConstTree::Aggregate(fields) = tree {
+                if let TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                } = &desc.kind
+                {
+                    if fields.len() == sfields.len() {
+                        if let Some(sub) = fields.get(inner.field as usize) {
+                            let inner_size =
+                                desc.layout.size().and_then(|s| usize::try_from(s).ok());
+                            if let Some(sz) = inner_size {
+                                let mut trial = vec![None; sz];
+                                if self
+                                    .flatten_pod_flat_tree_into(
+                                        tree,
+                                        inner.ty,
+                                        0,
+                                        &mut trial,
+                                        depth + 1,
+                                    )
+                                    .is_ok()
+                                    && trial.iter().all(Option::is_some)
+                                {
+                                    let end = base_off.checked_add(sz).ok_or_else(|| {
+                                        decline(OpClass::Constant, "PodFlat byte slice overflow")
+                                    })?;
+                                    let dst = out.get_mut(base_off..end).ok_or_else(|| {
+                                        decline(
+                                            OpClass::Constant,
+                                            "PodFlat byte slice out of bounds",
+                                        )
+                                    })?;
+                                    dst.copy_from_slice(&trial);
+                                    return Ok(());
+                                }
+                            }
+                            return self.flatten_pod_flat_tree_into(
+                                sub,
+                                inner.ty,
+                                base_off,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            return self.flatten_pod_flat_tree_into(tree, inner.ty, base_off, out, depth + 1);
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            return self.flatten_pod_flat_tree_into(tree, base, base_off, out, depth + 1);
+        }
+        if let Some(sub_layout) = self.pod_flat_layout(ty) {
+            let sub_len = usize::try_from(sub_layout.len).map_err(|_| {
+                decline(
+                    OpClass::Constant,
+                    "PodFlat sub-layout length overflows usize",
+                )
+            })?;
+            return match tree {
+                ConstTree::Unit => fill_pod_flat_zeros(out, base_off, sub_len),
+                ConstTree::Scalar { bits, .. } => {
+                    unpack_pod_flat_scalar_into(*bits, out, base_off, sub_len)
+                }
+                ConstTree::Aggregate(sub_fields) => self.flatten_pod_flat_aggregate_into(
+                    sub_fields,
+                    ty,
+                    sub_layout,
+                    base_off,
+                    out,
+                    depth + 1,
+                ),
+                _ => Err(decline(
+                    OpClass::Constant,
+                    "unsupported ConstTree leaf inside PodFlat sub-aggregate",
+                )),
+            };
+        }
+        match &desc.kind {
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            } => {
+                let slot = out.get_mut(base_off).ok_or_else(|| {
+                    decline(OpClass::Constant, "PodFlat byte leaf offset out of bounds")
+                })?;
+                match tree {
+                    ConstTree::Unit => {
+                        *slot = Some(0);
+                        Ok(())
+                    }
+                    ConstTree::Scalar { bits, .. } => {
+                        *slot = Some((*bits & 0xFF) as u8);
+                        Ok(())
+                    }
+                    _ => Err(decline(
+                        OpClass::Constant,
+                        "unsupported ConstTree for PodFlat byte leaf",
+                    )),
+                }
+            }
+            TypeKind::Array { element, length } => {
+                let arr_len = usize::try_from(*length).map_err(|_| {
+                    decline(OpClass::Constant, "PodFlat array length overflows usize")
+                })?;
+                match tree {
+                    ConstTree::Unit => fill_pod_flat_zeros(out, base_off, arr_len),
+                    ConstTree::Scalar { bits, .. } => {
+                        unpack_pod_flat_scalar_into(*bits, out, base_off, arr_len)
+                    }
+                    ConstTree::Aggregate(elems) if elems.len() == arr_len => {
+                        for (i, el) in elems.iter().enumerate() {
+                            let off = base_off.checked_add(i).ok_or_else(|| {
+                                decline(OpClass::Constant, "PodFlat array element offset overflow")
+                            })?;
+                            self.flatten_pod_flat_tree_into(el, *element, off, out, depth + 1)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(decline(
+                        OpClass::Constant,
+                        "unsupported ConstTree for PodFlat byte array field",
+                    )),
+                }
+            }
+            _ => Err(decline(
+                OpClass::Constant,
+                "unexpected non-byte type inside PodFlat constant",
             )),
         }
     }
@@ -834,7 +1104,7 @@ impl<'a> JsCx<'a> {
         ) || matches!(
             &value,
             Expr::Array(elems) if !elems.is_empty()
-        );
+        ) || is_nonempty_byte_typed_array_new(&value);
         if !is_immut_ptr || !is_nonempty_container || !expr_hoistable_const_ref(&value, true) {
             return value;
         }
@@ -1313,7 +1583,113 @@ impl<'a> JsCx<'a> {
     }
 }
 
+fn is_core_location_path(name: &str) -> bool {
+    matches!(
+        name,
+        "core::panic::location::Location" | "core::panic::Location"
+    ) || name.starts_with("core::panic::location::Location<")
+        || name.starts_with("core::panic::Location<")
+}
+
+/// Checks in O(log |items|) whether `crate_id` belongs to Rust's `core` crate via `ItemId`'s
+/// `crate_id`-prefixed ordering in `ItemIndex` (`driver::item_index` sets `is_core` per crate).
+fn crate_is_core(items: &super::host::ItemIndex, crate_id: u64) -> bool {
+    let lo = rcgjs_object::jir::semantic::ItemId {
+        definition: DefinitionId {
+            crate_id,
+            local_hash: 0,
+        },
+        instantiation: 0,
+    };
+    let hi = rcgjs_object::jir::semantic::ItemId {
+        definition: DefinitionId {
+            crate_id,
+            local_hash: u64::MAX,
+        },
+        instantiation: u128::MAX,
+    };
+    items
+        .range(lo..=hi)
+        .next()
+        .is_some_and(|(_, entry)| entry.is_core)
+}
+
+/// Fast path for programs linked against `core`: scans only `struct Location` descriptors with
+/// `>= 3` fields (matching `core::panic::Location` via qualified path or O(log N) `crate_is_core`
+/// lookup), avoiding `pointee_of`/`is_int` on all other structs and eliminating per-function
+/// linear scans over `env.func` and the whole-program `ItemIndex`.
+fn try_unique_core_location_keys(
+    env: &super::LowerEnv<'_>,
+) -> Res<Option<(String, bool, String, String)>> {
+    let types = env.table;
+    let interns = env.interns;
+    let mut found: Option<(String, bool, String, String)> = None;
+    for descriptor in types.descriptors() {
+        let TypeKind::Adt {
+            def,
+            kind: AdtKind::Struct { name, fields },
+            ..
+        } = &descriptor.kind
+        else {
+            continue;
+        };
+        if fields.len() < 3 {
+            continue;
+        }
+        let is_named_location = interns.str(*name) == Some("Location");
+        let is_core_path = descriptor
+            .name
+            .and_then(|id| interns.str(id))
+            .is_some_and(is_core_location_path);
+        if !is_core_path && !(is_named_location && crate_is_core(env.items, def.crate_id)) {
+            continue;
+        }
+        let is_int = |ty: TypeId| {
+            types.int_info(ty).is_some()
+                || matches!(
+                    types.get(types.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Integer { .. })
+                )
+        };
+        if !(is_int(fields[1].ty) && is_int(fields[2].ty)) {
+            continue;
+        }
+        if !value::pointee_of(types, fields[0].ty)
+            .is_some_and(|pointee| value::is_str(types, pointee))
+        {
+            continue;
+        }
+        let key_name = |key: FieldKey| -> Res<Option<String>> {
+            match key {
+                FieldKey::Name(id) => Ok(interns.str(id).map(str::to_owned)),
+                FieldKey::Index(index) => Ok(Some(format!("_{index}"))),
+                FieldKey::Transparent => Err(decline(
+                    OpClass::Constant,
+                    "a named field of a zero-sized aggregate has no key in the type table",
+                )),
+            }
+        };
+        let file_is_mut_str = value::is_mut_str_ptr(types, fields[0].ty);
+        if let (Some(k0), Some(k1), Some(k2)) = (
+            key_name(fields[0].key)?,
+            key_name(fields[1].key)?,
+            key_name(fields[2].key)?,
+        ) {
+            let keys = (k0, file_is_mut_str, k1, k2);
+            match &found {
+                None => found = Some(keys),
+                Some(prev) if *prev == keys => {}
+                Some(_) => return Ok(None),
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn compute_location_field_keys(env: &super::LowerEnv<'_>) -> Res<(String, bool, String, String)> {
+    if let Some(keys) = try_unique_core_location_keys(env)? {
+        return Ok(keys);
+    }
     let candidates = collect_location_candidates(env.table, env.interns, true)?;
     if candidates.is_empty() {
         return Err(decline(
@@ -1480,10 +1856,13 @@ fn collect_location_candidates<'a>(
         if fields.len() < 3 {
             continue;
         }
+        // Check cheap integer fields (`line`, `col`) before calling `pointee_of` (`ptr_info`).
+        if !(is_int(fields[1].ty) && is_int(fields[2].ty)) {
+            continue;
+        }
         let file_points_at_str = value::pointee_of(types, fields[0].ty)
             .is_some_and(|pointee| value::is_str(types, pointee));
-        let ints = is_int(fields[1].ty) && is_int(fields[2].ty);
-        if !file_points_at_str || !ints {
+        if !file_points_at_str {
             continue;
         }
         let file_is_mut_str = value::is_mut_str_ptr(types, fields[0].ty);
@@ -1536,13 +1915,6 @@ fn select_location_field_keys(
         }
     }
 
-    let is_core_location_path = |name: &str| {
-        matches!(
-            name,
-            "core::panic::location::Location" | "core::panic::Location"
-        ) || name.starts_with("core::panic::location::Location<")
-            || name.starts_with("core::panic::Location<")
-    };
     if let Some(keys) = unanimous_location_keys(
         candidates
             .iter()
@@ -1607,6 +1979,123 @@ pub(crate) fn resolve_location_field_keys(
     ))
 }
 
+fn pod_flat_bytes_expr(bytes: &[u8], elem: crate::plan::pod_flat::PodFlatElem) -> Expr {
+    let ctor = jsast::id(elem.ta_ctor());
+    if bytes.iter().all(|&b| b == 0) {
+        return jsast::new(ctor, vec![jsast::num(bytes.len() as f64)]);
+    }
+    let items = bytes
+        .iter()
+        .map(|&b| {
+            if elem.signed() {
+                jsast::num(f64::from(b as i8))
+            } else {
+                jsast::num(f64::from(b))
+            }
+        })
+        .collect();
+    jsast::new(ctor, vec![jsast::array(items)])
+}
+
+fn pod_flat_scalar_expr(bits: u128, layout: &crate::plan::pod_flat::PodFlatLayout) -> Res<Expr> {
+    if layout.len > 16 {
+        return Err(decline(
+            OpClass::Constant,
+            "scalar constant for PodFlat type wider than 16 bytes",
+        ));
+    }
+    let len = layout.len as usize;
+    if bits == 0 {
+        return Ok(jsast::new(
+            jsast::id(layout.elem.ta_ctor()),
+            vec![jsast::num(len as f64)],
+        ));
+    }
+    let mut bytes = Vec::with_capacity(len);
+    for i in 0..len {
+        bytes.push(((bits >> (8 * i)) & 0xFF) as u8);
+    }
+    Ok(pod_flat_bytes_expr(&bytes, layout.elem))
+}
+
+fn fill_pod_flat_zeros(out: &mut [Option<u8>], base_off: usize, len: usize) -> Res<()> {
+    let end = base_off
+        .checked_add(len)
+        .ok_or_else(|| decline(OpClass::Constant, "PodFlat zero-fill range overflow"))?;
+    let dst = out
+        .get_mut(base_off..end)
+        .ok_or_else(|| decline(OpClass::Constant, "PodFlat zero-fill out of bounds"))?;
+    dst.fill(Some(0));
+    Ok(())
+}
+
+fn unpack_pod_flat_scalar_into(
+    bits: u128,
+    out: &mut [Option<u8>],
+    base_off: usize,
+    len: usize,
+) -> Res<()> {
+    if len > 16 {
+        return Err(decline(
+            OpClass::Constant,
+            "scalar constant inside PodFlat wider than 16 bytes",
+        ));
+    }
+    let end = base_off
+        .checked_add(len)
+        .ok_or_else(|| decline(OpClass::Constant, "PodFlat scalar range overflow"))?;
+    let dst = out
+        .get_mut(base_off..end)
+        .ok_or_else(|| decline(OpClass::Constant, "PodFlat scalar out of bounds"))?;
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = Some(((bits >> (8 * i)) & 0xFF) as u8);
+    }
+    Ok(())
+}
+
+fn is_pure_byte_typed_array_new(expr: &Expr, allow_bigint: bool) -> bool {
+    let Expr::New(callee, args) = expr else {
+        return false;
+    };
+    if !matches!(
+        callee.as_ref(),
+        Expr::Ident(name) if name == "Uint8Array" || name == "Int8Array"
+    ) {
+        return false;
+    }
+    match args.as_slice() {
+        [arg] => arg.as_value().is_some_and(|a| match a {
+            Expr::Num(_) => true,
+            Expr::Array(elems) => elems.iter().all(|e| {
+                e.as_value()
+                    .is_some_and(|e| expr_hoistable_const_ref(e, allow_bigint))
+            }),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn is_nonempty_byte_typed_array_new(expr: &Expr) -> bool {
+    let Expr::New(callee, args) = expr else {
+        return false;
+    };
+    if !matches!(
+        callee.as_ref(),
+        Expr::Ident(name) if name == "Uint8Array" || name == "Int8Array"
+    ) {
+        return false;
+    }
+    match args.as_slice() {
+        [arg] => arg.as_value().is_some_and(|a| match a {
+            Expr::Num(n) => *n > 0.0,
+            Expr::Array(elems) => !elems.is_empty(),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Returns `true` when `tree` depends only on literals and hoisted `function` declarations
 /// (never `let` statics), so it is safe to evaluate in a module-level `const`.
 fn const_tree_pure_for_hoist(tree: &ConstTree) -> bool {
@@ -1639,7 +2128,6 @@ fn const_tree_pure_for_hoist(tree: &ConstTree) -> bool {
 fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::Str(_)
         | Expr::Bool(_)
         | Expr::Undefined
@@ -1664,6 +2152,7 @@ fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
                         .is_some_and(|a| expr_hoistable_const_ref(a, allow_bigint))
                 })
         }
+        Expr::New(_, _) if is_pure_byte_typed_array_new(expr, allow_bigint) => true,
         _ => false,
     }
 }
@@ -2149,6 +2638,379 @@ mod tests {
         assert!(
             u32_js.starts_with("{ $b: $ms$h"),
             "expected u32 slice backing array to keep `$ms$h` prefix: {u32_js}"
+        );
+    }
+
+    fn build_pod_flat_const_fixture() -> (
+        Interns,
+        SliceFixtureTypes,
+        crate::plan::pod_flat::PodFlatPlan,
+    ) {
+        use std::collections::BTreeMap;
+
+        use rcgjs_object::jir::types::{AdtMeta, FieldDescriptor};
+
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+
+        let (mut interns, tys) = build_slice_fixture_interns();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let u8_ty = TypeId(201);
+        let i8_ty = TypeId(202);
+        let arr2_u8 = TypeId(203);
+        let leaf_odd = TypeId(204);
+        let nested_flat = TypeId(205);
+        let ref_nested_flat = TypeId(206);
+        let i8_flat = TypeId(207);
+
+        let k_p1 = interns.intern_str("parent1");
+        let k_p2 = interns.intern_str("parent2");
+        let k_data = interns.intern_str("data");
+        let k_arr = interns.intern_str("arr");
+        let k_zst = interns.intern_str("zst");
+        let n_leaf = interns.intern_str("OddLeaf");
+        let n_nested = interns.intern_str("NestedFlat");
+        let n_i8 = interns.intern_str("SignedFlat");
+
+        interns.intern_type(mk_desc(
+            u8_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            sized(1, 1),
+            false,
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+        ));
+        interns.intern_type(mk_desc(
+            i8_ty,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            sized(1, 1),
+            false,
+            Some(IntFacts {
+                signed: true,
+                width: IntWidth::W8,
+            }),
+        ));
+        interns.intern_type(mk_desc(
+            arr2_u8,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 2,
+            },
+            sized(2, 1),
+            true,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            leaf_odd,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_leaf,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p1),
+                            ty: tys.unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_data),
+                            ty: u8_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            sized(1, 1),
+            true,
+            None,
+        ));
+        // Deliberately store declaration fields out of offset order to verify offset flattening!
+        interns.intern_type(mk_desc(
+            nested_flat,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_nested,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p2),
+                            ty: u8_ty,
+                            offset: 3,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_arr),
+                            ty: arr2_u8,
+                            offset: 1,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_zst),
+                            ty: tys.unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p1),
+                            ty: leaf_odd,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            sized(4, 1),
+            true,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            ref_nested_flat,
+            TypeKind::Reference {
+                pointee: nested_flat,
+                mutable: false,
+            },
+            sized(4, 4),
+            false,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            i8_flat,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: n_i8,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p1),
+                            ty: i8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p2),
+                            ty: i8_ty,
+                            offset: 1,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            sized(2, 1),
+            true,
+            None,
+        ));
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            leaf_odd,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 1,
+                depth: 1,
+                fields: vec![
+                    PodFlatFieldKind::Zst,
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        layouts.insert(
+            nested_flat,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 2,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 3 },
+                    PodFlatFieldKind::SubBytes {
+                        offset: 1,
+                        len: 2,
+                        ty: arr2_u8,
+                    },
+                    PodFlatFieldKind::Zst,
+                    PodFlatFieldKind::SubBytes {
+                        offset: 0,
+                        len: 1,
+                        ty: leaf_odd,
+                    },
+                ],
+                nested_pod_flat: vec![leaf_odd],
+            },
+        );
+        layouts.insert(
+            i8_flat,
+            PodFlatLayout {
+                elem: PodFlatElem::I8,
+                len: 2,
+                depth: 1,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                    PodFlatFieldKind::ByteLeaf { offset: 1 },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        (interns, tys, PodFlatPlan::from_layouts(layouts))
+    }
+
+    #[test]
+    fn pod_flat_flattens_nested_aggregates_scalars_and_hoists_immutable_refs() {
+        let (interns, tys, pf) = build_pod_flat_const_fixture();
+        let leaf_odd = TypeId(204);
+        let nested_flat = TypeId(205);
+        let ref_nested_flat = TypeId(206);
+        let i8_flat = TypeId(207);
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            instantiation: 1,
+        };
+        let func = Func {
+            item: item_id,
+            sig: Signature {
+                arguments: Vec::new(),
+                result: tys.unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+            cells: IndexVec::new(),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_pf"), None);
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            item_id,
+            host::ItemEntry {
+                name: "test_pf".to_owned(),
+                params: Some(0),
+                result: Some(tys.unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                pod_flat: Some(&pf),
+                ..ProgramPlans::default()
+            },
+        );
+
+        // 1. Nested Aggregate flattens by offset (`leaf_odd` at 0, `arr2_u8` at 1..3, `p2` at 3).
+        let nested_tree = ConstTree::Aggregate(vec![
+            ConstTree::Scalar { bits: 40, bytes: 1 },
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar { bits: 20, bytes: 1 },
+                ConstTree::Scalar { bits: 30, bytes: 1 },
+            ]),
+            ConstTree::Unit,
+            ConstTree::Scalar { bits: 10, bytes: 1 },
+        ]);
+        assert_eq!(
+            jsast::expr_to_string(&cx.const_expr(&nested_tree, nested_flat).unwrap()),
+            "new Uint8Array([10, 20, 30, 40])"
+        );
+
+        // 2. All-zero Aggregate compacts to `new Uint8Array(4)`.
+        let zero_tree = ConstTree::Aggregate(vec![
+            ConstTree::Scalar { bits: 0, bytes: 1 },
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar { bits: 0, bytes: 1 },
+                ConstTree::Scalar { bits: 0, bytes: 1 },
+            ]),
+            ConstTree::Unit,
+            ConstTree::Scalar { bits: 0, bytes: 1 },
+        ]);
+        assert_eq!(
+            jsast::expr_to_string(&cx.const_expr(&zero_tree, nested_flat).unwrap()),
+            "new Uint8Array(4)"
+        );
+
+        // 3. Scalar on 1-byte leaf struct and multi-byte signed struct unpacks LE bytes.
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.const_expr(&ConstTree::Scalar { bits: 77, bytes: 1 }, leaf_odd)
+                    .unwrap()
+            ),
+            "new Uint8Array([77])"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.const_expr(&ConstTree::Scalar { bits: 0, bytes: 1 }, leaf_odd)
+                    .unwrap()
+            ),
+            "new Uint8Array(1)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.const_expr(
+                    &ConstTree::Scalar {
+                        bits: 0x80ff,
+                        bytes: 2
+                    },
+                    i8_flat
+                )
+                .unwrap()
+            ),
+            "new Int8Array([-1, -128])"
+        );
+
+        // 4. Unit (uninit) emits zeroed TypedArray.
+        assert_eq!(
+            jsast::expr_to_string(&cx.const_expr(&ConstTree::Unit, nested_flat).unwrap()),
+            "new Uint8Array(4)"
+        );
+
+        // 5. Immutable `&'static NestedFlat` hoists to `$cr$h*`.
+        let ref_expr = cx
+            .const_expr(
+                &ConstTree::Reference(Box::new(nested_tree)),
+                ref_nested_flat,
+            )
+            .unwrap();
+        let ref_js = jsast::expr_to_string(&ref_expr);
+        assert!(
+            ref_js.starts_with("$cr$h"),
+            "immutable &'static PodFlat must hoist to $cr$h*: {ref_js}"
+        );
+        assert_eq!(
+            jsast::expr_to_string(cx.state.hoisted_consts.values().next().unwrap()),
+            "new Uint8Array([10, 20, 30, 40])"
         );
     }
 }

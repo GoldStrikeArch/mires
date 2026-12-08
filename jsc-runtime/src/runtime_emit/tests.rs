@@ -224,7 +224,6 @@ fn emit_full_shim_includes_new_std_helpers() {
     for helper in [
         "js_eprint_str",
         "js_panic_error",
-        "js_throw_error",
         "js_now_ms",
         "js_epoch_ms",
         "js_catch_unwind",
@@ -922,7 +921,6 @@ fn render_shim_emits_function_var_const_without_let_rt_bindings() {
             "sfp",
             "is_abort",
             "_put",
-            "host_future_async",
             "_typed_array",
         ]),
         RuntimeFormat::EsmModule,
@@ -939,7 +937,6 @@ fn render_shim_emits_function_var_const_without_let_rt_bindings() {
     assert!(out.contains("var $rt__bsub_prop = null;"), "{out}");
     assert!(out.contains("const $rt__boxes = (() => {"), "{out}");
     assert!(out.contains("const $rt__typed_array ="), "{out}");
-    assert!(out.contains("const $rt_host_future_async = async"), "{out}");
     assert!(out.contains("function $rt_bstr_bytes_const(s) {"), "{out}");
     assert!(
         out.contains("function $rt_sfp(p, len) { return p &&"),

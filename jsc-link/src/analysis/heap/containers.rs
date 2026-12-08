@@ -2,7 +2,7 @@
 //! TypedArray element planning, `packed_arr_vec_types` planning, and post-SSA Smi `u32` field
 //! filtering.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root, ValueId};
@@ -15,6 +15,7 @@ use rcgjs_object::jir::types::{
 };
 
 use crate::analysis::byte_views::reachable_blocks;
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
@@ -662,7 +663,6 @@ pub fn peeled_typed_array_kind(
 pub fn ta_zero_is_numeric_zero(table: &TypeTable, interns: &Interns, elem: TypeId) -> bool {
     match value::zero_value_for_heap(table, interns, elem, false, false) {
         Some(mires_jsast::jsast::Expr::Num(n)) => n == 0.0 && n.is_sign_positive(),
-        Some(mires_jsast::jsast::Expr::RawNum(s)) => s == "0",
         _ => false,
     }
 }
@@ -842,14 +842,56 @@ fn arr_global_vec_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option
     Some(peeled)
 }
 
+fn peel_simple_wrapper_to_leaf(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..8 {
+        let desc = table.get(ty)?;
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => return None,
+            TypeKind::Tuple(elems) if elems.is_empty() => return None,
+            TypeKind::Tuple(elems) if elems.len() == 1 => ty = elems[0],
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            } => ty = *element,
+            _ => return Some(ty),
+        }
+    }
+    Some(ty)
+}
+
+/// Memoizes [`collect_embedded_arr_vecs`] per `(TypeTableKey, TypeId)` across functions in a
+/// single immutable scan.
+#[derive(Default)]
+pub(super) struct EmbeddedArrVecCache {
+    entries: HashMap<(TypeTableKey, TypeId), Vec<TypeId>>,
+}
+
 pub(super) fn collect_embedded_arr_vecs(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     out: &mut BTreeSet<TypeId>,
 ) {
+    let Some(root) = peel_simple_wrapper_to_leaf(table, ty) else {
+        return;
+    };
     table.visit_types(
-        ty,
+        root,
         rcgjs_object::jir::types::TypeWalk::ThroughPointers,
         &mut |cur| {
             if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
@@ -857,6 +899,33 @@ pub(super) fn collect_embedded_arr_vecs(
             }
         },
     );
+}
+
+pub(super) fn collect_embedded_arr_vecs_cached(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    cache: &mut EmbeddedArrVecCache,
+    out: &mut BTreeSet<TypeId>,
+) {
+    let Some(root) = peel_simple_wrapper_to_leaf(table, ty) else {
+        return;
+    };
+    let key = (TypeTableKey::of(table), root);
+    let found = cache.entries.entry(key).or_insert_with(|| {
+        let mut local = BTreeSet::new();
+        table.visit_types(
+            root,
+            rcgjs_object::jir::types::TypeWalk::ThroughPointers,
+            &mut |cur| {
+                if let Some(vec_ty) = arr_global_vec_ty(table, interns, cur) {
+                    local.insert(vec_ty);
+                }
+            },
+        );
+        local.into_iter().collect()
+    });
+    out.extend(found.iter().copied());
 }
 
 fn native_vec_call_vec_ty(
@@ -899,12 +968,13 @@ fn record_place_arr_vec_field_crossings(
     });
 }
 
-pub(super) fn scan_func_for_packed_arr_vecs(
+pub(super) fn scan_func_for_packed_arr_vecs_cached(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
     candidates: &mut BTreeSet<TypeId>,
     disqualified: &mut BTreeSet<TypeId>,
+    cache: &mut EmbeddedArrVecCache,
 ) {
     use rcgjs_object::jir::semantic::StandardOperation as SO;
 
@@ -948,12 +1018,24 @@ pub(super) fn scan_func_for_packed_arr_vecs(
                     ) {
                         for &arg in args {
                             if let Some(ty) = func.ty(arg) {
-                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                                collect_embedded_arr_vecs_cached(
+                                    table,
+                                    interns,
+                                    ty,
+                                    cache,
+                                    disqualified,
+                                );
                             }
                         }
                         if let Some(res) = op.result {
                             if let Some(ty) = func.ty(res) {
-                                collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                                collect_embedded_arr_vecs_cached(
+                                    table,
+                                    interns,
+                                    ty,
+                                    cache,
+                                    disqualified,
+                                );
                             }
                         }
                     }
@@ -985,7 +1067,13 @@ pub(super) fn scan_func_for_packed_arr_vecs(
                 OpKind::Const(_) => {
                     if let Some(res) = op.result {
                         if let Some(ty) = func.ty(res) {
-                            collect_embedded_arr_vecs(table, interns, ty, disqualified);
+                            collect_embedded_arr_vecs_cached(
+                                table,
+                                interns,
+                                ty,
+                                cache,
+                                disqualified,
+                            );
                         }
                     }
                 }

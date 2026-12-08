@@ -194,7 +194,6 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
     match expr {
         Expr::Ident(name) => name != param,
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -679,7 +678,6 @@ impl Visit for AliasFacts {
                 self.visit_stmts(body);
                 self.visit_stmts(handler);
             }
-            Stmt::Raw(_) => self.opaque = true,
             _ => walk_stmt(self, stmt),
         }
     }

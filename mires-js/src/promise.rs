@@ -7,8 +7,8 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
 use crate::{
-    js_bindings, native_promise_from_future, on_settled, promise_from_future, task, HostCallReturn,
-    HostHandle, HostReturn, HostValue, JsValue,
+    js_bindings, on_settled, promise_from_future, task, HostCallReturn, HostHandle, HostReturn,
+    HostValue, JsValue,
 };
 
 /// A native JavaScript `Promise`.
@@ -324,19 +324,6 @@ where
     F: Future<Output = Result<JsValue, JsValue>> + 'static,
 {
     promise_from_future(future)
-}
-
-/// Converts a Rust future with an explicit native-async continuation driver.
-///
-/// This is a focused compiler trial. It retains the Rust future state machine and its exact poll
-/// and drop callbacks, but schedules later polls through one JavaScript `async` function instead
-/// of the default queued-microtask driver. [`future_to_promise`] remains the production baseline.
-#[must_use]
-pub fn future_to_native_promise<F>(future: F) -> JsValue
-where
-    F: Future<Output = Result<JsValue, JsValue>> + 'static,
-{
-    native_promise_from_future(future)
 }
 
 /// Shared completion state between a [`YieldTask`] and its scheduled browser task.

@@ -296,7 +296,13 @@ fn judge(objects: &[(String, RawObject)], mut group: Group) -> Group {
     }
     let normalized: Vec<NormalizedBody> = bodies
         .iter()
-        .map(|(_, entry, body, _)| NormalizedBody::of(body, &objects[entry.object].1.interns))
+        .map(|(_, entry, body, _)| {
+            let interns = objects[entry.object]
+                .1
+                .interns()
+                .expect("object interns verified during decode_verified");
+            NormalizedBody::of(body, interns)
+        })
         .collect();
     let normalized_hashes: Vec<Hash128> = normalized.iter().map(NormalizedBody::hash).collect();
     group.hashes = vec![None; group.entries.len()];
@@ -365,7 +371,13 @@ fn item_path(objects: &[(String, RawObject)], entry: Entry) -> String {
         .origins(summary)
         .ok()
         .flatten()
-        .and_then(|origins| object.interns.str(origins.item_path).map(str::to_owned))
+        .and_then(|origins| {
+            object
+                .interns()
+                .ok()
+                .and_then(|interns| interns.str(origins.item_path))
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "?".to_owned());
     format!("{label} :: {path}")
 }

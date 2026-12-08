@@ -36,6 +36,9 @@ use std::str::FromStr;
 pub enum Profile {
     /// Fastest compile with optimizer and minification disabled.
     Dev,
+    /// ThinLTO incremental release policy (parallel/incremental release links).
+    #[cfg_attr(feature = "serde", serde(alias = "fast-release"))]
+    ReleaseFast,
     /// Speed-oriented release policy (default for Cargo release builds).
     #[cfg_attr(
         feature = "serde",
@@ -47,11 +50,12 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// Canonical CLI spelling of this profile (`"dev"`, `"release-speed"`, or `"release-size"`).
+    /// Canonical CLI spelling of this profile (`"dev"`, `"release-fast"`, `"release-speed"`, or `"release-size"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
+            Self::ReleaseFast => "release-fast",
             Self::ReleaseSpeed => "release-speed",
             Self::ReleaseSize => "release-size",
         }
@@ -62,6 +66,7 @@ impl Profile {
     pub const fn backend_arg(self) -> &'static str {
         match self {
             Self::Dev => "js-profile=dev",
+            Self::ReleaseFast => "js-profile=release-fast",
             Self::ReleaseSpeed => "js-profile=release-speed",
             Self::ReleaseSize => "js-profile=release-size",
         }
@@ -69,11 +74,13 @@ impl Profile {
 
     /// Parse a profile from its CLI or backend spelling.
     ///
-    /// Accepts `"release"` and legacy `"release-balanced"` as aliases for [`Profile::ReleaseSpeed`].
+    /// Accepts `"fast-release"` as an alias for [`Profile::ReleaseFast`], and `"release"` and
+    /// legacy `"release-balanced"` as aliases for [`Profile::ReleaseSpeed`].
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
+            "release-fast" | "fast-release" => Some(Self::ReleaseFast),
             "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
             _ => None,
@@ -83,7 +90,10 @@ impl Profile {
     /// Whether this profile enables release optimizations and minification.
     #[must_use]
     pub const fn is_release(self) -> bool {
-        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
+        matches!(
+            self,
+            Self::ReleaseFast | Self::ReleaseSpeed | Self::ReleaseSize
+        )
     }
 
     /// Emit-affecting options implied by this profile, in application order.
@@ -94,7 +104,7 @@ impl Profile {
     #[must_use]
     pub const fn emit_args(self) -> &'static [&'static str] {
         match self {
-            Self::Dev | Self::ReleaseSpeed | Self::ReleaseSize => &[],
+            Self::Dev | Self::ReleaseFast | Self::ReleaseSpeed | Self::ReleaseSize => &[],
         }
     }
 }
@@ -399,7 +409,7 @@ impl PanicFmt {
     pub const fn default_for_profile(profile: Profile) -> Self {
         match profile {
             Profile::Dev => Self::Full,
-            Profile::ReleaseSpeed | Profile::ReleaseSize => Self::Minimal,
+            Profile::ReleaseFast | Profile::ReleaseSpeed | Profile::ReleaseSize => Self::Minimal,
         }
     }
 }
@@ -956,6 +966,12 @@ mod tests {
         for (profile, name, arg, release) in [
             (Profile::Dev, "dev", "js-profile=dev", false),
             (
+                Profile::ReleaseFast,
+                "release-fast",
+                "js-profile=release-fast",
+                true,
+            ),
+            (
                 Profile::ReleaseSpeed,
                 "release-speed",
                 "js-profile=release-speed",
@@ -975,6 +991,7 @@ mod tests {
             assert_eq!(profile.emit_args(), &[] as &[&str]);
             assert_eq!(Profile::parse(name), Some(profile));
         }
+        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
         assert_eq!(
             Profile::parse("release-balanced"),
@@ -1064,6 +1081,10 @@ mod tests {
         assert_eq!(PanicFmt::parse("other"), None);
         assert_eq!(PanicFmt::default_for_profile(Profile::Dev), PanicFmt::Full);
         assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseFast),
+            PanicFmt::Minimal
+        );
+        assert_eq!(
             PanicFmt::default_for_profile(Profile::ReleaseSpeed),
             PanicFmt::Minimal
         );
@@ -1102,6 +1123,8 @@ mod tests {
         for profile in [
             "dev",
             "release",
+            "release-fast",
+            "fast-release",
             "release-speed",
             "release-size",
             "release-balanced",

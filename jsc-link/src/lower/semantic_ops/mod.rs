@@ -617,7 +617,7 @@ pub(crate) fn item_origin_info<'a>(item: &'a LinkItem, interns: &'a Interns) -> 
         .jir
         .origins()
         .and_then(|o| interns.str(o.item_path))
-        .unwrap_or("");
+        .unwrap_or(item.debug_path.as_str());
     (item.crate_name.as_str(), path)
 }
 

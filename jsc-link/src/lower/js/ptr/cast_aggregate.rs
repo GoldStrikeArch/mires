@@ -13,9 +13,11 @@ use super::super::ast_util::{is_one_num, is_zero_num};
 use super::super::value::{self, size_of};
 use super::super::{decline, shim_call, JsCx, Res};
 use super::cast::{type_fp, CAST_DEPTH};
+use super::use_index::Offset0CastMode;
 use super::{
     is_non_object_literal, parse_slot_literal, peel_seq, prop_access, scalar_int_le_spec,
-    sequenced_vec, ScaledSlotExpr, SlotExpr, SlotLiteralKind, WindowSlotExpr,
+    sequenced, sequenced_vec, unwrap_rt_box, ScaledSlotExpr, SlotExpr, SlotLiteralKind,
+    WindowSlotExpr,
 };
 
 impl<'a> JsCx<'a> {
@@ -50,10 +52,11 @@ impl<'a> JsCx<'a> {
         allow_temp: bool,
     ) -> Option<Expr> {
         let table = self.table;
+        if self.pod_flat_layout(from).is_some() || self.pod_flat_layout(to).is_some() {
+            return None;
+        }
         if !(to_size == 1 && !table.is_indirect(to)) {
-            if let Some((count, dag)) =
-                super::super::pod_codec::classify_pod_elem_dag(table, self.interns, from, to, true)
-            {
+            if let Some((count, dag)) = self.classify_pod_elem_dag(from, to, true) {
                 if count == 1 && allow_temp {
                     if let Some(folded) =
                         self.fold_single_field_pod_elem_view(from, to, value, &dag)
@@ -68,9 +71,7 @@ impl<'a> JsCx<'a> {
             }
         }
         if !(from_size == 1 && !table.is_indirect(from)) {
-            if let Some((count, dag)) =
-                super::super::pod_codec::classify_pod_elem_dag(table, self.interns, to, from, true)
-            {
+            if let Some((count, dag)) = self.classify_pod_elem_dag(to, from, true) {
                 let view_call = |p: Expr| {
                     shim_call(
                         ShimHelper::PodUnelemView,
@@ -114,16 +115,8 @@ impl<'a> JsCx<'a> {
             }
         }
         if from != to && from_size >= to_size {
-            if let Some((leaf_ty, from_cnt, from_dag)) =
-                super::super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, from)
-            {
-                if let Some((to_cnt, to_dag)) = super::super::pod_codec::classify_pod_elem_dag(
-                    table,
-                    self.interns,
-                    to,
-                    leaf_ty,
-                    true,
-                ) {
+            if let Some((leaf_ty, from_cnt, from_dag)) = self.classify_pod_elem_dag_auto(from) {
+                if let Some((to_cnt, to_dag)) = self.classify_pod_elem_dag(to, leaf_ty, true) {
                     let elems = shim_call(
                         ShimHelper::PodElemView,
                         vec![value.clone(), jsast::num(from_cnt as f64), from_dag],
@@ -136,6 +129,164 @@ impl<'a> JsCx<'a> {
             }
         }
         None
+    }
+
+    /// Lowers a proven non-arithmetic, non-escaping offset-0 `*Struct -> *Field0` cast directly
+    /// to a plain field slot `{ $b: ..., $o: last_key }`, avoiding `pod_elem_view` Proxy
+    /// allocations on hot paths while preserving uninitialized-slot write fallbacks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards cast metadata alongside resolved offset-0 field chain and access mode"
+    )]
+    fn emit_non_arithmetic_offset0_cast(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        keys: &[FieldKey],
+        mode: Offset0CastMode,
+        value: Expr,
+    ) -> Expr {
+        let access_field =
+            |interns: &rcgjs_object::jir::Interns, base: Expr, key: FieldKey| -> Expr {
+                match key {
+                    FieldKey::Name(name) => prop_access(base, interns.str(name).unwrap_or("")),
+                    FieldKey::Index(idx) => jsast::index(base, jsast::num(idx as f64)),
+                    FieldKey::Transparent => base,
+                }
+            };
+        let is_obj_expr = |e: &Expr| {
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, e.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, e.clone()),
+                    jsast::string("object"),
+                ),
+            )
+        };
+        let last_key = *keys.last().expect("non-empty offset-0 chain");
+        let last_key_expr = self.field_key_expr(last_key);
+
+        let value = match unwrap_rt_box(value) {
+            Ok((prefix, inner)) => {
+                let mut base = inner;
+                for &key in &keys[..keys.len() - 1] {
+                    base = access_field(self.interns, base, key);
+                }
+                return sequenced_vec(prefix, ptr::slot(base, last_key_expr));
+            }
+            Err(orig) => orig,
+        };
+
+        let build_chain = |this: &mut Self, mut cond: Expr, first_read: Expr| -> (Expr, Expr) {
+            let t0_name = this.alloc_temp();
+            let t0 = jsast::id(t0_name.clone());
+            let step0 = jsast::seq(vec![
+                jsast::assign(jsast::AssignTarget::ident(t0_name), first_read),
+                is_obj_expr(&t0),
+            ]);
+            cond = jsast::binary(BinOp::And, cond, step0);
+            let mut cur = t0;
+            for &key in &keys[..keys.len() - 1] {
+                let next_name = this.alloc_temp();
+                let next_id = jsast::id(next_name.clone());
+                let read = access_field(this.interns, cur, key);
+                let step = jsast::seq(vec![
+                    jsast::assign(jsast::AssignTarget::ident(next_name), read),
+                    is_obj_expr(&next_id),
+                ]);
+                cond = jsast::binary(BinOp::And, cond, step);
+                cur = next_id;
+            }
+            (cond, ptr::slot(cur, last_key_expr.clone()))
+        };
+
+        let make_fallback = |this: &mut Self, slot: Expr| -> Expr {
+            if mode == Offset0CastMode::ReadWrite {
+                if let Some(fb) =
+                    this.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &slot, false)
+                {
+                    return fb;
+                }
+            }
+            slot
+        };
+
+        let (mut prefix, tail) = peel_seq(value);
+        if let Some(slot) = parse_slot_literal(&tail) {
+            let valid_kind = match slot.kind {
+                SlotLiteralKind::Plain => Some(false),
+                SlotLiteralKind::OwnedField { flag } if is_one_num(flag) => Some(true),
+                _ => None,
+            };
+            if let Some(has_f) = valid_kind {
+                if !is_non_object_literal(slot.buf) {
+                    let base = slot.buf.clone();
+                    let off = slot.off.clone();
+                    let base_ref = if matches!(&base, Expr::Ident(_))
+                        && !super::super::ast_util::expr_has_side_effect(&off)
+                    {
+                        base
+                    } else {
+                        let tb = self.alloc_temp();
+                        prefix.push(jsast::assign(jsast::AssignTarget::ident(tb.clone()), base));
+                        jsast::id(tb)
+                    };
+                    let off_ref = if matches!(&off, Expr::Ident(_) | Expr::Num(_) | Expr::Str(_)) {
+                        off
+                    } else {
+                        let to_var = self.alloc_temp();
+                        prefix.push(jsast::assign(
+                            jsast::AssignTarget::ident(to_var.clone()),
+                            off,
+                        ));
+                        jsast::id(to_var)
+                    };
+                    let first_read = match &off_ref {
+                        Expr::Str(field) => prop_access(base_ref.clone(), field),
+                        _ => jsast::index(base_ref.clone(), off_ref.clone()),
+                    };
+                    let rebuilt_slot = if has_f {
+                        ptr::owned_field_slot(base_ref.clone(), off_ref)
+                    } else {
+                        ptr::slot(base_ref.clone(), off_ref)
+                    };
+                    let (cond, fast) = build_chain(self, is_obj_expr(&base_ref), first_read);
+                    let fb = make_fallback(self, rebuilt_slot);
+                    return sequenced_vec(prefix, jsast::cond(cond, fast, fb));
+                }
+            }
+        }
+
+        let (setup, p) = self.reread(sequenced_vec(prefix, tail), &[]);
+        let base_guard = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    is_obj_expr(&p),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(p.clone(), ptr::SCALE),
+                        jsast::undefined(),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(p.clone(), ptr::WINDOW),
+                    jsast::undefined(),
+                ),
+            ),
+            is_obj_expr(&ptr::slot_buf(p.clone())),
+        );
+        let first_read = jsast::index(ptr::slot_buf(p.clone()), ptr::slot_off(p.clone()));
+        let (cond, fast) = build_chain(self, base_guard, first_read);
+        let fb = make_fallback(self, p);
+        sequenced(setup, jsast::cond(cond, fast, fb))
     }
 
     /// The initialized sized-pointer cast rows after array windowing and 1-byte identity checks:
@@ -171,13 +322,17 @@ impl<'a> JsCx<'a> {
         // `*mut GenericArray<GenericArray<u8, U64>, U1>` or `ParBlocks`): route through
         // `pod_byte_view` + `pod_unbyte_view`, which O(1)-unwraps existing byte-backed views
         // and keeps full bidirectional byte aliasing.
-        if from != to && !self.byte_views.elide_scale_scalar() {
+        if from != to
+            && !self.byte_views.elide_scale_scalar()
+            && self.pod_flat_layout(from).is_none()
+            && self.pod_flat_layout(to).is_none()
+        {
             if let (
                 Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, from_sz, from_dag)),
                 Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, to_sz, to_dag)),
             ) = (
-                super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from),
-                super::super::pod_codec::classify_pod_byte_dag(table, self.interns, to),
+                self.classify_pod_byte_dag(from),
+                self.classify_pod_byte_dag(to),
             ) {
                 let bytes = shim_call(
                     ShimHelper::PodByteView,
@@ -193,20 +348,40 @@ impl<'a> JsCx<'a> {
         // `#[repr(C)] struct Bytes { a: u8, b: u8 } -> *const/mut u8`) must precede
         // `reproject_to_field` / `zero_offset_field` so 1-byte and multi-byte homogeneous structs
         // expose a contiguous numeric-offset byte view rather than a single string-keyed field.
-        if to_size == 1 && !table.is_indirect(to) && !self.byte_views.elide_scale_scalar() {
+        if to_size == 1
+            && !table.is_indirect(to)
+            && !self.byte_views.elide_scale_scalar()
+            && self.pod_flat_layout(from).is_none()
+        {
             if let Some(TypeKind::Integer {
                 signed,
                 width: IntWidth::W8,
             }) = value::kind(table, to)
             {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
-                    super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
+                    self.classify_pod_byte_dag(from)
                 {
                     let mut arguments = vec![value, jsast::num(size as f64), dag];
                     if *signed {
                         arguments.push(Expr::Bool(true));
                     }
                     return Some(shim_call(ShimHelper::PodByteView, arguments));
+                }
+            }
+        }
+        if self.opts.is_optimized()
+            && allow_temp
+            && !table.crosses_transparent_union(from_pointee)
+            && self.pod_flat_layout(from).is_none()
+            && self.pod_flat_layout(to).is_none()
+            && (to_size > 1 || table.is_indirect(to))
+        {
+            if let Some(keys) = self.offset0_struct_field_chain(from, to) {
+                let mode = self.offset0_cast_mode(from, to);
+                if mode != Offset0CastMode::None {
+                    return Some(self.emit_non_arithmetic_offset0_cast(
+                        from, to, from_size, to_size, &keys, mode, value,
+                    ));
                 }
             }
         }
@@ -265,9 +440,9 @@ impl<'a> JsCx<'a> {
         // unequal-size such as `time::Digits` (16B) -> `[MaybeUninit<u8>; 9]` in dev windows
         // `pod_byte_view` to `length`), and equal-size homogeneous-element struct -> `[T; N]`
         // (`generic-array` casting `*const GenericArray<i32, U4> -> *const [i32; 4]`).
-        if from_size > 0 {
-            if let Some(TypeKind::Array { element, length }) = value::kind(table, to) {
-                let elem_ty = table.peeled(*element);
+        if from_size > 0 && self.pod_flat_layout(from).is_none() {
+            if let Some((element, length)) = self.flat_array_shape(to) {
+                let elem_ty = table.peeled(element);
                 if let Some(TypeKind::Integer {
                     signed,
                     width: IntWidth::W8,
@@ -277,8 +452,7 @@ impl<'a> JsCx<'a> {
                         super::super::pod_codec::PodByteKind::HomogeneousBytes,
                         size,
                         dag,
-                    )) =
-                        super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
+                    )) = self.classify_pod_byte_dag(from)
                     {
                         if from_size == to_size || !self.byte_views.elide_scale_scalar() {
                             let mut arguments = vec![value, jsast::num(size as f64), dag];
@@ -290,19 +464,13 @@ impl<'a> JsCx<'a> {
                             }
                             let byte_view =
                                 SlotExpr::from_expr(shim_call(ShimHelper::PodByteView, arguments));
-                            return Some(byte_view.into_pod_window(Some(*length)).into_expr());
+                            return Some(byte_view.into_pod_window(Some(length)).into_expr());
                         }
                     }
                 }
                 if from_size == to_size {
-                    if let Some((count, dag)) = super::super::pod_codec::classify_pod_elem_dag(
-                        table,
-                        self.interns,
-                        from,
-                        elem_ty,
-                        false,
-                    ) {
-                        if count == *length {
+                    if let Some((count, dag)) = self.classify_pod_elem_dag(from, elem_ty, false) {
+                        if count == length {
                             return Some(shim_call(
                                 ShimHelper::PodElemArrayView,
                                 vec![value, jsast::num(count as f64), dag],
@@ -346,19 +514,20 @@ impl<'a> JsCx<'a> {
                                 .into_expr(),
                         );
                     }
-                    if let Some((
-                        super::super::pod_codec::PodByteKind::MixedBytePtr
-                        | super::super::pod_codec::PodByteKind::PodScalars,
-                        size,
-                        dag,
-                    )) =
-                        super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
-                    {
-                        let mut arguments = vec![value, jsast::num(size as f64), dag];
-                        if *signed {
-                            arguments.push(Expr::Bool(true));
+                    if self.pod_flat_layout(from).is_none() {
+                        if let Some((
+                            super::super::pod_codec::PodByteKind::MixedBytePtr
+                            | super::super::pod_codec::PodByteKind::PodScalars,
+                            size,
+                            dag,
+                        )) = self.classify_pod_byte_dag(from)
+                        {
+                            let mut arguments = vec![value, jsast::num(size as f64), dag];
+                            if *signed {
+                                arguments.push(Expr::Bool(true));
+                            }
+                            return Some(shim_call(ShimHelper::PodByteView, arguments));
                         }
-                        return Some(shim_call(ShimHelper::PodByteView, arguments));
                     }
                 }
             }
@@ -407,8 +576,8 @@ impl<'a> JsCx<'a> {
             && to_size > 1
             && from_size != to_size
             && self.is_slice_align_to_origin()
-            && !matches!(value::kind(table, from), Some(TypeKind::Array { .. }))
-            && !matches!(value::kind(table, to), Some(TypeKind::Array { .. }))
+            && self.flat_array_shape(from).is_none()
+            && self.flat_array_shape(to).is_none()
         {
             if let (Some((pack_from, unpack_from)), Some((pack_to, unpack_to))) = (
                 super::super::pod_codec::pod_pack_unpack_arrows(self, from),
@@ -552,6 +721,9 @@ impl<'a> JsCx<'a> {
     fn aggregate_field_layout(&self, ty: TypeId) -> Option<Expr> {
         let table = self.table;
         let peeled = table.peeled(ty);
+        if self.pod_flat_layout(peeled).is_some() {
+            return None;
+        }
         let desc = table.get(peeled)?;
         if desc.candidate().is_special_repr() {
             return None;
@@ -684,13 +856,14 @@ impl<'a> JsCx<'a> {
         let mut pointer = value.clone();
         let mut steps = 0u32;
         for _ in depth..CAST_DEPTH {
-            if let Some(TypeKind::Array { element, length }) = value::kind(table, current) {
-                let elem = table.peeled(*element);
+            if let Some((element, length)) = self.flat_array_shape(current) {
+                let elem = table.peeled(element);
                 if table.is_zst(elem) {
                     return None;
                 }
-                pointer =
-                    Self::lower_unwindow(WindowSlotExpr::from_expr(pointer), *length).into_expr();
+                pointer = self
+                    .lower_unwindow_cx(WindowSlotExpr::from_expr(pointer), length)
+                    .into_expr();
                 current = elem;
                 steps += 1;
                 if current == to {
@@ -750,6 +923,9 @@ impl<'a> JsCx<'a> {
         let mut items = vec![jsast::num(outer_size as f64)];
         let mut prefix_types = Vec::new();
         for _ in 0..CAST_DEPTH {
+            if self.pod_flat_layout(current).is_some() {
+                break;
+            }
             let desc = table.get(current)?;
             if desc.candidate().is_special_repr() {
                 break;
@@ -1085,6 +1261,9 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let aggregate = table.peeled(aggregate);
         let target = table.peeled(target);
+        if self.pod_flat_layout(aggregate).is_some() {
+            return None;
+        }
         let descriptor = table.get(aggregate)?;
         if descriptor.layout.size()? <= table.get(target)?.layout.size()? {
             return None;
@@ -1116,6 +1295,9 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let aggregate = table.peeled(aggregate);
         let target = target.map(|t| table.peeled(t));
+        if self.pod_flat_layout(aggregate).is_some() {
+            return Vec::new();
+        }
         let Some(descriptor) = table.get(aggregate) else {
             return Vec::new();
         };
@@ -1184,7 +1366,11 @@ impl<'a> JsCx<'a> {
     /// length and slot position when rebuilt.
     pub fn sole_field_with_arity(&self, ty: TypeId) -> Option<(TypeId, FieldKey, usize)> {
         let table = self.table;
-        let descriptor = table.get(table.peeled(ty))?;
+        let peeled = table.peeled(ty);
+        if self.pod_flat_layout(peeled).is_some() {
+            return None;
+        }
+        let descriptor = table.get(peeled)?;
         let (fields, arity): (&[rcgjs_object::jir::types::FieldDescriptor], usize) =
             match &descriptor.kind {
                 TypeKind::Adt {
@@ -1451,21 +1637,25 @@ pub(super) fn fold_single_field_pod_elem_view_with(
 pub(super) fn is_distinct_homogeneous_elems_pair(
     table: &TypeTable,
     interns: &rcgjs_object::jir::Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
     from: TypeId,
     to: TypeId,
 ) -> bool {
-    if from == to {
+    if from == to || pod_flat.is_some_and(|pf| pf.contains(table, from) || pf.contains(table, to)) {
         return false;
     }
     if super::super::pod_codec::classify_common_pod_elem_dags(table, interns, from, to).is_some() {
         return true;
     }
-    let Some((leaf_ty, _, _)) =
-        super::super::pod_codec::classify_pod_elem_dag_auto(table, interns, from)
-    else {
+    let Some((leaf_ty, _, _)) = super::super::pod_codec::classify_pod_elem_dag_auto_with_pod_flat(
+        table, interns, from, pod_flat,
+    ) else {
         return false;
     };
-    super::super::pod_codec::classify_pod_elem_dag(table, interns, to, leaf_ty, true).is_some()
+    super::super::pod_codec::classify_pod_elem_dag_with_pod_flat(
+        table, interns, to, leaf_ty, true, pod_flat,
+    )
+    .is_some()
 }
 
 /// Whether `from` and `to` are two distinct homogeneous-byte aggregates (e.g.
@@ -1474,16 +1664,22 @@ pub(super) fn is_distinct_homogeneous_elems_pair(
 pub(super) fn is_distinct_homogeneous_bytes_pair(
     table: &TypeTable,
     interns: &rcgjs_object::jir::Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
     from: TypeId,
     to: TypeId,
 ) -> bool {
     from != to
+        && !pod_flat.is_some_and(|pf| pf.contains(table, from) || pf.contains(table, to))
         && matches!(
-            super::super::pod_codec::classify_pod_byte_dag(table, interns, from),
+            super::super::pod_codec::classify_pod_byte_dag_with_pod_flat(
+                table, interns, from, pod_flat
+            ),
             Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
         )
         && matches!(
-            super::super::pod_codec::classify_pod_byte_dag(table, interns, to),
+            super::super::pod_codec::classify_pod_byte_dag_with_pod_flat(
+                table, interns, to, pod_flat
+            ),
             Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
         )
 }

@@ -68,6 +68,7 @@ pub struct ResolvedConfig {
     pub cargo_release: bool,
     pub debug_names: bool,
     pub format: OutputFormat,
+    pub dev_esm: bool,
     pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
@@ -97,6 +98,7 @@ pub struct PackageContext {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MiresMetadata {
     pub format: Option<OutputFormat>,
+    pub dev_esm: Option<bool>,
     pub runtime: Option<RuntimeMode>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
@@ -118,6 +120,8 @@ pub struct MiresMetadata {
 #[serde(rename_all = "kebab-case")]
 struct RawMiresMetadata {
     format: Option<String>,
+    #[serde(alias = "dev_esm")]
+    dev_esm: Option<bool>,
     runtime: Option<String>,
     dts: Option<bool>,
     source_map: Option<bool>,
@@ -488,7 +492,7 @@ impl RawMiresMetadata {
             "profile",
             self.profile.as_deref(),
             Profile::parse,
-            "dev`, `release`, `release-speed`, or `release-size",
+            "dev`, `release`, `release-fast`, `release-speed`, or `release-size",
         )?;
         let panic = parse_opt_field(
             "panic",
@@ -551,6 +555,7 @@ impl RawMiresMetadata {
 
         Ok(MiresMetadata {
             format,
+            dev_esm: self.dev_esm,
             runtime,
             dts: self.dts,
             source_map: self.source_map,
@@ -588,6 +593,7 @@ pub fn merge_config(
     let has_chunking = !chunks.is_empty();
 
     let format = cli.format.or(meta.format).unwrap_or(OutputFormat::Esm);
+    let dev_esm = cli.dev_esm.or(meta.dev_esm).unwrap_or(false);
     let runtime_mode = cli.runtime.or(meta.runtime).unwrap_or(if has_chunking {
         RuntimeMode::External
     } else {
@@ -637,6 +643,7 @@ pub fn merge_config(
         cargo_release,
         debug_names: cli.debug_names,
         format,
+        dev_esm,
         runtime,
         dts,
         source_map,
@@ -1073,6 +1080,7 @@ mod tests {
     fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         let meta = MiresMetadata {
             format: Some(OutputFormat::Script),
+            dev_esm: Some(true),
             runtime: Some(RuntimeMode::External),
             dts: Some(true),
             source_map: Some(false),
@@ -1099,6 +1107,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.format, OutputFormat::Script);
+        assert!(cfg.dev_esm);
         assert_eq!(
             cfg.runtime,
             ResolvedRuntime::External {
@@ -1779,5 +1788,55 @@ panic = "bogus"
             err.to_string().contains("[package.metadata.mires].panic"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parses_and_merges_dev_esm_metadata_and_cli_overrides() {
+        let snake = parse_mires_metadata(&serde_json::json!({
+            "mires": { "dev_esm": true }
+        }))
+        .unwrap();
+        assert_eq!(snake.dev_esm, Some(true));
+
+        let kebab = parse_mires_metadata(&serde_json::json!({
+            "mires": { "dev-esm": true }
+        }))
+        .unwrap();
+        assert_eq!(kebab.dev_esm, Some(true));
+
+        let from_meta = merge_config(
+            &BuildCliOptions::default(),
+            &snake,
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(from_meta.dev_esm);
+
+        let cli_disable = BuildCliOptions {
+            dev_esm: Some(false),
+            ..Default::default()
+        };
+        let disabled = merge_config(
+            &cli_disable,
+            &snake,
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(!disabled.dev_esm);
+
+        let cli_enable = BuildCliOptions {
+            dev_esm: Some(true),
+            ..Default::default()
+        };
+        let enabled = merge_config(
+            &cli_enable,
+            &MiresMetadata::default(),
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(enabled.dev_esm);
     }
 }

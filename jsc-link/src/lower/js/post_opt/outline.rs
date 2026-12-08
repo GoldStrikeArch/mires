@@ -67,10 +67,13 @@ pub(crate) fn outline_large_switch_arms(
                 if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
                     continue;
                 }
-                let m = tally_ident_mentions(std::slice::from_ref(stmt));
-                for (k, v) in m {
-                    *fn_mentions.entry(k).or_insert(0) += v;
-                }
+                jsast::visit_idents(stmt, &mut |id| {
+                    if let Some(cnt) = fn_mentions.get_mut(id) {
+                        *cnt += 1;
+                    } else {
+                        fn_mentions.insert(id.to_owned(), 1);
+                    }
+                });
             }
 
             let mut removed_from_parent: HashSet<String> = HashSet::new();
@@ -197,7 +200,7 @@ fn scan_arm_flow(stmts: &[Stmt], exit_label: Option<&str>) -> ArmFlowScan {
                 return;
             }
             match stmt {
-                Stmt::FunctionDecl { .. } | Stmt::Raw(_) | Stmt::Import { .. } => {
+                Stmt::FunctionDecl { .. } | Stmt::Import { .. } => {
                     self.out.disqualified = true;
                 }
                 Stmt::TryCatch { body, handler, .. } => {
@@ -719,7 +722,6 @@ fn estimate_stmt_bytes(stmt: &Stmt) -> usize {
                 + params.iter().map(|p| p.len() + 1).sum::<usize>()
                 + estimate_stmts_bytes(body)
         }
-        Stmt::Raw(s) => s.len(),
         Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => 0,
     }
 }
@@ -736,7 +738,7 @@ fn estimate_expr_bytes(expr: &Expr) -> usize {
     match expr {
         Expr::Ident(n) => n.len(),
         Expr::Num(_) => 1,
-        Expr::RawNum(s) | Expr::Raw(s) => s.len(),
+        Expr::Raw(s) => s.len(),
         Expr::BigInt(s) => s.len() + 1,
         Expr::Str(s) => s.len() + 2,
         Expr::Bool(b) => {
@@ -807,22 +809,202 @@ fn is_i64_helper_callee(expr: &Expr) -> bool {
     matches!(expr, Expr::Ident(id) if id.starts_with("$__mires_i64_") || id.starts_with("$__mires_u64_"))
 }
 
-/// Backward liveness step over one expression for any tracked identifier set `tracked`.
+#[derive(Clone, Eq, PartialEq)]
+struct LiveBitSet {
+    words: Vec<u64>,
+}
+
+impl LiveBitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0; bits.div_ceil(64)],
+        }
+    }
+
+    fn from_slice(words: &[u64]) -> Self {
+        Self {
+            words: words.to_vec(),
+        }
+    }
+
+    fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    fn set(&mut self, idx: usize) {
+        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    fn clear(&mut self, idx: usize) {
+        self.words[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    fn clear_all(&mut self) {
+        self.words.fill(0);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    fn union_with(&mut self, other: &Self) -> bool {
+        self.union_slice(&other.words)
+    }
+
+    fn union_slice(&mut self, other: &[u64]) -> bool {
+        let mut changed = false;
+        for (a, &b) in self.words.iter_mut().zip(other) {
+            let next = *a | b;
+            if next != *a {
+                *a = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(|(wi, &word)| BitIter {
+                word,
+                base: wi << 6,
+            })
+    }
+}
+
+struct BitIter {
+    word: u64,
+    base: usize,
+}
+
+impl Iterator for BitIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.word == 0 {
+            return None;
+        }
+        let tz = self.word.trailing_zeros() as usize;
+        self.word &= self.word - 1;
+        Some(self.base + tz)
+    }
+}
+
+/// Flat row-major bitset table (`rows × ceil(bits / 64)` `u64` words) for single-allocation
+/// per-statement backward liveness tables.
+struct BitMatrix {
+    stride: usize,
+    data: Vec<u64>,
+}
+
+impl BitMatrix {
+    fn new(rows: usize, bits: usize) -> Self {
+        let stride = bits.div_ceil(64);
+        Self {
+            stride,
+            data: vec![0; rows * stride],
+        }
+    }
+
+    fn row(&self, idx: usize) -> &[u64] {
+        let start = idx * self.stride;
+        &self.data[start..start + self.stride]
+    }
+
+    fn set_row(&mut self, idx: usize, src: &[u64]) {
+        let start = idx * self.stride;
+        self.data[start..start + self.stride].copy_from_slice(src);
+    }
+}
+
+fn bit_slice_contains(words: &[u64], idx: usize) -> bool {
+    (words[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+fn bit_slice_count_ones(words: &[u64]) -> usize {
+    words.iter().map(|w| w.count_ones() as usize).sum()
+}
+
+/// Canonical interning table mapping tracked variable names to dense `0..N` bitset indices.
+struct VarIndex {
+    names: Vec<String>,
+    by_name: HashMap<String, usize>,
+    helper_hi: Option<usize>,
+    helper_ovf: Option<usize>,
+    helper_rl: Option<usize>,
+    helper_rh: Option<usize>,
+    ret_spill_bits: LiveBitSet,
+}
+
+impl VarIndex {
+    fn from_set(set: &HashSet<String>) -> Self {
+        let mut names: Vec<String> = set.iter().cloned().collect();
+        names.sort_unstable();
+        let mut by_name = HashMap::with_capacity(names.len());
+        let mut ret_spill_bits = LiveBitSet::new(names.len());
+        for (idx, name) in names.iter().enumerate() {
+            by_name.insert(name.clone(), idx);
+            if name.starts_with("$r") {
+                ret_spill_bits.set(idx);
+            }
+        }
+        let helper_hi = by_name.get(HELPER_HI).copied();
+        let helper_ovf = by_name.get(HELPER_OVF).copied();
+        let helper_rl = by_name.get(HELPER_RL).copied();
+        let helper_rh = by_name.get(HELPER_RH).copied();
+        Self {
+            names,
+            by_name,
+            helper_hi,
+            helper_ovf,
+            helper_rl,
+            helper_rh,
+            ret_spill_bits,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    fn name(&self, idx: usize) -> &str {
+        &self.names[idx]
+    }
+
+    fn contains_in_slice(&self, words: &[u64], name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|idx| bit_slice_contains(words, idx))
+    }
+}
+
+/// Backward liveness step over one expression for any tracked variable table `tracked`.
 fn walk_expr_live_backward(
     expr: &Expr,
-    live: &mut HashSet<String>,
-    tracked: &HashSet<String>,
+    live: &mut LiveBitSet,
+    tracked: &VarIndex,
     track_i64_calls: bool,
 ) {
     match expr {
         Expr::Ident(n) => {
-            if tracked.contains(n) {
-                live.insert(n.clone());
+            if let Some(idx) = tracked.get(n) {
+                live.set(idx);
             }
         }
         Expr::Assign(lhs, rhs) => {
             if let AssignTarget::Ident(n) = lhs {
-                live.remove(n);
+                if let Some(idx) = tracked.get(n) {
+                    live.clear(idx);
+                }
                 walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
             } else {
                 walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
@@ -832,8 +1014,8 @@ fn walk_expr_live_backward(
         Expr::CompoundAssign(_, lhs, rhs) => {
             if let AssignTarget::Ident(n) = lhs {
                 walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
-                if tracked.contains(n) {
-                    live.insert(n.clone());
+                if let Some(idx) = tracked.get(n) {
+                    live.set(idx);
                 }
             } else {
                 walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
@@ -843,16 +1025,14 @@ fn walk_expr_live_backward(
         Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
             let mut r_live = live.clone();
             walk_expr_live_backward(r, &mut r_live, tracked, track_i64_calls);
-            live.extend(r_live);
+            live.union_with(&r_live);
             walk_expr_live_backward(l, live, tracked, track_i64_calls);
         }
         Expr::Cond(c, t, e) => {
             let mut t_live = live.clone();
             walk_expr_live_backward(t, &mut t_live, tracked, track_i64_calls);
-            let mut e_live = live.clone();
-            walk_expr_live_backward(e, &mut e_live, tracked, track_i64_calls);
-            *live = t_live;
-            live.extend(e_live);
+            walk_expr_live_backward(e, live, tracked, track_i64_calls);
+            live.union_with(&t_live);
             walk_expr_live_backward(c, live, tracked, track_i64_calls);
         }
         Expr::Binary(_, l, r) => {
@@ -868,10 +1048,17 @@ fn walk_expr_live_backward(
         }
         Expr::Call(c, args) => {
             if track_i64_calls && is_i64_helper_callee(c) {
-                live.remove(HELPER_HI);
-                live.remove(HELPER_OVF);
-                live.remove(HELPER_RL);
-                live.remove(HELPER_RH);
+                for idx in [
+                    tracked.helper_hi,
+                    tracked.helper_ovf,
+                    tracked.helper_rl,
+                    tracked.helper_rh,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    live.clear(idx);
+                }
             }
             for a in args.iter().rev() {
                 walk_expr_live_backward(a.expr(), live, tracked, track_i64_calls);
@@ -902,7 +1089,6 @@ fn walk_expr_live_backward(
         Expr::Arrow(..)
         | Expr::Raw(_)
         | Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -913,8 +1099,8 @@ fn walk_expr_live_backward(
 
 fn walk_assign_target_live_backward(
     target: &AssignTarget,
-    live: &mut HashSet<String>,
-    tracked: &HashSet<String>,
+    live: &mut LiveBitSet,
+    tracked: &VarIndex,
     track_i64_calls: bool,
 ) {
     match target {
@@ -931,89 +1117,82 @@ fn walk_assign_target_live_backward(
 /// labeled blocks, and `try/catch`).
 fn walk_stmts_live_backward(
     stmts: &[Stmt],
-    mut live: HashSet<String>,
-    tracked: &HashSet<String>,
+    live: &mut LiveBitSet,
+    tracked: &VarIndex,
     track_i64_calls: bool,
-) -> HashSet<String> {
+) {
     for stmt in stmts.iter().rev() {
-        live = walk_stmt_live_backward(stmt, live, tracked, track_i64_calls);
+        walk_stmt_live_backward(stmt, live, tracked, track_i64_calls);
     }
-    live
 }
 
 fn walk_stmt_live_backward(
     stmt: &Stmt,
-    mut live: HashSet<String>,
-    tracked: &HashSet<String>,
+    live: &mut LiveBitSet,
+    tracked: &VarIndex,
     track_i64_calls: bool,
-) -> HashSet<String> {
+) {
     match stmt {
-        Stmt::ExprStmt(e) => {
-            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
-            live
+        Stmt::ExprStmt(e) | Stmt::Throw(e) => {
+            walk_expr_live_backward(e, live, tracked, track_i64_calls);
         }
         Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
-            live.remove(n);
-            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
-            live
+            if let Some(idx) = tracked.get(n) {
+                live.clear(idx);
+            }
+            walk_expr_live_backward(e, live, tracked, track_i64_calls);
         }
         Stmt::Lets(decls) => {
             for (n, init) in decls.iter().rev() {
                 if let Some(e) = init {
-                    live.remove(n);
-                    walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
+                    if let Some(idx) = tracked.get(n) {
+                        live.clear(idx);
+                    }
+                    walk_expr_live_backward(e, live, tracked, track_i64_calls);
                 }
             }
-            live
         }
         Stmt::Return(opt) => {
-            let mut out = HashSet::new();
+            live.clear_all();
             if let Some(e) = opt {
-                walk_expr_live_backward(e, &mut out, tracked, track_i64_calls);
+                walk_expr_live_backward(e, live, tracked, track_i64_calls);
             }
             // Flat-ABI return spills (`$r1..$rN`) are implicitly read by the caller on `return`.
             if track_i64_calls {
-                for g in tracked {
-                    if g.starts_with("$r") {
-                        out.insert(g.clone());
-                    }
-                }
+                live.union_with(&tracked.ret_spill_bits);
             }
-            out
-        }
-        Stmt::Throw(e) => {
-            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
-            live
         }
         Stmt::Block(b) => walk_stmts_live_backward(b, live, tracked, track_i64_calls),
         Stmt::If(c, tb, eb) => {
-            let mut merged = walk_stmts_live_backward(tb, live.clone(), tracked, track_i64_calls);
-            let else_in = match eb {
-                Some(e) => walk_stmts_live_backward(e, live, tracked, track_i64_calls),
-                None => live,
-            };
-            merged.extend(else_in);
-            walk_expr_live_backward(c, &mut merged, tracked, track_i64_calls);
-            merged
+            let mut then_live = live.clone();
+            walk_stmts_live_backward(tb, &mut then_live, tracked, track_i64_calls);
+            if let Some(e) = eb {
+                walk_stmts_live_backward(e, live, tracked, track_i64_calls);
+            }
+            live.union_with(&then_live);
+            walk_expr_live_backward(c, live, tracked, track_i64_calls);
         }
         Stmt::Labeled(_, inner) => {
-            let mut out = walk_stmt_live_backward(inner, live.clone(), tracked, track_i64_calls);
+            let mut out = live.clone();
+            walk_stmt_live_backward(inner, &mut out, tracked, track_i64_calls);
             // Any labeled `break` may jump directly to after the labeled statement.
-            out.extend(live);
-            out
+            live.union_with(&out);
         }
-        Stmt::While(c, b) => compute_loop_live_in(Some(c), b, &live, tracked, track_i64_calls),
-        Stmt::LoopForever(b) => compute_loop_live_in(None, b, &live, tracked, track_i64_calls),
+        Stmt::While(c, b) => {
+            *live = compute_loop_live_in(Some(c), b, live.words(), tracked, track_i64_calls);
+        }
+        Stmt::LoopForever(b) => {
+            *live = compute_loop_live_in(None, b, live.words(), tracked, track_i64_calls);
+        }
         Stmt::Switch(d, cases) => {
-            let mut dispatch = live.clone();
-            let mut fallthrough = live.clone();
+            let after_switch = live.clone();
+            let mut dispatch = after_switch.clone();
+            let mut fallthrough = after_switch.clone();
             for c in cases.iter().rev() {
-                // Conservatively include `live` so unlabeled `break;` exits stay live.
-                fallthrough.extend(live.iter().cloned());
-                let case_in =
-                    walk_stmts_live_backward(c.body(), fallthrough, tracked, track_i64_calls);
-                fallthrough = case_in.clone();
-                dispatch.extend(case_in);
+                // Conservatively include `after_switch` so unlabeled `break;` exits stay live.
+                fallthrough.union_with(&after_switch);
+                walk_stmts_live_backward(c.body(), &mut fallthrough, tracked, track_i64_calls);
+                dispatch.union_with(&fallthrough);
                 if let jsast::SwitchCase::Cases { first, rest, .. } = c {
                     for t in rest.iter().rev() {
                         walk_expr_live_backward(t, &mut dispatch, tracked, track_i64_calls);
@@ -1022,15 +1201,14 @@ fn walk_stmt_live_backward(
                 }
             }
             walk_expr_live_backward(d, &mut dispatch, tracked, track_i64_calls);
-            dispatch
+            *live = dispatch;
         }
         Stmt::TryCatch { body, handler, .. } => {
-            let handler_in =
-                walk_stmts_live_backward(handler, live.clone(), tracked, track_i64_calls);
-            live.extend(handler_in.iter().cloned());
-            let mut body_in = walk_stmts_live_backward(body, live, tracked, track_i64_calls);
-            body_in.extend(handler_in);
-            body_in
+            let mut handler_in = live.clone();
+            walk_stmts_live_backward(handler, &mut handler_in, tracked, track_i64_calls);
+            live.union_with(&handler_in);
+            walk_stmts_live_backward(body, live, tracked, track_i64_calls);
+            live.union_with(&handler_in);
         }
         Stmt::Break(_)
         | Stmt::Continue(_)
@@ -1038,41 +1216,40 @@ fn walk_stmt_live_backward(
         | Stmt::FunctionDecl { .. }
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Loc(_)
-        | Stmt::Raw(_) => live,
+        | Stmt::Loc(_) => {}
     }
 }
 
 fn compute_loop_live_in(
     cond: Option<&Expr>,
     body: &[Stmt],
-    live_after: &HashSet<String>,
-    tracked: &HashSet<String>,
+    live_after: &[u64],
+    tracked: &VarIndex,
     track_i64_calls: bool,
-) -> HashSet<String> {
-    let mut head = live_after.clone();
+) -> LiveBitSet {
+    let mut head = LiveBitSet::from_slice(live_after);
     if let Some(c) = cond {
         walk_expr_live_backward(c, &mut head, tracked, track_i64_calls);
     }
     for _ in 0..16 {
-        let mut iter_out = head.clone();
-        iter_out.extend(live_after.iter().cloned());
-        let mut next = walk_stmts_live_backward(body, iter_out, tracked, track_i64_calls);
-        next.extend(live_after.iter().cloned());
+        let mut next = head.clone();
+        next.union_slice(live_after);
+        walk_stmts_live_backward(body, &mut next, tracked, track_i64_calls);
+        next.union_slice(live_after);
         if let Some(c) = cond {
             walk_expr_live_backward(c, &mut next, tracked, track_i64_calls);
         }
-        let prev_len = head.len();
-        head.extend(next);
-        if head.len() == prev_len {
+        if !head.union_with(&next) {
             return head;
         }
     }
     // Non-converged fallback: conservatively mark every tracked variable mentioned in the loop live.
-    for (k, _) in tally_ident_mentions(body) {
-        if tracked.contains(&k) {
-            head.insert(k);
-        }
+    for stmt in body {
+        jsast::visit_idents(stmt, &mut |id| {
+            if let Some(idx) = tracked.get(id) {
+                head.set(idx);
+            }
+        });
     }
     head
 }
@@ -1160,12 +1337,7 @@ fn is_pure_math_builtin_call(callee: &Expr, args: &[ArgOrElem]) -> bool {
 /// with any operand can only produce a signed 32-bit integer or throw, never a `BigInt`).
 fn is_guaranteed_non_bigint_expr(expr: &Expr, shadow: BuiltinShadowing) -> bool {
     match expr {
-        Expr::Num(_)
-        | Expr::RawNum(_)
-        | Expr::Bool(_)
-        | Expr::Str(_)
-        | Expr::Null
-        | Expr::Undefined => true,
+        Expr::Num(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Null | Expr::Undefined => true,
         Expr::Binary(
             BinOp::UShr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
             _,
@@ -1266,7 +1438,7 @@ fn is_proven_primitive_num_or_bigint(
         return true;
     }
     match expr {
-        Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) => true,
+        Expr::Num(_) | Expr::Bool(_) => true,
         Expr::Unary(UnOp::Neg | UnOp::Not, _) => true,
         Expr::Binary(
             BinOp::Add
@@ -1408,12 +1580,14 @@ fn collect_strict_signed_i32_vars(
     params: &[String],
     body: &[Stmt],
     local_names: &HashSet<String>,
+    local_index: &VarIndex,
     const_locals: &HashSet<String>,
     disqualified_locals: &HashSet<String>,
 ) -> HashSet<String> {
     let shadow = BuiltinShadowing::from_locals(local_names);
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
-    let live_at_entry = walk_stmts_live_backward(body, HashSet::new(), local_names, false);
+    let mut live_at_entry = LiveBitSet::new(local_index.len());
+    walk_stmts_live_backward(body, &mut live_at_entry, local_index, false);
 
     let mut has_write: HashSet<String> = HashSet::new();
     let mut deps_of: HashMap<String, Vec<String>> = HashMap::new();
@@ -1460,7 +1634,7 @@ fn collect_strict_signed_i32_vars(
                 && !const_locals.contains(n)
                 && !disqualified_locals.contains(n)
                 && !bad.contains(n)
-                && !live_at_entry.contains(n)
+                && !local_index.contains_in_slice(live_at_entry.words(), n)
         })
         .collect();
 
@@ -1485,7 +1659,7 @@ fn collect_strict_signed_i32_vars(
 /// transport across `run`'s cuts.
 fn compute_run_strict_i32_vars(
     run: &[Stmt],
-    live_in_run: &HashSet<String>,
+    live_in_run: &[u64],
     ctx: &StraightLineCtx<'_>,
 ) -> HashSet<String> {
     let shadow = BuiltinShadowing::from_locals(ctx.local_names);
@@ -1529,7 +1703,7 @@ fn compute_run_strict_i32_vars(
 
     let mut i32_vars: HashSet<String> = ctx.strict_i32_vars.clone();
     for n in has_write {
-        if !live_in_run.contains(&n)
+        if !ctx.local_index.contains_in_slice(live_in_run, &n)
             && !ctx.param_names.contains(&n)
             && !ctx.const_locals.contains(&n)
             && !ctx.disqualified_locals.contains(&n)
@@ -1625,7 +1799,7 @@ fn run_may_call_or_throw(
             if self.impure {
                 return;
             }
-            if matches!(stmt, Stmt::Throw(_) | Stmt::Raw(_)) {
+            if matches!(stmt, Stmt::Throw(_)) {
                 self.impure = true;
                 return;
             }
@@ -1713,7 +1887,11 @@ fn compute_shortened_local_lengths(
         }
         jsast::visit_idents(stmt, &mut |id| {
             if local_names.contains(id) {
-                *mentions.entry(id.to_owned()).or_insert(0) += 1;
+                if let Some(cnt) = mentions.get_mut(id) {
+                    *cnt += 1;
+                } else {
+                    mentions.insert(id.to_owned(), 1);
+                }
             }
         });
     }
@@ -1896,11 +2074,12 @@ struct StraightLineCtx<'a> {
     fn_name: &'a str,
     param_names: &'a HashSet<String>,
     local_names: &'a HashSet<String>,
+    local_index: &'a VarIndex,
     const_locals: &'a HashSet<String>,
     disqualified_locals: &'a HashSet<String>,
     strict_i32_vars: &'a HashSet<String>,
     short_local_lens: &'a HashMap<String, usize>,
-    scratch_globals: &'a HashSet<String>,
+    scratch_index: &'a VarIndex,
     used_names: &'a mut HashSet<String>,
     hoisted_consts: &'a mut BTreeMap<JsName, Expr>,
     helper_idx: &'a mut usize,
@@ -1991,7 +2170,9 @@ pub(super) fn outline_large_straight_line_runs(
     used_names.extend(local_names.iter().cloned());
     for stmt in body.iter() {
         jsast::visit_idents(stmt, &mut |id| {
-            used_names.insert(id.to_owned());
+            if !used_names.contains(id) {
+                used_names.insert(id.to_owned());
+            }
         });
     }
     let scratch_globals: HashSet<String> = used_names
@@ -1999,11 +2180,14 @@ pub(super) fn outline_large_straight_line_runs(
         .filter(|id| is_scratch_global_name(id))
         .cloned()
         .collect();
+    let local_index = VarIndex::from_set(&local_names);
+    let scratch_index = VarIndex::from_set(&scratch_globals);
 
     let strict_i32_vars = collect_strict_signed_i32_vars(
         params,
         body,
         &local_names,
+        &local_index,
         &const_locals,
         &disqualified_locals,
     );
@@ -2013,18 +2197,21 @@ pub(super) fn outline_large_straight_line_runs(
         fn_name,
         param_names: &param_names,
         local_names: &local_names,
+        local_index: &local_index,
         const_locals: &const_locals,
         disqualified_locals: &disqualified_locals,
         strict_i32_vars: &strict_i32_vars,
         short_local_lens: &short_local_lens,
-        scratch_globals: &scratch_globals,
+        scratch_index: &scratch_index,
         used_names: &mut used_names,
         hoisted_consts,
         helper_idx: &mut helper_idx,
         outlined_any: false,
     };
 
-    outline_straight_line_in_block(body, &HashSet::new(), &HashSet::new(), &mut ctx);
+    let empty_live = LiveBitSet::new(local_index.len());
+    let empty_scratch = LiveBitSet::new(scratch_index.len());
+    outline_straight_line_in_block(body, empty_live.words(), empty_scratch.words(), &mut ctx);
 
     if ctx.outlined_any && !uninit_locals.is_empty() {
         let mut remaining_mentions: HashSet<String> = HashSet::new();
@@ -2033,7 +2220,9 @@ pub(super) fn outline_large_straight_line_runs(
                 continue;
             }
             jsast::visit_idents(stmt, &mut |id| {
-                remaining_mentions.insert(id.to_owned());
+                if !remaining_mentions.contains(id) {
+                    remaining_mentions.insert(id.to_owned());
+                }
             });
         }
         let dead_uninit: HashSet<String> = uninit_locals
@@ -2048,8 +2237,8 @@ pub(super) fn outline_large_straight_line_runs(
 
 fn outline_straight_line_in_block(
     stmts: &mut Vec<Stmt>,
-    live_after_block: &HashSet<String>,
-    scratch_after_block: &HashSet<String>,
+    live_after_block: &[u64],
+    scratch_after_block: &[u64],
     ctx: &mut StraightLineCtx<'_>,
 ) {
     if estimate_stmts_bytes(stmts) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
@@ -2058,74 +2247,75 @@ fn outline_straight_line_in_block(
 
     // Precompute exact backward liveness right after each statement `stmts[i]`.
     let n = stmts.len();
-    let mut live_after_stmt: Vec<HashSet<String>> = vec![HashSet::new(); n];
-    let mut scratch_after_stmt: Vec<HashSet<String>> = vec![HashSet::new(); n];
-    let mut cur_live = live_after_block.clone();
-    let mut cur_scratch = scratch_after_block.clone();
+    let mut live_after_stmt = BitMatrix::new(n, ctx.local_index.len());
+    let mut scratch_after_stmt = BitMatrix::new(n, ctx.scratch_index.len());
+    let mut cur_live = LiveBitSet::from_slice(live_after_block);
+    let mut cur_scratch = LiveBitSet::from_slice(scratch_after_block);
     for i in (0..n).rev() {
-        live_after_stmt[i] = cur_live.clone();
-        scratch_after_stmt[i] = cur_scratch.clone();
-        cur_live = walk_stmt_live_backward(&stmts[i], cur_live, ctx.local_names, false);
-        if !ctx.scratch_globals.is_empty() {
-            cur_scratch =
-                walk_stmt_live_backward(&stmts[i], cur_scratch, ctx.scratch_globals, true);
+        live_after_stmt.set_row(i, cur_live.words());
+        if !ctx.scratch_index.is_empty() {
+            scratch_after_stmt.set_row(i, cur_scratch.words());
+        }
+        walk_stmt_live_backward(&stmts[i], &mut cur_live, ctx.local_index, false);
+        if !ctx.scratch_index.is_empty() {
+            walk_stmt_live_backward(&stmts[i], &mut cur_scratch, ctx.scratch_index, true);
         }
     }
 
     // 1. Recurse into nested control-flow blocks (skipping `TryCatch` bodies to avoid partial
     //    state unwinding hazards in catch handlers).
-    for i in 0..n {
-        let after_l = &live_after_stmt[i];
-        let after_s = &scratch_after_stmt[i];
-        match &mut stmts[i] {
+    for (i, stmt) in stmts.iter_mut().enumerate() {
+        let after_l = live_after_stmt.row(i);
+        let after_s = scratch_after_stmt.row(i);
+        match stmt {
             Stmt::Block(inner) => outline_straight_line_in_block(inner, after_l, after_s, ctx),
             Stmt::Labeled(_, inner) => {
                 if let Stmt::Block(inner_b) = inner.as_mut() {
                     outline_straight_line_in_block(inner_b, after_l, after_s, ctx);
                 } else if let Stmt::While(c, b) = inner.as_mut() {
-                    let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_names, false);
-                    let loop_s = if ctx.scratch_globals.is_empty() {
-                        HashSet::new()
+                    let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_index, false);
+                    let loop_s = if ctx.scratch_index.is_empty() {
+                        LiveBitSet::new(0)
                     } else {
-                        compute_loop_live_in(Some(c), b, after_s, ctx.scratch_globals, true)
+                        compute_loop_live_in(Some(c), b, after_s, ctx.scratch_index, true)
                     };
-                    outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                    outline_straight_line_in_block(b, loop_l.words(), loop_s.words(), ctx);
                 } else if let Stmt::LoopForever(b) = inner.as_mut() {
-                    let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_names, false);
-                    let loop_s = if ctx.scratch_globals.is_empty() {
-                        HashSet::new()
+                    let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_index, false);
+                    let loop_s = if ctx.scratch_index.is_empty() {
+                        LiveBitSet::new(0)
                     } else {
-                        compute_loop_live_in(None, b, after_s, ctx.scratch_globals, true)
+                        compute_loop_live_in(None, b, after_s, ctx.scratch_index, true)
                     };
-                    outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                    outline_straight_line_in_block(b, loop_l.words(), loop_s.words(), ctx);
                 } else if let Stmt::If(_, tb, eb) = inner.as_mut() {
                     outline_straight_line_in_block(tb, after_l, after_s, ctx);
                     if let Some(e) = eb {
                         outline_straight_line_in_block(e, after_l, after_s, ctx);
                     }
                 } else if let Stmt::Switch(_, cases) = inner.as_mut() {
-                    let mut fallthrough_l = after_l.clone();
-                    let mut fallthrough_s = after_s.clone();
+                    let mut fallthrough_l = LiveBitSet::from_slice(after_l);
+                    let mut fallthrough_s = LiveBitSet::from_slice(after_s);
                     for c in cases.iter_mut().rev() {
-                        fallthrough_l.extend(after_l.iter().cloned());
-                        fallthrough_s.extend(after_s.iter().cloned());
+                        fallthrough_l.union_slice(after_l);
+                        fallthrough_s.union_slice(after_s);
                         outline_straight_line_in_block(
                             c.body_mut(),
-                            &fallthrough_l,
-                            &fallthrough_s,
+                            fallthrough_l.words(),
+                            fallthrough_s.words(),
                             ctx,
                         );
-                        fallthrough_l = walk_stmts_live_backward(
+                        walk_stmts_live_backward(
                             c.body(),
-                            fallthrough_l,
-                            ctx.local_names,
+                            &mut fallthrough_l,
+                            ctx.local_index,
                             false,
                         );
-                        if !ctx.scratch_globals.is_empty() {
-                            fallthrough_s = walk_stmts_live_backward(
+                        if !ctx.scratch_index.is_empty() {
+                            walk_stmts_live_backward(
                                 c.body(),
-                                fallthrough_s,
-                                ctx.scratch_globals,
+                                &mut fallthrough_s,
+                                ctx.scratch_index,
                                 true,
                             );
                         }
@@ -2139,42 +2329,41 @@ fn outline_straight_line_in_block(
                 }
             }
             Stmt::While(c, b) => {
-                let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_names, false);
-                let loop_s = if ctx.scratch_globals.is_empty() {
-                    HashSet::new()
+                let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_index, false);
+                let loop_s = if ctx.scratch_index.is_empty() {
+                    LiveBitSet::new(0)
                 } else {
-                    compute_loop_live_in(Some(c), b, after_s, ctx.scratch_globals, true)
+                    compute_loop_live_in(Some(c), b, after_s, ctx.scratch_index, true)
                 };
-                outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                outline_straight_line_in_block(b, loop_l.words(), loop_s.words(), ctx);
             }
             Stmt::LoopForever(b) => {
-                let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_names, false);
-                let loop_s = if ctx.scratch_globals.is_empty() {
-                    HashSet::new()
+                let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_index, false);
+                let loop_s = if ctx.scratch_index.is_empty() {
+                    LiveBitSet::new(0)
                 } else {
-                    compute_loop_live_in(None, b, after_s, ctx.scratch_globals, true)
+                    compute_loop_live_in(None, b, after_s, ctx.scratch_index, true)
                 };
-                outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                outline_straight_line_in_block(b, loop_l.words(), loop_s.words(), ctx);
             }
             Stmt::Switch(_, cases) => {
-                let mut fallthrough_l = after_l.clone();
-                let mut fallthrough_s = after_s.clone();
+                let mut fallthrough_l = LiveBitSet::from_slice(after_l);
+                let mut fallthrough_s = LiveBitSet::from_slice(after_s);
                 for c in cases.iter_mut().rev() {
-                    fallthrough_l.extend(after_l.iter().cloned());
-                    fallthrough_s.extend(after_s.iter().cloned());
+                    fallthrough_l.union_slice(after_l);
+                    fallthrough_s.union_slice(after_s);
                     outline_straight_line_in_block(
                         c.body_mut(),
-                        &fallthrough_l,
-                        &fallthrough_s,
+                        fallthrough_l.words(),
+                        fallthrough_s.words(),
                         ctx,
                     );
-                    fallthrough_l =
-                        walk_stmts_live_backward(c.body(), fallthrough_l, ctx.local_names, false);
-                    if !ctx.scratch_globals.is_empty() {
-                        fallthrough_s = walk_stmts_live_backward(
+                    walk_stmts_live_backward(c.body(), &mut fallthrough_l, ctx.local_index, false);
+                    if !ctx.scratch_index.is_empty() {
+                        walk_stmts_live_backward(
                             c.body(),
-                            fallthrough_s,
-                            ctx.scratch_globals,
+                            &mut fallthrough_s,
+                            ctx.scratch_index,
                             true,
                         );
                     }
@@ -2200,8 +2389,8 @@ fn outline_straight_line_in_block(
             lo -= 1;
         }
         if hi - lo >= 2 && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2 {
-            let live_out = &live_after_stmt[hi - 1];
-            let scratch_out = &scratch_after_stmt[hi - 1];
+            let live_out = live_after_stmt.row(hi - 1);
+            let scratch_out = scratch_after_stmt.row(hi - 1);
             if let Some(replacement) =
                 try_outline_straight_line_run(&stmts[lo..hi], live_out, scratch_out, ctx)
             {
@@ -2219,8 +2408,8 @@ fn outline_straight_line_in_block(
 )]
 fn try_outline_straight_line_run(
     run: &[Stmt],
-    live_out_of_run: &HashSet<String>,
-    scratch_out_of_run: &HashSet<String>,
+    live_out_of_run: &[u64],
+    scratch_out_of_run: &[u64],
     ctx: &mut StraightLineCtx<'_>,
 ) -> Option<Vec<Stmt>> {
     let len = run.len();
@@ -2236,16 +2425,17 @@ fn try_outline_straight_line_run(
     }
 
     // Exact backward liveness across `run[0..len]`.
-    let mut live_before: Vec<HashSet<String>> = vec![HashSet::new(); len + 1];
-    live_before[len] = live_out_of_run.clone();
+    let mut live_before = BitMatrix::new(len + 1, ctx.local_index.len());
+    let mut cur_live = LiveBitSet::from_slice(live_out_of_run);
+    live_before.set_row(len, cur_live.words());
     let mut scratch_live_before: Vec<bool> = vec![false; len + 1];
-    let mut cur_scratch = scratch_out_of_run.clone();
+    let mut cur_scratch = LiveBitSet::from_slice(scratch_out_of_run);
     scratch_live_before[len] = !cur_scratch.is_empty();
     for t in (0..len).rev() {
-        live_before[t] =
-            walk_stmt_live_backward(&run[t], live_before[t + 1].clone(), ctx.local_names, false);
-        if !ctx.scratch_globals.is_empty() {
-            cur_scratch = walk_stmt_live_backward(&run[t], cur_scratch, ctx.scratch_globals, true);
+        walk_stmt_live_backward(&run[t], &mut cur_live, ctx.local_index, false);
+        live_before.set_row(t, cur_live.words());
+        if !ctx.scratch_index.is_empty() {
+            walk_stmt_live_backward(&run[t], &mut cur_scratch, ctx.scratch_index, true);
             scratch_live_before[t] = !cur_scratch.is_empty();
         }
     }
@@ -2275,7 +2465,11 @@ fn try_outline_straight_line_run(
             if b < win_lo || b > win_hi {
                 continue;
             }
-            let score = (live_before[t].len(), b.abs_diff(target), t);
+            let score = (
+                bit_slice_count_ones(live_before.row(t)),
+                b.abs_diff(target),
+                t,
+            );
             if best.is_none_or(|cur| score < cur) {
                 best = Some(score);
             }
@@ -2292,7 +2486,11 @@ fn try_outline_straight_line_run(
                 if b >= max_b {
                     break;
                 }
-                let score = (live_before[t].len(), b.abs_diff(target), t);
+                let score = (
+                    bit_slice_count_ones(live_before.row(t)),
+                    b.abs_diff(target),
+                    t,
+                );
                 if best.is_none_or(|cur| score < cur) {
                     best = Some(score);
                 }
@@ -2318,32 +2516,50 @@ fn try_outline_straight_line_run(
     }
 
     let mut chunks: Vec<ChunkInfo> = Vec::with_capacity(num_chunks);
-    let mut written_in_run: BTreeSet<String> = BTreeSet::new();
+    let mut written_in_run_bits = LiveBitSet::new(ctx.local_index.len());
     for c in 0..num_chunks {
         let start = cuts[c];
         let end = cuts[c + 1];
         let slice = &run[start..end];
-        let mut written = BTreeSet::new();
+        let mut written_bits = LiveBitSet::new(ctx.local_index.len());
         let _ = visit_local_writes_stmts(slice, |name, kind, _| {
-            if ctx.local_names.contains(name)
-                && !matches!(kind, LocalWrite::LetUninit | LocalWrite::CatchBinding)
-            {
-                written.insert(name.to_owned());
+            if !matches!(kind, LocalWrite::LetUninit | LocalWrite::CatchBinding) {
+                if let Some(idx) = ctx.local_index.get(name) {
+                    written_bits.set(idx);
+                }
             }
         });
-        let mentions: BTreeSet<String> = tally_ident_mentions(slice)
-            .into_keys()
-            .filter(|n| ctx.local_names.contains(n))
+        let mut mention_bits = LiveBitSet::new(ctx.local_index.len());
+        for stmt in slice {
+            jsast::visit_idents(stmt, &mut |id| {
+                if let Some(idx) = ctx.local_index.get(id) {
+                    mention_bits.set(idx);
+                }
+            });
+        }
+        let end_live = live_before.row(end);
+        let mut out_bits = LiveBitSet::new(ctx.local_index.len());
+        for idx in written_bits.iter_ones() {
+            if bit_slice_contains(end_live, idx) {
+                out_bits.set(idx);
+            }
+        }
+        let mut in_bits = out_bits.clone();
+        walk_stmts_live_backward(slice, &mut in_bits, ctx.local_index, false);
+        written_in_run_bits.union_with(&written_bits);
+
+        let out_vars: BTreeSet<String> = out_bits
+            .iter_ones()
+            .map(|idx| ctx.local_index.name(idx).to_owned())
             .collect();
-        let out_vars: BTreeSet<String> = written
-            .iter()
-            .filter(|n| live_before[end].contains(*n))
-            .cloned()
+        let in_vars: BTreeSet<String> = in_bits
+            .iter_ones()
+            .map(|idx| ctx.local_index.name(idx).to_owned())
             .collect();
-        let out_seed: HashSet<String> = out_vars.iter().cloned().collect();
-        let in_set = walk_stmts_live_backward(slice, out_seed, ctx.local_names, false);
-        let in_vars: BTreeSet<String> = in_set.into_iter().collect();
-        written_in_run.extend(written);
+        let mentions: BTreeSet<String> = mention_bits
+            .iter_ones()
+            .map(|idx| ctx.local_index.name(idx).to_owned())
+            .collect();
         chunks.push(ChunkInfo {
             start,
             end,
@@ -2354,7 +2570,7 @@ fn try_outline_straight_line_run(
     }
 
     // Partition live-across-chunk state into bit-exact signed `i32` slots vs generic JS values.
-    let run_strict_i32_vars = compute_run_strict_i32_vars(run, &live_before[0], ctx);
+    let run_strict_i32_vars = compute_run_strict_i32_vars(run, live_before.row(0), ctx);
     let can_use_i32_array = !ctx.local_names.contains("Int32Array");
     let mut i32_transport: BTreeSet<String> = BTreeSet::new();
     if can_use_i32_array {
@@ -2436,7 +2652,7 @@ fn try_outline_straight_line_run(
             ));
         }
         for (v, &slot) in &i32_slot {
-            if live_before[0].contains(v) {
+            if ctx.local_index.contains_in_slice(live_before.row(0), v) {
                 parent_stmts.push(jsast::assign_stmt(
                     AssignTarget::index(jsast::id(buf), jsast::num(slot as f64)),
                     jsast::id(v),
@@ -2449,7 +2665,7 @@ fn try_outline_straight_line_run(
         let init_elems: Vec<Expr> = val_transport
             .iter()
             .map(|v| {
-                if live_before[0].contains(v) {
+                if ctx.local_index.contains_in_slice(live_before.row(0), v) {
                     jsast::id(v)
                 } else {
                     Expr::Undefined
@@ -2586,7 +2802,11 @@ fn try_outline_straight_line_run(
     // 4. Restore live-out modified vars back into parent locals after the final chunk.
     if let Some(ref buf) = i32_buf_name {
         for (v, &slot) in &i32_slot {
-            if written_in_run.contains(v) && live_before[len].contains(v) {
+            if ctx
+                .local_index
+                .contains_in_slice(written_in_run_bits.words(), v)
+                && ctx.local_index.contains_in_slice(live_before.row(len), v)
+            {
                 parent_stmts.push(jsast::assign_stmt(
                     AssignTarget::ident(v),
                     jsast::index(jsast::id(buf), jsast::num(slot as f64)),
@@ -2596,7 +2816,11 @@ fn try_outline_straight_line_run(
     }
     if let Some(ref vbuf) = val_buf_name {
         for (v, &slot) in &val_slot {
-            if written_in_run.contains(v) && live_before[len].contains(v) {
+            if ctx
+                .local_index
+                .contains_in_slice(written_in_run_bits.words(), v)
+                && ctx.local_index.contains_in_slice(live_before.row(len), v)
+            {
                 parent_stmts.push(jsast::assign_stmt(
                     AssignTarget::ident(v),
                     jsast::index(jsast::id(vbuf), jsast::num(slot as f64)),

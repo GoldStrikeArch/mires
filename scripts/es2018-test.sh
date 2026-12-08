@@ -33,7 +33,7 @@ JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-source-map=on' "$script_dir
 JS_EXTRA_ARGS='js-ecma-target=2018 js-minify=on' "$script_dir/compile.sh" \
 	"$root/examples/tests/12_bigint.rs" "$compact"
 JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-chunk=a:__island_a js-chunk=b:__island_b js-chunk-shared=shared' \
-	"$script_dir/compile.sh" "$root/examples/emit/19_chunks.rs" "$chunks"
+	"$script_dir/compile.sh" "$script_dir/fixtures/es2018_chunks.rs" "$chunks"
 
 cat "$root/runtime/shim.js" "$script" "$script_dir/entry.js" | node - >"$work/script.actual"
 diff -u "$root/examples/tests/12_bigint.expected" "$work/script.actual"
@@ -43,7 +43,7 @@ diff -u "$root/examples/tests/12_bigint.expected" "$work/compact.actual"
 diff -u "$root/examples/tests/12_bigint.expected" "$work/module.actual"
 node "$script_dir/check-sourcemap.js" "$module" 12_bigint.rs >/dev/null
 "$script_dir/run-chunks.sh" "$chunks" es2018-chunks a:__island_a b:__island_b >"$work/chunks.actual"
-diff -u "$root/examples/emit/19_chunks.expected" "$work/chunks.actual"
+diff -u "$script_dir/fixtures/es2018_chunks.expected" "$work/chunks.actual"
 
 node "$script_dir/es2018-gate.mjs" \
 	--parser "$parser" \

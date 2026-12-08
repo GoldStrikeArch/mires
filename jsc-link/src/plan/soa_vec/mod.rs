@@ -37,7 +37,8 @@ use crate::jir::types::{TypeId, TypeTable};
 use crate::opts::Opts;
 
 use discover::{
-    assign_soa_layouts, audit_live_items, collect_any_soa_mentions, discover_candidates,
+    assign_soa_layouts, audit_live_items, audit_live_items_with_pod_flat, collect_any_soa_mentions,
+    discover_candidates, discover_candidates_with_pod_flat,
 };
 
 /// Minimum number of non-ZST scalar columns for an element type to benefit from SoA.
@@ -462,6 +463,20 @@ pub fn plan<F: std::borrow::Borrow<Func>, V>(
     opts: &Opts,
     heap: &HeapPlan,
 ) -> SoaPlan {
+    plan_with_pod_flat(table, funcs, repr_bodies, live, opts, heap, None)
+}
+
+/// Computes the whole-program fail-closed SoA plan over `table` and post-rewrite `funcs`,
+/// excluding types owned by `pod_flat`.
+pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    heap: &HeapPlan,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> SoaPlan {
     let debug = soa_debug();
     if !opts.is_optimized() || !heap.native_vec_enabled {
         if debug {
@@ -477,7 +492,17 @@ pub fn plan<F: std::borrow::Borrow<Func>, V>(
 
     let effective_live = filter_live_for_repr(table, funcs, live, opts, heap);
 
-    let mut state = discover_candidates(table, funcs, repr_bodies, &effective_live, heap);
+    let mut state = match pod_flat {
+        Some(_) => discover_candidates_with_pod_flat(
+            table,
+            funcs,
+            repr_bodies,
+            &effective_live,
+            heap,
+            pod_flat,
+        ),
+        None => discover_candidates(table, funcs, repr_bodies, &effective_live, heap),
+    };
     if state.candidates.is_empty() {
         if debug {
             eprintln!(
@@ -488,15 +513,27 @@ pub fn plan<F: std::borrow::Borrow<Func>, V>(
         return SoaPlan::default();
     }
 
-    audit_live_items(
-        table,
-        funcs,
-        repr_bodies,
-        &effective_live,
-        opts,
-        heap,
-        &mut state,
-    );
+    match pod_flat {
+        Some(_) => audit_live_items_with_pod_flat(
+            table,
+            funcs,
+            repr_bodies,
+            &effective_live,
+            opts,
+            heap,
+            pod_flat,
+            &mut state,
+        ),
+        None => audit_live_items(
+            table,
+            funcs,
+            repr_bodies,
+            &effective_live,
+            opts,
+            heap,
+            &mut state,
+        ),
+    }
     if state.candidates.is_empty() {
         if debug {
             eprintln!("[soa] 0 candidates survived Phase 2 audit");

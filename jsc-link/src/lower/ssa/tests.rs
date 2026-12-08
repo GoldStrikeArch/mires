@@ -2005,8 +2005,8 @@ mod fixtures {
             return;
         };
         counts.objects += 1;
-        let table = &object.interns.types;
-        let interns = &object.interns;
+        let interns = object.interns().expect("object interns should decode");
+        let table = &interns.types;
         // Decode every body once: the result types of the object's own items stub the calls.
         let mut decoded = Vec::new();
         let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();

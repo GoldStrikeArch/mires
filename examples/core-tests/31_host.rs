@@ -13,8 +13,8 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use mires_js::{
-    await_promise, callback0, callback1, callback2, construct, future_to_promise, invoke,
-    js_bindings, js_export, throw_value, try_host, yield_task, JsValue,
+    await_promise, callback, construct, future_to_promise, invoke, js_bindings, js_export,
+    throw_value, try_host, yield_task, JsValue,
 };
 
 #[panic_handler]
@@ -54,11 +54,12 @@ fn report(label: &str, value: bool) {
 
 fn thenable(value: JsValue, succeed: bool) -> JsValue {
     let object = construct(object_constructor(), &[]);
-    let settle = callback2(move |resolve, reject| {
+    let settle = callback(move |resolve: JsValue, reject: JsValue| {
         let function = if succeed { resolve } else { reject };
         let _ = invoke(function, JsValue::undefined(), &[value]);
         JsValue::undefined()
-    });
+    })
+    .as_value();
     set_then(object, settle);
     object
 }
@@ -117,26 +118,27 @@ impl Drop for TryCapture {
 
 #[js_export]
 pub fn rust_entry() {
-    let zero = callback0(|| JsValue::erase("zero"));
+    let zero = callback(|| JsValue::erase("zero")).as_value();
     report(
         "callback0",
         invoke(zero, JsValue::undefined(), &[]).strictly_equals(JsValue::erase("zero")),
     );
 
-    let one = callback1(|value| value);
+    let one = callback(|value: JsValue| value).as_value();
     report(
         "callback1",
         invoke(one, JsValue::undefined(), &[JsValue::erase("one")])
             .strictly_equals(JsValue::erase("one")),
     );
 
-    let two = callback2(|first, second| {
+    let two = callback(|first: JsValue, second: JsValue| {
         if first.strictly_equals(JsValue::erase("first")) {
             second
         } else {
             first
         }
-    });
+    })
+    .as_value();
     report(
         "callback2",
         invoke(
@@ -185,13 +187,16 @@ pub fn rust_entry() {
     );
 
     let retained = JsValue::erase("retained");
-    queue_microtask(callback0(move || {
-        report(
-            "retained",
-            retained.strictly_equals(JsValue::erase("retained")),
-        );
-        JsValue::undefined()
-    }));
+    queue_microtask(
+        callback(move || {
+            report(
+                "retained",
+                retained.strictly_equals(JsValue::erase("retained")),
+            );
+            JsValue::undefined()
+        })
+        .as_value(),
+    );
 
     let _ = future_to_promise(async {
         log("side-start", JsValue::erase(true));
@@ -229,14 +234,19 @@ pub fn rust_entry() {
         dropped: Rc::clone(&dropped),
         reason,
     });
-    let rejected = callback1(move |value| {
+    let rejected = callback(move |value: JsValue| {
         report(
             "drop-before-reject",
             dropped.get() && value.strictly_equals(reason),
         );
         JsValue::undefined()
-    });
-    let _ = promise_then(promise, callback1(|_| JsValue::undefined()), rejected);
+    })
+    .as_value();
+    let _ = promise_then(
+        promise,
+        callback(|_: JsValue| JsValue::undefined()).as_value(),
+        rejected,
+    );
 
     log("entry-return", JsValue::erase(true));
 }

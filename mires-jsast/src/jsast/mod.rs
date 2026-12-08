@@ -16,7 +16,7 @@
 //!   body (with [`let_uninit`]) and only assign inside the cases, otherwise two `let` declarations
 //!   of the same name in different cases are a JavaScript syntax error.
 //! * Arrows with an expression body print on one line.
-//! * [`Expr::Raw`] and [`Stmt::Raw`] are escape hatches. A raw expression is parenthesized whenever
+//! * [`Expr::Raw`] is an escape hatch (used by `js_eval!`). A raw expression is parenthesized whenever
 //!   it appears inside another expression, since its precedence is unknown.
 
 mod ast;

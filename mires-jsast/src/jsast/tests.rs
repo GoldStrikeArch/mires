@@ -23,7 +23,6 @@ fn numbers_use_the_shortest_round_tripping_form() {
     assert_eq!(p(num(f64::INFINITY)), "Infinity");
     assert_eq!(p(num(f64::NEG_INFINITY)), "-Infinity");
     assert_eq!(p(num(-0.0)), "-0");
-    assert_eq!(p(raw_num("0x7fffffff")), "0x7fffffff");
 }
 
 #[test]
@@ -166,7 +165,6 @@ fn member_access_falls_back_to_index_for_awkward_names() {
 fn member_of_a_number_literal_is_parenthesized() {
     assert_eq!(p(method_call(num(1), "toString", vec![])), "(1).toString()");
     assert_eq!(p(member(num(1.5), "x")), "(1.5).x");
-    assert_eq!(p(member(raw_num("1e3"), "x")), "(1e3).x");
 }
 
 #[test]
@@ -733,12 +731,6 @@ fn labeled_statements_share_the_line() {
 }
 
 #[test]
-fn raw_statements_are_reindented() {
-    let stmt = function("f", vec![], vec![raw_stmt("a();\nb();")]);
-    assert_eq!(stmt_to_string(&stmt), "function f() {\n  a();\n  b();\n}\n");
-}
-
-#[test]
 fn identifier_checks_and_sanitizing() {
     assert!(is_plain_ident("a"));
     assert!(is_plain_ident("_0"));
@@ -1036,7 +1028,7 @@ fn precedence_matches_node_evaluation() {
             "2",
         ),
         (
-            i32_wrap(binary(BinOp::Add, raw_num("2147483647"), num(1))),
+            i32_wrap(binary(BinOp::Add, num(2_147_483_647), num(1))),
             "-2147483648",
         ),
         (u32_wrap(neg(num(1))), "4294967295"),

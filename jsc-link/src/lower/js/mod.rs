@@ -83,7 +83,7 @@ pub(super) fn active_readonly_callees() -> Option<Arc<BTreeSet<JsName>>> {
     ACTIVE_READONLY_CALLEES.with(|slot| slot.borrow().clone())
 }
 
-/// The ten link-time JS-AST / representation optimization groups toggleable via
+/// The eleven link-time JS-AST / representation optimization groups toggleable via
 /// `JSC_DISABLE_PASSES` (comma/whitespace-separated).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PassGroup {
@@ -93,6 +93,7 @@ pub enum PassGroup {
     FnOpt,
     EnumRepr,
     SoaVec,
+    PodFlat,
     I64Pair,
     BstrOpt,
     HoistConsts,
@@ -115,6 +116,7 @@ impl PassGroup {
         Self::FnOpt,
         Self::EnumRepr,
         Self::SoaVec,
+        Self::PodFlat,
         Self::I64Pair,
         Self::BstrOpt,
         Self::HoistConsts,
@@ -138,6 +140,7 @@ impl PassGroup {
             Self::FnOpt => "fn_opt",
             Self::EnumRepr => "enum_repr",
             Self::SoaVec => "soa_vec",
+            Self::PodFlat => "pod_flat",
             Self::I64Pair => "i64_pair",
             Self::BstrOpt => "bstr_opt",
             Self::HoistConsts => "hoist_consts",
@@ -156,6 +159,7 @@ impl PassGroup {
             "fn_opt" => Self::FnOpt,
             "enum_repr" => Self::EnumRepr,
             "soa_vec" => Self::SoaVec,
+            "pod_flat" => Self::PodFlat,
             "i64_pair" => Self::I64Pair,
             "bstr_opt" => Self::BstrOpt,
             "hoist_consts" => Self::HoistConsts,
@@ -566,6 +570,7 @@ pub struct ProgramPlans<'a> {
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub str_repr: crate::lower::StrWireRepr,
@@ -600,6 +605,7 @@ impl Default for ProgramPlans<'_> {
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             soa: None,
+            pod_flat: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
             str_repr: crate::lower::StrWireRepr::default(),
@@ -653,6 +659,8 @@ pub struct LowerEnv<'a> {
     pub has_int_to_ptr: bool,
     /// Whole-program Structure-of-Arrays (SoA) plan for non-escaping `Vec<FlatStruct, Global>`.
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    /// Whole-program homogeneous-byte POD flattening plan (`Uint8Array` / `Int8Array` carriers).
+    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
@@ -700,6 +708,11 @@ pub struct LowerEnv<'a> {
     /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
     /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
     i64_analysis: i64_pair::I64FuncAnalysis,
+    /// Cached `func.values.iter().any(|v| v.carrier != Carrier::Baseline)` so hot call lowering
+    /// can skip carrier-gated interceptors (notably `fmt_kernel::intercept`) in O(1).
+    has_non_baseline_carrier: bool,
+    /// Cached `func.has_invoke()` so `Region::Throw` emission does not rescan all blocks.
+    has_invoke: bool,
 }
 
 /// Mutable per-function emission state accumulated while lowering a body.
@@ -1255,11 +1268,21 @@ impl<'a> LowerEnv<'a> {
 
     /// Whether every value in this function uses the baseline carrier (no `NativeVec`,
     /// `SliceView`, `HostString`, `StringBuilder`, or `NativeMap` carriers).
-    pub(super) fn all_baseline_carriers(&self) -> bool {
-        self.func
-            .values
-            .iter()
-            .all(|v| v.carrier == mires_jir_ssa::repr::Carrier::Baseline)
+    #[inline]
+    pub(super) const fn all_baseline_carriers(&self) -> bool {
+        !self.has_non_baseline_carrier
+    }
+
+    /// Whether any value in this function carries a non-baseline representation mark.
+    #[inline]
+    pub(super) const fn has_non_baseline_carrier(&self) -> bool {
+        self.has_non_baseline_carrier
+    }
+
+    /// Whether this function contains any `Invoke` terminator.
+    #[inline]
+    pub(super) const fn has_invoke(&self) -> bool {
+        self.has_invoke
     }
 
     /// Returns the active whole-program [`crate::analysis::heap::HeapPlan`] (conservative default
@@ -1267,6 +1290,141 @@ impl<'a> LowerEnv<'a> {
     pub fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
         self.heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
+    }
+
+    /// Returns the `PodFlatLayout` for `ty` (after peeling), if `ty` is flattened to a byte
+    /// TypedArray under the active [`crate::plan::pod_flat::PodFlatPlan`].
+    #[expect(
+        dead_code,
+        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
+    )]
+    pub fn pod_flat_layout(&self, ty: TypeId) -> Option<&'a crate::plan::pod_flat::PodFlatLayout> {
+        self.pod_flat?.get(self.table, ty)
+    }
+
+    /// Returns `(elem_ty, len)` when `ty` is a fixed-length Rust array OR a flattened `PodFlat`
+    /// struct/tuple whose byte element type exists in `self.table`.
+    #[expect(
+        dead_code,
+        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
+    )]
+    pub fn flat_array_shape(&self, ty: TypeId) -> Option<(TypeId, u64)> {
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(self.table, self.pod_flat, ty)
+    }
+
+    /// Returns `(signed, len)` when `ty` is a `[u8; N]`/`[i8; N]` array OR a flattened `PodFlat`
+    /// struct/tuple.
+    #[expect(
+        dead_code,
+        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
+    )]
+    pub fn flat_byte_shape(&self, ty: TypeId) -> Option<(bool, u64)> {
+        crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(self.table, self.pod_flat, ty)
+    }
+
+    pub(super) fn clone_value(&self, ty: TypeId, val: Expr) -> Expr {
+        value::clone_expr_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            val,
+            self.nested_clone,
+            value::ClonePolicy::Speed,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn clone_value_with_policy(
+        &self,
+        ty: TypeId,
+        val: Expr,
+        policy: value::ClonePolicy,
+    ) -> Expr {
+        value::clone_expr_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            val,
+            self.nested_clone,
+            policy,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn uninit_value(&self, ty: TypeId) -> Expr {
+        value::uninit_with_pod_flat(self.table, ty, self.pod_flat)
+    }
+
+    pub(super) fn fresh_container_value(&self, ty: TypeId, optimized: bool) -> Option<Expr> {
+        value::fresh_container_for_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            optimized,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn zero_value_for_heap(
+        &self,
+        ty: TypeId,
+        native_string: bool,
+        native_vec: bool,
+    ) -> Option<Expr> {
+        value::zero_value_for_heap_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            native_string,
+            native_vec,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn zero_value_for_heap_plan(
+        &self,
+        ty: TypeId,
+        heap: &crate::analysis::heap::HeapPlan,
+    ) -> Option<Expr> {
+        value::zero_value_for_heap_plan_with_pod_flat(
+            self.table,
+            self.interns,
+            ty,
+            heap,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn classify_pod_byte_dag(
+        &self,
+        ty: TypeId,
+    ) -> Option<(pod_codec::PodByteKind, u64, Expr)> {
+        pod_codec::classify_pod_byte_dag_with_pod_flat(self.table, self.interns, ty, self.pod_flat)
+    }
+
+    pub(super) fn classify_pod_elem_dag(
+        &self,
+        agg_ty: TypeId,
+        elem_ty: TypeId,
+        require_array_like: bool,
+    ) -> Option<(u64, Expr)> {
+        pod_codec::classify_pod_elem_dag_with_pod_flat(
+            self.table,
+            self.interns,
+            agg_ty,
+            elem_ty,
+            require_array_like,
+            self.pod_flat,
+        )
+    }
+
+    pub(super) fn classify_pod_elem_dag_auto(&self, agg_ty: TypeId) -> Option<(TypeId, u64, Expr)> {
+        pod_codec::classify_pod_elem_dag_auto_with_pod_flat(
+            self.table,
+            self.interns,
+            agg_ty,
+            self.pod_flat,
+        )
     }
 
     /// Returns the bitmask of parameters of `callee` proven safe to receive windowed chunk slices
@@ -2427,6 +2585,11 @@ impl<'a> JsCx<'a> {
             abi_plan,
             target_abi,
         );
+        let has_non_baseline_carrier = func
+            .values
+            .iter()
+            .any(|v| v.carrier != mires_jir_ssa::repr::Carrier::Baseline);
+        let has_invoke = func.has_invoke();
         JsCx {
             env: LowerEnv {
                 func,
@@ -2447,6 +2610,7 @@ impl<'a> JsCx<'a> {
                 windowed_chunk_slice_params: plans.windowed_chunk_slice_params,
                 has_int_to_ptr: plans.has_int_to_ptr,
                 soa: plans.soa,
+                pod_flat: plans.pod_flat,
                 nested_clone,
                 ascii: plans.ascii,
                 str_repr: plans.str_repr,
@@ -2463,6 +2627,8 @@ impl<'a> JsCx<'a> {
                 unboxed_map_keys,
                 erased_cast_targets: None,
                 i64_analysis,
+                has_non_baseline_carrier,
+                has_invoke,
             },
             state: EmitState::default(),
         }
@@ -2501,6 +2667,20 @@ impl<'a> JsCx<'a> {
     #[cfg(test)]
     pub fn with_soa(mut self, soa: Option<&'a crate::plan::soa_vec::SoaPlan>) -> Self {
         self.env.soa = soa;
+        self
+    }
+
+    #[cfg(test)]
+    #[expect(
+        dead_code,
+        reason = "PodFlat test builder helper for JS op lowering unit tests"
+    )]
+    pub fn with_pod_flat(
+        mut self,
+        pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    ) -> Self {
+        self.env.pod_flat = pod_flat;
+        self.state.direct_ref_copy_casts = None;
         self
     }
 
@@ -2549,7 +2729,12 @@ impl<'a> JsCx<'a> {
         self.state
             .direct_ref_copy_casts
             .get_or_insert_with(|| {
-                crate::analysis::heap::direct_ref_copy_one_casts(env.func, env.table, env.interns)
+                crate::analysis::heap::direct_ref_copy_one_casts_with_pod_flat(
+                    env.func,
+                    env.table,
+                    env.interns,
+                    env.pod_flat,
+                )
             })
             .contains(&value)
     }

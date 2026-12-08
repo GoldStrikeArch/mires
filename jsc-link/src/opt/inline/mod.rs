@@ -241,7 +241,7 @@ impl InlineStats {
         *self.declined.entry(reason).or_default() += 1;
     }
 
-    pub(super) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         self.applied += other.applied;
         self.cross_object_applied += other.cross_object_applied;
         self.declined_budget += other.declined_budget;

@@ -47,7 +47,6 @@ fn exact_u32_lit(expr: &Expr) -> Option<u32> {
         {
             Some(*n as u32)
         }
-        Expr::RawNum(s) => s.parse::<u32>().ok(),
         _ => None,
     }
 }
@@ -75,7 +74,6 @@ fn exact_i32_lit(expr: &Expr) -> Option<i32> {
             }
             None
         }
-        Expr::RawNum(s) => s.parse::<i32>().ok(),
         _ => None,
     }
 }

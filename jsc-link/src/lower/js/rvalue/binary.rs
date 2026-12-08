@@ -397,10 +397,7 @@ impl<'a> JsCx<'a> {
     /// `value` read twice, evaluated once: itself when it is a name or a literal, otherwise an
     /// assignment to a hoisted temporary for the first read and the temporary for the second.
     pub(super) fn read_twice(&mut self, value: Expr) -> (Expr, Expr) {
-        if matches!(
-            value,
-            Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::BigInt(_)
-        ) {
+        if matches!(value, Expr::Ident(_) | Expr::Num(_) | Expr::BigInt(_)) {
             return (value.clone(), value);
         }
         let name = self.alloc_temp();
@@ -700,10 +697,7 @@ impl<'a> JsCx<'a> {
     /// locals in `self.plan.names`.
     fn const_u32_expr(&self, expr: &Expr, bits: u32) -> Option<u32> {
         let unwrapped = match expr {
-            Expr::Binary(JsBinOp::UShr | JsBinOp::BitOr, l, r)
-                if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0)
-                    || matches!(r.as_ref(), Expr::RawNum(s) if s == "0") =>
-            {
+            Expr::Binary(JsBinOp::UShr | JsBinOp::BitOr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) => {
                 l.as_ref()
             }
             other => other,
@@ -721,7 +715,6 @@ impl<'a> JsCx<'a> {
             {
                 Some(mask_bits(*n as u128))
             }
-            Expr::RawNum(s) => s.parse::<u32>().ok().map(|v| mask_bits(u128::from(v))),
             Expr::Ident(name) => {
                 if self.is_formal_param_name(name) {
                     return None;

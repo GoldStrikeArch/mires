@@ -74,7 +74,6 @@ fn const_nonneg_i31(expr: &Expr) -> Option<u32> {
         Expr::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= 2147483647.0 => {
             Some(*n as u32)
         }
-        Expr::RawNum(s) => s.parse::<u32>().ok().filter(|&v| v <= 0x7fff_ffff),
         _ => None,
     }
 }
@@ -1101,7 +1100,6 @@ fn is_const_literal_for_reorder(expr: &Expr) -> bool {
             | Expr::Null
             | Expr::Bool(_)
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::Str(_)
             | Expr::BigInt(_)
     )
@@ -1250,8 +1248,136 @@ pub fn clone_expr(table: &TypeTable, interns: &Interns, ty: TypeId, value: Expr)
 /// Returns `true` when `expr` already evaluates to a freshly allocated (or immutable niche/unit)
 /// JavaScript value of `ty` whose nested fields require no further deep cloning, so emitting a
 /// second structural clone wrapper around `expr` is a no-op.
-fn is_fresh_shallow_value(table: &TypeTable, interns: &Interns, ty: TypeId, expr: &Expr) -> bool {
-    is_fresh_shallow_value_at(table, interns, ty, expr, 0)
+fn is_fresh_shallow_value(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    expr: &Expr,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> bool {
+    is_fresh_shallow_value_at(table, interns, ty, expr, 0, pod_flat)
+}
+
+fn is_fresh_new_array_like(expr: &Expr, allow_ctor: impl Fn(&str) -> bool) -> bool {
+    match expr {
+        Expr::New(callee, args) => {
+            let Expr::Ident(ctor) = callee.as_ref() else {
+                return false;
+            };
+            if !allow_ctor(ctor) {
+                return false;
+            }
+            match args.as_slice() {
+                [] => ctor == "Array",
+                [arg] => matches!(arg.as_value(), Some(Expr::Num(_) | Expr::Array(_))),
+                _ => false,
+            }
+        }
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Member(recv, method) if method == "fill" => {
+                is_fresh_new_array_like(recv, allow_ctor)
+            }
+            Expr::Member(_, method) if method == "slice" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn stmts_always_exit(stmts: &[jsast::Stmt], depth: u8) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    stmts.iter().any(|stmt| match stmt {
+        jsast::Stmt::Return(_) | jsast::Stmt::Throw(_) => true,
+        jsast::Stmt::If(_, then_b, Some(else_b)) => {
+            stmts_always_exit(then_b, depth + 1) && stmts_always_exit(else_b, depth + 1)
+        }
+        jsast::Stmt::TryCatch { body, handler, .. } => {
+            stmts_always_exit(body, depth + 1) && stmts_always_exit(handler, depth + 1)
+        }
+        jsast::Stmt::Block(inner) => stmts_always_exit(inner, depth + 1),
+        jsast::Stmt::ExprStmt(_)
+        | jsast::Stmt::Let(_, _)
+        | jsast::Stmt::Lets(_)
+        | jsast::Stmt::Const(_, _)
+        | jsast::Stmt::If(_, _, None)
+        | jsast::Stmt::Switch(_, _)
+        | jsast::Stmt::Labeled(_, _)
+        | jsast::Stmt::LoopForever(_)
+        | jsast::Stmt::While(_, _)
+        | jsast::Stmt::Continue(_)
+        | jsast::Stmt::Break(_)
+        | jsast::Stmt::FunctionDecl { .. }
+        | jsast::Stmt::Import { .. }
+        | jsast::Stmt::Comment(_)
+        | jsast::Stmt::Loc(_) => false,
+    })
+}
+
+fn is_fresh_shallow_arrow_body(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    body: &jsast::ArrowBody,
+    depth: u8,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> bool {
+    match body {
+        jsast::ArrowBody::Expr(inner) => {
+            is_fresh_shallow_value_at(table, interns, ty, inner, depth, pod_flat)
+        }
+        jsast::ArrowBody::Block(stmts) => {
+            if !stmts_always_exit(stmts, 0) {
+                return false;
+            }
+            let mut saw_return = false;
+            let mut stack: Vec<&jsast::Stmt> = stmts.iter().collect();
+            while let Some(stmt) = stack.pop() {
+                match stmt {
+                    jsast::Stmt::Return(Some(ret_expr)) => {
+                        if !is_fresh_shallow_value_at(table, interns, ty, ret_expr, depth, pod_flat)
+                        {
+                            return false;
+                        }
+                        saw_return = true;
+                    }
+                    jsast::Stmt::Return(None) => return false,
+                    jsast::Stmt::If(_, then_b, else_b) => {
+                        stack.extend(then_b.iter());
+                        if let Some(eb) = else_b {
+                            stack.extend(eb.iter());
+                        }
+                    }
+                    jsast::Stmt::Switch(_, cases) => {
+                        for c in cases {
+                            stack.extend(c.body().iter());
+                        }
+                    }
+                    jsast::Stmt::Labeled(_, inner) => stack.push(inner),
+                    jsast::Stmt::LoopForever(body)
+                    | jsast::Stmt::While(_, body)
+                    | jsast::Stmt::Block(body) => stack.extend(body.iter()),
+                    jsast::Stmt::TryCatch { body, handler, .. } => {
+                        stack.extend(body.iter());
+                        stack.extend(handler.iter());
+                    }
+                    jsast::Stmt::FunctionDecl { .. }
+                    | jsast::Stmt::ExprStmt(_)
+                    | jsast::Stmt::Let(_, _)
+                    | jsast::Stmt::Lets(_)
+                    | jsast::Stmt::Const(_, _)
+                    | jsast::Stmt::Continue(_)
+                    | jsast::Stmt::Break(_)
+                    | jsast::Stmt::Throw(_)
+                    | jsast::Stmt::Import { .. }
+                    | jsast::Stmt::Comment(_)
+                    | jsast::Stmt::Loc(_) => {}
+                }
+            }
+            saw_return
+        }
+    }
 }
 
 fn is_fresh_shallow_value_at(
@@ -1260,14 +1386,20 @@ fn is_fresh_shallow_value_at(
     ty: TypeId,
     expr: &Expr,
     depth: u8,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> bool {
-    if depth >= 4 {
+    if depth >= 6 {
         return false;
     }
     if let Expr::Seq(items) = expr {
-        return items
-            .last()
-            .is_some_and(|last| is_fresh_shallow_value_at(table, interns, ty, last, depth + 1));
+        return items.last().is_some_and(|last| {
+            is_fresh_shallow_value_at(table, interns, ty, last, depth + 1, pod_flat)
+        });
+    }
+    if let Expr::Call(callee, _) = expr {
+        if let Expr::Arrow(_, body) = callee.as_ref() {
+            return is_fresh_shallow_arrow_body(table, interns, ty, body, depth + 1, pod_flat);
+        }
     }
     let peeled = table.peeled(ty);
     if peeled != ty {
@@ -1277,10 +1409,19 @@ fn is_fresh_shallow_value_at(
         if table.crosses_transparent_union(ty) && matches!(expr, Expr::Undefined) {
             return true;
         }
-        return is_fresh_shallow_value_at(table, interns, peeled, expr, depth + 1);
+        return is_fresh_shallow_value_at(table, interns, peeled, expr, depth + 1, pod_flat);
     }
     if !table.needs_clone(ty) {
         return true;
+    }
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+        return match expr {
+            Expr::Cond(_, t, e) => {
+                is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, pod_flat)
+                    && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, pod_flat)
+            }
+            _ => is_fresh_new_array_like(expr, |ctor| ctor == layout.elem.ta_ctor()),
+        };
     }
     let Some(descriptor) = table.get(ty) else {
         return false;
@@ -1300,8 +1441,8 @@ fn is_fresh_shallow_value_at(
             match expr {
                 Expr::Object(_) => true,
                 Expr::Cond(_, t, e) => {
-                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
-                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1)
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, pod_flat)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, pod_flat)
                 }
                 _ => false,
             }
@@ -1326,10 +1467,30 @@ fn is_fresh_shallow_value_at(
                         return true;
                     }
                     if let Expr::Cond(_, t, e) = expr {
-                        return is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
-                            && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1);
+                        return is_fresh_shallow_value_at(
+                            table,
+                            interns,
+                            ty,
+                            t,
+                            depth + 1,
+                            pod_flat,
+                        ) && is_fresh_shallow_value_at(
+                            table,
+                            interns,
+                            ty,
+                            e,
+                            depth + 1,
+                            pod_flat,
+                        );
                     }
-                    return is_fresh_shallow_value_at(table, interns, payload_ty, expr, depth + 1);
+                    return is_fresh_shallow_value_at(
+                        table,
+                        interns,
+                        payload_ty,
+                        expr,
+                        depth + 1,
+                        pod_flat,
+                    );
                 }
             }
             if enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
@@ -1339,8 +1500,8 @@ fn is_fresh_shallow_value_at(
             match expr {
                 Expr::Object(entries) => uniform_len.is_none_or(|n| entries.len() == n),
                 Expr::Cond(_, t, e) => {
-                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1)
-                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1)
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, pod_flat)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, pod_flat)
                 }
                 _ => false,
             }
@@ -1351,10 +1512,33 @@ fn is_fresh_shallow_value_at(
                 .fields
                 .iter()
                 .all(|field| !table.needs_clone(field.ty));
-            all_shallow && matches!(expr, Expr::Array(_))
+            if !all_shallow {
+                return false;
+            }
+            match expr {
+                Expr::Array(_) => true,
+                Expr::Cond(_, t, e) => {
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, pod_flat)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, pod_flat)
+                }
+                _ => false,
+            }
         }
         TypeKind::Array { element, .. } => {
-            !table.needs_clone(*element) && matches!(expr, Expr::Array(_))
+            if table.needs_clone(*element) {
+                return false;
+            }
+            match expr {
+                Expr::Array(_) => true,
+                Expr::Cond(_, t, e) => {
+                    is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, pod_flat)
+                        && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, pod_flat)
+                }
+                _ => is_fresh_new_array_like(expr, |ctor| {
+                    ctor == "Array"
+                        || super::ast_util::TypedArrayKind::from_ctor_name(ctor).is_some()
+                }),
+            }
         }
         _ => false,
     }
@@ -1362,29 +1546,18 @@ fn is_fresh_shallow_value_at(
 
 /// Like [`clone_expr`], guarding `Vec`/`String` struct fields against native carriers when
 /// `nested_clone` indicates this function may hold nested `NativeVec`/`SliceView` or native
-/// `String` carriers inside an aggregate.
-pub fn clone_expr_with(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    value: Expr,
-    nested_clone: crate::lower::NestedClone,
-) -> Expr {
-    clone_expr_with_policy(table, interns, ty, value, nested_clone, ClonePolicy::Speed)
-}
-
-/// Like [`clone_expr_with`], parameterized by [`ClonePolicy`] so `ReleaseSize` can outline
-/// repeated medium-enum and large/nested-struct deep clones into shared per-type helpers while
-/// keeping `ReleaseSpeed` inline thresholds unchanged.
-pub fn clone_expr_with_policy(
+/// `String` carriers inside an aggregate, and cloning [`crate::plan::pod_flat::PodFlatPlan`]
+/// structs/tuples via `.slice()`.
+pub fn clone_expr_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     value: Expr,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Expr {
-    if is_fresh_shallow_value(table, interns, ty, &value) {
+    if is_fresh_shallow_value(table, interns, ty, &value, pod_flat) {
         return value;
     }
     let peeled = table.peeled(ty);
@@ -1392,8 +1565,15 @@ pub fn clone_expr_with_policy(
         if !table.needs_clone(peeled) {
             return value;
         }
-        let copy =
-            clone_expr_with_policy(table, interns, peeled, value.clone(), nested_clone, policy);
+        let copy = clone_expr_with_pod_flat(
+            table,
+            interns,
+            peeled,
+            value.clone(),
+            nested_clone,
+            policy,
+            pod_flat,
+        );
         if !table.crosses_transparent_union(ty) {
             return copy;
         }
@@ -1403,9 +1583,20 @@ pub fn clone_expr_with_policy(
             jsast::undefined(),
         );
     }
+    if pod_flat.and_then(|p| p.get(table, peeled)).is_some() {
+        return jsast::method_call(value, "slice", vec![]);
+    }
     let clone_field = |field_ty: TypeId, read: Expr| {
         if table.needs_clone(field_ty) {
-            clone_expr_with_policy(table, interns, field_ty, read, nested_clone, policy)
+            clone_expr_with_pod_flat(
+                table,
+                interns,
+                field_ty,
+                read,
+                nested_clone,
+                policy,
+                pod_flat,
+            )
         } else {
             read
         }
@@ -1436,6 +1627,7 @@ pub fn clone_expr_with_policy(
                 value,
                 nested_clone,
                 policy,
+                pod_flat,
             )
         }
         TypeKind::Adt {
@@ -1456,13 +1648,14 @@ pub fn clone_expr_with_policy(
                             return clone_once(value, "$co", |v| {
                                 jsast::cond(
                                     jsast::binary(BinOp::StrictNe, v.clone(), none_expr.clone()),
-                                    clone_expr_with_policy(
+                                    clone_expr_with_pod_flat(
                                         table,
                                         interns,
                                         payload_ty,
                                         v,
                                         nested_clone,
                                         policy,
+                                        pod_flat,
                                     ),
                                     none_expr,
                                 )
@@ -1479,6 +1672,7 @@ pub fn clone_expr_with_policy(
                 value,
                 nested_clone,
                 policy,
+                pod_flat,
             )
         }
         TypeKind::Tuple(_) | TypeKind::Closure { .. } => jsast::array(
@@ -1497,13 +1691,14 @@ pub fn clone_expr_with_policy(
             "map",
             vec![jsast::arrow(
                 vec![CLONE_PARAM.to_string()],
-                clone_expr_with_policy(
+                clone_expr_with_pod_flat(
                     table,
                     interns,
                     *element,
                     jsast::id(CLONE_PARAM),
                     nested_clone,
                     policy,
+                    pod_flat,
                 ),
             )],
         ),
@@ -1512,9 +1707,41 @@ pub fn clone_expr_with_policy(
     }
 }
 
+pub fn clone_expr_with(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    value: Expr,
+    nested_clone: crate::lower::NestedClone,
+) -> Expr {
+    clone_expr_with_pod_flat(
+        table,
+        interns,
+        ty,
+        value,
+        nested_clone,
+        ClonePolicy::Speed,
+        None,
+    )
+}
+
+/// Like [`clone_expr_with`], parameterized by [`ClonePolicy`] so `ReleaseSize` can outline
+/// repeated medium-enum and large/nested-struct deep clones into shared per-type helpers while
+/// keeping `ReleaseSpeed` inline thresholds unchanged.
+pub fn clone_expr_with_policy(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    value: Expr,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> Expr {
+    clone_expr_with_pod_flat(table, interns, ty, value, nested_clone, policy, None)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared struct/union clone builder parameterized by policy and nested carrier flags"
+    reason = "shared struct/union clone builder parameterized by policy, nested carriers, and PodFlatPlan"
 )]
 fn clone_struct_inline(
     table: &TypeTable,
@@ -1526,11 +1753,20 @@ fn clone_struct_inline(
     value: Expr,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Expr {
     let omit_zst = !is_union && can_omit_zst_struct_fields(table, interns, ty);
     let clone_field = |field_ty: TypeId, read: Expr| {
         if table.needs_clone(field_ty) {
-            clone_expr_with_policy(table, interns, field_ty, read, nested_clone, policy)
+            clone_expr_with_pod_flat(
+                table,
+                interns,
+                field_ty,
+                read,
+                nested_clone,
+                policy,
+                pod_flat,
+            )
         } else {
             read
         }
@@ -1930,6 +2166,7 @@ fn uniform_variant_clone_object(
     union_keys: &[String],
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Expr {
     let mut by_key: BTreeMap<String, Expr> = BTreeMap::new();
     for field in &variant.fields {
@@ -1941,7 +2178,15 @@ fn uniform_variant_clone_object(
         };
         let read = jsast::member(src.clone(), key.clone());
         let read = if table.needs_clone(field.ty) {
-            clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
+            clone_expr_with_pod_flat(
+                table,
+                interns,
+                field.ty,
+                read,
+                nested_clone,
+                policy,
+                pod_flat,
+            )
         } else {
             read
         };
@@ -1983,6 +2228,7 @@ fn build_large_enum_clone_lowering(
     ty: TypeId,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<crate::lower::LoweredItem> {
     let peeled = table.peeled(ty);
     let descriptor = table.get(peeled)?;
@@ -2016,6 +2262,7 @@ fn build_large_enum_clone_lowering(
                 union_keys,
                 nested_clone,
                 policy,
+                pod_flat,
             )
         } else {
             let mut entries = vec![(TAG.to_string(), tag.clone())];
@@ -2023,7 +2270,15 @@ fn build_large_enum_clone_lowering(
                 let key = key_name(interns, field.key).unwrap_or_default();
                 let read = jsast::member(jsast::id(param), key.clone());
                 let read = if table.needs_clone(field.ty) {
-                    clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
+                    clone_expr_with_pod_flat(
+                        table,
+                        interns,
+                        field.ty,
+                        read,
+                        nested_clone,
+                        policy,
+                        pod_flat,
+                    )
                 } else {
                     read
                 };
@@ -2050,6 +2305,7 @@ fn build_struct_clone_lowering(
     ty: TypeId,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<crate::lower::LoweredItem> {
     let peeled = table.peeled(ty);
     let descriptor = table.get(peeled)?;
@@ -2071,6 +2327,7 @@ fn build_struct_clone_lowering(
         jsast::id(param),
         nested_clone,
         policy,
+        pod_flat,
     );
     Some(finish_clone_helper_item(
         name,
@@ -2086,6 +2343,7 @@ fn build_clone_helper_lowering(
     ty: TypeId,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<crate::lower::LoweredItem> {
     let peeled = table.peeled(ty);
     let descriptor = table.get(peeled)?;
@@ -2093,11 +2351,27 @@ fn build_clone_helper_lowering(
         TypeKind::Adt {
             kind: AdtKind::Enum { .. },
             ..
-        } => build_large_enum_clone_lowering(name, table, interns, peeled, nested_clone, policy),
+        } => build_large_enum_clone_lowering(
+            name,
+            table,
+            interns,
+            peeled,
+            nested_clone,
+            policy,
+            pod_flat,
+        ),
         TypeKind::Adt {
             kind: AdtKind::Struct { .. },
             ..
-        } => build_struct_clone_lowering(name, table, interns, peeled, nested_clone, policy),
+        } => build_struct_clone_lowering(
+            name,
+            table,
+            interns,
+            peeled,
+            nested_clone,
+            policy,
+            pod_flat,
+        ),
         _ => None,
     }
 }
@@ -2106,11 +2380,12 @@ fn build_clone_helper_lowering(
 /// referenced by `referenced` that is not already in `existing`, using only `reachable` items'
 /// specialized `TypeTable`s (never unreachable items whose `Interns` were not rewritten by
 /// `plan::enum_repr::specialize_table`).
-pub fn needed_enum_clone_lowerings(
+pub fn needed_enum_clone_lowerings_with_pod_flat(
     work_table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     referenced: &BTreeSet<JsName>,
     existing: &BTreeSet<JsName>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
     let mut queue: VecDeque<JsName> = referenced
         .iter()
@@ -2160,7 +2435,7 @@ pub fn needed_enum_clone_lowerings(
             continue;
         };
         let Some(lowering) =
-            build_clone_helper_lowering(&name, table, interns, ty, nested_clone, policy)
+            build_clone_helper_lowering(&name, table, interns, ty, nested_clone, policy, pod_flat)
         else {
             continue;
         };
@@ -2177,8 +2452,21 @@ pub fn needed_enum_clone_lowerings(
     out
 }
 
+pub fn needed_enum_clone_lowerings(
+    work_table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    referenced: &BTreeSet<JsName>,
+    existing: &BTreeSet<JsName>,
+) -> Vec<(JsName, crate::lower::LoweredItem)> {
+    needed_enum_clone_lowerings_with_pod_flat(work_table, reachable, referenced, existing, None)
+}
+
 /// A copy of an enum value: `TAG === "A" ? { TAG: "A", _0: ... } : ...` (`value.rs:700-758`),
 /// or a call to a deduplicated per-type deep-clone helper when `policy` outlines the enum.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "enum clone builder parameterized by policy, nested carriers, and PodFlatPlan"
+)]
 fn clone_enum(
     table: &TypeTable,
     interns: &Interns,
@@ -2187,6 +2475,7 @@ fn clone_enum(
     value: Expr,
     nested_clone: crate::lower::NestedClone,
     policy: ClonePolicy,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Expr {
     let uniform_keys = uniform_int_tag_keys(table, interns, ty);
     if !enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
@@ -2232,6 +2521,7 @@ fn clone_enum(
                     &union_keys,
                     nested_clone,
                     policy,
+                    pod_flat,
                 );
                 (tag, rebuilt)
             };
@@ -2267,7 +2557,15 @@ fn clone_enum(
             let key = key_name(interns, field.key).unwrap_or_default();
             let read = jsast::member(value.clone(), key.clone());
             let read = if table.needs_clone(field.ty) {
-                clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
+                clone_expr_with_pod_flat(
+                    table,
+                    interns,
+                    field.ty,
+                    read,
+                    nested_clone,
+                    policy,
+                    pod_flat,
+                )
             } else {
                 read
             };
@@ -2326,16 +2624,23 @@ pub fn fresh_container(table: &TypeTable, ty: TypeId) -> Option<Expr> {
 /// structs (`{ f0: undefined, f1: undefined, ... }`) and uniform internal
 /// `EnumRepr::IntTag { fieldless: false }` enums (`{ TAG: undefined, k0: undefined, ... }`) so
 /// field-by-field MIR assembly enters the canonical monomorphic V8 Hidden Class immediately.
-pub fn fresh_container_for(
+pub fn fresh_container_for_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     optimized: bool,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<Expr> {
     if table.is_zst(ty) {
         return None;
     }
     let peeled = table.peeled(ty);
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+        return Some(jsast::new(
+            jsast::id(layout.elem.ta_ctor()),
+            vec![jsast::num(layout.len as f64)],
+        ));
+    }
     let desc = table.get(peeled)?;
     match &desc.kind {
         TypeKind::Tuple(_)
@@ -2408,15 +2713,40 @@ pub fn fresh_container_for(
     }
 }
 
-/// The value of an *uninitialized* place of type `ty` (`rvalue.rs:811-820`): `undefined`, or
-/// `new Array(N)` for an array payload.
-pub fn uninit(table: &TypeTable, ty: TypeId) -> Expr {
-    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+pub fn fresh_container_for(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    optimized: bool,
+) -> Option<Expr> {
+    fresh_container_for_with_pod_flat(table, interns, ty, optimized, None)
+}
+
+/// The value of an *uninitialized* place of type `ty` (`rvalue.rs:811-820`): `undefined`,
+/// `new Uint8Array(N)`/`new Int8Array(N)` for a `PodFlat` struct/tuple, or `new Array(N)` for an
+/// array payload.
+pub fn uninit_with_pod_flat(
+    table: &TypeTable,
+    ty: TypeId,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Expr {
+    let peeled = table.peeled(ty);
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+        return jsast::new(
+            jsast::id(layout.elem.ta_ctor()),
+            vec![jsast::num(layout.len as f64)],
+        );
+    }
+    match table.get(peeled).map(|d| &d.kind) {
         Some(TypeKind::Array { length, .. }) => {
             jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)])
         }
         _ => jsast::undefined(),
     }
+}
+
+pub fn uninit(table: &TypeTable, ty: TypeId) -> Expr {
+    uninit_with_pod_flat(table, ty, None)
 }
 
 /// The size of `ty` in bytes, or `None` when it has no layout or no statically known size.
@@ -2576,7 +2906,7 @@ pub fn is_slot(table: &TypeTable, pointer_ty: TypeId) -> bool {
 /// (`alloc_support.rs::zero_value`, over the type table instead of a scratch allocation).
 #[cfg(test)]
 pub fn zero_value(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Expr> {
-    zero_value_at(table, interns, ty, 0, false, false, None)
+    zero_value_at(table, interns, ty, 0, false, false, None, None)
 }
 
 /// Empty universal flat `Vec<T, Global>` literal matching `NativeVecNew` (`{ buf, len }`).
@@ -2626,21 +2956,32 @@ pub fn empty_native_vec_expr_for_heap(
     empty_native_vec_expr(table, interns, vec_ty)
 }
 
-pub fn zero_value_for_heap(
+pub fn zero_value_for_heap_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     native_string: bool,
     native_vec: bool,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<Expr> {
-    zero_value_at(table, interns, ty, 0, native_string, native_vec, None)
+    zero_value_at(
+        table,
+        interns,
+        ty,
+        0,
+        native_string,
+        native_vec,
+        None,
+        pod_flat,
+    )
 }
 
-pub fn zero_value_for_heap_plan(
+pub fn zero_value_for_heap_plan_with_pod_flat(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     heap: &crate::analysis::heap::HeapPlan,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<Expr> {
     zero_value_at(
         table,
@@ -2650,9 +2991,33 @@ pub fn zero_value_for_heap_plan(
         heap.native_string_enabled,
         heap.native_vec_enabled,
         Some(heap),
+        pod_flat,
     )
 }
 
+pub fn zero_value_for_heap(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    native_string: bool,
+    native_vec: bool,
+) -> Option<Expr> {
+    zero_value_for_heap_with_pod_flat(table, interns, ty, native_string, native_vec, None)
+}
+
+pub fn zero_value_for_heap_plan(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    heap: &crate::analysis::heap::HeapPlan,
+) -> Option<Expr> {
+    zero_value_for_heap_plan_with_pod_flat(table, interns, ty, heap, None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive zero-value synthesizer threading heap and PodFlat plans"
+)]
 fn zero_value_at(
     table: &TypeTable,
     interns: &Interns,
@@ -2661,6 +3026,7 @@ fn zero_value_at(
     native_string: bool,
     native_vec: bool,
     heap: Option<&crate::analysis::heap::HeapPlan>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<Expr> {
     if depth > 16 {
         return None;
@@ -2696,6 +3062,7 @@ fn zero_value_at(
             native_string,
             native_vec,
             heap,
+            pod_flat,
         ) {
             return Some(value);
         }
@@ -2713,6 +3080,12 @@ fn zero_value_at(
         }
         return None;
     }
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, ty)) {
+        return Some(jsast::new(
+            jsast::id(layout.elem.ta_ctor()),
+            vec![jsast::num(layout.len as f64)],
+        ));
+    }
     match &descriptor.kind {
         TypeKind::Bool => Some(jsast::boolean(false)),
         TypeKind::Char | TypeKind::Float(..) => Some(jsast::num(0)),
@@ -2727,6 +3100,7 @@ fn zero_value_at(
             native_string,
             native_vec,
             heap,
+            pod_flat,
         ),
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
@@ -2749,6 +3123,7 @@ fn zero_value_at(
                         native_string,
                         native_vec,
                         heap,
+                        pod_flat,
                     )?,
                 ));
             }
@@ -2778,6 +3153,7 @@ fn zero_value_at(
                         native_string,
                         native_vec,
                         heap,
+                        pod_flat,
                     )?,
                 ));
             }
@@ -2801,6 +3177,7 @@ fn zero_value_at(
                         native_string,
                         native_vec,
                         heap,
+                        pod_flat,
                     )
                 })
                 .collect::<Option<Vec<_>>>()?,
@@ -2814,6 +3191,7 @@ fn zero_value_at(
                 native_string,
                 native_vec,
                 heap,
+                pod_flat,
             )?;
             Some(jsast::array((0..*length).map(|_| zero.clone()).collect()))
         }
@@ -2841,39 +3219,77 @@ fn zero_variant(
 
 /// Whether a type is uninhabited (`!`, a 0-variant enum, or an aggregate containing one).
 pub fn is_uninhabited(table: &TypeTable, ty: TypeId) -> bool {
-    is_uninhabited_at(table, ty, 0)
+    let mut inhabited_cache: Option<HashSet<TypeId>> = None;
+    let mut hit_cutoff = false;
+    is_uninhabited_at(table, ty, 0, &mut inhabited_cache, &mut hit_cutoff)
 }
 
-fn is_uninhabited_at(table: &TypeTable, ty: TypeId, depth: usize) -> bool {
+fn is_uninhabited_at(
+    table: &TypeTable,
+    ty: TypeId,
+    depth: usize,
+    inhabited_cache: &mut Option<HashSet<TypeId>>,
+    hit_cutoff: &mut bool,
+) -> bool {
     if depth > 16 {
+        *hit_cutoff = true;
         return false;
     }
-    match kind(table, ty) {
+    if inhabited_cache
+        .as_ref()
+        .is_some_and(|cache| cache.contains(&ty))
+    {
+        return false;
+    }
+    let mut sub_cutoff = false;
+    let uninhabited = match kind(table, ty) {
         Some(TypeKind::Never) => true,
-        Some(TypeKind::Pattern(base)) => is_uninhabited_at(table, *base, depth + 1),
-        Some(TypeKind::Tuple(elements)) => elements
-            .iter()
-            .any(|element| is_uninhabited_at(table, *element, depth + 1)),
+        Some(TypeKind::Pattern(base)) => {
+            is_uninhabited_at(table, *base, depth + 1, inhabited_cache, &mut sub_cutoff)
+        }
+        Some(TypeKind::Tuple(elements)) => elements.iter().any(|element| {
+            is_uninhabited_at(table, *element, depth + 1, inhabited_cache, &mut sub_cutoff)
+        }),
         Some(TypeKind::Array { element, length }) => {
-            *length > 0 && is_uninhabited_at(table, *element, depth + 1)
+            *length > 0
+                && is_uninhabited_at(table, *element, depth + 1, inhabited_cache, &mut sub_cutoff)
         }
         Some(TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
-        }) => fields
-            .iter()
-            .any(|field| is_uninhabited_at(table, field.ty, depth + 1)),
+        }) => fields.iter().any(|field| {
+            is_uninhabited_at(table, field.ty, depth + 1, inhabited_cache, &mut sub_cutoff)
+        }),
         Some(TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
-        }) => variants.iter().all(|variant| {
-            variant
-                .fields
-                .iter()
-                .any(|field| is_uninhabited_at(table, field.ty, depth + 1))
-        }),
-        _ => false,
+        }) => {
+            // Any fieldless variant proves the enum inhabited immediately without recursing into
+            // earlier payload variants (crucial for large AST enums).
+            if variants.iter().any(|variant| variant.fields.is_empty()) {
+                false
+            } else {
+                variants.iter().all(|variant| {
+                    variant.fields.iter().any(|field| {
+                        is_uninhabited_at(
+                            table,
+                            field.ty,
+                            depth + 1,
+                            inhabited_cache,
+                            &mut sub_cutoff,
+                        )
+                    })
+                })
+            }
+        }
+        _ => return false,
+    };
+    if sub_cutoff {
+        *hit_cutoff = true;
+    } else if !uninhabited && depth >= 1 {
+        inhabited_cache.get_or_insert_with(HashSet::new).insert(ty);
     }
+    uninhabited
 }
 
 /// The inhabited niche variants of a niche-encoded enum and the raw tag bit pattern each one
@@ -3523,6 +3939,7 @@ mod tests {
             e_large,
             crate::lower::NestedClone::default(),
             ClonePolicy::Speed,
+            None,
         )
         .expect("large enum helper");
         let helper_js = jsast::stmt_to_string(&helper.decl);
@@ -4065,6 +4482,7 @@ mod tests {
             s_outer,
             nc,
             ClonePolicy::Size,
+            None,
         )
         .expect("outer struct clone helper");
         let outer_js = jsast::stmt_to_string(&outer_item.decl);
@@ -4082,6 +4500,7 @@ mod tests {
             s_big,
             nc,
             ClonePolicy::Size,
+            None,
         )
         .expect("big struct clone helper");
         let big_js = jsast::stmt_to_string(&big_item.decl);
@@ -4097,6 +4516,7 @@ mod tests {
             e_med,
             nc,
             ClonePolicy::Size,
+            None,
         )
         .expect("medium enum clone helper");
         let med_js = jsast::stmt_to_string(&med_item.decl);
@@ -4117,5 +4537,561 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn build_pod_flat_value_fixture() -> (Interns, crate::plan::pod_flat::PodFlatPlan) {
+        use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let flat_u8_ty = TypeId(10);
+        let flat_i8_ty = TypeId(11);
+        let mu_flat_ty = TypeId(12);
+        let outer_struct_ty = TypeId(13);
+        let enum_ty = TypeId(14);
+
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: Some(rcgjs_object::jir::types::IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: true,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(mk_u32(u32_ty));
+
+        let mut d_flat_u8 = mk_struct(
+            &mut interns,
+            flat_u8_ty,
+            10,
+            &[("a", u8_ty), ("b", u8_ty), ("c", u8_ty), ("d", u8_ty)],
+            RepresentationCandidate::None,
+        );
+        d_flat_u8.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap());
+        d_flat_u8.js.needs_clone = true;
+        interns.intern_type(d_flat_u8);
+
+        let mut d_flat_i8 = mk_struct(
+            &mut interns,
+            flat_i8_ty,
+            11,
+            &[("x", u8_ty), ("y", u8_ty)],
+            RepresentationCandidate::None,
+        );
+        d_flat_i8.layout = LayoutFacts::sized(2, std::num::NonZeroU64::new(1).unwrap());
+        d_flat_i8.js.needs_clone = true;
+        interns.intern_type(d_flat_i8);
+
+        let mu_name = interns.intern_str("MaybeUninit");
+        let val_key = interns.intern_str("value");
+        interns.intern_type(TypeDescriptor {
+            id: mu_flat_ty,
+            name: Some(mu_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Union {
+                    name: mu_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(val_key),
+                        ty: flat_u8_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: true,
+                crosses_transparent_union: true,
+                transparent: Some(rcgjs_object::jir::types::TransparentField {
+                    field: 0,
+                    ty: flat_u8_ty,
+                }),
+                peeled: flat_u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let mut d_outer = mk_struct(
+            &mut interns,
+            outer_struct_ty,
+            13,
+            &[("id", u32_ty), ("buf", flat_u8_ty)],
+            RepresentationCandidate::None,
+        );
+        d_outer.layout = LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap());
+        d_outer.js.needs_clone = true;
+        interns.intern_type(d_outer);
+
+        let d_enum = mk_int_tag_enum(
+            &mut interns,
+            enum_ty,
+            14,
+            &[
+                ("Flat", &[("buf", flat_u8_ty)]),
+                ("Flat2", &[("buf2", flat_i8_ty)]),
+                ("Flat3", &[("buf3", flat_u8_ty)]),
+                ("Empty", &[]),
+            ],
+        );
+        interns.intern_type(d_enum);
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            flat_u8_ty,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 1,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                    PodFlatFieldKind::ByteLeaf { offset: 1 },
+                    PodFlatFieldKind::ByteLeaf { offset: 2 },
+                    PodFlatFieldKind::ByteLeaf { offset: 3 },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        layouts.insert(
+            flat_i8_ty,
+            PodFlatLayout {
+                elem: PodFlatElem::I8,
+                len: 2,
+                depth: 1,
+                fields: vec![
+                    PodFlatFieldKind::ByteLeaf { offset: 0 },
+                    PodFlatFieldKind::ByteLeaf { offset: 1 },
+                ],
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        (interns, PodFlatPlan::from_layouts(layouts))
+    }
+
+    #[test]
+    fn pod_flat_clone_uninit_fresh_container_and_zero_value() {
+        let (interns, pf) = build_pod_flat_value_fixture();
+        let flat_u8_ty = TypeId(10);
+        let flat_i8_ty = TypeId(11);
+        let mu_flat_ty = TypeId(12);
+        let outer_struct_ty = TypeId(13);
+        let enum_ty = TypeId(14);
+        let nc = crate::lower::NestedClone::default();
+
+        // Direct PodFlat clone emits `.slice()`, even in Size mode (never struct helper).
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                flat_u8_ty,
+                jsast::id("v"),
+                nc,
+                ClonePolicy::Size,
+                Some(&pf),
+            )),
+            "v.slice()"
+        );
+        // MaybeUninit<PodFlat> guards undefined and clones via `.slice()`.
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                mu_flat_ty,
+                jsast::id("m"),
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "m !== undefined ? m.slice() : undefined"
+        );
+        // Outer struct containing PodFlat clones that field via `.slice()`.
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                outer_struct_ty,
+                jsast::id("o"),
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "{ id: o.id, buf: o.buf.slice() }"
+        );
+        // Fresh PodFlat expressions skip redundant `.slice()`, while aliasing views keep it.
+        let fresh_new = jsast::new(jsast::id("Uint8Array"), vec![jsast::num(4)]);
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                flat_u8_ty,
+                fresh_new,
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "new Uint8Array(4)"
+        );
+        let fresh_slice = jsast::method_call(jsast::id("v"), "slice", vec![]);
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                flat_u8_ty,
+                fresh_slice,
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "v.slice()"
+        );
+        let aliasing_ab = jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::id("ab"), jsast::num(0), jsast::num(4)],
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                flat_u8_ty,
+                aliasing_ab,
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "new Uint8Array(ab, 0, 4).slice()"
+        );
+        let aliasing_subarray = jsast::method_call(
+            jsast::id("v"),
+            "subarray",
+            vec![jsast::num(0), jsast::num(4)],
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_pod_flat(
+                &interns.types,
+                &interns,
+                flat_u8_ty,
+                aliasing_subarray,
+                nc,
+                ClonePolicy::Speed,
+                Some(&pf),
+            )),
+            "v.subarray(0, 4).slice()"
+        );
+
+        // Synthesized enum clone helper threads `PodFlatPlan` so PodFlat variant fields use `.slice()`.
+        let enum_helper = build_clone_helper_lowering(
+            &JsName::new(clone_helper_name(enum_ty, nc, ClonePolicy::Size)),
+            &interns.types,
+            &interns,
+            enum_ty,
+            nc,
+            ClonePolicy::Size,
+            Some(&pf),
+        )
+        .expect("enum helper");
+        let enum_helper_js = jsast::stmt_to_string(&enum_helper.decl);
+        assert!(
+            enum_helper_js.contains("$v.buf.slice()") && enum_helper_js.contains("$v.buf2.slice()"),
+            "enum clone helper must clone PodFlat variant fields with .slice():\n{enum_helper_js}"
+        );
+
+        // uninit / fresh_container / zero_value_for_heap.
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_pod_flat(&interns.types, flat_u8_ty, Some(&pf))),
+            "new Uint8Array(4)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_pod_flat(&interns.types, mu_flat_ty, Some(&pf))),
+            "new Uint8Array(4)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&uninit_with_pod_flat(&interns.types, flat_i8_ty, Some(&pf))),
+            "new Int8Array(2)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for_with_pod_flat(
+                    &interns.types,
+                    &interns,
+                    flat_u8_ty,
+                    true,
+                    Some(&pf),
+                )
+                .expect("fresh container")
+            ),
+            "new Uint8Array(4)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &zero_value_for_heap_with_pod_flat(
+                    &interns.types,
+                    &interns,
+                    flat_i8_ty,
+                    false,
+                    false,
+                    Some(&pf),
+                )
+                .expect("zero value")
+            ),
+            "new Int8Array(2)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &zero_value_for_heap_with_pod_flat(
+                    &interns.types,
+                    &interns,
+                    outer_struct_ty,
+                    false,
+                    false,
+                    Some(&pf),
+                )
+                .expect("outer zero value")
+            ),
+            "{ id: 0, buf: new Uint8Array(4) }"
+        );
+    }
+
+    #[test]
+    fn clone_expr_elides_clone_on_fresh_shallow_iifes_and_keeps_unsafe_iifes() {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let f64_ty = TypeId(2);
+        let arr_u8_ty = TypeId(3);
+        let complex_ty = TypeId(4);
+        let deep_ty = TypeId(5);
+
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: Some(rcgjs_object::jir::types::IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: true,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: f64_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_u8_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: arr_u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let mut d_complex = mk_struct(
+            &mut interns,
+            complex_ty,
+            4,
+            &[("re", f64_ty), ("im", f64_ty)],
+            RepresentationCandidate::None,
+        );
+        d_complex.js.needs_clone = true;
+        interns.intern_type(d_complex);
+
+        let mut d_deep = mk_struct(
+            &mut interns,
+            deep_ty,
+            5,
+            &[("bytes", arr_u8_ty)],
+            RepresentationCandidate::None,
+        );
+        d_deep.js.needs_clone = true;
+        interns.intern_type(d_deep);
+
+        // 1. Expression-body IIFE building `[u8; 4]` (like `to_le_bytes()`): must NOT emit `.slice()`.
+        let bytes_iife = jsast::call(
+            jsast::arrow(
+                vec!["$b".to_owned()],
+                jsast::array(vec![
+                    jsast::binary(BinOp::BitAnd, jsast::id("$b"), jsast::num(255)),
+                    jsast::binary(
+                        BinOp::BitAnd,
+                        jsast::binary(BinOp::UShr, jsast::id("$b"), jsast::num(8)),
+                        jsast::num(255),
+                    ),
+                ]),
+            ),
+            vec![jsast::id("x")],
+        );
+        let bytes_iife_str = jsast::expr_to_string(&bytes_iife);
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(&interns.types, &interns, arr_u8_ty, bytes_iife)),
+            bytes_iife_str
+        );
+
+        // 2. Expression-body IIFE building shallow `Complex<f64>`: must NOT emit outer clone.
+        let complex_iife = jsast::call(
+            jsast::arrow(
+                vec!["$j".to_owned()],
+                jsast::object_of(vec![("re", jsast::id("$j")), ("im", jsast::num(0))]),
+            ),
+            vec![jsast::id("x")],
+        );
+        let complex_iife_str = jsast::expr_to_string(&complex_iife);
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                complex_ty,
+                complex_iife,
+            )),
+            complex_iife_str
+        );
+
+        // 3. Block-body IIFE whose every exit returns a fresh array literal: elides `.slice()`.
+        let block_fresh = jsast::call(
+            jsast::arrow_block(
+                vec!["$j".to_owned()],
+                vec![jsast::if_else(
+                    jsast::id("$j"),
+                    vec![jsast::ret(jsast::array(vec![jsast::num(1), jsast::num(2)]))],
+                    vec![jsast::ret(jsast::array(vec![jsast::num(3), jsast::num(4)]))],
+                )],
+            ),
+            vec![jsast::id("c")],
+        );
+        assert!(!jsast::expr_to_string(&clone_expr(
+            &interns.types,
+            &interns,
+            arr_u8_ty,
+            block_fresh,
+        ))
+        .ends_with(".slice()"));
+
+        // 4. Soundness: aliasing IIFE `($j => $j)(x)` MUST still emit `.slice()`.
+        let alias_iife = jsast::call(
+            jsast::arrow(vec!["$j".to_owned()], jsast::id("$j")),
+            vec![jsast::id("x")],
+        );
+        assert!(jsast::expr_to_string(&clone_expr(
+            &interns.types,
+            &interns,
+            arr_u8_ty,
+            alias_iife
+        ))
+        .ends_with(".slice()"));
+
+        // 5. Soundness: block IIFE with possible undefined fallthrough MUST still emit `.slice()`.
+        let fallthrough_iife = jsast::call(
+            jsast::arrow_block(
+                vec!["$j".to_owned()],
+                vec![jsast::if_(
+                    jsast::id("$j"),
+                    vec![jsast::ret(jsast::array(vec![jsast::num(1), jsast::num(2)]))],
+                )],
+            ),
+            vec![jsast::id("c")],
+        );
+        assert!(jsast::expr_to_string(&clone_expr(
+            &interns.types,
+            &interns,
+            arr_u8_ty,
+            fallthrough_iife,
+        ))
+        .ends_with(".slice()"));
+
+        // 6. Soundness: throw-only block IIFE (no `return`) MUST NOT be treated as fresh shallow.
+        let throw_iife = jsast::call(
+            jsast::arrow_block(vec![], vec![jsast::throw_abort("boom")]),
+            vec![],
+        );
+        assert!(jsast::expr_to_string(&clone_expr(
+            &interns.types,
+            &interns,
+            arr_u8_ty,
+            throw_iife
+        ))
+        .ends_with(".slice()"));
+
+        // 7. Soundness: IIFE returning struct with `needs_clone` field MUST still deep-clone.
+        let deep_iife = jsast::call(
+            jsast::arrow(
+                vec!["$j".to_owned()],
+                jsast::object_of(vec![("bytes", jsast::id("$j"))]),
+            ),
+            vec![jsast::id("arr")],
+        );
+        let deep_cloned =
+            jsast::expr_to_string(&clone_expr(&interns.types, &interns, deep_ty, deep_iife));
+        assert!(
+            deep_cloned.contains(".slice()"),
+            "IIFE returning deep struct must still clone nested bytes field: {deep_cloned}"
+        );
     }
 }

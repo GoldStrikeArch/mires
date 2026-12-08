@@ -147,13 +147,10 @@ pub fn lower(
             None
         };
         let unwrapped_copy_slots = if name == "copy_nonoverlapping" && arguments.len() == 3 {
-            if cx.byte_views.proxy_free() {
-                for idx in 0..2 {
-                    if let Some(unwrapped) =
-                        unwrap_copy_slice_view_arg(cx, args[idx], &arguments[idx])
-                    {
-                        arguments[idx] = unwrapped;
-                    }
+            for idx in 0..2 {
+                if let Some(unwrapped) = unwrap_copy_slice_view_arg(cx, args[idx], &arguments[idx])
+                {
+                    arguments[idx] = unwrapped;
                 }
             }
             let s0 = unwrap_safe_slot(&arguments[0]);
@@ -463,30 +460,239 @@ impl Intrinsic<'_, '_> {
     }
 }
 
-/// When `byte_views.proxy_free()` holds, unwraps an inlined (`__rt.sfp(inner_ptr, len)`) or
-/// local-bound `OpKind::SliceView` over a 1-byte non-indirect `PointerForm::Slot` pointer feeding
-/// `copy_nonoverlapping`, eliminating the throwaway fat-slice indirection (allowing dead-store
-/// elimination of `__rt.sfp` when no other use remains).
-fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Option<Expr> {
-    let inlined_inner = if let Expr::Call(callee, call_args) = expr {
-        if super::match_shim_member(callee) != Some(jsc_runtime::rt_helper::ShimHelper::Sfp) {
-            return None;
+/// Returns `true` when `ty` is a 1-byte non-indirect type or a slice of one.
+fn is_byte_ptr_or_slice_pointee(
+    table: &rcgjs_object::jir::types::TypeTable,
+    ptr_ty: TypeId,
+) -> bool {
+    let Some(pt) = value::pointee_of(table, ptr_ty) else {
+        return false;
+    };
+    if let Some(rcgjs_object::jir::types::TypeKind::Slice(elem)) =
+        value::kind(table, table.peeled(pt))
+    {
+        value::size_of(table, *elem) == Some(1) && !table.is_indirect(*elem)
+    } else {
+        value::size_of(table, pt) == Some(1) && !table.is_indirect(pt)
+    }
+}
+
+fn is_exact_byte_int(
+    table: &rcgjs_object::jir::types::TypeTable,
+    ty: TypeId,
+    expected_signed: bool,
+) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(rcgjs_object::jir::types::TypeKind::Integer {
+            signed,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        }) if *signed == expected_signed
+    )
+}
+
+fn is_exact_byte_pointee_or_container(
+    table: &rcgjs_object::jir::types::TypeTable,
+    ptr_ty: TypeId,
+    expected_signed: bool,
+) -> bool {
+    let Some(pt) = value::pointee_of(table, ptr_ty) else {
+        return false;
+    };
+    match value::kind(table, table.peeled(pt)) {
+        Some(rcgjs_object::jir::types::TypeKind::Slice(elem)) => {
+            is_exact_byte_int(table, *elem, expected_signed)
         }
-        let [mires_jsast::jsast::ArgOrElem::Value(inner_expr), mires_jsast::jsast::ArgOrElem::Value(len_expr)] =
-            call_args.as_slice()
-        else {
-            return None;
+        Some(rcgjs_object::jir::types::TypeKind::Array { element, length }) if *length > 0 => {
+            is_exact_byte_int(table, *element, expected_signed)
+        }
+        _ => is_exact_byte_int(table, pt, expected_signed),
+    }
+}
+
+/// Returns `true` only when `val` is statically guaranteed to be a plain unscaled byte-buffer slot
+/// (no `$s` scale, no `$es` element-size tag, no `_view_sym` proxy, no `_unscale_refuse_of`, no
+/// numeric address, and no string field key), making `__rt.slice_from_parts` and
+/// `__rt.pod_field_byte` provably redundant for `copy_nonoverlapping` even when `!proxy_free()`.
+fn is_provably_unscaled_byte_slot(cx: &JsCx<'_>, val: ValueId, expected_signed: bool) -> bool {
+    use mires_jir_ssa::repr::{Proj, Root};
+    use rcgjs_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, StandardOperation};
+    use rcgjs_object::jir::types::TypeKind;
+
+    let table = cx.table;
+    let is_byte_arr = |ty: TypeId| {
+        matches!(
+            value::kind(table, table.peeled(ty)),
+            Some(TypeKind::Array { element, length })
+                if *length > 0 && is_exact_byte_int(table, *element, expected_signed)
+        )
+    };
+    let mut cur = val;
+    for _ in 0..8 {
+        let Some(op) = cx.def_of(cur) else {
+            return false;
         };
-        if !jsast::is_droppable(len_expr) {
-            return None;
+        match &op.kind {
+            OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+            OpKind::Aggregate { ty, fields, .. }
+                if fields.len() == 1
+                    && table.peeled(*ty) == table.peeled(cx.func.values[fields[0]].ty) =>
+            {
+                cur = fields[0];
+            }
+            OpKind::Field { base, field: 0, .. }
+                if table.peeled(cx.func.values[cur].ty)
+                    == table.peeled(cx.func.values[*base].ty) =>
+            {
+                cur = *base;
+            }
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } if value::pointee_of(table, cx.func.values[*l].ty)
+                .is_some_and(|pt| is_exact_byte_int(table, pt, expected_signed)) =>
+            {
+                cur = *l;
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(cx.interns.str(*name), Some("offset" | "arith_offset"))
+                    && args.first().is_some_and(|a| {
+                        value::pointee_of(table, cx.func.values[*a].ty)
+                            .is_some_and(|pt| is_exact_byte_int(table, pt, expected_signed))
+                    }) =>
+            {
+                cur = args[0];
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                v,
+                from,
+                to,
+            } if is_exact_byte_pointee_or_container(table, *from, expected_signed)
+                && is_exact_byte_pointee_or_container(table, *to, expected_signed) =>
+            {
+                cur = *v;
+            }
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecAsPtr
+                        | StandardOperation::NativeVecAsMutPtr
+                        | StandardOperation::NativeVecAsSlice
+                        | StandardOperation::NativeVecAsMutSlice
+                        | StandardOperation::VecAsSlice
+                        | StandardOperation::VecAsMutSlice,
+                    ),
+                ..
+            } => {
+                return cx.heap().native_vec_enabled
+                    && is_exact_byte_pointee_or_container(
+                        table,
+                        cx.func.values[cur].ty,
+                        expected_signed,
+                    );
+            }
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                if path.is_empty()
+                    || matches!(
+                        path.as_slice(),
+                        [Proj::Index(_)
+                            | Proj::ConstantIndex {
+                                from_end: false,
+                                ..
+                            }]
+                    ) =>
+            {
+                return match root {
+                    Root::Cell(cell) => {
+                        !cx.cell_boxed(*cell) && is_byte_arr(cx.func.cells[*cell].ty)
+                    }
+                    Root::Value(inner) => {
+                        is_byte_arr(cx.func.values[*inner].ty)
+                            && cx.def_of(*inner).is_some_and(|def| {
+                                matches!(
+                                    def.kind,
+                                    OpKind::Aggregate { .. }
+                                        | OpKind::Repeat { .. }
+                                        | OpKind::Const(_)
+                                )
+                            })
+                    }
+                };
+            }
+            _ => return false,
         }
-        Some(inner_expr.clone())
+    }
+    false
+}
+
+/// Unwraps an inlined (`__rt.sfp` / `__rt.slice_from_parts`) or local-bound `OpKind::SliceView`
+/// over a 1-byte non-indirect `PointerForm::Slot` pointer feeding `copy_nonoverlapping`,
+/// eliminating the throwaway fat-slice indirection whenever either `byte_views.proxy_free()` holds
+/// (covering both `has_typed_heap()` and `!has_typed_heap()`) or the inner slot is statically
+/// proven to be an unscaled plain byte buffer.
+fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Option<Expr> {
+    use jsc_runtime::rt_helper::ShimHelper;
+    use mires_jsast::jsast::ArgOrElem;
+
+    let table = cx.table;
+    let val_pt = value::pointee_of(table, cx.ty_of(val).ok()?)?;
+    if value::size_of(table, val_pt) != Some(1) || table.is_indirect(val_pt) {
+        return None;
+    }
+
+    let (inlined_inner, peeled_pod_field_byte) = if let Expr::Call(callee, call_args) = expr {
+        let raw_inner = match super::match_shim_member(callee) {
+            Some(ShimHelper::Sfp) => {
+                let [ArgOrElem::Value(inner_expr), ArgOrElem::Value(len_expr)] =
+                    call_args.as_slice()
+                else {
+                    return None;
+                };
+                if !jsast::is_droppable(len_expr) {
+                    return None;
+                }
+                inner_expr
+            }
+            Some(ShimHelper::SliceFromParts) => match call_args.as_slice() {
+                [ArgOrElem::Value(inner_expr), ArgOrElem::Value(len_expr)]
+                    if jsast::is_droppable(len_expr) =>
+                {
+                    inner_expr
+                }
+                [ArgOrElem::Value(inner_expr), ArgOrElem::Value(len_expr), ArgOrElem::Value(tag_expr)]
+                    if jsast::is_droppable(len_expr) && jsast::is_droppable(tag_expr) =>
+                {
+                    inner_expr
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if let Expr::Call(inner_callee, inner_args) = raw_inner {
+            if super::match_shim_member(inner_callee) == Some(ShimHelper::PodFieldByte) {
+                let [ArgOrElem::Value(unwrapped), ArgOrElem::Value(len_expr)] =
+                    inner_args.as_slice()
+                else {
+                    return None;
+                };
+                if !jsast::is_droppable(len_expr) {
+                    return None;
+                }
+                (Some(unwrapped.clone()), true)
+            } else {
+                (Some(raw_inner.clone()), false)
+            }
+        } else {
+            (Some(raw_inner.clone()), false)
+        }
     } else if matches!(expr, Expr::Ident(_)) {
-        None
+        (None, false)
     } else {
         return None;
     };
-    let table = cx.table;
+
     let mut cur = val;
     for _ in 0..8 {
         let op = cx.def_of(cur)?;
@@ -497,8 +703,13 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                     rcgjs_object::jir::semantic::CastKind::PtrToPtr
                     | rcgjs_object::jir::semantic::CastKind::PointerCoercion,
                 v,
-                ..
-            } => cur = *v,
+                from,
+                to,
+            } if is_byte_ptr_or_slice_pointee(table, *from)
+                && is_byte_ptr_or_slice_pointee(table, *to) =>
+            {
+                cur = *v;
+            }
             OpKind::SliceView { ptr: inner_val, .. } => {
                 let slice_pt = value::pointee_of(table, cx.ty_of(cur).ok()?)?;
                 let rcgjs_object::jir::types::TypeKind::Slice(elem) =
@@ -520,6 +731,20 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                     || value::is_str(table, inner_pt)
                 {
                     return None;
+                }
+                if !cx.byte_views.proxy_free() || peeled_pod_field_byte {
+                    let Some(rcgjs_object::jir::types::TypeKind::Integer {
+                        signed,
+                        width: rcgjs_object::jir::types::IntWidth::W8,
+                    }) = value::kind(table, table.peeled(*elem))
+                    else {
+                        return None;
+                    };
+                    if !is_exact_byte_int(table, inner_pt, *signed)
+                        || !is_provably_unscaled_byte_slot(cx, *inner_val, *signed)
+                    {
+                        return None;
+                    }
                 }
                 if let Some(inner_expr) = inlined_inner {
                     return Some(inner_expr);
@@ -557,7 +782,7 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
             if then_fields.len() != 2
                 || !then_fields
                     .iter()
-                    .any(|(k, v)| k == js_ptr::OFF && matches!(v, Expr::Num(_) | Expr::RawNum(_)))
+                    .any(|(k, v)| k == js_ptr::OFF && matches!(v, Expr::Num(_)))
             {
                 return None;
             }
@@ -585,4 +810,448 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
         .find(|(k, _)| k == js_ptr::OFF)
         .map(|(_, v)| v.clone())?;
     Some((buf, off))
+}
+
+#[cfg(test)]
+mod unwrap_slice_view_tests {
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, CastKind, DefinitionId, FnBody, InlineHint,
+        ItemId, Signature, StandardOperation,
+    };
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, AllocatorIdentity, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+        RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
+    };
+    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LowerInput, LoweringPhase, NestedClone, StrWireRepr};
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: tid,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: size == 1
+                    && matches!(
+                        int,
+                        Some(IntFacts {
+                            width: IntWidth::W8,
+                            ..
+                        })
+                    ),
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn lower_with_plans(
+        func: &Func,
+        interns: &Interns,
+        heap: HeapPlan,
+        byte_views: ByteViewPlan,
+    ) -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = JsName::new("copy_test".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    }
+
+    struct SliceCopyFixture {
+        interns: Interns,
+        copy_name: rcgjs_object::jir::interns::StrId,
+        vec_as_ptr: rcgjs_object::jir::interns::StrId,
+        u8_ty: TypeId,
+        usize_ty: TypeId,
+        unit_ty: TypeId,
+        ptr_const_u8: TypeId,
+        ptr_mut_u8: TypeId,
+        ref_slice_u8: TypeId,
+        ref_vec_u8: TypeId,
+    }
+
+    fn build_slice_copy_fixture() -> SliceCopyFixture {
+        let mut interns = Interns::new();
+        let copy_name = interns.intern_str("copy_nonoverlapping");
+        let vec_as_ptr = interns.intern_str("vec_as_ptr");
+        let vec_name = interns.intern_str("Vec");
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let unit_ty = TypeId(3);
+        let ptr_const_u8 = TypeId(4);
+        let ptr_mut_u8 = TypeId(5);
+        let slice_u8 = TypeId(6);
+        let ref_slice_u8 = TypeId(7);
+        let vec_u8 = TypeId(8);
+        let ref_vec_u8 = TypeId(9);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_desc(3, TypeKind::Tuple(Vec::new()), 0));
+        let mut pc = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: false,
+            },
+            4,
+        );
+        pc.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(pc);
+        let mut pm = mk_desc(
+            5,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            4,
+        );
+        pm.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(pm);
+        let mut sl = mk_desc(6, TypeKind::Slice(u8_ty), 0);
+        sl.js.is_indirect = true;
+        sl.js.needs_clone = true;
+        sl.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+        interns.types.insert(sl);
+        let mut rsl = mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: slice_u8,
+                mutable: false,
+            },
+            8,
+        );
+        rsl.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(rsl);
+        let mut vdesc = mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: vec![u8_ty],
+                kind: AdtKind::Struct {
+                    name: vec_name,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    ..AdtMeta::default()
+                },
+            },
+            12,
+        );
+        vdesc.js.is_indirect = true;
+        interns.types.insert(vdesc);
+        let mut rv = mk_desc(
+            9,
+            TypeKind::Reference {
+                pointee: vec_u8,
+                mutable: false,
+            },
+            4,
+        );
+        rv.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(rv);
+
+        SliceCopyFixture {
+            interns,
+            copy_name,
+            vec_as_ptr,
+            u8_ty,
+            usize_ty,
+            unit_ty,
+            ptr_const_u8,
+            ptr_mut_u8,
+            ref_slice_u8,
+            ref_vec_u8,
+        }
+    }
+
+    fn test_item(h: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 1,
+        }
+    }
+
+    fn test_vdef(ty: TypeId) -> ValueDef {
+        ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        }
+    }
+
+    #[test]
+    fn copy_nonoverlapping_unwraps_slice_from_parts_without_typed_heap_and_fails_closed() {
+        let fx = build_slice_copy_fixture();
+        let abi3 = AbiSignature {
+            parameters: 3,
+            spread: None,
+            caller_location: false,
+            inline: InlineHint::None,
+        };
+        let opaque_func = Func {
+            item: test_item(901),
+            sig: Signature {
+                arguments: vec![fx.ptr_const_u8, fx.ptr_mut_u8, fx.usize_ty],
+                result: fx.unit_ty,
+                abi: abi3,
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                test_vdef(fx.ptr_const_u8),
+                test_vdef(fx.ptr_mut_u8),
+                test_vdef(fx.usize_ty),
+                test_vdef(fx.ref_slice_u8),
+                test_vdef(fx.ptr_const_u8),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::SliceView {
+                            ptr: ValueId(0),
+                            len: ValueId(2),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(3),
+                            from: fx.ref_slice_u8,
+                            to: fx.ptr_const_u8,
+                        },
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: fx.copy_name,
+                            types: vec![fx.u8_ty],
+                            fallback: None,
+                            args: vec![ValueId(4), ValueId(1), ValueId(2)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let no_typed_heap = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        assert!(!no_typed_heap.has_typed_heap());
+        let js_proxy_free_no_th = lower_with_plans(
+            &opaque_func,
+            &fx.interns,
+            no_typed_heap.clone(),
+            ByteViewPlan::proxy_free_elide_scalar(),
+        );
+        assert!(
+            !js_proxy_free_no_th.contains("__rt.slice_from_parts(")
+                && !js_proxy_free_no_th.contains("__rt.sfp("),
+            "proxy_free without typed_heap must unwrap __rt.slice_from_parts:\n{js_proxy_free_no_th}"
+        );
+
+        let js_raw_opaque = lower_with_plans(
+            &opaque_func,
+            &fx.interns,
+            no_typed_heap,
+            ByteViewPlan::raw_byte_derefs_plan(),
+        );
+        assert!(
+            js_raw_opaque.contains("__rt.slice_from_parts("),
+            "RawByteDerefs must NOT unwrap opaque *const u8 SliceView:\n{js_raw_opaque}"
+        );
+    }
+
+    #[test]
+    fn copy_nonoverlapping_unwraps_proven_unscaled_vec_slice_view_under_raw_byte_derefs() {
+        let fx = build_slice_copy_fixture();
+        let abi3 = AbiSignature {
+            parameters: 3,
+            spread: None,
+            caller_location: false,
+            inline: InlineHint::None,
+        };
+        let vec_func = Func {
+            item: test_item(902),
+            sig: Signature {
+                arguments: vec![fx.ref_vec_u8, fx.ptr_mut_u8, fx.usize_ty],
+                result: fx.unit_ty,
+                abi: abi3,
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                test_vdef(fx.ref_vec_u8),
+                test_vdef(fx.ptr_mut_u8),
+                test_vdef(fx.usize_ty),
+                test_vdef(fx.ptr_const_u8),
+                test_vdef(fx.ref_slice_u8),
+                test_vdef(fx.ptr_const_u8),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: test_item(903),
+                                link_name: fx.vec_as_ptr,
+                            },
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsPtr),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::SliceView {
+                            ptr: ValueId(3),
+                            len: ValueId(2),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(4),
+                            from: fx.ref_slice_u8,
+                            to: fx.ptr_const_u8,
+                        },
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Intrinsic {
+                            name: fx.copy_name,
+                            types: vec![fx.u8_ty],
+                            fallback: None,
+                            args: vec![ValueId(5), ValueId(1), ValueId(2)],
+                            track_caller: CallerLocation::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let no_typed_heap = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        let js_raw_vec = lower_with_plans(
+            &vec_func,
+            &fx.interns,
+            no_typed_heap,
+            ByteViewPlan::raw_byte_derefs_plan(),
+        );
+        assert!(
+            !js_raw_vec.contains("__rt.slice_from_parts(")
+                && !js_raw_vec.contains("__rt.pod_field_byte("),
+            "provably unscaled NativeVecAsPtr SliceView must unwrap slice_from_parts and pod_field_byte even under RawByteDerefs:\n{js_raw_vec}"
+        );
+    }
 }

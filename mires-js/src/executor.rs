@@ -445,14 +445,6 @@ where
     host_promise_future(future)
 }
 
-/// The opt-in native-async continuation trial behind [`crate::future_to_native_promise`].
-pub(crate) fn native_promise_from_future<F>(future: F) -> JsValue
-where
-    F: Future<Output = Result<JsValue, JsValue>> + 'static,
-{
-    host_native_promise_future(future)
-}
-
 #[cfg_attr(
     mires,
     allow(
@@ -469,23 +461,6 @@ where
     crate::promise_new(move |resolve, reject| {
         Task::new(future, PromiseSettle { resolve, reject }).poll();
     })
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host executor marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.futurenativepromise"))]
-#[inline(never)]
-fn host_native_promise_future<F>(future: F) -> JsValue
-where
-    F: Future<Output = Result<JsValue, JsValue>> + 'static,
-{
-    // The ordinary Rust executor is the exact fallback whenever the compiler trial is disabled.
-    host_promise_future(future)
 }
 
 #[cfg(test)]

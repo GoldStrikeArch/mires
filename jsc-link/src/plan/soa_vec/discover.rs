@@ -24,6 +24,7 @@ use crate::jir::types::{
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::names::NamePool;
+use crate::plan::pod_flat::PodFlatPlan;
 
 use super::audit::{audit_const_tree_with, ConstTreeAuditCx, SoaFuncAuditor};
 use super::{
@@ -73,6 +74,19 @@ pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
     effective_live: &BTreeSet<JsName>,
     heap: &HeapPlan,
 ) -> CandidateSet {
+    discover_candidates_with_pod_flat(table, funcs, repr_bodies, effective_live, heap, None)
+}
+
+/// Phase 1 with optional [`PodFlatPlan`] exclusions so `PodFlat` element types stay packed byte
+/// arrays instead of being split into SoA columns.
+pub(super) fn discover_candidates_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    effective_live: &BTreeSet<JsName>,
+    heap: &HeapPlan,
+    pod_flat: Option<&PodFlatPlan>,
+) -> CandidateSet {
     let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
     let debug = soa_debug();
     let mut state = CandidateSet::default();
@@ -120,7 +134,7 @@ pub(super) fn discover_candidates<F: std::borrow::Borrow<Func>, V>(
             {
                 return;
             }
-            match extract_candidate_shape(types, interns, elem_ty, heap) {
+            match extract_candidate_shape_with_pod_flat(types, interns, elem_ty, heap, pod_flat) {
                 Some(shape) => {
                     if let Some(existing) = state.candidates.get(&elem_ty) {
                         if existing != &shape {
@@ -221,6 +235,7 @@ fn audit_static_item(
 fn check_universe_shape_consistency(
     universes: &[(&Interns, &JsName)],
     heap: &HeapPlan,
+    pod_flat: Option<&PodFlatPlan>,
     debug: bool,
     state: &mut CandidateSet,
 ) {
@@ -231,7 +246,8 @@ fn check_universe_shape_consistency(
             .iter()
             .filter_map(|(&elem_ty, expected)| {
                 types.get(elem_ty)?;
-                let got = extract_candidate_shape(types, interns, elem_ty, heap);
+                let got =
+                    extract_candidate_shape_with_pod_flat(types, interns, elem_ty, heap, pod_flat);
                 (got.as_ref() != Some(expected)).then_some(elem_ty)
             })
             .collect();
@@ -378,6 +394,33 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
     heap: &HeapPlan,
     state: &mut CandidateSet,
 ) {
+    audit_live_items_with_pod_flat(
+        table,
+        funcs,
+        repr_bodies,
+        effective_live,
+        opts,
+        heap,
+        None,
+        state,
+    );
+}
+
+/// Phase 2 with optional [`PodFlatPlan`] exclusions threaded into cross-crate consistency checks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program SoA audit threads link tables, live set, heap plan, and PodFlatPlan"
+)]
+pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    effective_live: &BTreeSet<JsName>,
+    opts: &Opts,
+    heap: &HeapPlan,
+    pod_flat: Option<&PodFlatPlan>,
+    state: &mut CandidateSet,
+) {
     let debug = soa_debug();
 
     // 2a. Whole-program item-boundary audit via shared `TypeEscapeAudit` (exports, roots,
@@ -475,7 +518,7 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
     }
 
     // 2c. Cross-crate shape consistency check once per unique `Interns` universe.
-    check_universe_shape_consistency(&universes, heap, debug, state);
+    check_universe_shape_consistency(&universes, heap, pod_flat, debug, state);
     if state.candidates.is_empty() {
         return;
     }
@@ -609,12 +652,32 @@ pub(super) fn is_known_synthesized_static(name: &str, item: &LinkItem) -> bool {
         || (item.jir.summary().is_none() && item.jir.interns().is_none())
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "legacy wrapper preserved for SoA unit tests without PodFlatPlan"
+    )
+)]
 pub(super) fn extract_candidate_shape(
     types: &TypeTable,
     interns: &Interns,
     elem_ty: TypeId,
     heap: &HeapPlan,
 ) -> Option<CandidateShape> {
+    extract_candidate_shape_with_pod_flat(types, interns, elem_ty, heap, None)
+}
+
+pub(super) fn extract_candidate_shape_with_pod_flat(
+    types: &TypeTable,
+    interns: &Interns,
+    elem_ty: TypeId,
+    heap: &HeapPlan,
+    pod_flat: Option<&PodFlatPlan>,
+) -> Option<CandidateShape> {
+    if pod_flat.is_some_and(|pf| pf.contains(types, elem_ty)) {
+        return None;
+    }
     let desc = types.get(elem_ty)?;
     let elem_size = NonZeroU64::new(desc.layout.size()?)?;
 
@@ -627,6 +690,7 @@ pub(super) fn extract_candidate_shape(
         elem_ty,
         0,
         heap,
+        pod_flat,
         &mut fields,
         &mut path,
         &mut visiting,
@@ -646,7 +710,7 @@ pub(super) fn extract_candidate_shape(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive aggregate flattener threads path, columns, and cycle guard"
+    reason = "recursive aggregate flattener threads path, columns, cycle guard, and PodFlatPlan"
 )]
 pub(super) fn extract_aggregate(
     types: &TypeTable,
@@ -654,11 +718,15 @@ pub(super) fn extract_aggregate(
     agg_ty: TypeId,
     depth: usize,
     heap: &HeapPlan,
+    pod_flat: Option<&PodFlatPlan>,
     cols: &mut IndexVec<SoaColIdx, SoaField>,
     path: &mut Vec<u32>,
     visiting: &mut BTreeSet<TypeId>,
 ) -> Option<SoaAggregate> {
-    if depth >= MAX_SOA_DEPTH || !visiting.insert(agg_ty) {
+    if depth >= MAX_SOA_DEPTH
+        || pod_flat.is_some_and(|pf| pf.contains(types, agg_ty))
+        || !visiting.insert(agg_ty)
+    {
         return None;
     }
     let desc = types.get(agg_ty)?;
@@ -756,6 +824,7 @@ pub(super) fn extract_aggregate(
                 field.ty,
                 depth + 1,
                 heap,
+                pod_flat,
                 cols,
                 path,
                 visiting,

@@ -21,21 +21,45 @@ use crate::jir::summary::{MergeDecision, Side};
 ///
 /// Items without a JIR summary (such as link-synthesized items) fall back to comparing printed
 /// text.
+#[cfg(test)]
 pub(super) fn dedup(
     dcx: &Sink,
     items: Vec<LinkItem>,
     conflicts: &mut Vec<ConflictRecord>,
 ) -> BTreeMap<JsName, LinkItem> {
-    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-    for item in items {
-        let Some(existing) = table.get_mut(&item.name) else {
-            table.insert(item.name.clone(), item);
+    dedup_with_rlib_start(dcx, items, usize::MAX, conflicts)
+}
+
+/// Deduplicates items like [`dedup`], preferring immutable `.rlib` backing objects (indices
+/// `>= rlib_start`) over volatile leaf `.o` objects when two copies normalize to equal bodies
+/// (`MergeDecision::Merge`). Keeping the upstream `.rlib` `Arc<Object>` prevents edits to a leaf
+/// crate from changing `SectionId::Interns`/`Origins` checksums of shared upstream generic
+/// monomorphizations and invalidating unrelated cached partitions.
+pub(super) fn dedup_with_rlib_start(
+    dcx: &Sink,
+    items: Vec<LinkItem>,
+    rlib_start: usize,
+    conflicts: &mut Vec<ConflictRecord>,
+) -> BTreeMap<JsName, LinkItem> {
+    let mut table: BTreeMap<JsName, (LinkItem, bool)> = BTreeMap::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let item_from_rlib = idx >= rlib_start;
+        let Some((existing, existing_from_rlib)) = table.get_mut(&item.name) else {
+            table.insert(item.name.clone(), (item, item_from_rlib));
             continue;
         };
         match (existing.jir.summary(), item.jir.summary()) {
             (Some(left), Some(right)) => {
                 let decision = crate::jir::summary::merge_duplicates(left, right);
-                apply_duplicate(dcx, existing, item, decision, conflicts);
+                apply_duplicate(
+                    dcx,
+                    existing,
+                    existing_from_rlib,
+                    item,
+                    item_from_rlib,
+                    decision,
+                    conflicts,
+                );
             }
             // No summary on one side (for example, a link-synthesized item): fall back to printed
             // text comparison.
@@ -44,6 +68,41 @@ pub(super) fn dedup(
         }
     }
     table
+        .into_iter()
+        .map(|(name, (item, _))| (name, item))
+        .collect()
+}
+
+fn is_defining_crate(item: &LinkItem) -> bool {
+    if item.crate_name.is_empty() {
+        return false;
+    }
+    let path = item.debug_path.as_str();
+    let trimmed = path.strip_prefix('<').unwrap_or(path);
+    trimmed
+        .strip_prefix(item.crate_name.as_str())
+        .is_some_and(|rest| rest.starts_with("::") || rest.is_empty())
+}
+
+fn should_prefer_incoming_backing(
+    existing: &LinkItem,
+    existing_from_rlib: bool,
+    incoming: &LinkItem,
+    incoming_from_rlib: bool,
+) -> bool {
+    if existing.zombies.len() != incoming.zombies.len()
+        || existing.map.segments.is_empty() != incoming.map.segments.is_empty()
+        || (existing.jir.has_body() && !incoming.jir.has_body())
+    {
+        return false;
+    }
+    if !existing_from_rlib && incoming_from_rlib {
+        return true;
+    }
+    existing_from_rlib
+        && incoming_from_rlib
+        && !is_defining_crate(existing)
+        && is_defining_crate(incoming)
 }
 
 /// Whether a copy's producer recorded that it owes cleanup it could not lower: it has no JIR body,
@@ -77,7 +136,9 @@ fn cleanup_body(item: &LinkItem) -> bool {
 fn apply_duplicate(
     dcx: &Sink,
     existing: &mut LinkItem,
+    existing_from_rlib: &mut bool,
     item: LinkItem,
+    item_from_rlib: bool,
     decision: MergeDecision,
     conflicts: &mut Vec<ConflictRecord>,
 ) {
@@ -85,6 +146,7 @@ fn apply_duplicate(
         let owes = |item: &LinkItem| declined_cleanup(item) || cleanup_body(item);
         if declined_cleanup(&item) && !owes(existing) {
             adopt_body(existing, item);
+            *existing_from_rlib = item_from_rlib;
             return;
         }
         if declined_cleanup(existing) && !owes(&item) {
@@ -93,8 +155,21 @@ fn apply_duplicate(
     }
     match decision {
         MergeDecision::Merge => {
-            existing.merge_physical_summary(&item);
-            existing.merge_duplicate_metadata(&item);
+            if should_prefer_incoming_backing(existing, *existing_from_rlib, &item, item_from_rlib)
+            {
+                let mut winner = item;
+                winner.merge_physical_summary(existing);
+                winner.merge_thin_summary(existing);
+                winner.merge_duplicate_metadata(existing);
+                let winner_crate = winner.crate_name.clone();
+                adopt_body(existing, winner);
+                existing.crate_name = winner_crate;
+                *existing_from_rlib = item_from_rlib;
+            } else {
+                existing.merge_physical_summary(&item);
+                existing.merge_thin_summary(&item);
+                existing.merge_duplicate_metadata(&item);
+            }
         }
         MergeDecision::Available(Side::Left) => {
             existing.merge_duplicate_metadata(&item);
@@ -102,12 +177,14 @@ fn apply_duplicate(
         MergeDecision::Available(Side::Right) => {
             existing.merge_duplicate_metadata(&item);
             adopt_body(existing, item);
+            *existing_from_rlib = item_from_rlib;
         }
         MergeDecision::Choose { keep, .. } => {
             conflicts.push(duplicate_conflict(existing, &item));
             existing.merge_duplicate_metadata(&item);
             if keep == Side::Right {
                 adopt_body(existing, item);
+                *existing_from_rlib = item_from_rlib;
             }
         }
         MergeDecision::Error(_) => report_collision(dcx, existing, &item),

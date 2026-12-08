@@ -91,15 +91,4 @@ pub fn rust_entry() {
     let mut into_string = String::new();
     write!(into_string, "{}+{}", 6, 7).unwrap();
     print_str(&into_string);
-
-    // `write!` into the host string builder: no heap block at all, and the result is already the
-    // JavaScript string every shim member takes.
-    let mut sink = JsStr::new();
-    write!(sink, "{} {:>4} {:.2}", Tag, 42, 1.5).unwrap();
-    sink.write_char('!').unwrap();
-    print_str(sink.take());
-
-    // The sink is empty again, and reusable.
-    write!(sink, "{}", Point { x: 8, y: 9 }).unwrap();
-    print_str(sink.take());
 }

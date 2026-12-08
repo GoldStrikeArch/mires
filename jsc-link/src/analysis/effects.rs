@@ -1394,14 +1394,13 @@ mod tests {
         assert_eq!(s.purity, Purity::Effect);
         assert!(s.may_unwind);
 
-        for (facts, expects_unwind) in [
+        for (slots, expects_unwind) in [
+            (BTreeMap::new(), false),
             (
-                NonEmptySlotFacts::from_observation(ObservationFact::Reads),
-                false,
-            ),
-            (
-                NonEmptySlotFacts::from_observation(ObservationFact::Reads)
-                    .with_observation(ObservationFact::Throws),
+                BTreeMap::from([(
+                    DSlot::Parameter(0),
+                    NonEmptySlotFacts::from_observation(ObservationFact::Throws),
+                )]),
                 true,
             ),
         ] {
@@ -1413,7 +1412,7 @@ mod tests {
                     variadic: false,
                 },
                 name: "write".to_owned(),
-                slots: BTreeMap::from([(DSlot::Parameter(0), facts)]),
+                slots,
             };
             let encoded = desc.encode();
             let body = encoded.strip_prefix(crate::descriptor::PREFIX).unwrap();
@@ -2694,8 +2693,8 @@ mod corpus {
         let Ok(Some(object)) = object::read(bytes) else {
             return;
         };
-        let table = &object.interns.types;
-        let interns = &object.interns;
+        let interns = object.interns().expect("object interns should decode");
+        let table = &interns.types;
         let mut bodies = Vec::new();
 
         for item in &object.summaries {

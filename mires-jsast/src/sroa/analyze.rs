@@ -905,7 +905,6 @@ fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
             ArrowBody::Block(stmts) => collect_stmts_reads(stmts, out),
         },
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -967,7 +966,6 @@ fn collect_stmt_reads<'a>(stmt: &'a Stmt, out: &mut AfterSet<'a>) {
         | Stmt::Continue(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Raw(_)
         | Stmt::Loc(_) => {}
     }
 }
@@ -1140,7 +1138,6 @@ fn walk_try_catch_expr<'a>(
             }
         }
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -1255,7 +1252,6 @@ fn walk_try_catch_block<'a>(
             | Stmt::Break(_)
             | Stmt::Import { .. }
             | Stmt::Comment(_)
-            | Stmt::Raw(_)
             | Stmt::Loc(_) => {}
         }
     }
@@ -1265,13 +1261,6 @@ struct UseCollector<'a>(&'a mut BTreeMap<String, LocalUse>);
 
 impl Visit for UseCollector<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        // Verbatim JavaScript may name anything, so nothing in this function can be split.
-        if matches!(stmt, Stmt::Raw(_)) {
-            for use_ in self.0.values_mut() {
-                use_.mark_opaque();
-            }
-            return;
-        }
         if let Stmt::TryCatch {
             body,
             binding,

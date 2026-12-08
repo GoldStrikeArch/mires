@@ -1884,8 +1884,8 @@ mod corpus {
         let Ok(Some(object)) = object::read(&bytes) else {
             return;
         };
-        let table = &object.interns.types;
-        let interns = &object.interns;
+        let interns = object.interns().expect("object interns should decode");
+        let table = &interns.types;
         let mut decoded = Vec::new();
         let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();
         for item in &object.summaries {

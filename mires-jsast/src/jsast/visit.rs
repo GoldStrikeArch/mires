@@ -14,7 +14,7 @@ use super::ast::{ArrowBody, AssignTarget, Expr, ImportSpecifiers, Stmt};
 ///
 /// Declared names — a `let`, a parameter, a function's own name — are *not* reported: nothing
 /// depends on them, and reporting them would make every function look like it referenced itself.
-/// [`Expr::Raw`] and [`Stmt::Raw`] are opaque text and contribute nothing; do not put a reference
+/// [`Expr::Raw`] is opaque text and contributes nothing; do not put a reference
 /// to another item inside one.
 pub fn visit_idents(stmt: &Stmt, f: &mut impl FnMut(&str)) {
     IdentVisitor { f }.visit_stmt(stmt);
@@ -277,7 +277,6 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
             | Stmt::Continue(_)
             | Stmt::Break(_)
             | Stmt::Comment(_)
-            | Stmt::Raw(_)
             | Stmt::Loc(_) => {}
         }
     }
@@ -363,7 +362,6 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
                 self.leave_scope();
             }
             Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)
@@ -455,7 +453,6 @@ pub fn walk_stmt<V: Visit>(visitor: &mut V, stmt: &Stmt) {
         | Stmt::Break(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Raw(_)
         | Stmt::Loc(_) => {}
     }
 }
@@ -501,7 +498,6 @@ pub fn walk_expr<V: Visit>(visitor: &mut V, expr: &Expr) {
         Expr::Arrow(_, ArrowBody::Expr(body)) => visitor.visit_expr(body),
         Expr::Arrow(_, ArrowBody::Block(body)) => visitor.visit_stmts(body),
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -603,7 +599,6 @@ pub fn try_walk_stmt<V: TryVisit>(visitor: &mut V, stmt: &Stmt) -> ControlFlow<V
         | Stmt::Break(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Raw(_)
         | Stmt::Loc(_) => ControlFlow::Continue(()),
     }
 }
@@ -653,7 +648,6 @@ pub fn try_walk_expr<V: TryVisit>(visitor: &mut V, expr: &Expr) -> ControlFlow<V
         Expr::Arrow(_, ArrowBody::Expr(body)) => visitor.visit_expr(body),
         Expr::Arrow(_, ArrowBody::Block(body)) => visitor.visit_stmts(body),
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -854,7 +848,6 @@ pub fn walk_stmt_mut<V: VisitMut>(visitor: &mut V, stmt: &mut Stmt) {
         | Stmt::Break(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Raw(_)
         | Stmt::Loc(_) => {}
     }
 }
@@ -900,7 +893,6 @@ pub fn walk_expr_mut<V: VisitMut>(visitor: &mut V, expr: &mut Expr) {
         Expr::Arrow(_, ArrowBody::Expr(body)) => visitor.visit_expr_mut(body),
         Expr::Arrow(_, ArrowBody::Block(body)) => visitor.visit_block_mut(body),
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)

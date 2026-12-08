@@ -23,13 +23,9 @@
 //!   spreads the trailing argument. `n` and `f` are mutually exclusive and illegal on setters.
 //! * `<slots>` is the per-slot contract, `-` where no slot is annotated: a `,` separated run of
 //!   `<key><letters>` entries in slot order, the key a decimal parameter index or `*` for the
-//!   result, the letters a run of [`CarrierFact`]s followed by [`ObservationFact`]s. See
-//!   [`SlotFacts`].
+//!   result, the letters naming [`ObservationFact`]s (`x` = throws). See [`SlotFacts`].
 //! * the two lengths are byte counts, and the payload is the module specifier followed by the
 //!   JavaScript name, concatenated.
-//!
-//! Version 2 is the same without the `<slots>` field, and is still decoded: its slots are simply
-//! unannotated, which is what every declaration that says nothing about its slots means.
 //!
 //! # Where a path is rooted
 //!
@@ -58,15 +54,7 @@ use std::fmt;
 pub const PREFIX: &str = "rcgjs.ext.";
 
 /// The descriptor format version. A change to the grammar above bumps this.
-///
-/// Version 2 added the `g` flag (global root). Version 3 added the `<slots>` field, the per-slot
-/// host contract. New shape letters, flags and [`Fact`]s are backward compatible because older
-/// descriptors keep their exact encoding; a new FIELD is not, and is what a bump is for.
 pub const VERSION: u32 = 3;
-
-/// The versions [`Descriptor::decode`] reads, newest first. A version outside this set is named
-/// rather than read, so a mismatched macro and backend report each other.
-const READS: [u32; 2] = [3, 2];
 
 /// Non-empty ECMAScript module specifier (e.g. `"chart.js"`, `"@scope/pkg"`, `"node:fs"`).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -507,162 +495,15 @@ impl Slot {
     }
 }
 
-/// Carrier representation a declared host slot accepts without materializing to baseline first.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum CarrierFact {
-    /// Accepts the baseline representation of the slot's Rust type.
-    Baseline,
-    /// Accepts a JavaScript string.
-    HostString,
-    /// Accepts `{ buf, len, cap }` over a native array.
-    NativeVec,
-    /// Accepts `{ buf, off, len }` over a shared native array.
-    SliceView,
-    /// Accepts the value as a plain JavaScript number, boolean or string.
-    Scalar,
-}
-
-impl CarrierFact {
-    /// Every carrier fact in wire encoding order. Append only.
-    const ALL: [CarrierFact; 5] = [
-        CarrierFact::Baseline,
-        CarrierFact::HostString,
-        CarrierFact::NativeVec,
-        CarrierFact::SliceView,
-        CarrierFact::Scalar,
-    ];
-
-    /// Every carrier fact, in wire encoding order.
-    pub fn all() -> impl Iterator<Item = CarrierFact> {
-        Self::ALL.into_iter()
-    }
-
-    /// The wire letter this carrier fact is written as.
-    #[must_use]
-    pub const fn letter(self) -> char {
-        match self {
-            CarrierFact::Baseline => 'b',
-            CarrierFact::HostString => 'h',
-            CarrierFact::NativeVec => 'v',
-            CarrierFact::SliceView => 's',
-            CarrierFact::Scalar => 'c',
-        }
-    }
-
-    /// The word `#[js(accepts(..))]` spells this carrier with.
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            CarrierFact::Baseline => "baseline",
-            CarrierFact::HostString => "host_string",
-            CarrierFact::NativeVec => "native_vec",
-            CarrierFact::SliceView => "slice_view",
-            CarrierFact::Scalar => "scalar",
-        }
-    }
-
-    /// The carrier fact a wire letter names.
-    #[must_use]
-    pub const fn from_letter(letter: char) -> Option<CarrierFact> {
-        Some(match letter {
-            'b' => CarrierFact::Baseline,
-            'h' => CarrierFact::HostString,
-            'v' => CarrierFact::NativeVec,
-            's' => CarrierFact::SliceView,
-            'c' => CarrierFact::Scalar,
-            _ => return None,
-        })
-    }
-
-    /// The carrier fact an attribute word names.
-    #[must_use]
-    pub fn from_word(word: &str) -> Option<CarrierFact> {
-        Some(match word {
-            "baseline" => CarrierFact::Baseline,
-            "host_string" => CarrierFact::HostString,
-            "native_vec" => CarrierFact::NativeVec,
-            "slice_view" => CarrierFact::SliceView,
-            "scalar" => CarrierFact::Scalar,
-            _ => return None,
-        })
-    }
-
-    const fn bit(self) -> u8 {
-        match self {
-            CarrierFact::Baseline => 1 << 0,
-            CarrierFact::HostString => 1 << 1,
-            CarrierFact::NativeVec => 1 << 2,
-            CarrierFact::SliceView => 1 << 3,
-            CarrierFact::Scalar => 1 << 4,
-        }
-    }
-}
-
-/// Bitset of [`CarrierFact`]s accepted by one slot.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct CarrierSet(u8);
-
-impl CarrierSet {
-    /// Empty carrier set (accepts baseline only).
-    pub const EMPTY: Self = Self(0);
-
-    /// Whether no carrier is explicitly declared.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Whether this set contains `carrier`.
-    #[must_use]
-    pub const fn has(self, carrier: CarrierFact) -> bool {
-        self.0 & carrier.bit() != 0
-    }
-
-    /// Returns this set with `carrier` added.
-    #[must_use]
-    pub const fn with(self, carrier: CarrierFact) -> Self {
-        Self(self.0 | carrier.bit())
-    }
-
-    /// Iterates every carrier in this set in wire encoding order.
-    pub fn iter(self) -> impl Iterator<Item = CarrierFact> {
-        CarrierFact::all().filter(move |carrier| self.has(*carrier))
-    }
-}
-
 /// How a declared host slot observes or acts on its value.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ObservationFact {
-    /// Reads the value, and nothing more.
-    Reads,
-    /// Observes the value's JavaScript object identity.
-    Identity,
-    /// Observes the value's bytes rather than its abstract contents.
-    Bytes,
-    /// Writes through the value.
-    Mutates,
-    /// Keeps a reference to the value past the call.
-    Retains,
-    /// Takes ownership of the value.
-    Owns,
     /// May throw.
     Throws,
-    /// May suspend. Reserved; nothing reads it yet.
-    Suspends,
 }
 
 impl ObservationFact {
-    /// Every observation fact in wire encoding order. Append only.
-    const ALL: [ObservationFact; 8] = [
-        ObservationFact::Reads,
-        ObservationFact::Identity,
-        ObservationFact::Bytes,
-        ObservationFact::Mutates,
-        ObservationFact::Retains,
-        ObservationFact::Owns,
-        ObservationFact::Throws,
-        ObservationFact::Suspends,
-    ];
+    const ALL: [ObservationFact; 1] = [ObservationFact::Throws];
 
     /// Every observation fact, in wire encoding order.
     pub fn all() -> impl Iterator<Item = ObservationFact> {
@@ -673,14 +514,7 @@ impl ObservationFact {
     #[must_use]
     pub const fn letter(self) -> char {
         match self {
-            ObservationFact::Reads => 'r',
-            ObservationFact::Identity => 'd',
-            ObservationFact::Bytes => 'y',
-            ObservationFact::Mutates => 'm',
-            ObservationFact::Retains => 't',
-            ObservationFact::Owns => 'o',
             ObservationFact::Throws => 'x',
-            ObservationFact::Suspends => 'p',
         }
     }
 
@@ -688,59 +522,31 @@ impl ObservationFact {
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
-            ObservationFact::Reads => "reads",
-            ObservationFact::Identity => "identity",
-            ObservationFact::Bytes => "bytes",
-            ObservationFact::Mutates => "mutates",
-            ObservationFact::Retains => "retains",
-            ObservationFact::Owns => "owns",
             ObservationFact::Throws => "throws",
-            ObservationFact::Suspends => "suspends",
         }
     }
 
     /// The observation fact a wire letter names.
     #[must_use]
     pub const fn from_letter(letter: char) -> Option<ObservationFact> {
-        Some(match letter {
-            'r' => ObservationFact::Reads,
-            'd' => ObservationFact::Identity,
-            'y' => ObservationFact::Bytes,
-            'm' => ObservationFact::Mutates,
-            't' => ObservationFact::Retains,
-            'o' => ObservationFact::Owns,
-            'x' => ObservationFact::Throws,
-            'p' => ObservationFact::Suspends,
-            _ => return None,
-        })
+        match letter {
+            'x' => Some(ObservationFact::Throws),
+            _ => None,
+        }
     }
 
     /// The observation fact an attribute word names.
     #[must_use]
     pub fn from_word(word: &str) -> Option<ObservationFact> {
-        Some(match word {
-            "reads" => ObservationFact::Reads,
-            "identity" => ObservationFact::Identity,
-            "bytes" => ObservationFact::Bytes,
-            "mutates" => ObservationFact::Mutates,
-            "retains" => ObservationFact::Retains,
-            "owns" => ObservationFact::Owns,
-            "throws" => ObservationFact::Throws,
-            "suspends" => ObservationFact::Suspends,
-            _ => return None,
-        })
+        match word {
+            "throws" => Some(ObservationFact::Throws),
+            _ => None,
+        }
     }
 
     const fn bit(self) -> u8 {
         match self {
-            ObservationFact::Reads => 1 << 0,
-            ObservationFact::Identity => 1 << 1,
-            ObservationFact::Bytes => 1 << 2,
-            ObservationFact::Mutates => 1 << 3,
-            ObservationFact::Retains => 1 << 4,
-            ObservationFact::Owns => 1 << 5,
-            ObservationFact::Throws => 1 << 6,
-            ObservationFact::Suspends => 1 << 7,
+            ObservationFact::Throws => 1 << 0,
         }
     }
 }
@@ -777,79 +583,16 @@ impl ObservationSet {
     }
 }
 
-/// One fact about one slot: either a [`CarrierFact`] or an [`ObservationFact`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Fact {
-    /// A carrier representation the slot accepts.
-    Carrier(CarrierFact),
-    /// An observation/effect property of the slot.
-    Observation(ObservationFact),
-}
-
-impl Fact {
-    /// Every fact (carriers followed by observations), in wire encoding order.
-    pub fn all() -> impl Iterator<Item = Fact> {
-        CarrierFact::all()
-            .map(Fact::Carrier)
-            .chain(ObservationFact::all().map(Fact::Observation))
-    }
-
-    /// The wire letter this fact is written as.
-    #[must_use]
-    pub const fn letter(self) -> char {
-        match self {
-            Self::Carrier(c) => c.letter(),
-            Self::Observation(o) => o.letter(),
-        }
-    }
-
-    /// The attribute word spelling this fact.
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Carrier(c) => c.word(),
-            Self::Observation(o) => o.word(),
-        }
-    }
-
-    /// The fact a wire letter names.
-    #[must_use]
-    pub const fn from_letter(letter: char) -> Option<Fact> {
-        if let Some(carrier) = CarrierFact::from_letter(letter) {
-            return Some(Fact::Carrier(carrier));
-        }
-        if let Some(obs) = ObservationFact::from_letter(letter) {
-            return Some(Fact::Observation(obs));
-        }
-        None
-    }
-
-    /// The fact an attribute word names.
-    #[must_use]
-    pub fn from_word(word: &str) -> Option<Fact> {
-        CarrierFact::from_word(word)
-            .map(Fact::Carrier)
-            .or_else(|| ObservationFact::from_word(word).map(Fact::Observation))
-    }
-}
-
-/// What one declaration says about one slot: its accepted [`CarrierSet`] and [`ObservationSet`].
-///
-/// Empty is the default and the thing a version 2 descriptor decodes to everywhere: the
-/// declaration says nothing, and the consumer classifies the slot from its Rust type exactly as it
-/// did before the field existed.
+/// What one declaration says about one slot: its declared [`ObservationSet`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SlotFacts {
-    /// Carriers the slot accepts without baseline materialization.
-    pub carriers: CarrierSet,
     /// Observations/effects declared for the slot.
     pub observations: ObservationSet,
 }
 
 impl SlotFacts {
-    /// Empty slot facts (no carriers or observations declared).
+    /// Empty slot facts (no observations declared).
     pub const EMPTY: Self = Self {
-        carriers: CarrierSet::EMPTY,
         observations: ObservationSet::EMPTY,
     };
 
@@ -861,34 +604,18 @@ impl SlotFacts {
     pub fn from_letters(letters: &str) -> Result<SlotFacts, char> {
         let mut facts = SlotFacts::EMPTY;
         for letter in letters.chars() {
-            facts = facts.with(Fact::from_letter(letter).ok_or(letter)?);
+            facts = facts.with_observation(ObservationFact::from_letter(letter).ok_or(letter)?);
         }
         Ok(facts)
     }
 
-    /// The letters these facts are written as, carriers followed by observations.
+    /// The letters these facts are written as.
     #[must_use]
     pub fn letters(self) -> String {
-        self.carriers
+        self.observations
             .iter()
-            .map(CarrierFact::letter)
-            .chain(self.observations.iter().map(ObservationFact::letter))
+            .map(ObservationFact::letter)
             .collect()
-    }
-
-    /// Whether the slot accepts `carrier`.
-    #[must_use]
-    pub const fn has_carrier(self, carrier: CarrierFact) -> bool {
-        self.carriers.has(carrier)
-    }
-
-    /// These facts plus `carrier`.
-    #[must_use]
-    pub const fn with_carrier(self, carrier: CarrierFact) -> SlotFacts {
-        SlotFacts {
-            carriers: self.carriers.with(carrier),
-            observations: self.observations,
-        }
     }
 
     /// Whether the slot declares `obs`.
@@ -901,40 +628,14 @@ impl SlotFacts {
     #[must_use]
     pub const fn with_observation(self, obs: ObservationFact) -> SlotFacts {
         SlotFacts {
-            carriers: self.carriers,
             observations: self.observations.with(obs),
-        }
-    }
-
-    /// Whether the slot carries `fact`.
-    #[must_use]
-    pub const fn has(self, fact: Fact) -> bool {
-        match fact {
-            Fact::Carrier(c) => self.has_carrier(c),
-            Fact::Observation(o) => self.has_observation(o),
-        }
-    }
-
-    /// These facts and `fact`.
-    #[must_use]
-    pub const fn with(self, fact: Fact) -> SlotFacts {
-        match fact {
-            Fact::Carrier(c) => self.with_carrier(c),
-            Fact::Observation(o) => self.with_observation(o),
         }
     }
 
     /// Whether the declaration said anything at all about the slot.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.carriers.is_empty() && self.observations.is_empty()
-    }
-
-    /// Whether the slot names any carrier it accepts. A slot that names none accepts the baseline
-    /// alone, which is what saying nothing about carriers means.
-    #[must_use]
-    pub const fn accepts_a_carrier(self) -> bool {
-        !self.carriers.is_empty()
+        self.observations.is_empty()
     }
 
     /// Converts into [`NonEmptySlotFacts`] if at least one fact is present.
@@ -944,14 +645,14 @@ impl SlotFacts {
     }
 }
 
-/// Non-empty [`SlotFacts`] guaranteed to declare at least one carrier or observation fact.
+/// Non-empty [`SlotFacts`] guaranteed to declare at least one observation fact.
 ///
 /// Stored in [`Descriptor::slots`] so an unannotated slot can never appear as a silent empty entry.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NonEmptySlotFacts(SlotFacts);
 
 impl NonEmptySlotFacts {
-    /// Wraps `facts` if it carries at least one carrier or observation fact.
+    /// Wraps `facts` if it carries at least one observation fact.
     #[must_use]
     pub const fn new(facts: SlotFacts) -> Option<Self> {
         if facts.is_empty() {
@@ -961,22 +662,10 @@ impl NonEmptySlotFacts {
         }
     }
 
-    /// Creates a non-empty slot fact set containing one carrier fact.
-    #[must_use]
-    pub const fn from_carrier(carrier: CarrierFact) -> Self {
-        Self(SlotFacts::EMPTY.with_carrier(carrier))
-    }
-
     /// Creates a non-empty slot fact set containing one observation fact.
     #[must_use]
     pub const fn from_observation(obs: ObservationFact) -> Self {
         Self(SlotFacts::EMPTY.with_observation(obs))
-    }
-
-    /// Creates a non-empty slot fact set containing one [`Fact`].
-    #[must_use]
-    pub const fn from_fact(fact: Fact) -> Self {
-        Self(SlotFacts::EMPTY.with(fact))
     }
 
     /// Returns the underlying [`SlotFacts`].
@@ -985,22 +674,10 @@ impl NonEmptySlotFacts {
         self.0
     }
 
-    /// Returns the accepted carriers.
-    #[must_use]
-    pub const fn carriers(self) -> CarrierSet {
-        self.0.carriers
-    }
-
     /// Returns the declared observations.
     #[must_use]
     pub const fn observations(self) -> ObservationSet {
         self.0.observations
-    }
-
-    /// Whether this slot accepts `carrier`.
-    #[must_use]
-    pub const fn has_carrier(self, carrier: CarrierFact) -> bool {
-        self.0.has_carrier(carrier)
     }
 
     /// Whether this slot declares `obs`.
@@ -1009,34 +686,10 @@ impl NonEmptySlotFacts {
         self.0.has_observation(obs)
     }
 
-    /// Whether this slot carries `fact`.
-    #[must_use]
-    pub const fn has(self, fact: Fact) -> bool {
-        self.0.has(fact)
-    }
-
-    /// Adds a carrier fact while preserving non-emptiness.
-    #[must_use]
-    pub const fn with_carrier(self, carrier: CarrierFact) -> Self {
-        Self(self.0.with_carrier(carrier))
-    }
-
     /// Adds an observation fact while preserving non-emptiness.
     #[must_use]
     pub const fn with_observation(self, obs: ObservationFact) -> Self {
         Self(self.0.with_observation(obs))
-    }
-
-    /// Adds a [`Fact`] while preserving non-emptiness.
-    #[must_use]
-    pub const fn with(self, fact: Fact) -> Self {
-        Self(self.0.with(fact))
-    }
-
-    /// Whether the slot names any carrier it accepts.
-    #[must_use]
-    pub const fn accepts_a_carrier(self) -> bool {
-        self.0.accepts_a_carrier()
     }
 
     /// The letters these facts are written as, in wire order.
@@ -1095,18 +748,10 @@ impl fmt::Display for DecodeErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooFewFields => f.write_str("it has fewer than four fields"),
-            Self::UnsupportedVersion(version) => {
-                let reads = READS
-                    .iter()
-                    .rev()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" or ");
-                write!(
-                    f,
-                    "it is version `{version}` and this backend reads version {reads}"
-                )
-            }
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "it is version `{version}` and this backend reads version {VERSION}"
+            ),
             Self::InvalidShape(kind) => {
                 write!(f, "`{kind}` does not begin with a shape letter")
             }
@@ -1322,16 +967,12 @@ impl Descriptor {
     pub fn decode(body: &str) -> Result<Descriptor, DecodeError> {
         let wrap = |kind| DecodeError::new(body, kind);
 
-        let (version, rest) = decode_version(body).map_err(wrap)?;
-        let has_slots = version >= 3;
+        let rest = decode_version(body).map_err(wrap)?;
 
-        let mut parts = rest.splitn(3 + usize::from(has_slots), '.');
-        let (Some(kind), Some(slots_field), Some(lengths), Some(payload)) = (
-            parts.next(),
-            if has_slots { parts.next() } else { Some("-") },
-            parts.next(),
-            parts.next(),
-        ) else {
+        let mut parts = rest.splitn(4, '.');
+        let (Some(kind), Some(slots_field), Some(lengths), Some(payload)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return Err(wrap(DecodeErrorKind::TooFewFields));
         };
 
@@ -1430,17 +1071,14 @@ fn build_js_op(
 }
 
 /// Decodes the leading version field without allocating on valid inputs.
-fn decode_version(body: &str) -> Result<(u32, &str), DecodeErrorKind> {
+fn decode_version(body: &str) -> Result<&str, DecodeErrorKind> {
     let Some((version, rest)) = body.split_once('.') else {
         return Err(DecodeErrorKind::TooFewFields);
     };
-    let parsed = version
-        .parse::<u32>()
-        .ok()
-        .filter(|parsed| READS.contains(parsed));
-    match parsed {
-        Some(version) => Ok((version, rest)),
-        None => Err(DecodeErrorKind::UnsupportedVersion(version.to_owned())),
+    if version.parse::<u32>().ok() == Some(VERSION) {
+        Ok(rest)
+    } else {
+        Err(DecodeErrorKind::UnsupportedVersion(version.to_owned()))
     }
 }
 
@@ -1514,7 +1152,7 @@ fn decode_slots(slots: &str) -> Result<BTreeMap<Slot, NonEmptySlotFacts>, Decode
     }
     for entry in slots.split(',') {
         let split = entry
-            .find(|c: char| Fact::from_letter(c).is_some())
+            .find(|c: char| ObservationFact::from_letter(c).is_some())
             .ok_or_else(|| DecodeErrorKind::InvalidSlotEntry(entry.to_owned()))?;
         let (key, letters) = entry.split_at(split);
         let slot =
@@ -1794,14 +1432,16 @@ mod tests {
 
     #[test]
     fn a_wrong_version_is_named_rather_than_read() {
-        let error = Descriptor::decode("1.c-.-.0,1.f").unwrap_err();
-        assert_eq!(
-            error.kind,
-            DecodeErrorKind::UnsupportedVersion("1".to_owned())
-        );
-        let message = error.to_string();
-        assert!(message.contains("version `1`"), "{message}");
-        assert!(message.contains("version 2 or 3"), "{message}");
+        for (raw, bad) in [("1.c-.-.0,1.f", "1"), ("2.n-.8,5.chart.jsChart", "2")] {
+            let error = Descriptor::decode(raw).unwrap_err();
+            assert_eq!(
+                error.kind,
+                DecodeErrorKind::UnsupportedVersion(bad.to_owned())
+            );
+            let message = error.to_string();
+            assert!(message.contains(&format!("version `{bad}`")), "{message}");
+            assert!(message.contains("version 3"), "{message}");
+        }
     }
 
     #[test]
@@ -1814,10 +1454,9 @@ mod tests {
             ("3.c-.-.x,1.f", "not a length"),
             ("3.c-.-.0,9.f", "add up to"),
             ("3.c-.0.0,1.f", "not a slot entry"),
-            ("3.c-.0rq.0,1.f", "not a slot fact"),
-            ("3.c-.zr.0,1.f", "not a slot key"),
-            ("3.c-.0r,0h.0,1.f", "written twice"),
-            ("2.c-.0,1", "fewer than four"),
+            ("3.c-.0xq.0,1.f", "not a slot fact"),
+            ("3.c-.zx.0,1.f", "not a slot key"),
+            ("3.c-.0x,0x.0,1.f", "written twice"),
         ] {
             let error = Descriptor::decode(body).unwrap_err().to_string();
             assert!(error.contains(why), "`{body}` reported `{error}`");
@@ -2064,42 +1703,15 @@ mod tests {
     }
 
     #[test]
-    fn a_version_2_descriptor_still_decodes_and_says_nothing_about_its_slots() {
-        for (v2, v3) in [
-            ("2.n-.8,5.chart.jsChart", "3.n-.-.8,5.chart.jsChart"),
-            ("2.gn.0,5.width", "3.gn.-.0,5.width"),
-            ("2.cf.0,10.JSON.parse", "3.cf.-.0,10.JSON.parse"),
-            ("2.i-.0,0.", "3.i-.-.0,0."),
-        ] {
-            let decoded = Descriptor::decode(v2).expect("version 2 is read");
-            assert!(decoded.slots.is_empty(), "{v2}");
-            assert_eq!(Descriptor::decode(v3).as_ref(), Ok(&decoded));
-            assert_eq!(decoded.encode(), format!("{PREFIX}{v3}"));
-        }
-    }
-
-    #[test]
     fn a_version_3_descriptor_carries_its_slot_facts() {
-        let decoded = Descriptor::decode("3.s-.0h,1bcrm,*to.0,5.write").expect("version 3 is read");
+        let decoded = Descriptor::decode("3.s-.0x,*x.0,5.write").expect("version 3 is read");
         assert_eq!(
             decoded.slot(Slot::Parameter(0)),
-            Some(NonEmptySlotFacts::from_carrier(CarrierFact::HostString))
-        );
-        assert_eq!(
-            decoded.slot(Slot::Parameter(1)),
-            Some(
-                NonEmptySlotFacts::from_carrier(CarrierFact::Baseline)
-                    .with_carrier(CarrierFact::Scalar)
-                    .with_observation(ObservationFact::Reads)
-                    .with_observation(ObservationFact::Mutates)
-            )
+            Some(NonEmptySlotFacts::from_observation(ObservationFact::Throws))
         );
         assert_eq!(
             decoded.slot(Slot::Result),
-            Some(
-                NonEmptySlotFacts::from_observation(ObservationFact::Retains)
-                    .with_observation(ObservationFact::Owns)
-            )
+            Some(NonEmptySlotFacts::from_observation(ObservationFact::Throws))
         );
         assert_eq!(decoded.slot(Slot::Parameter(2)), None);
         round_trip(&decoded);
@@ -2108,11 +1720,14 @@ mod tests {
     #[test]
     fn slot_facts_round_trip_one_at_a_time_and_all_at_once() {
         assert_eq!(NonEmptySlotFacts::new(SlotFacts::EMPTY), None);
-        let every = Fact::all()
-            .fold(SlotFacts::EMPTY, SlotFacts::with)
+        let every = ObservationFact::all()
+            .fold(SlotFacts::EMPTY, SlotFacts::with_observation)
             .into_non_empty()
             .expect("all facts is non-empty");
-        for facts in Fact::all().map(NonEmptySlotFacts::from_fact).chain([every]) {
+        for facts in ObservationFact::all()
+            .map(NonEmptySlotFacts::from_observation)
+            .chain([every])
+        {
             assert_eq!(SlotFacts::from_letters(&facts.letters()), Ok(facts.get()));
             round_trip(&Descriptor {
                 slots: BTreeMap::from([(Slot::Parameter(7), facts), (Slot::Result, facts)]),
@@ -2126,35 +1741,36 @@ mod tests {
                 )
             });
         }
-        let mut letters: Vec<char> = Fact::all().map(Fact::letter).collect();
+        let mut letters: Vec<char> = ObservationFact::all()
+            .map(ObservationFact::letter)
+            .collect();
         letters.sort_unstable();
         letters.dedup();
-        assert_eq!(letters.len(), Fact::all().count());
-        for fact in Fact::all() {
-            assert_eq!(Fact::from_letter(fact.letter()), Some(fact));
-            assert_eq!(Fact::from_word(fact.word()), Some(fact));
+        assert_eq!(letters.len(), ObservationFact::all().count());
+        for fact in ObservationFact::all() {
+            assert_eq!(ObservationFact::from_letter(fact.letter()), Some(fact));
+            assert_eq!(ObservationFact::from_word(fact.word()), Some(fact));
         }
     }
 
     #[test]
     fn slots_are_written_in_slot_order_whatever_order_they_arrive_in() {
-        let reads = NonEmptySlotFacts::from_observation(ObservationFact::Reads);
-        let owns = NonEmptySlotFacts::from_observation(ObservationFact::Owns);
+        let throws = NonEmptySlotFacts::from_observation(ObservationFact::Throws);
         let call_f = JsOp::Call {
             root: BindingRoot::Global,
             return_kind: ReturnKind::Plain,
             variadic: false,
         };
         let forwards = Descriptor {
-            slots: BTreeMap::from([(Slot::Parameter(0), reads), (Slot::Parameter(2), owns)]),
+            slots: BTreeMap::from([(Slot::Parameter(0), throws), (Slot::Parameter(2), throws)]),
             ..desc(call_f.clone(), "f")
         };
         let backwards = Descriptor {
-            slots: BTreeMap::from([(Slot::Parameter(2), owns), (Slot::Parameter(0), reads)]),
+            slots: BTreeMap::from([(Slot::Parameter(2), throws), (Slot::Parameter(0), throws)]),
             ..desc(call_f, "f")
         };
         assert_eq!(forwards.encode(), backwards.encode());
-        assert_eq!(forwards.encode(), "rcgjs.ext.3.c-.0r,2o.0,1.f");
+        assert_eq!(forwards.encode(), "rcgjs.ext.3.c-.0x,2x.0,1.f");
     }
 
     #[test]

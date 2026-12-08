@@ -435,6 +435,12 @@ impl PairArrayWorklist {
                         glue: DropGlue::None,
                     } if *r == p && path.is_empty() => {}
                     OpKind::StoreThrough { ptr, v } if *ptr == p && *v != p => {
+                        let pointee =
+                            value::pointee_of(cx.table, cx.table.peeled(cx.func.values[p].ty))?;
+                        let (_, p_len, _) = pair_array_ty_info(cx.table, cx.table.peeled(pointee))?;
+                        if p_len != self.len {
+                            return None;
+                        }
                         self.store_sources.push((bi, oi, *v));
                     }
                     OpKind::BorrowView {
@@ -458,10 +464,19 @@ impl PairArrayWorklist {
                         to,
                         ..
                     } if *src == p => {
-                        let to_pointee = value::pointee_of(cx.table, cx.table.peeled(*to))?;
-                        let (_, to_len, _) =
-                            pair_array_ty_info(cx.table, cx.table.peeled(to_pointee))?;
-                        if to_len != self.len {
+                        let to_pointee = cx
+                            .table
+                            .peeled(value::pointee_of(cx.table, cx.table.peeled(*to))?);
+                        let preserves_whole = match pair_array_ty_info(cx.table, to_pointee) {
+                            Some((_, to_len, _)) => to_len == self.len,
+                            None => matches!(
+                                cx.table.get(to_pointee).map(|d| &d.kind),
+                                Some(TypeKind::Slice(elem))
+                                    if !cx.table.crosses_transparent_union(*elem)
+                                        && is_i64(cx.table, *elem)
+                            ),
+                        };
+                        if !preserves_whole {
                             return None;
                         }
                         let res = op.result?;

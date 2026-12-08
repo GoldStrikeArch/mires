@@ -59,8 +59,9 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
+use crate::plan::pod_flat::PodFlatPlan;
 
-pub use boxes::direct_ref_copy_one_casts;
+pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
     drop_targets_native_string, drop_targets_noop_native_vec, filter_smi_u32_fields_post_ssa,
     global_vec_elem_ty, is_direct_global_vec_ty, is_global_vec_drop_glue, is_global_vec_ty,
@@ -76,7 +77,8 @@ use boxes::{
 };
 use containers::{
     collect_embedded_arr_vecs, func_uses_string_internals, func_uses_vec_internals,
-    is_raw_vec_drop_glue, scan_func_for_packed_arr_vecs, vec_resize_is_ta,
+    is_raw_vec_drop_glue, scan_func_for_packed_arr_vecs_cached, vec_resize_is_ta,
+    EmbeddedArrVecCache,
 };
 use isolation::{
     scan_func_for_conversion_hooks_and_addr_taken, verify_tier_a_isolation, TierAIsolation,
@@ -760,6 +762,13 @@ pub fn analyze_reachable_with_str_prov<F: std::borrow::Borrow<Func> + Sync>(
 /// Computes the whole-program [`HeapAnalysis`]: the [`HeapPlan`] consumed by JIR lowering plus
 /// whether every remaining `__rt.box(x)` call in the reachable program can safely lower to
 /// `{ $b: [x], $o: 0 }`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "compatibility wrapper preserved for heap unit tests without PodFlatPlan"
+    )
+)]
 pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -768,6 +777,34 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     byte_views: ByteViewPlan,
     fat_str: bool,
     string_provenance_observed: bool,
+) -> HeapAnalysis {
+    analyze_reachable_with_str_prov_and_pod_flat_ex(
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+        string_provenance_observed,
+        None,
+    )
+}
+
+/// Computes the whole-program [`HeapAnalysis`], threading selected [`PodFlatPlan`] flat byte
+/// structs/tuples into Tier-A isolation, box tracking, and array/chunk-slice analyses.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program heap analysis entry threads program tables, options, byte-views, str provenance, and PodFlatPlan"
+)]
+pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Func> + Sync>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    opts: &Opts,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
+    string_provenance_observed: bool,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> HeapAnalysis {
     let allocator_provider = table
         .values()
@@ -794,9 +831,18 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
             fat_str,
             skip_fast_str_hooks,
         };
-        let reach = run_reachability(table, funcs, native_bodies, opts, byte_views, policy);
+        let reach = run_reachability(
+            table,
+            funcs,
+            native_bodies,
+            opts,
+            byte_views,
+            policy,
+            pod_flat,
+        );
         let isolation = if typed_heap_enabled {
-            let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach);
+            let iso =
+                verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
             observed_tier_a_byte_retype |= iso.byte_buf_retyped_on_tier_a;
             iso
         } else {
@@ -863,8 +909,18 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
             let (identity_free_array_params, windowed_chunk_slice_params) =
                 if opts.is_optimized() && !byte_views.raw_byte_derefs() {
                     (
-                        compute_identity_free_array_params(table, funcs, &reach.reachable_jir),
-                        compute_windowed_chunk_slice_params(table, funcs, &reach.reachable_jir),
+                        compute_identity_free_array_params(
+                            table,
+                            funcs,
+                            &reach.reachable_jir,
+                            pod_flat,
+                        ),
+                        compute_windowed_chunk_slice_params(
+                            table,
+                            funcs,
+                            &reach.reachable_jir,
+                            pod_flat,
+                        ),
                     )
                 } else {
                     (BTreeMap::new(), BTreeMap::new())
@@ -1332,6 +1388,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
     opts: &Opts,
     byte_views: ByteViewPlan,
     op_policy: InterceptedOpPolicy,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> ReachOutcome {
     let mut state = HeapReachState {
         table,
@@ -1465,6 +1522,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             addr_taken_items: BTreeSet<JsName>,
             packed_arr_candidates: BTreeSet<TypeId>,
             packed_arr_disqualified: BTreeSet<TypeId>,
+            embedded_arr_vec_cache: EmbeddedArrVecCache,
         }
         let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
         let skip_native_string = state.op_policy.native_string;
@@ -1494,6 +1552,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     is_drop_glue,
                     tail_map,
                     Some(safe_refs),
+                    pod_flat,
                     &mut local.box_acc,
                 );
                 scan_func_for_conversion_hooks_and_addr_taken(
@@ -1518,12 +1577,13 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     {
                         local.vec_internally_accessed = true;
                     }
-                    scan_func_for_packed_arr_vecs(
+                    scan_func_for_packed_arr_vecs_cached(
                         func,
                         &interns.types,
                         interns,
                         &mut local.packed_arr_candidates,
                         &mut local.packed_arr_disqualified,
+                        &mut local.embedded_arr_vec_cache,
                     );
                 }
             }
@@ -1628,7 +1688,7 @@ pub(super) fn walk_place_fields(
 /// `Box<T>`, `Unique<T>`, `NonNull<T>`, `Pin<P>`) down to the pointee `T`. Returns `None` if
 /// `ty` is not a reference, raw pointer, or single-field wrapper around one (e.g. `usize` in
 /// `NonNull::dangling()`).
-pub(super) fn peel_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+pub(crate) fn peel_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
     for _ in 0..8 {
         let peeled = table.peeled(ty);
         match table.get(peeled).map(|d| &d.kind)? {

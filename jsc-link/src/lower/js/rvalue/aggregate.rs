@@ -43,7 +43,7 @@ impl<'a> JsCx<'a> {
             );
             if is_union {
                 if active_field.is_some_and(|active| active != inner.field) {
-                    return Ok(value::uninit(table, inner.ty));
+                    return Ok(self.uninit_value(inner.ty));
                 }
                 return Ok(values.into_iter().next().unwrap_or_else(jsast::undefined));
             }
@@ -51,6 +51,9 @@ impl<'a> JsCx<'a> {
                 .into_iter()
                 .nth(inner.field as usize)
                 .unwrap_or_else(jsast::undefined));
+        }
+        if let Some(layout) = self.pod_flat_layout(ty) {
+            return self.aggregate_pod_flat(layout, values);
         }
         match &descriptor.kind {
             TypeKind::Array { element, length } => {
@@ -180,6 +183,125 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn aggregate_pod_flat(
+        &mut self,
+        layout: &crate::plan::pod_flat::PodFlatLayout,
+        values: Vec<Expr>,
+    ) -> Res<Expr> {
+        use crate::plan::pod_flat::PodFlatFieldKind;
+
+        if values.len() != layout.fields.len() {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!(
+                    "PodFlat aggregate field count mismatch: got {}, expected {}",
+                    values.len(),
+                    layout.fields.len()
+                ),
+            ));
+        }
+        let ctor = layout.elem.ta_ctor();
+        let all_byte_leaves = layout
+            .fields
+            .iter()
+            .all(|f| matches!(f, PodFlatFieldKind::Zst | PodFlatFieldKind::ByteLeaf { .. }));
+        if all_byte_leaves && layout.len <= 16 {
+            let mut in_offset_order = true;
+            let mut prev_off: Option<u64> = None;
+            for f in &layout.fields {
+                if let PodFlatFieldKind::ByteLeaf { offset } = f {
+                    if prev_off.is_some_and(|p| *offset <= p) {
+                        in_offset_order = false;
+                        break;
+                    }
+                    prev_off = Some(*offset);
+                }
+            }
+            let any_effect = values
+                .iter()
+                .any(super::super::ast_util::expr_has_side_effect);
+            let must_materialize = !in_offset_order && any_effect;
+            let mut seq: Vec<Expr> = Vec::new();
+            let mut slots: Vec<Option<Expr>> = vec![None; layout.len as usize];
+            for (kind, val) in layout.fields.iter().zip(values) {
+                match kind {
+                    PodFlatFieldKind::Zst => {
+                        if !jsast::is_droppable(&val) {
+                            seq.push(val);
+                        }
+                    }
+                    PodFlatFieldKind::ByteLeaf { offset } => {
+                        let slot_val =
+                            if must_materialize && !super::super::ast_util::is_pure_atom(&val) {
+                                let (bind, id) = self.temp(val);
+                                if let Stmt::ExprStmt(e) = bind {
+                                    seq.push(e);
+                                }
+                                id
+                            } else {
+                                val
+                            };
+                        slots[*offset as usize] = Some(slot_val);
+                    }
+                    PodFlatFieldKind::SubBytes { .. } => unreachable!("checked all_byte_leaves"),
+                }
+            }
+            let elems: Vec<Expr> = slots
+                .into_iter()
+                .map(|s| s.unwrap_or_else(|| jsast::num(0)))
+                .collect();
+            let constructed = if elems
+                .iter()
+                .all(|e| is_typed_array_zero_elem(e, false, false))
+            {
+                jsast::new(jsast::id(ctor), vec![jsast::num(layout.len as f64)])
+            } else {
+                jsast::new(jsast::id(ctor), vec![jsast::array(elems)])
+            };
+            return Ok(if seq.is_empty() {
+                constructed
+            } else {
+                seq.push(constructed);
+                jsast::seq(seq)
+            });
+        }
+        let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(layout.len as f64)]);
+        let (bind_t, t_id) = self.temp(alloc);
+        let mut seq = Vec::with_capacity(layout.fields.len() + 2);
+        if let Stmt::ExprStmt(e) = bind_t {
+            seq.push(e);
+        }
+        for (kind, val) in layout.fields.iter().zip(values) {
+            match kind {
+                PodFlatFieldKind::Zst => {
+                    if !jsast::is_droppable(&val) {
+                        seq.push(val);
+                    }
+                }
+                PodFlatFieldKind::ByteLeaf { offset } => {
+                    if !is_typed_array_zero_elem(&val, false, false) {
+                        seq.push(jsast::assign(
+                            jsast::AssignTarget::index(t_id.clone(), jsast::num(*offset as f64)),
+                            val,
+                        ));
+                    }
+                }
+                PodFlatFieldKind::SubBytes { offset, len, .. } => {
+                    if is_fresh_zero_byte_ta(&val, *len) {
+                        continue;
+                    }
+                    let mut args = vec![val];
+                    if *offset > 0 {
+                        args.push(jsast::num(*offset as f64));
+                    }
+                    seq.push(jsast::method_call(t_id.clone(), "set", args));
+                }
+            }
+        }
+        seq.push(t_id);
+        Ok(jsast::seq(seq))
+    }
+
     fn aggregate_key(&self, key: FieldKey) -> Res<String> {
         match key {
             FieldKey::Name(id) => Ok(self.interns.str(id).unwrap_or("").to_owned()),
@@ -269,13 +391,7 @@ impl<'a> JsCx<'a> {
                 let cloned = if is_constant {
                     element
                 } else {
-                    value::clone_expr_with(
-                        self.table,
-                        self.interns,
-                        element_ty,
-                        element,
-                        self.nested_clone,
-                    )
+                    self.clone_value(element_ty, element)
                 };
                 if count <= 4 {
                     jsast::array(vec![cloned; count as usize])
@@ -290,13 +406,7 @@ impl<'a> JsCx<'a> {
             let cloned = if is_constant {
                 element
             } else {
-                value::clone_expr_with(
-                    self.table,
-                    self.interns,
-                    element_ty,
-                    element,
-                    self.nested_clone,
-                )
+                self.clone_value(element_ty, element)
             };
             jsast::call(
                 jsast::member(jsast::id("Array"), "from"),
@@ -682,6 +792,17 @@ enum ByteSplatSource {
     Value(ValueId),
 }
 
+fn is_fresh_zero_byte_ta(expr: &Expr, expected_len: u64) -> bool {
+    let Expr::New(ctor, args) = expr else {
+        return false;
+    };
+    matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array" || id == "Int8Array")
+        && matches!(
+            args.as_slice(),
+            [jsast::ArgOrElem::Value(arg)] if *arg == jsast::num(expected_len as f64)
+        )
+}
+
 fn is_byte_array_of_len(table: &TypeTable, ty: TypeId, expected_len: u64) -> bool {
     let peeled = table.peeled(ty);
     matches!(
@@ -824,7 +945,6 @@ fn is_cheap_repeat_atom(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Bool(_)
             | Expr::Null
@@ -886,9 +1006,7 @@ pub(super) fn is_typed_array_zero_elem(
     is_float: bool,
     crosses_union: bool,
 ) -> bool {
-    if matches!(element, Expr::Num(n) if *n == 0.0 && (!is_float || n.is_sign_positive()))
-        || matches!(element, Expr::RawNum(s) if s == "0")
-    {
+    if matches!(element, Expr::Num(n) if *n == 0.0 && (!is_float || n.is_sign_positive())) {
         return true;
     }
     if !is_float
@@ -896,7 +1014,6 @@ pub(super) fn is_typed_array_zero_elem(
             element,
             Expr::Unary(jsast::UnOp::Neg, inner)
                 if matches!(inner.as_ref(), Expr::Num(n) if *n == 0.0)
-                    || matches!(inner.as_ref(), Expr::RawNum(s) if s == "0")
         )
     {
         return true;

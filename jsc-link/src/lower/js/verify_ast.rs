@@ -731,7 +731,7 @@ impl<'a> AstVerifier<'a> {
             Stmt::Block(stmts) => {
                 self.check_scoped_block(stmts, state);
             }
-            Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Raw(_) | Stmt::Loc(_) => {}
+            Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => {}
         }
     }
 
@@ -1030,7 +1030,6 @@ impl<'a> AstVerifier<'a> {
     fn check_expr(&mut self, expr: &Expr, state: &mut FlowScratch) {
         match expr {
             Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)
@@ -1277,11 +1276,10 @@ fn is_diverging_call(
                 && matches!(
                     RtSymbol::from_name(member),
                     Some(
-                        RtSymbol::Shim(
-                            ShimHelper::JsAbort | ShimHelper::AllocError | ShimHelper::JsThrowError
-                        ) | RtSymbol::Sysroot(
-                            SysrootOp::Abort | SysrootOp::Panic | SysrootOp::Unreachable
-                        )
+                        RtSymbol::Shim(ShimHelper::JsAbort | ShimHelper::AllocError)
+                            | RtSymbol::Sysroot(
+                                SysrootOp::Abort | SysrootOp::Panic | SysrootOp::Unreachable
+                            )
                     )
                 )
         }
@@ -1435,7 +1433,6 @@ fn is_pure_non_clobbering_call(
 fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKind>]) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)

@@ -1,7 +1,7 @@
 //! Post-SROA constant/switch folding, single-assign literal propagation, redundant fresh-array
 //! `.slice()` / IIFE cleanup, and dead local assignment cleanup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{
@@ -11,9 +11,9 @@ use mires_jsast::jsast::{
 use super::super::ast_util::{
     any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
     count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_mentions_ident,
-    has_unlabeled_switch_break, rt_shim_call, rt_shim_member, scan_local_rw_usage,
-    subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut, visit_local_writes_stmts,
-    LocalWrite, TypedArrayKind,
+    has_unlabeled_switch_break, is_pure_math_callee, rt_shim_call, rt_shim_member,
+    scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
+    visit_local_writes_stmts, LocalWrite, TypedArrayKind,
 };
 use super::fold::{fold_stmt_list, is_guaranteed_int_expr, SimpleLit};
 
@@ -32,17 +32,154 @@ fn is_lit_worth_inlining(lit: &SimpleLit, total_reads: usize) -> bool {
     }
 }
 
+fn is_simple_lit_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(n) => n.is_finite(),
+        Expr::Unary(UnOp::Neg, inner) => {
+            matches!(inner.as_ref(), Expr::Num(n) if n.is_finite())
+        }
+        Expr::Str(s) => s.len() <= 32,
+        Expr::Bool(_) | Expr::Null | Expr::Undefined => true,
+        _ => false,
+    }
+}
+
+fn copy_or_neg_ident(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(id) => Some(id.as_str()),
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::Ident(id) => Some(id.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Collects the closed set of `uninit_locals` that could possibly be propagated by
+/// `prop_local_lits_in_block` (single-direct-write literal assignments at non-last block
+/// positions, plus transitive single-write copy/negation chains rooted at them).
+fn collect_prop_lit_candidates(body: &[Stmt], uninit_locals: &HashSet<String>) -> HashSet<String> {
+    struct Scan<'a> {
+        uninit_locals: &'a HashSet<String>,
+        direct_writes: HashMap<&'a str, u8>,
+        lit_seeds: Vec<&'a str>,
+        copy_edges: Vec<(&'a str, &'a str)>,
+    }
+
+    impl<'a> Scan<'a> {
+        fn record_assign(&mut self, name: &'a str, rhs: &'a Expr, has_trailing: bool) {
+            if !self.uninit_locals.contains(name) {
+                return;
+            }
+            let count = self.direct_writes.entry(name).or_insert(0);
+            *count = count.saturating_add(1);
+            if has_trailing {
+                if is_simple_lit_expr(rhs) {
+                    self.lit_seeds.push(name);
+                } else if let Some(src) = copy_or_neg_ident(rhs) {
+                    if self.uninit_locals.contains(src) {
+                        self.copy_edges.push((src, name));
+                    }
+                }
+            }
+        }
+
+        fn scan_block(&mut self, stmts: &'a [Stmt]) {
+            let last = stmts.len().saturating_sub(1);
+            for (i, stmt) in stmts.iter().enumerate() {
+                self.scan_stmt(stmt, i < last);
+            }
+        }
+
+        fn scan_stmt(&mut self, stmt: &'a Stmt, has_trailing: bool) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                    self.record_assign(name.as_str(), rhs, has_trailing);
+                }
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    for item in items {
+                        if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
+                            self.record_assign(name.as_str(), rhs, has_trailing);
+                        }
+                    }
+                }
+                Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => self.scan_block(b),
+                Stmt::If(_, tb, eb) => {
+                    self.scan_block(tb);
+                    if let Some(e) = eb {
+                        self.scan_block(e);
+                    }
+                }
+                Stmt::Labeled(_, inner) => self.scan_stmt(inner, false),
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        self.scan_block(c.body());
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    self.scan_block(body);
+                    self.scan_block(handler);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut scan = Scan {
+        uninit_locals,
+        direct_writes: HashMap::new(),
+        lit_seeds: Vec::new(),
+        copy_edges: Vec::new(),
+    };
+    scan.scan_block(body);
+
+    let mut worklist: Vec<&str> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    for seed in scan.lit_seeds {
+        if scan.direct_writes.get(seed).copied() == Some(1) && visited.insert(seed) {
+            worklist.push(seed);
+        }
+    }
+    if worklist.is_empty() {
+        return HashSet::new();
+    }
+
+    if !scan.copy_edges.is_empty() {
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (src, dst) in scan.copy_edges {
+            if scan.direct_writes.get(dst).copied() == Some(1) {
+                adj.entry(src).or_default().push(dst);
+            }
+        }
+        let mut idx = 0usize;
+        while idx < worklist.len() {
+            let cur = worklist[idx];
+            idx += 1;
+            if let Some(nexts) = adj.get(cur) {
+                for &dst in nexts {
+                    if visited.insert(dst) {
+                        worklist.push(dst);
+                    }
+                }
+            }
+        }
+    }
+
+    visited.into_iter().map(str::to_owned).collect()
+}
+
 fn prop_local_lits_in_single_block(
     stmts: &mut Vec<Stmt>,
     single_write_reads: &HashMap<String, usize>,
 ) -> bool {
     let mut changed = false;
     let mut i = 0;
-    while i < stmts.len() {
+    while i + 1 < stmts.len() {
         // Handle both standalone `x = lit;` and comma-sequence `a = lit1, b = lit2;`
         if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) = &stmts[i] {
-            if let Some(lit) = SimpleLit::from_expr(rhs) {
-                if let Some(&total_reads) = single_write_reads.get(name) {
+            if let Some(&total_reads) = single_write_reads.get(name) {
+                if let Some(lit) = SimpleLit::from_expr(rhs) {
                     if is_lit_worth_inlining(&lit, total_reads)
                         && count_ident_reads_stmts(&stmts[i + 1..], name) == total_reads
                     {
@@ -61,8 +198,8 @@ fn prop_local_lits_in_single_block(
             let mut extracted: Vec<(usize, String, SimpleLit)> = Vec::new();
             for (k, item) in items.iter().enumerate() {
                 if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
-                    if let Some(lit) = SimpleLit::from_expr(rhs) {
-                        if let Some(&total_reads) = single_write_reads.get(name) {
+                    if let Some(&total_reads) = single_write_reads.get(name) {
+                        if let Some(lit) = SimpleLit::from_expr(rhs) {
                             let seq_reads: usize = items
                                 .iter()
                                 .map(|it| count_ident_reads_expr(it, name))
@@ -120,27 +257,139 @@ fn prop_local_lits_in_block(
     changed
 }
 
+#[derive(Default)]
+struct FoldPreScan {
+    has_any_zero_arg_slice: bool,
+    has_arrow_iife: bool,
+    has_read_array_ident_arg: bool,
+    has_local_ident_slice: bool,
+    has_if_else: bool,
+    has_unwindow: bool,
+}
+
+/// Zero-allocation single-pass presence scan gating `.slice()`, arrow-IIFE, and dead-`else`
+/// sub-passes in [`fold_constants_and_switches`].
+fn prescan_fold_targets(body: &[Stmt], local_names: &HashSet<String>) -> FoldPreScan {
+    struct Scanner<'a> {
+        local_names: &'a HashSet<String>,
+        in_arrow: bool,
+        out: FoldPreScan,
+    }
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            if !self.in_arrow && matches!(stmt, Stmt::If(_, _, Some(_))) {
+                self.out.has_if_else = true;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {
+                    let prev = self.in_arrow;
+                    self.in_arrow = true;
+                    jsast::walk_expr(self, expr);
+                    self.in_arrow = prev;
+                }
+                Expr::Call(callee, args) => {
+                    if !self.in_arrow
+                        && !self.out.has_unwindow
+                        && rt_shim_member(callee) == Some(ShimHelper::Unwindow)
+                    {
+                        self.out.has_unwindow = true;
+                    }
+                    if args.is_empty() {
+                        if let Expr::Member(recv, prop) = callee.as_ref() {
+                            if prop == "slice" {
+                                self.out.has_any_zero_arg_slice = true;
+                                if !self.in_arrow
+                                    && matches!(recv.as_ref(), Expr::Ident(id) if self.local_names.contains(id))
+                                {
+                                    self.out.has_local_ident_slice = true;
+                                }
+                            }
+                        }
+                    } else if args.len() == 1 {
+                        if matches!(
+                            callee.as_ref(),
+                            Expr::Arrow(params, ArrowBody::Expr(_)) if params.len() == 1
+                        ) {
+                            self.out.has_arrow_iife = true;
+                        }
+                    } else if !self.in_arrow
+                        && !self.out.has_read_array_ident_arg
+                        && !self.local_names.is_empty()
+                        && rt_shim_member(callee) == Some(ShimHelper::ReadArray)
+                        && matches!(
+                            args.as_slice(),
+                            [ArgOrElem::Value(Expr::Ident(id)), ArgOrElem::Value(_)]
+                                if self.local_names.contains(id)
+                        )
+                    {
+                        self.out.has_read_array_ident_arg = true;
+                    }
+                    jsast::walk_expr(self, expr);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        local_names,
+        in_arrow: false,
+        out: FoldPreScan::default(),
+    };
+    scanner.visit_stmts(body);
+    scanner.out
+}
+
 pub(super) fn fold_constants_and_switches(
     body: &mut Vec<Stmt>,
     uninit_locals: &HashSet<String>,
     local_names: &HashSet<String>,
 ) {
     for _ in 0..3 {
-        let mut changed = strip_redundant_read_array_slices(body, local_names);
-        changed |= elide_dead_source_slices(body, local_names);
+        let pre = prescan_fold_targets(body, local_names);
+        let strip_changed = if pre.has_any_zero_arg_slice || pre.has_arrow_iife {
+            strip_redundant_read_array_slices(
+                body,
+                local_names,
+                pre.has_any_zero_arg_slice && pre.has_read_array_ident_arg,
+            )
+        } else {
+            false
+        };
+        let mut changed = strip_changed;
+        if pre.has_unwindow {
+            changed |= cse_straight_line_unwindow(body, local_names);
+        }
+        if !local_names.is_empty() && (pre.has_local_ident_slice || strip_changed) {
+            changed |= elide_dead_source_slices(body, local_names);
+        }
         changed |= fold_stmt_list(body, local_names);
-        changed |= strip_dead_else_in_stmts(body);
+        if pre.has_if_else {
+            changed |= strip_dead_else_in_stmts(body);
+        }
         if !uninit_locals.is_empty() {
-            let rw = scan_local_rw_usage(body, Some(uninit_locals));
-            if !rw.has_raw {
-                let single_write_reads: HashMap<String, usize> = rw
-                    .usage
-                    .into_iter()
-                    .filter(|(_, u)| u.writes == 1 && u.reads >= 1 && !u.in_closure && !u.shadowed)
-                    .map(|(n, u)| (n, u.reads))
-                    .collect();
-                if !single_write_reads.is_empty() {
-                    changed |= prop_local_lits_in_block(body, &single_write_reads);
+            let lit_candidates = collect_prop_lit_candidates(body, uninit_locals);
+            if !lit_candidates.is_empty() {
+                let rw = scan_local_rw_usage(body, Some(&lit_candidates));
+                if !rw.has_raw {
+                    let single_write_reads: HashMap<String, usize> = rw
+                        .usage
+                        .into_iter()
+                        .filter(|(_, u)| {
+                            u.writes == 1 && u.reads >= 1 && !u.in_closure && !u.shadowed
+                        })
+                        .map(|(n, u)| (n, u.reads))
+                        .collect();
+                    if !single_write_reads.is_empty() {
+                        changed |= prop_local_lits_in_block(body, &single_write_reads);
+                    }
                 }
             }
         }
@@ -159,7 +408,6 @@ pub(super) fn fold_constants_and_switches(
 fn stmt_may_break_to_label(stmt: &Stmt, label: &str) -> bool {
     match stmt {
         Stmt::Break(Some(target)) => target == label,
-        Stmt::Raw(_) => true,
         Stmt::FunctionDecl { .. } => false,
         Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
             b.iter().any(|s| stmt_may_break_to_label(s, label))
@@ -206,10 +454,7 @@ fn stmt_unconditionally_terminates(stmt: &Stmt) -> bool {
             };
             has_default
                 && stmts_unconditionally_terminate(last.body())
-                && cases.iter().all(|c| {
-                    !has_unlabeled_switch_break(c.body())
-                        && !any_local_stmt(c.body(), |s| matches!(s, Stmt::Raw(_)))
-                })
+                && cases.iter().all(|c| !has_unlabeled_switch_break(c.body()))
         }
         Stmt::TryCatch { body, handler, .. } => {
             stmts_unconditionally_terminate(body) && stmts_unconditionally_terminate(handler)
@@ -231,11 +476,7 @@ fn stmts_have_top_level_decl_or_raw(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| {
         matches!(
             s,
-            Stmt::Let(..)
-                | Stmt::Lets(..)
-                | Stmt::Const(..)
-                | Stmt::FunctionDecl { .. }
-                | Stmt::Raw(_)
+            Stmt::Let(..) | Stmt::Lets(..) | Stmt::Const(..) | Stmt::FunctionDecl { .. }
         )
     })
 }
@@ -306,12 +547,7 @@ fn strip_dead_else_in_stmts(stmts: &mut Vec<Stmt>) -> bool {
 fn is_non_undefined_window_val(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::Num(_)
-            | Expr::RawNum(_)
-            | Expr::Bool(_)
-            | Expr::Str(_)
-            | Expr::Null
-            | Expr::BigInt(_)
+        Expr::Num(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Null | Expr::BigInt(_)
     )
 }
 
@@ -354,14 +590,46 @@ fn is_fresh_read_array_or_literal(expr: &Expr, window_locals: &HashSet<String>) 
 /// (`{ $b, $o, $w: N }`) whose reads only appear as arg 0 of `__rt.read_array(w, N)`, so
 /// `__rt.read_array(w, N).slice()` can strip `.slice()` even when `w` was not inlined.
 fn collect_window_slot_locals(body: &[Stmt], local_names: &HashSet<String>) -> HashSet<String> {
-    let has_read_array = any_local_expr_in_stmts(
-        body,
-        |e| matches!(e, Expr::Call(c, _) if rt_shim_member(c) == Some(ShimHelper::ReadArray)),
-    );
-    if !has_read_array || local_names.is_empty() {
+    if local_names.is_empty() {
         return HashSet::new();
     }
-    let rw = scan_local_rw_usage(body, Some(local_names));
+    struct ReadArrayArgCollector<'a> {
+        local_names: &'a HashSet<String>,
+        args: HashSet<String>,
+    }
+    impl Visit for ReadArrayArgCollector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, args) = expr {
+                if rt_shim_member(callee) == Some(ShimHelper::ReadArray) {
+                    if let [ArgOrElem::Value(Expr::Ident(id)), ArgOrElem::Value(_)] =
+                        args.as_slice()
+                    {
+                        if self.local_names.contains(id) && !self.args.contains(id) {
+                            self.args.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut arg_scan = ReadArrayArgCollector {
+        local_names,
+        args: HashSet::new(),
+    };
+    arg_scan.visit_stmts(body);
+    if arg_scan.args.is_empty() {
+        return HashSet::new();
+    }
+    let rw = scan_local_rw_usage(body, Some(&arg_scan.args));
     if rw.has_raw {
         return HashSet::new();
     }
@@ -450,7 +718,6 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
     match expr {
         Expr::Ident(name) => name != param,
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -595,8 +862,16 @@ fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
 /// Strips redundant 0-arg `.slice()` calls on fresh detached arrays (`__rt.read_array(win, N)`
 /// where `win` has a statically non-`undefined` `$w`, or fresh array literals including `Seq`-tailed
 /// ones), and folds single-use `(b => ...)(..., [e0, e1, ...])` array-element IIFEs.
-fn strip_redundant_read_array_slices(body: &mut [Stmt], local_names: &HashSet<String>) -> bool {
-    let window_locals = collect_window_slot_locals(body, local_names);
+fn strip_redundant_read_array_slices(
+    body: &mut [Stmt],
+    local_names: &HashSet<String>,
+    check_window_locals: bool,
+) -> bool {
+    let window_locals = if check_window_locals {
+        collect_window_slot_locals(body, local_names)
+    } else {
+        HashSet::new()
+    };
     struct SliceStripper<'a> {
         window_locals: &'a HashSet<String>,
         changed: bool,
@@ -764,24 +1039,50 @@ fn replace_ident_slice_in_stmt(stmt: &mut Stmt, target: &str) -> bool {
 /// (`x = new Uint32Array(N); ... x[i] = v; ... y = x.slice();` -> `y = x;`) whenever `x` is
 /// written once, never escapes before `.slice()`, and has no reads after `.slice()`.
 fn elide_dead_source_slices(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
-    if local_names.is_empty()
-        || !any_local_expr_in_stmts(body, |e| {
-            matches!(
-                e,
-                Expr::Call(callee, args)
-                    if args.is_empty()
-                        && matches!(
-                            callee.as_ref(),
-                            Expr::Member(obj, prop)
-                                if prop == "slice" && matches!(obj.as_ref(), Expr::Ident(_))
-                        )
-            )
-        })
-    {
+    if local_names.is_empty() {
+        return false;
+    }
+    struct SlicedLocalCollector<'a> {
+        local_names: &'a HashSet<String>,
+        sliced: HashSet<String>,
+    }
+    impl Visit for SlicedLocalCollector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, args) = expr {
+                if args.is_empty() {
+                    if let Expr::Member(obj, prop) = callee.as_ref() {
+                        if prop == "slice" {
+                            if let Expr::Ident(id) = obj.as_ref() {
+                                if self.local_names.contains(id) && !self.sliced.contains(id) {
+                                    self.sliced.insert(id.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut slice_scan = SlicedLocalCollector {
+        local_names,
+        sliced: HashSet::new(),
+    };
+    slice_scan.visit_stmts(body);
+    let sliced_locals = slice_scan.sliced;
+    if sliced_locals.is_empty() {
         return false;
     }
 
-    let rw = scan_local_rw_usage(body, Some(local_names));
+    let rw = scan_local_rw_usage(body, Some(&sliced_locals));
     if rw.has_raw {
         return false;
     }
@@ -789,7 +1090,7 @@ fn elide_dead_source_slices(body: &mut Vec<Stmt>, local_names: &HashSet<String>)
     let mut candidates: HashSet<String> = HashSet::new();
     let mut total_decls: HashMap<String, usize> = HashMap::new();
     visit_local_writes_stmts(body, |name, kind, ctx| {
-        if !ctx.scope.is_direct() {
+        if !ctx.scope.is_direct() || !sliced_locals.contains(name) {
             return;
         }
         if matches!(
@@ -1058,7 +1359,26 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
     // Propagate single-write local copy `dst = src;` within its block when `dst` is written once
     // globally, all reads lie in the trailing statements, and `src` is not rewritten before the
     // last read of `dst`.
-    let rw = scan_local_rw_usage(body, Some(local_names));
+    let mut copy_candidates: HashSet<String> = HashSet::new();
+    visit_in_loop_blocks_mut(body, false, &mut |stmts| {
+        for stmt in stmts.iter().take(stmts.len().saturating_sub(1)) {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = stmt {
+                if let Expr::Ident(src) = rhs.as_ref() {
+                    if dst != src
+                        && local_names.contains(dst)
+                        && local_names.contains(src)
+                        && !copy_candidates.contains(dst)
+                    {
+                        copy_candidates.insert(dst.clone());
+                    }
+                }
+            }
+        }
+    });
+    if copy_candidates.is_empty() {
+        return;
+    }
+    let rw = scan_local_rw_usage(body, Some(&copy_candidates));
     if rw.has_raw {
         return;
     }
@@ -1335,10 +1655,7 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
         body,
         |e| matches!(e, Expr::Call(c, _) if rt_shim_member(c) == Some(ShimHelper::Unwindow)),
     );
-    if !has_unwindow
-        || any_local_stmt(body, |s| matches!(s, Stmt::Raw(_)))
-        || any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_)))
-    {
+    if !has_unwindow || any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_))) {
         return;
     }
     let reads = tally_ident_reads_stmts(body);
@@ -1449,4 +1766,580 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
 
     let mut rw = Rewriter { reads: &reads };
     rw.rewrite_stmt_slice(body);
+}
+
+// =============================================================================================
+// Straight-line duplicate `__rt.unwindow(ident[, const_width])` CSE
+// =============================================================================================
+
+type UnwindowKey = (String, Option<u32>);
+
+fn match_unwindow_ident_key(expr: &Expr) -> Option<UnwindowKey> {
+    let (ShimHelper::Unwindow, args) = rt_shim_call(expr)? else {
+        return None;
+    };
+    match args {
+        [ArgOrElem::Value(Expr::Ident(arg))] => Some((arg.clone(), None)),
+        [ArgOrElem::Value(Expr::Ident(arg)), ArgOrElem::Value(w)] => {
+            exact_u32(w).map(|width| (arg.clone(), Some(width)))
+        }
+        _ => None,
+    }
+}
+
+fn invalidate_unwindow_ident(avail: &mut BTreeMap<UnwindowKey, String>, ident: &str) {
+    avail.retain(|(arg, _), bound| arg != ident && bound != ident);
+}
+
+fn cse_unwindow_expr(expr: &mut Expr, avail: &mut BTreeMap<UnwindowKey, String>) -> bool {
+    if let Some(key) = match_unwindow_ident_key(expr) {
+        if let Some(bound) = avail.get(&key) {
+            *expr = Expr::Ident(bound.clone());
+            return true;
+        }
+    }
+    match expr {
+        Expr::Arrow(..)
+        | Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => false,
+        Expr::Raw(_) => {
+            avail.clear();
+            false
+        }
+        Expr::Unary(_, inner) | Expr::Member(inner, _) => cse_unwindow_expr(inner, avail),
+        Expr::Index(obj, key) => {
+            let c1 = cse_unwindow_expr(obj, avail);
+            let c2 = cse_unwindow_expr(key, avail);
+            c1 || c2
+        }
+        Expr::Binary(BinOp::And | BinOp::Or, lhs, rhs) => {
+            let c1 = cse_unwindow_expr(lhs, avail);
+            let mut rhs_avail = avail.clone();
+            let c2 = cse_unwindow_expr(rhs, &mut rhs_avail);
+            avail.retain(|k, v| rhs_avail.get(k) == Some(v));
+            c1 || c2
+        }
+        Expr::Binary(_, lhs, rhs) => {
+            let c1 = cse_unwindow_expr(lhs, avail);
+            let c2 = cse_unwindow_expr(rhs, avail);
+            c1 || c2
+        }
+        Expr::Cond(cond, then_e, else_e) => {
+            let c0 = cse_unwindow_expr(cond, avail);
+            let mut at = avail.clone();
+            let mut ae = avail.clone();
+            let c1 = cse_unwindow_expr(then_e, &mut at);
+            let c2 = cse_unwindow_expr(else_e, &mut ae);
+            avail.retain(|k, v| at.get(k) == Some(v) && ae.get(k) == Some(v));
+            c0 || c1 || c2
+        }
+        Expr::Object(entries) => {
+            let mut changed = false;
+            for (_, v) in entries {
+                changed |= cse_unwindow_expr(v, avail);
+            }
+            changed
+        }
+        Expr::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= cse_unwindow_expr(item.expr_mut(), avail);
+            }
+            changed
+        }
+        Expr::Seq(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= cse_unwindow_expr(item, avail);
+            }
+            changed
+        }
+        Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => match lhs {
+            AssignTarget::Ident(name) => {
+                let changed = cse_unwindow_expr(rhs, avail);
+                invalidate_unwindow_ident(avail, name);
+                changed
+            }
+            AssignTarget::Member(obj, _) => {
+                let c1 = cse_unwindow_expr(obj, avail);
+                let c2 = cse_unwindow_expr(rhs, avail);
+                // Property writes can mutate the container holding an array slot (`p.$b[p.$o]`).
+                avail.clear();
+                c1 || c2
+            }
+            AssignTarget::Index(obj, key) => {
+                let c1 = cse_unwindow_expr(obj, avail);
+                let c2 = cse_unwindow_expr(key, avail);
+                let c3 = cse_unwindow_expr(rhs, avail);
+                // Element writes can mutate boxed/slice-of-arrays backing slots.
+                avail.clear();
+                c1 || c2 || c3
+            }
+        },
+        Expr::Call(callee, args) => {
+            let mut changed = cse_unwindow_expr(callee, avail);
+            for arg in args {
+                changed |= cse_unwindow_expr(arg.expr_mut(), avail);
+            }
+            // Only pure math helpers and idempotent `__rt.unwindow` calls are guaranteed not to
+            // mutate heap slots or pointer fields read by `unwindow`.
+            let non_mutating =
+                is_pure_math_callee(callee) || rt_shim_member(callee) == Some(ShimHelper::Unwindow);
+            if !non_mutating {
+                avail.clear();
+            }
+            changed
+        }
+        Expr::New(callee, args) => {
+            let mut changed = cse_unwindow_expr(callee, avail);
+            for arg in args {
+                changed |= cse_unwindow_expr(arg.expr_mut(), avail);
+            }
+            avail.clear();
+            changed
+        }
+    }
+}
+
+fn cse_unwindow_stmt_children(
+    stmt: &mut Stmt,
+    local_names: &HashSet<String>,
+    dup_targets: &mut HashSet<String>,
+) -> bool {
+    match stmt {
+        Stmt::FunctionDecl { .. } => false,
+        Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+            cse_unwindow_block(b, local_names, dup_targets)
+        }
+        Stmt::If(_, tb, eb) => {
+            let mut changed = cse_unwindow_block(tb, local_names, dup_targets);
+            if let Some(e) = eb {
+                changed |= cse_unwindow_block(e, local_names, dup_targets);
+            }
+            changed
+        }
+        Stmt::Labeled(_, inner) => cse_unwindow_stmt_children(inner, local_names, dup_targets),
+        Stmt::Switch(_, cases) => {
+            let mut changed = false;
+            for c in cases {
+                changed |= cse_unwindow_block(c.body_mut(), local_names, dup_targets);
+            }
+            changed
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            let mut changed = cse_unwindow_block(body, local_names, dup_targets);
+            changed |= cse_unwindow_block(handler, local_names, dup_targets);
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn cse_unwindow_block(
+    stmts: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+    dup_targets: &mut HashSet<String>,
+) -> bool {
+    let mut avail: BTreeMap<UnwindowKey, String> = BTreeMap::new();
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < stmts.len() {
+        let mut drop_stmt = false;
+        match &mut stmts[i] {
+            Stmt::Const(dst, rhs) | Stmt::Let(dst, Some(rhs)) => {
+                if let Some(key) = match_unwindow_ident_key(rhs) {
+                    if let Some(bound) = avail.get(&key) {
+                        *rhs = Expr::Ident(bound.clone());
+                        dup_targets.insert(dst.clone());
+                        changed = true;
+                        invalidate_unwindow_ident(&mut avail, dst);
+                    } else {
+                        invalidate_unwindow_ident(&mut avail, dst);
+                        if dst != &key.0 {
+                            avail.insert(key, dst.clone());
+                        }
+                    }
+                } else {
+                    changed |= cse_unwindow_expr(rhs, &mut avail);
+                    invalidate_unwindow_ident(&mut avail, dst);
+                }
+            }
+            Stmt::Let(dst, None) => {
+                invalidate_unwindow_ident(&mut avail, dst);
+            }
+            Stmt::Lets(decls) => {
+                for (dst, init) in decls {
+                    if let Some(rhs) = init {
+                        if let Some(key) = match_unwindow_ident_key(rhs) {
+                            if let Some(bound) = avail.get(&key) {
+                                *rhs = Expr::Ident(bound.clone());
+                                dup_targets.insert(dst.clone());
+                                changed = true;
+                                invalidate_unwindow_ident(&mut avail, dst);
+                            } else {
+                                invalidate_unwindow_ident(&mut avail, dst);
+                                if dst != &key.0 {
+                                    avail.insert(key, dst.clone());
+                                }
+                            }
+                        } else {
+                            changed |= cse_unwindow_expr(rhs, &mut avail);
+                            invalidate_unwindow_ident(&mut avail, dst);
+                        }
+                    } else {
+                        invalidate_unwindow_ident(&mut avail, dst);
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                if let Some(key) = match_unwindow_ident_key(rhs) {
+                    if let Some(bound) = avail.get(&key).cloned() {
+                        if *dst == bound {
+                            drop_stmt = true;
+                            changed = true;
+                        } else {
+                            *rhs = Box::new(Expr::Ident(bound));
+                            if local_names.contains(dst) {
+                                dup_targets.insert(dst.clone());
+                            }
+                            changed = true;
+                            invalidate_unwindow_ident(&mut avail, dst);
+                        }
+                    } else {
+                        invalidate_unwindow_ident(&mut avail, dst);
+                        if dst != &key.0 && local_names.contains(dst) {
+                            avail.insert(key, dst.clone());
+                        }
+                    }
+                } else {
+                    changed |= cse_unwindow_expr(rhs, &mut avail);
+                    invalidate_unwindow_ident(&mut avail, dst);
+                }
+            }
+            Stmt::ExprStmt(expr) => {
+                changed |= cse_unwindow_expr(expr, &mut avail);
+            }
+            Stmt::Return(opt) => {
+                if let Some(expr) = opt {
+                    changed |= cse_unwindow_expr(expr, &mut avail);
+                }
+                avail.clear();
+            }
+            Stmt::Throw(expr) => {
+                changed |= cse_unwindow_expr(expr, &mut avail);
+                avail.clear();
+            }
+            Stmt::If(cond, tb, eb) => {
+                changed |= cse_unwindow_expr(cond, &mut avail);
+                avail.clear();
+                changed |= cse_unwindow_block(tb, local_names, dup_targets);
+                if let Some(e) = eb {
+                    changed |= cse_unwindow_block(e, local_names, dup_targets);
+                }
+            }
+            Stmt::Switch(disc, cases) => {
+                changed |= cse_unwindow_expr(disc, &mut avail);
+                avail.clear();
+                for c in cases {
+                    changed |= cse_unwindow_block(c.body_mut(), local_names, dup_targets);
+                }
+            }
+            Stmt::While(_, b) | Stmt::LoopForever(b) | Stmt::Block(b) => {
+                avail.clear();
+                changed |= cse_unwindow_block(b, local_names, dup_targets);
+            }
+            Stmt::Labeled(_, inner) => {
+                avail.clear();
+                changed |= cse_unwindow_stmt_children(inner, local_names, dup_targets);
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                avail.clear();
+                changed |= cse_unwindow_block(body, local_names, dup_targets);
+                changed |= cse_unwindow_block(handler, local_names, dup_targets);
+            }
+            Stmt::Comment(_) | Stmt::Loc(_) => {}
+            Stmt::FunctionDecl { .. }
+            | Stmt::Import { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => {
+                avail.clear();
+            }
+        }
+        if drop_stmt {
+            stmts.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    changed
+}
+
+fn drop_dead_unwindow_dup_copies(
+    stmts: &mut Vec<Stmt>,
+    dead_assigns: &HashSet<String>,
+    dead_decls: &HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    visit_local_blocks_mut(stmts, false, |block| {
+        let mut i = 0usize;
+        while i < block.len() {
+            let remove = match &block[i] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                    dead_assigns.contains(dst) && matches!(rhs.as_ref(), Expr::Ident(_))
+                }
+                Stmt::Const(dst, Expr::Ident(_)) | Stmt::Let(dst, Some(Expr::Ident(_))) => {
+                    dead_decls.contains(dst)
+                }
+                _ => false,
+            };
+            if remove {
+                block.remove(i);
+                changed = true;
+                continue;
+            }
+            i += 1;
+        }
+    });
+    changed
+}
+
+/// Straight-line CSE for duplicate `__rt.unwindow(ident[, const_width])` calls dominated by an
+/// earlier standalone binding in the same basic block with no intervening writes to the argument,
+/// heap/property mutations, or potentially mutating calls.
+///
+/// First calls are NEVER eliminated (even if unused) because `__rt.unwindow` aborts on null or
+/// non-object pointers; duplicate calls after an already-succeeded call cannot throw and yield an
+/// equivalent `{ $b, $o }` projection.
+fn cse_straight_line_unwindow(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    if any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_))) {
+        return false;
+    }
+    let mut dup_targets: HashSet<String> = HashSet::new();
+    let mut changed = cse_unwindow_block(body, local_names, &mut dup_targets);
+    if !dup_targets.is_empty() {
+        let rw = scan_local_rw_usage(body, Some(&dup_targets));
+        if !rw.has_raw {
+            let dead_assigns: HashSet<String> = dup_targets
+                .iter()
+                .filter(|name| {
+                    local_names.contains(*name)
+                        && rw
+                            .usage
+                            .get(*name)
+                            .is_some_and(|u| u.reads == 0 && !u.in_closure && !u.shadowed)
+                })
+                .cloned()
+                .collect();
+            let dead_decls: HashSet<String> = dup_targets
+                .iter()
+                .filter(|name| {
+                    rw.usage.get(*name).is_some_and(|u| {
+                        u.reads == 0 && u.writes == 1 && !u.in_closure && !u.shadowed
+                    })
+                })
+                .cloned()
+                .collect();
+            if !dead_assigns.is_empty() || !dead_decls.is_empty() {
+                changed |= drop_dead_unwindow_dup_copies(body, &dead_assigns, &dead_decls);
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mires_jsast::ptr;
+
+    #[test]
+    fn fold_const_preserves_transitive_literal_chains_and_skips_multi_write_locals() {
+        let mut body = vec![
+            jsast::lets(vec![
+                ("a".into(), None),
+                ("b".into(), None),
+                ("c".into(), None),
+                ("d".into(), None),
+                ("s".into(), None),
+            ]),
+            jsast::assign_stmt(AssignTarget::ident("a"), Expr::Num(7.0)),
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::id("a")),
+            jsast::assign_stmt(AssignTarget::ident("c"), jsast::id("b")),
+            jsast::assign_stmt(AssignTarget::ident("d"), jsast::id("c")),
+            jsast::assign_stmt(AssignTarget::ident("s"), Expr::Num(1.0)),
+            jsast::assign_stmt(AssignTarget::ident("s"), Expr::Num(2.0)),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::id("d"),
+                jsast::id("s"),
+            ))),
+        ];
+        let locals: HashSet<String> = ["a", "b", "c", "d", "s"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        fold_constants_and_switches(&mut body, &locals, &locals);
+        let js = jsast::stmt_to_string(&jsast::function("f", vec![], body));
+        assert!(
+            js.contains("return 7 + s;") && !js.contains("a = 7") && !js.contains("d = "),
+            "4-step copy-of-literal chain must propagate completely while multi-write `s` stays:\n{js}"
+        );
+    }
+
+    #[test]
+    fn fold_const_gated_slice_stripping_and_dead_source_slice_elision() {
+        let mut body = vec![
+            jsast::lets(vec![("w".into(), None), ("arr".into(), None)]),
+            jsast::assign_stmt(
+                AssignTarget::ident("w"),
+                jsast::object_of(vec![
+                    (ptr::BUF, jsast::id("buf")),
+                    (ptr::OFF, Expr::Num(0.0)),
+                    (ptr::WINDOW, Expr::Num(4.0)),
+                ]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("arr"),
+                jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::index(jsast::id("arr"), Expr::Num(0.0)),
+                Expr::Num(42.0),
+            ),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![Stmt::Return(Some(jsast::method_call(
+                    jsast::call(
+                        jsast::member(jsast::id("__rt"), ShimHelper::ReadArray.name()),
+                        vec![jsast::id("w"), Expr::Num(4.0)],
+                    ),
+                    "slice",
+                    vec![],
+                )))],
+                Some(vec![Stmt::Return(Some(jsast::method_call(
+                    jsast::id("arr"),
+                    "slice",
+                    vec![],
+                )))]),
+            ),
+        ];
+        let uninit: HashSet<String> = ["w", "arr"].into_iter().map(str::to_owned).collect();
+        let mut locals = uninit.clone();
+        locals.insert("buf".into());
+        locals.insert("cond".into());
+        fold_constants_and_switches(&mut body, &uninit, &locals);
+        let js = jsast::stmt_to_string(&jsast::function(
+            "f",
+            vec!["buf".into(), "cond".into()],
+            body,
+        ));
+        assert!(
+            !js.contains(".slice()") && !js.contains("else"),
+            "window read_array `.slice()`, dead fresh TypedArray `.slice()`, and dead `else` must all fold:\n{js}"
+        );
+    }
+
+    #[test]
+    fn straight_line_unwindow_cse_dedups_and_fails_closed_on_mutations_and_first_dead_call() {
+        let call_uw = |arg: &str, width: Option<f64>| {
+            let mut args = vec![jsast::id(arg)];
+            if let Some(w) = width {
+                args.push(Expr::Num(w));
+            }
+            jsast::call(
+                jsast::member(jsast::id("__rt"), ShimHelper::Unwindow.name()),
+                args,
+            )
+        };
+
+        // 1. Duplicate straight-line unwindow (used + dead duplicate + nested + width mismatch).
+        let mut body1 = vec![
+            jsast::const_("x", call_uw("c", None)),
+            jsast::const_("y", call_uw("c", None)),
+            jsast::const_("dead_dup", call_uw("c", None)),
+            jsast::const_("w4", call_uw("c", Some(4.0))),
+            jsast::const_("w4_dup", call_uw("c", Some(4.0))),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::member(jsast::id("x"), ptr::BUF),
+                jsast::member(jsast::id("y"), ptr::OFF),
+                jsast::member(call_uw("c", None), ptr::BUF),
+                jsast::member(jsast::id("w4"), ptr::BUF),
+                jsast::member(jsast::id("w4_dup"), ptr::OFF),
+            ]))),
+        ];
+        let locals1: HashSet<String> = ["c"].into_iter().map(str::to_owned).collect();
+        fold_constants_and_switches(&mut body1, &HashSet::new(), &locals1);
+        let js1 = jsast::stmt_to_string(&jsast::function("f1", vec!["c".into()], body1));
+        assert_eq!(
+            js1.matches("__rt.unwindow(").count(),
+            2,
+            "expected only 1-arg and 2-arg(4) first calls to remain:\n{js1}"
+        );
+        assert!(
+            js1.contains("const y = x;")
+                && js1.contains("const w4_dup = w4;")
+                && !js1.contains("dead_dup"),
+            "duplicate unwindow should CSE to `x`/`w4` and drop unread duplicate `dead_dup`:\n{js1}"
+        );
+
+        // 2. Dead FIRST unwindow call must NOT be DCE'd because `__rt.unwindow` throws on null.
+        let mut body2 = vec![
+            jsast::const_("dead_first", call_uw("c", None)),
+            Stmt::Return(Some(Expr::Num(1.0))),
+        ];
+        let locals2: HashSet<String> = ["c"].into_iter().map(str::to_owned).collect();
+        fold_constants_and_switches(&mut body2, &HashSet::new(), &locals2);
+        let js2 = jsast::stmt_to_string(&jsast::function("f2", vec!["c".into()], body2));
+        assert_eq!(
+            js2.matches("__rt.unwindow(").count(),
+            1,
+            "dead first `__rt.unwindow(c)` must be preserved because it may throw:\n{js2}"
+        );
+
+        // 3. Intervening arg reassignment, property write, and unknown call must all invalidate CSE.
+        let mut body3 = vec![
+            jsast::lets(vec![
+                ("a".into(), None),
+                ("b".into(), None),
+                ("d".into(), None),
+                ("e".into(), None),
+            ]),
+            jsast::assign_stmt(AssignTarget::ident("a"), call_uw("c", None)),
+            jsast::assign_stmt(
+                AssignTarget::member(jsast::id("obj"), "arr"),
+                jsast::array(vec![]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("b"), call_uw("c", None)),
+            jsast::expr_stmt(jsast::call(jsast::id("mutate"), vec![])),
+            jsast::assign_stmt(AssignTarget::ident("d"), call_uw("c", None)),
+            jsast::assign_stmt(AssignTarget::ident("c"), jsast::id("other")),
+            jsast::assign_stmt(AssignTarget::ident("e"), call_uw("c", None)),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("a"),
+                jsast::id("b"),
+                jsast::id("d"),
+                jsast::id("e"),
+            ]))),
+        ];
+        let locals3: HashSet<String> = ["c", "obj", "other", "a", "b", "d", "e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        fold_constants_and_switches(&mut body3, &HashSet::new(), &locals3);
+        let js3 = jsast::stmt_to_string(&jsast::function(
+            "f3",
+            vec!["c".into(), "obj".into(), "other".into()],
+            body3,
+        ));
+        assert_eq!(
+            js3.matches("__rt.unwindow(").count(),
+            4,
+            "property write, unknown call, and arg overwrite must each invalidate unwindow CSE:\n{js3}"
+        );
+    }
 }

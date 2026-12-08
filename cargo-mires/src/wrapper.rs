@@ -37,6 +37,10 @@ const CONFLICTING_CODEGEN_KEYS: [&str; 6] = [
     "lto",
 ];
 
+const fn default_codegen_units() -> u32 {
+    1
+}
+
 /// Codegen and linking configuration active only in [`WrapperMode::Build`] and [`WrapperMode::Test`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodegenConfig {
@@ -46,6 +50,8 @@ pub struct CodegenConfig {
     pub overflow_checks: bool,
     #[serde(default)]
     pub debug_assertions: bool,
+    #[serde(default = "default_codegen_units")]
+    pub codegen_units: u32,
     #[serde(default)]
     pub emit_args: Vec<String>,
     #[serde(default)]
@@ -412,7 +418,7 @@ fn rewrite_build_target(
     }
     out.push(format!("-Zcodegen-backend={}", codegen.backend.display()));
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
-    out.push("-Ccodegen-units=1".to_owned());
+    out.push(format!("-Ccodegen-units={}", codegen.codegen_units.max(1)));
     out.push(format!("-Cpanic={}", cfg.panic.as_str()));
     out.push(format!(
         "-Coverflow-checks={}",
@@ -837,6 +843,7 @@ mod tests {
             producer: Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap(),
             overflow_checks: false,
             debug_assertions: false,
+            codegen_units: 1,
             emit_args: vec![
                 "js-profile=release-balanced".to_owned(),
                 "js-cleanup=off".to_owned(),
@@ -1368,6 +1375,7 @@ mod tests {
                     producer: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
                     overflow_checks: false,
                     debug_assertions: false,
+                    codegen_units: 1,
                     emit_args: Vec::new(),
                     link_args: Vec::new(),
                     jsc_link: PathBuf::new(),
@@ -1433,5 +1441,53 @@ mod tests {
         ]);
         let res_other = rewrite_args(&other_args, &custom_cfg);
         assert!(has_cfg(res_other.args(), "feature=\"wasm_js\""));
+    }
+
+    #[test]
+    fn codegen_units_is_emitted_from_config_and_clamped_to_at_least_one() {
+        let args = strs(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "/mires/targets/mires32-unwind.json",
+            "-C",
+            "codegen-units=256",
+            "src/lib.rs",
+        ]);
+
+        let mut dev_cfg = sample_build_config();
+        dev_cfg.mode.codegen_mut().unwrap().codegen_units = 16;
+        let dev_res = rewrite_args(&args, &dev_cfg);
+        assert!(dev_res.args().contains(&"-Ccodegen-units=16".to_owned()));
+        assert!(!dev_res.args().iter().any(|a| a == "codegen-units=256"));
+        assert!(!dev_res.args().contains(&"-Ccodegen-units=1".to_owned()));
+
+        let mut custom_cfg = sample_build_config();
+        custom_cfg.mode.codegen_mut().unwrap().codegen_units = 8;
+        let custom_res = rewrite_args(&args, &custom_cfg);
+        assert!(custom_res.args().contains(&"-Ccodegen-units=8".to_owned()));
+
+        let mut zero_cfg = sample_build_config();
+        zero_cfg.mode.codegen_mut().unwrap().codegen_units = 0;
+        let zero_res = rewrite_args(&args, &zero_cfg);
+        assert!(zero_res.args().contains(&"-Ccodegen-units=1".to_owned()));
+        assert!(!zero_res.args().contains(&"-Ccodegen-units=0".to_owned()));
+    }
+
+    #[test]
+    fn codegen_config_json_defaults_missing_codegen_units_to_one() {
+        let mut cfg = sample_build_config();
+        cfg.mode.codegen_mut().unwrap().codegen_units = 16;
+        let mut value: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["mode"]["build"]["codegen"]["codegen_units"], 16);
+
+        value["mode"]["build"]["codegen"]
+            .as_object_mut()
+            .unwrap()
+            .remove("codegen_units");
+        let parsed = WrapperConfig::from_env_json(&value.to_string()).unwrap();
+        assert_eq!(parsed.mode.codegen().unwrap().codegen_units, 1);
     }
 }

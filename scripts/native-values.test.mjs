@@ -800,7 +800,7 @@ test("minimal-shim ptr_eq/addr (_bv === null), scaled realloc non-scalar abort, 
   const minDirect = [
     "alloc", "realloc", "dealloc", "scale", "unscale", "unscale_scalar", "box",
     "ptr_eq", "addr", "slice_from_parts", "byte_slice_ref", "compare_bytes",
-    "slice_sort", "is_abort",
+    "slice_sort_val", "slice_sort_ind", "is_abort",
   ];
   const min = minimalShim([], shimSource, { direct: minDirect });
   assert.equal(min.names.includes("_bv_enable"), false, "minimal shim must exclude _bv_enable");
@@ -848,15 +848,15 @@ test("minimal-shim ptr_eq/addr (_bv === null), scaled realloc non-scalar abort, 
   assert.throws(() => mrt.unscale(grownMin, 4), (err) => mrt.is_abort(err));
   // slice_sort fast paths: len=2, len=16, len=40 (stability + panic safety)
   const s2 = [9, 2];
-  mrt.slice_sort(s2, 0, 2, null, (_c, a, b) => a.$b[a.$o] < b.$b[b.$o], false);
+  mrt.slice_sort_val(s2, 0, 2, null, (_c, a, b) => a.$b[a.$o] < b.$b[b.$o]);
   assert.deepEqual(s2, [2, 9]);
   const s40 = Array.from({ length: 40 }, (_, i) => ({ k: (40 - i) % 7, id: i }));
-  mrt.slice_sort(s40, 0, 40, null, (_c, a, b) => a.k < b.k, true);
+  mrt.slice_sort_ind(s40, 0, 40, null, (_c, a, b) => a.k < b.k);
   for (let i = 1; i < 40; i++) {
     assert.ok(s40[i - 1].k < s40[i].k || (s40[i - 1].k === s40[i].k && s40[i - 1].id < s40[i].id));
   }
   const sThrow = [3, 1, 2];
-  assert.throws(() => mrt.slice_sort(sThrow, 0, 3, null, () => { throw new Error("boom"); }, false));
+  assert.throws(() => mrt.slice_sort_val(sThrow, 0, 3, null, () => { throw new Error("boom"); }));
   assert.deepEqual(sThrow, [3, 1, 2]);
 
   // 1b. Full shim (_bv !== null): two-array raw vs typed block ptr_eq
@@ -910,7 +910,7 @@ test("minimal-shim ptr_eq/addr (_bv === null), scaled realloc non-scalar abort, 
 test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on throw, and handles _bsub_* propagation + bstr case mapping", () => {
   // 1. Stability & subslice offset on direct elements
   const direct = [99, 3, 1, 2, 1, 0, -5];
-  rt.slice_sort(direct, 1, 5, undefined, (_ctx, a, b) => a.$b[a.$o] < b.$b[b.$o], false);
+  rt.slice_sort_val(direct, 1, 5, undefined, (_ctx, a, b) => a.$b[a.$o] < b.$b[b.$o]);
   assert.deepEqual(direct, [99, 0, 1, 1, 2, 3, -5]);
 
   // 2. Stability & _boxes tracking on indirect heap block objects
@@ -926,7 +926,7 @@ test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on
     typed.$b[i] = objs[i];
     rt._boxes.set(objs[i], { $b: typed.$b, $o: i });
   }
-  rt.slice_sort(typed.$b, 0, 4, undefined, (_ctx, a, b) => a.k < b.k, true);
+  rt.slice_sort_ind(typed.$b, 0, 4, undefined, (_ctx, a, b) => a.k < b.k);
   assert.deepEqual(typed.$b.map((o) => o.id), [4, 2, 1, 3]);
   for (let i = 0; i < 4; i++) {
     const slot = rt._boxes.get(typed.$b[i]);
@@ -939,7 +939,7 @@ test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on
   const items = [{ k: 3, seen: 0 }, { k: 1, seen: 0 }, { k: 2, seen: 0 }];
   let calls = 0;
   assert.throws(() => {
-    rt.slice_sort(
+    rt.slice_sort_ind(
       items,
       0,
       3,
@@ -950,9 +950,7 @@ test("slice_sort is spec-stable, updates _boxes on heap blocks, preserves buf on
         calls += 1;
         if (calls === 2) throw new Error("cmp-throw");
         return a.k < b.k;
-      },
-      true,
-    );
+      });
   }, /cmp-throw/);
   assert.deepEqual(items.map((x) => x.k), [3, 1, 2]);
   assert.equal(items.reduce((acc, x) => acc + x.seen, 0), 4);
@@ -1234,7 +1232,7 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
     const pad = { k: -999, id: -1 };
     const items = Array.from({ length: len }, (_, i) => ({ k: (len - i) % 5, id: i }));
     const buf = [pad, ...items, pad];
-    rt.slice_sort(buf, 1, len, null, (_, a, b) => a.k < b.k, true);
+    rt.slice_sort_ind(buf, 1, len, null, (_, a, b) => a.k < b.k);
     assert.equal(buf[0], pad);
     assert.equal(buf[len + 1], pad);
     for (let i = 1; i < len; i++) {
@@ -1246,10 +1244,10 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
 
   // 2. Direct scalar slices (isIndirect = false) with subslice offset and already-sorted fast path.
   const nums = [99, 5, 1, 4, 2, 3, 88];
-  rt.slice_sort(nums, 1, 5, null, (_, a, b) => a.$b[a.$o] < b.$b[b.$o], false);
+  rt.slice_sort_val(nums, 1, 5, null, (_, a, b) => a.$b[a.$o] < b.$b[b.$o]);
   assert.deepEqual(nums, [99, 1, 2, 3, 4, 5, 88]);
   // Already-sorted re-run leaves buffer untouched.
-  rt.slice_sort(nums, 1, 5, null, (_, a, b) => a.$b[a.$o] < b.$b[b.$o], false);
+  rt.slice_sort_val(nums, 1, 5, null, (_, a, b) => a.$b[a.$o] < b.$b[b.$o]);
   assert.deepEqual(nums, [99, 1, 2, 3, 4, 5, 88]);
 
   // 3. Exception safety: comparator throwing midway must not partially mutate `buf`.
@@ -1262,7 +1260,7 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
   const snap = orig.slice();
   let calls = 0;
   assert.throws(() => {
-    rt.slice_sort(
+    rt.slice_sort_ind(
       orig,
       0,
       orig.length,
@@ -1270,9 +1268,7 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
       (_, a, b) => {
         if (++calls === 3) throw new Error("boom");
         return a.k < b.k;
-      },
-      true,
-    );
+      });
   }, /boom/);
   assert.deepEqual(orig, snap);
 
@@ -1287,7 +1283,7 @@ test("slice_sort direct-value sort preserves stability, panic safety, and _boxes
     { k: 10, id: 3 },
   ];
   for (let i = 0; i < 4; i++) rt._put(typed.$b, i, objs[i], true);
-  rt.slice_sort(typed.$b, 0, 4, null, (_, a, b) => a.k < b.k, true);
+  rt.slice_sort_ind(typed.$b, 0, 4, null, (_, a, b) => a.k < b.k);
   assert.deepEqual(
     typed.$b.slice(0, 4).map((o) => [o.k, o.id]),
     [
@@ -2292,7 +2288,7 @@ test("v6 Track 1A: fmt_float_fixed non-BigInt fast path matches exact round-half
   // 2. slice_sort (!isIndirect) with Int32Array + 2 scratch refs: TypedArray, plain Array, stability, off>0, panic safety, re-entrancy
   const u32 = new Uint32Array([99, 5, 1, 8, 3, 2, 7, 4, 6, 0, 11, 10, 15, 12, 14, 13, 19, 16, 18, 17, 77]);
   const cmpU32 = (_fn, a, b) => a.$b[a.$o] < b.$b[b.$o];
-  rt.slice_sort(u32, 1, 19, null, cmpU32, false);
+  rt.slice_sort_val(u32, 1, 19, null, cmpU32);
   assert.equal(u32[0], 99);
   assert.equal(u32[20], 77);
   assert.deepEqual(Array.from(u32.slice(1, 20)), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
@@ -2300,7 +2296,7 @@ test("v6 Track 1A: fmt_float_fixed non-BigInt fast path matches exact round-half
   // Stability on plain Array with !isIndirect (e.g. packed tuples / direct values)
   const items = [];
   for (let i = 0; i < 40; i++) items.push({ key: i % 5, id: i });
-  rt.slice_sort(items, 0, items.length, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key, false);
+  rt.slice_sort_val(items, 0, items.length, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key);
   for (let i = 1; i < items.length; i++) {
     assert.ok(
       items[i - 1].key < items[i].key ||
@@ -2314,20 +2310,20 @@ test("v6 Track 1A: fmt_float_fixed non-BigInt fast path matches exact round-half
   const snap = orig.slice();
   let calls = 0;
   assert.throws(() => {
-    rt.slice_sort(orig, 0, orig.length, null, (_fn, a, b) => {
+    rt.slice_sort_val(orig, 0, orig.length, null, (_fn, a, b) => {
       if (++calls === 25) throw new Error("boom");
       return a.$b[a.$o] < b.$b[b.$o];
-    }, false);
+    });
   }, /boom/);
   assert.deepEqual(Array.from(orig), Array.from(snap));
 
   // Re-entrancy: nested slice_sort inside comparator must not clobber outer scratch refs
   const outer = new Uint32Array([4, 2, 5, 1, 3]);
   const inner = new Uint32Array([30, 10, 20]);
-  rt.slice_sort(outer, 0, outer.length, null, (_fn, a, b) => {
-    rt.slice_sort(inner, 0, inner.length, null, cmpU32, false);
+  rt.slice_sort_val(outer, 0, outer.length, null, (_fn, a, b) => {
+    rt.slice_sort_val(inner, 0, inner.length, null, cmpU32);
     return a.$b[a.$o] < b.$b[b.$o];
-  }, false);
+  });
   assert.deepEqual(Array.from(outer), [1, 2, 3, 4, 5]);
   assert.deepEqual(Array.from(inner), [10, 20, 30]);
 });
@@ -2454,16 +2450,16 @@ test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) pr
   for (const len of [3, 4, 5, 8, 15, 16, 17]) {
     const vals = Array.from({ length: len }, (_, i) => ((i * 7 + 3) % len));
     const ta = new Uint32Array([777, ...vals, 888]);
-    rt.slice_sort(ta, 1, len, null, cmpNum, false);
+    rt.slice_sort_val(ta, 1, len, null, cmpNum);
     assert.equal(ta[0], 777);
     assert.equal(ta[len + 1], 888);
     assert.deepEqual(Array.from(ta.slice(1, len + 1)), [...vals].sort((x, y) => x - y));
 
     // Already-sorted and reverse-sorted slices.
-    rt.slice_sort(ta, 1, len, null, cmpNum, false);
+    rt.slice_sort_val(ta, 1, len, null, cmpNum);
     assert.deepEqual(Array.from(ta.slice(1, len + 1)), [...vals].sort((x, y) => x - y));
     const rev = new Int32Array([999, ...Array.from({ length: len }, (_, i) => len - i), -999]);
-    rt.slice_sort(rev, 1, len, null, cmpNum, false);
+    rt.slice_sort_val(rev, 1, len, null, cmpNum);
     assert.equal(rev[0], 999);
     assert.equal(rev[len + 1], -999);
     assert.deepEqual(Array.from(rev.slice(1, len + 1)), Array.from({ length: len }, (_, i) => i + 1));
@@ -2472,7 +2468,7 @@ test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) pr
     const pad = { key: -1, id: -1 };
     const objs = Array.from({ length: len }, (_, i) => ({ key: (len - i) % 4, id: i }));
     const arr = [pad, ...objs, pad];
-    rt.slice_sort(arr, 1, len, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key, false);
+    rt.slice_sort_val(arr, 1, len, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key);
     assert.equal(arr[0], pad);
     assert.equal(arr[len + 1], pad);
     for (let i = 2; i <= len; i++) {
@@ -2488,11 +2484,11 @@ test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) pr
     { k: 2, touches: 0 },
     { k: 1, touches: 0 },
   ];
-  rt.slice_sort(cells, 0, cells.length, null, (_fn, a, b) => {
+  rt.slice_sort_val(cells, 0, cells.length, null, (_fn, a, b) => {
     a.$b[a.$o].touches += 1;
     b.$b[b.$o].touches += 1;
     return a.$b[a.$o].k < b.$b[b.$o].k;
-  }, false);
+  });
   assert.deepEqual(cells.map((c) => c.k), [1, 1, 2, 3]);
   assert.ok(cells.every((c) => c.touches > 0));
 
@@ -2503,10 +2499,10 @@ test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) pr
     const buf = base.slice();
     let seen = 0;
     try {
-      rt.slice_sort(buf, 1, 8, null, (_fn, a, b) => {
+      rt.slice_sort_val(buf, 1, 8, null, (_fn, a, b) => {
         if (++seen === throwAt) throw new Error("mid-throw");
         return a.$b[a.$o] < b.$b[b.$o];
-      }, false);
+      });
     } catch (e) {
       assert.match(String(e), /mid-throw/);
     }
@@ -2584,7 +2580,7 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
     const ta = new Uint32Array(arr);
     for (const buf of [arr, ta]) {
       const recorded = [];
-      rt.slice_sort(
+      rt.slice_sort_val(
         buf,
         0,
         len,
@@ -2592,9 +2588,7 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
         (_, a, b) => {
           recorded.push([a, a.$o, b, b.$o]);
           return a.$b[a.$o] < b.$b[b.$o];
-        },
-        false,
-      );
+        });
       assert.ok(recorded.length > 0);
       for (const [ra, oa, rb, ob] of recorded) {
         assert.equal(ra.$b, buf);
@@ -2616,7 +2610,7 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
     const nv = rt.nv_zeroed_arr_fn_tracked(len, 8, 100, () => ({ k: len - seq, id: seq++ }));
     // Enrich one slot with `$es` like `erase_indirect` does.
     rt.erase_indirect({ $b: nv.buf, $o: 1 }, 16);
-    rt.slice_sort(nv.buf, 0, len, null, (_, a, b) => a.k < b.k, true);
+    rt.slice_sort_ind(nv.buf, 0, len, null, (_, a, b) => a.k < b.k);
     for (let i = 0; i < len; i++) {
       const slot = rt._boxes.get(nv.buf[i]);
       assert.ok(slot !== undefined, `NativeVec len=${len} idx=${i} missing _boxes entry`);
@@ -2629,7 +2623,7 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
     let tSeq = 0;
     const tierA = rt.t_alloc_z(len, true, () => ({ k: (len - tSeq) % 7, id: tSeq++ }), true);
     assert.equal(rt._blk_get(tierA.$b), undefined);
-    rt.slice_sort(tierA.$b, 0, len, null, (_, a, b) => a.k < b.k, true);
+    rt.slice_sort_ind(tierA.$b, 0, len, null, (_, a, b) => a.k < b.k);
     for (let i = 0; i < len; i++) {
       const slot = rt._boxes.get(tierA.$b[i]);
       assert.equal(slot.$b, tierA.$b);
@@ -2641,7 +2635,7 @@ test("Wave 1A: slice_sort preserves recorded pointer identities and updates _box
     const stack = Array.from({ length: len }, (_, i) => ({ k: len - i, id: i }));
     rt.erase_indirect({ $b: stack, $o: 0 }, 8);
     rt.erase_indirect({ $b: stack, $o: len - 1 }, 8);
-    rt.slice_sort(stack, 0, len, null, (_, a, b) => a.k < b.k, true);
+    rt.slice_sort_ind(stack, 0, len, null, (_, a, b) => a.k < b.k);
     for (let i = 0; i < len; i++) {
       const slot = rt._boxes.get(stack[i]);
       assert.equal(slot.$b, stack);
@@ -2879,51 +2873,8 @@ test("Wave 1A: __proto__ and Object.prototype pollution hazards are guarded acro
   assert.equal(pirObj.__proto__, pirVal);
 });
 
-test("Wave 1A: _sinks recycles/shrinks handles and str_to_lowercase/str_to_uppercase work without native_str_wf", () => {
-  // 1. Sequential formatting recycles and shrinks _sinks to length 0.
-  for (let i = 0; i < 10_000; i++) {
-    const h = rt.sb_new();
-    rt.sb_push(h, "v=");
-    rt.sb_push_char(h, 65 + (i % 26));
-    assert.equal(rt.sb_take(h), "v=" + String.fromCharCode(65 + (i % 26)));
-  }
-  assert.equal(rt._sinks.length, 0);
-  assert.equal(rt._sinks_free.length, 0);
-
-  // 2. Nested LIFO, out-of-order take, reuse, double-take safety, and shrink-on-drain.
-  const h0 = rt.sb_new();
-  const h1 = rt.sb_new();
-  const h2 = rt.sb_new();
-  rt.sb_push(h0, "zero");
-  rt.sb_push(h1, "one");
-  rt.sb_push(h2, "two");
-  assert.equal(rt.sb_take(h0), "zero");
-  assert.equal(rt.sb_take(h0), ""); // idempotent double-take
-  const hReused = rt.sb_new();
-  assert.equal(hReused, h0, "freed slot 0 must be reused");
-  rt.sb_push(hReused, "reused");
-  assert.equal(rt.sb_take(h2), "two");
-  assert.equal(rt.sb_take(h1), "one");
-  assert.equal(rt.sb_take(hReused), "reused");
-  assert.equal(rt._sinks.length, 0);
-  assert.equal(rt._sinks_free.length, 0);
-
-  // 2b. Reusing the same handle after sb_take (JsStr::take contract in 23_format.rs)
-  // must start from empty string (not "undefined...") and must not alias a fresh sb_new().
-  const hr = rt.sb_new();
-  rt.sb_push(hr, "first");
-  assert.equal(rt.sb_take(hr), "first");
-  rt.sb_push(hr, "(8, 9)");
-  rt.sb_push_char(hr, 33);
-  const hOther = rt.sb_new();
-  assert.notEqual(hOther, hr, "sb_new must not reuse a slot reactivated by sb_push");
-  rt.sb_push(hOther, "other");
-  assert.equal(rt.sb_take(hr), "(8, 9)!");
-  assert.equal(rt.sb_take(hOther), "other");
-  assert.equal(rt._sinks.length, 0);
-  assert.equal(rt._sinks_free.length, 0);
-
-  // 3. str_to_lowercase / str_to_uppercase work with ASCII, Unicode, surrogate pairs, lone surrogates, and minimalShim.
+test("str_to_lowercase/str_to_uppercase handle ASCII, Unicode, surrogate pairs, and minimalShim", () => {
+  // str_to_lowercase / str_to_uppercase work with ASCII, Unicode, surrogate pairs, lone surrogates, and minimalShim.
   assert.equal(rt.str_to_lowercase("Hello WORLD 123"), "hello world 123");
   assert.equal(rt.str_to_uppercase("Hello world 123"), "HELLO WORLD 123");
   assert.equal(rt.str_to_lowercase("ΟΣ ΟΣΑ Σ"), "ος οσα σ");

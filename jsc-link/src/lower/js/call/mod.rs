@@ -251,9 +251,13 @@ impl JsCx<'_> {
 
         // A format call committed by the representation plan: the constructor's text or the
         // consumer's concatenation, inlined at the site. Inert unless the plan marked the site's
-        // carriers, so uncommitted calls stay plain calls.
-        if let Some(lowered) = crate::lower::semantic_ops::fmt_kernel::intercept(self, op)? {
-            return Ok(Some(lowered));
+        // carriers, so uncommitted calls stay plain calls. Guarded in O(1) before entering
+        // `fmt_kernel::intercept` so giant functions with many unmarked `write!` calls never
+        // rebuild `fmt_kernel::View`'s full-function def map per call site.
+        if self.might_intercept_fmt_kernel(op, callee, args, semantic) {
+            if let Some(lowered) = crate::lower::semantic_ops::fmt_kernel::intercept(self, op)? {
+                return Ok(Some(lowered));
+            }
         }
 
         if matches!(callee, RCallee::Nop) {
@@ -285,6 +289,83 @@ impl JsCx<'_> {
         }
 
         Ok(None)
+    }
+
+    /// Exact O(1) pre-filter mirroring `fmt_kernel::intercept`'s carrier-mark preconditions,
+    /// avoiding repeated full-function `View::new` scans on unmarked format calls.
+    fn might_intercept_fmt_kernel(
+        &self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+    ) -> bool {
+        use mires_jir_ssa::repr::Carrier;
+
+        if !self.has_non_baseline_carrier() {
+            return false;
+        }
+        let operation = match callee {
+            RCallee::Nop => match semantic {
+                CallSemantic::Standard(operation)
+                    if matches!(
+                        operation,
+                        StandardOperation::FormatArgsNew
+                            | StandardOperation::FormatArgumentNewDisplay
+                            | StandardOperation::FormatArgumentNewLowerHex
+                            | StandardOperation::FormatArgumentNewUpperHex
+                    ) =>
+                {
+                    *operation
+                }
+                _ => return false,
+            },
+            RCallee::Direct { item, .. } => {
+                match self.items.get(item).and_then(|entry| entry.standard) {
+                    Some(operation)
+                        if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(
+                            operation,
+                        ) =>
+                    {
+                        operation
+                    }
+                    _ => match semantic {
+                        CallSemantic::Standard(
+                            operation @ (StandardOperation::FormatArgsToString
+                            | StandardOperation::StringFmtWriteFmt),
+                        ) => *operation,
+                        _ => return false,
+                    },
+                }
+            }
+            _ => return false,
+        };
+        let is_marked = |v: ValueId| self.func.values[v].carrier != Carrier::Baseline;
+        let chase_marked = |mut at: ValueId| {
+            let limit = self.func.values.len().saturating_add(1);
+            for _ in 0..limit {
+                match self.def_of(at).map(|def| &def.kind) {
+                    Some(OpKind::Copy(inner) | OpKind::Move(inner)) => at = *inner,
+                    _ => break,
+                }
+            }
+            is_marked(at)
+        };
+        match operation {
+            StandardOperation::FormatArgumentNewDisplay
+            | StandardOperation::FormatArgumentNewLowerHex
+            | StandardOperation::FormatArgumentNewUpperHex
+            | StandardOperation::FormatArgsNew => op.result.is_some_and(is_marked),
+            StandardOperation::FormatArgsToString => match args {
+                [arguments] => chase_marked(*arguments),
+                _ => args.iter().copied().any(chase_marked),
+            },
+            StandardOperation::StringFmtWriteFmt => match args {
+                [_receiver, arguments] => chase_marked(*arguments),
+                _ => args.iter().copied().any(chase_marked),
+            },
+            _ => false,
+        }
     }
 
     fn try_lower_standard_semantic_call(

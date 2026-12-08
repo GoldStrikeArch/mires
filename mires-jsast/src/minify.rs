@@ -554,7 +554,6 @@ impl<'a> Collect<'a> {
                     self.visit_stmt(s);
                 }
             }
-            Stmt::Raw(_) => self.has_raw = true,
             Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => {}
             Stmt::Return(expr) => {
                 if let Some(e) = expr {
@@ -634,7 +633,6 @@ impl<'a> Collect<'a> {
                 self.visit_expr(value);
             }
             Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::Bool(_)
             | Expr::Str(_)
             | Expr::BigInt(_)
@@ -1491,9 +1489,12 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
     }
 
     #[test]
-    fn a_raw_statement_stops_the_renaming_of_its_item() {
-        let mut decl =
-            jsast::function("f$h0", vec!["x".into()], vec![jsast::raw_stmt("return x;")]);
+    fn a_raw_expr_stops_the_renaming_of_its_item() {
+        let mut decl = jsast::function(
+            "f$h0",
+            vec!["x".into()],
+            vec![jsast::ret(jsast::raw_expr("x"))],
+        );
         let before = jsast::stmt_to_string(&decl);
         shorten_locals_in(&mut decl);
         assert_eq!(jsast::stmt_to_string(&decl), before);

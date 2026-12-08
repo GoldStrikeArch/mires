@@ -54,9 +54,9 @@ use std::num::NonZeroU32;
 use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::graph;
-use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId};
+use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, ValueId};
 use crate::jir::semantic::{BinaryOp, CallSemantic};
-use crate::jir::types::{PointerForm, TypeKind};
+use crate::jir::types::{EnumRepr, PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
 use crate::lane_report::push_string;
 
@@ -180,6 +180,14 @@ impl AllocSites {
     }
 }
 
+/// Whether `value` travels in a non-baseline native carrier (`HostString` / `NativeMap`) whose
+/// operations do not materialize or clone canonical aggregate/record objects.
+fn has_non_allocating_carrier(func: &Func, value: ValueId) -> bool {
+    func.values
+        .get(value)
+        .is_some_and(|def| matches!(def.carrier, Carrier::HostString | Carrier::NativeMap))
+}
+
 /// What one op allocates, with the type it allocates it at.
 pub(crate) fn classify(
     func: &Func,
@@ -188,8 +196,20 @@ pub(crate) fn classify(
 ) -> Option<(AllocKind, Option<TypeId>)> {
     match &op.kind {
         OpKind::Aggregate { ty, .. } => {
+            if op
+                .result
+                .is_some_and(|value| has_non_allocating_carrier(func, value))
+            {
+                return None;
+            }
             let ty = *ty;
-            if table.is_zst(ty) {
+            if table.is_zst(ty)
+                || table.transparent_field(ty).is_some()
+                || table.is_primitive_enum(ty)
+                || table
+                    .enum_repr(ty)
+                    .is_some_and(EnumRepr::is_null_or_sentinel_niche)
+            {
                 return None;
             }
             let kind = match table.get(ty).map(|descriptor| &descriptor.kind) {
@@ -200,12 +220,21 @@ pub(crate) fn classify(
         }
         // The array the repeat builds is the op's result type; `Repeat` carries only its element.
         OpKind::Repeat { .. } => {
+            if op
+                .result
+                .is_some_and(|value| has_non_allocating_carrier(func, value))
+            {
+                return None;
+            }
             let ty = result_type(func, op)?;
             (!table.is_zst(ty)).then_some((AllocKind::Materialize, Some(ty)))
         }
-        // A copy of a primitive is a rename and costs nothing; only a `needs_clone` type lowers to
-        // a clone expression, which is where the allocation is.
+        // A copy of a primitive or non-cloning native carrier is a rename and costs nothing; only
+        // a `needs_clone` baseline type lowers to a clone expression.
         OpKind::Copy(v) => {
+            if has_non_allocating_carrier(func, *v) {
+                return None;
+            }
             let ty = func.values.get(*v)?.ty;
             table.needs_clone(ty).then_some((AllocKind::Copy, Some(ty)))
         }
@@ -214,6 +243,12 @@ pub(crate) fn classify(
         // A `Thin` reference is the pointee's own value and a `&str` is a JS string: neither
         // builds anything.
         OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. } => {
+            if op
+                .result
+                .is_some_and(|value| has_non_allocating_carrier(func, value))
+            {
+                return None;
+            }
             let ty = result_type(func, op)?;
             record_pointer(table, ty).then_some((AllocKind::View, Some(ty)))
         }
@@ -307,6 +342,47 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
     }
 }
 
+/// Multiplier matching [`crate::analysis::js_alloc::JsAllocSites::weighted_term`]:
+/// straight-line sites pay `1` (`4^0`), looped sites pay `4^min(depth, 3)`.
+#[inline]
+pub(crate) fn weighted_alloc_units(depth: u32) -> u64 {
+    4u64.pow(depth.min(3))
+}
+
+/// Public crate alias exposing [`loop_depths`] for analytical cost and ABI screening passes.
+pub(crate) fn loop_depths_of(func: &Func) -> IndexVec<RBlockId, u32> {
+    loop_depths(func)
+}
+
+/// Counts `(total_allocs, in_loop_allocs, weighted_alloc_term)` directly over reachable JIR-R
+/// blocks without formatting site strings or allocating [`AllocSite`] records.
+///
+/// Depth weighting matches [`crate::analysis::js_alloc::JsAllocSites::weighted_term`]
+/// (`weight_alloc * 4^min(depth, 3)` per site).
+pub(crate) fn count_fast(func: &Func, table: &TypeTable, weight_alloc: u64) -> (u64, u64, u64) {
+    let (depths, reachable) = loop_depths_with_reachability(func);
+    let mut total: u64 = 0;
+    let mut in_loop: u64 = 0;
+    let mut weight_units: u64 = 0;
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reachable.get(block_id.0 as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        let depth = depths.get(block_id).copied().unwrap_or(0);
+        let site_units = weighted_alloc_units(depth);
+        for op in block.all_ops() {
+            if classify(func, op, table).is_some() {
+                total += 1;
+                if depth > 0 {
+                    in_loop += 1;
+                }
+                weight_units = weight_units.saturating_add(site_units);
+            }
+        }
+    }
+    (total, in_loop, weight_alloc.saturating_mul(weight_units))
+}
+
 /// How many cycles contain each block, indexed by block id.
 ///
 /// A back edge is an edge whose target dominates its source; its natural loop is the target plus
@@ -315,7 +391,23 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
 /// edge at all — an irreducible loop, entered at two blocks — is then lifted to 1, so that "depth
 /// 0" means "not on any cycle" and never "on a cycle rustc's loop finder cannot name".
 pub(crate) fn loop_depths(func: &Func) -> IndexVec<RBlockId, u32> {
+    loop_depths_with_reachability(func).0
+}
+
+fn loop_depths_with_reachability(func: &Func) -> (IndexVec<RBlockId, u32>, Vec<bool>) {
     let count = func.blocks.len();
+    if count == 0 {
+        return (IndexVec::new(), Vec::new());
+    }
+    if count == 1 {
+        let mut self_loop = false;
+        func.blocks[RBlockId(0)].term.for_each_succ(|succ| {
+            if succ == RBlockId(0) {
+                self_loop = true;
+            }
+        });
+        return (IndexVec::from(vec![u32::from(self_loop)]), vec![true]);
+    }
     let doms = Dominators::of(func);
     let mut depths = graph::natural_loops(count, &doms).depths;
     let doms_ref = &doms;
@@ -332,13 +424,15 @@ pub(crate) fn loop_depths(func: &Func) -> IndexVec<RBlockId, u32> {
             .filter(move |&s| doms_ref.is_reachable(s))
             .map(|s| s.0 as usize)
     });
+    let mut reachable = vec![false; count];
     for (idx, on_cycle) in cyclic.into_iter().enumerate() {
         let block = RBlockId(idx as u32);
+        reachable[idx] = doms.is_reachable(block);
         if on_cycle && depths[block] == 0 {
             depths[block] = 1;
         }
     }
-    depths
+    (depths, reachable)
 }
 
 #[cfg(test)]
@@ -708,5 +802,110 @@ mod tests {
             2,
             "the inner loop nests in the outer one"
         );
+        assert_eq!(
+            count_fast(&func, &interns().types, 24),
+            (1, 1, 24 * 16),
+            "depth-2 site pays weight * 4^2"
+        );
+    }
+
+    #[test]
+    fn count_fast_matches_weighted_term_and_skips_unreachable_and_native_carriers() {
+        let mut world = interns();
+        let transparent_ty = TypeId(7);
+        let mut td = descriptor(transparent_ty, TypeKind::Tuple(vec![U32]), false, false);
+        td.js.transparent = Some(rcgjs_object::jir::types::TransparentField { field: 0, ty: U32 });
+        world.types.insert(td);
+
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let dead = b.block();
+
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let _outside = b.op(entry, pair(vec![zero, zero]), PAIR, NO_ORIGIN);
+        let _transparent = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: transparent_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![zero],
+            },
+            transparent_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(header)));
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: zero,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let inside = b.op(body, pair(vec![zero, zero]), PAIR, NO_ORIGIN);
+        let native_copy = b.op(body, OpKind::Copy(inside), PAIR, NO_ORIGIN);
+        b.terminate(body, RTerm::Goto(BlockTarget::bare(header)));
+        b.terminate(exit, RTerm::Return(Some(zero)));
+        let _unreachable = b.op(dead, pair(vec![zero, zero]), PAIR, NO_ORIGIN);
+        b.terminate(dead, RTerm::Unreachable);
+
+        let mut func = b.finish();
+        // Mark `inside`'s copy source/result as `Carrier::HostString` on a clone to verify
+        // non-baseline native carriers do not allocate or clone.
+        assert_eq!(
+            count_fast(&func, &world.types, 24),
+            (3, 2, 24 * (1 + 4 + 4))
+        );
+        let depths = loop_depths_of(&func);
+        assert_eq!(depths[entry], 0);
+        assert_eq!(depths[body], 1);
+        assert_eq!(depths[dead], 0);
+
+        func.values[inside].carrier = Carrier::HostString;
+        func.values[native_copy].carrier = Carrier::HostString;
+        assert_eq!(
+            count_fast(&func, &world.types, 24),
+            (1, 0, 24),
+            "HostString aggregate and copy do not allocate"
+        );
+    }
+
+    #[test]
+    fn loop_depths_of_handles_single_block_straight_and_self_loop() {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(zero)));
+        let straight = b.finish();
+        assert_eq!(loop_depths_of(&straight)[entry], 0);
+
+        let mut b2 = builder();
+        let e2 = FuncBuilder::ENTRY;
+        let z2 = b2.op(
+            e2,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let _p = b2.op(e2, pair(vec![z2, z2]), PAIR, NO_ORIGIN);
+        b2.terminate(e2, RTerm::Goto(BlockTarget::bare(e2)));
+        let self_loop = b2.finish();
+        assert_eq!(loop_depths_of(&self_loop)[e2], 1);
+        assert_eq!(count_fast(&self_loop, &interns().types, 10), (1, 1, 40));
     }
 }

@@ -107,7 +107,8 @@ impl FatStrOptCtx {
 
 /// Rewrites `__rt.box(x)` -> `{ $b: [x], $o: 0 }` when whole-program heap analysis proves
 /// no live code can observe `_boxes` WeakMap tracking.
-pub fn rewrite_plain_boxes(stmt: &mut Stmt) {
+pub fn rewrite_plain_boxes(stmt: &mut Stmt) -> bool {
+    let mut changed = false;
     jsast::visit_each_expr_mut(std::slice::from_mut(stmt), |expr| {
         if let Expr::Call(callee, args) = expr {
             if rt_shim_member(callee) == Some(ShimHelper::Box)
@@ -118,21 +119,25 @@ pub fn rewrite_plain_boxes(stmt: &mut Stmt) {
                     .into_value()
                     .expect("checked single value arg");
                 *expr = ptr::slot(jsast::array(vec![inner]), jsast::num(0));
+                changed = true;
             }
         }
     });
+    changed
 }
 
 /// Applies fat-str AST rewrites and folds to one lowered declaration in place.
-pub fn rewrite_decl(stmt: &mut Stmt, ctx: &FatStrOptCtx) {
-    FatStrRewriter {
+pub fn rewrite_decl(stmt: &mut Stmt, ctx: &FatStrOptCtx) -> bool {
+    let mut rewriter = FatStrRewriter {
         ctx,
         shadowed: BTreeSet::new(),
         fn_params: BTreeSet::new(),
         fn_ident_uses: HashMap::new(),
         in_arrow: false,
-    }
-    .visit_stmt_mut(stmt);
+        changed: false,
+    };
+    rewriter.visit_stmt_mut(stmt);
+    rewriter.changed
 }
 
 /// Rewrites `__rt.bytes_str(b, o, l)` -> `__rt.bstr_of(b, o, l)` inside a statement slice.
@@ -157,12 +162,13 @@ struct FatStrRewriter<'a> {
     fn_params: BTreeSet<String>,
     fn_ident_uses: HashMap<String, usize>,
     in_arrow: bool,
+    changed: bool,
 }
 
 impl VisitMut for FatStrRewriter<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
         if !self.in_arrow && self.ctx.has_encode_utf8() && self.ctx.fast_direct_bytes {
-            fold_encode_utf8_const_char(
+            self.changed |= fold_encode_utf8_const_char(
                 stmts,
                 self.ctx,
                 &self.shadowed,
@@ -176,14 +182,14 @@ impl VisitMut for FatStrRewriter<'_> {
                 || self.ctx.has_nstr_push_str()
                 || !self.ctx.const_bytes.is_empty())
         {
-            fold_nstr_as_str_temps(
+            self.changed |= fold_nstr_as_str_temps(
                 stmts,
                 self.ctx,
                 &self.shadowed,
                 &self.fn_params,
                 &self.fn_ident_uses,
             );
-            rewrite_push_str_stmts(stmts, self.ctx, &self.shadowed);
+            self.changed |= rewrite_push_str_stmts(stmts, self.ctx, &self.shadowed);
         }
     }
 
@@ -210,6 +216,7 @@ impl VisitMut for FatStrRewriter<'_> {
             if !self.shadowed.contains(name) {
                 if let Some(remapped) = self.ctx.vtable_remaps.get(name) {
                     *name = remapped.clone();
+                    self.changed = true;
                 }
             }
             return;
@@ -222,6 +229,7 @@ impl VisitMut for FatStrRewriter<'_> {
             if !self.shadowed.contains(name) {
                 if let Some(remapped) = self.ctx.vtable_remaps.get(name) {
                     *name = remapped.clone();
+                    self.changed = true;
                 }
             }
             return;
@@ -241,6 +249,7 @@ impl VisitMut for FatStrRewriter<'_> {
         }
         walk_expr_mut(self, expr);
         if rewrite_inline_str_bytes(expr) {
+            self.changed = true;
             return;
         }
         if let Some(folded) = try_fold_nstr_and_str_expr(expr, self.ctx, &self.shadowed)
@@ -253,6 +262,7 @@ impl VisitMut for FatStrRewriter<'_> {
             })
         {
             *expr = folded;
+            self.changed = true;
         }
     }
 }
@@ -302,7 +312,6 @@ fn expr_node_budget(expr: &Expr, budget: usize) -> Option<usize> {
     match expr {
         Expr::Ident(_)
         | Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::Bool(_)
         | Expr::Str(_)
         | Expr::Null
@@ -849,10 +858,11 @@ fn fold_nstr_as_str_temps(
     shadowed: &BTreeSet<String>,
     fn_params: &BTreeSet<String>,
     fn_ident_uses: &HashMap<String, usize>,
-) {
+) -> bool {
     if !ctx.has_nstr_as_str() || stmts.len() < 2 {
-        return;
+        return false;
     }
+    let mut changed = false;
     let mut i = 0;
     while i < stmts.len() {
         let Some((t1, is_decl1, src1, rhs1)) = match_as_str_binding(&stmts[i], ctx, shadowed)
@@ -895,6 +905,7 @@ fn fold_nstr_as_str_temps(
                 {
                     stmts.remove(j);
                     stmts.remove(i);
+                    changed = true;
                     continue;
                 }
             }
@@ -905,10 +916,12 @@ fn fold_nstr_as_str_temps(
             && try_fold_consumer_stmt(&mut stmts[j], &[(&t1, &rhs1)], ctx, shadowed)
         {
             stmts.remove(i);
+            changed = true;
             continue;
         }
         i += 1;
     }
+    changed
 }
 
 fn stmt_mutates_src_before_use(stmt: &Stmt, src: &Expr) -> bool {
@@ -998,10 +1011,15 @@ fn try_fold_consumer_stmt(
 
 /// Rewrites `nstr_push_str(dst, $fs_k)` -> `dst.s += "<lit>"` (or drops if `lit` is empty)
 /// and `nstr_push_str(dst, nstr_as_str(src))` -> `dst.s += src.s`.
-fn rewrite_push_str_stmts(stmts: &mut Vec<Stmt>, ctx: &FatStrOptCtx, shadowed: &BTreeSet<String>) {
+fn rewrite_push_str_stmts(
+    stmts: &mut Vec<Stmt>,
+    ctx: &FatStrOptCtx,
+    shadowed: &BTreeSet<String>,
+) -> bool {
     if !ctx.has_nstr_push_str() {
-        return;
+        return false;
     }
+    let mut changed = false;
     let mut i = 0;
     while i < stmts.len() {
         let replacement = match &stmts[i] {
@@ -1011,14 +1029,17 @@ fn rewrite_push_str_stmts(stmts: &mut Vec<Stmt>, ctx: &FatStrOptCtx, shadowed: &
         match replacement {
             Some(None) => {
                 stmts.remove(i);
+                changed = true;
             }
             Some(Some(new_stmt)) => {
                 stmts[i] = new_stmt;
+                changed = true;
                 i += 1;
             }
             None => i += 1,
         }
     }
+    changed
 }
 
 /// Recognizes `buf = new Array(N).fill(0)` / `let buf = new Array(N).fill(0)` (`4 <= N <= 64`).
@@ -1140,7 +1161,7 @@ fn fold_encode_utf8_const_char(
     shadowed: &BTreeSet<String>,
     fn_params: &BTreeSet<String>,
     fn_ident_uses: &HashMap<String, usize>,
-) {
+) -> bool {
     struct UseValidator<'a> {
         target: &'a str,
         ctx: &'a FatStrOptCtx,
@@ -1247,6 +1268,7 @@ fn fold_encode_utf8_const_char(
         }
     }
 
+    let mut changed = false;
     let mut i = 0;
     while i < stmts.len() {
         let Some((buf_name, buf_is_decl, buf_len)) = match_zero_array_alloc(&stmts[i]) else {
@@ -1311,5 +1333,7 @@ fn fold_encode_utf8_const_char(
         rewriter.visit_stmts_mut(&mut stmts[j + 1..]);
         stmts.remove(j);
         stmts.remove(i);
+        changed = true;
     }
+    changed
 }

@@ -1,9 +1,11 @@
 //! Program and chunk emission: unit printing, item & allocator-shim minification, inline runtime
 //! injection, artifact manifests, source maps, `.d.ts` sidecars, export clauses, and stubs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mires_jsast::artifact::{
     Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, RuntimeRequirement,
@@ -11,9 +13,7 @@ use mires_jsast::artifact::{
 };
 
 use crate::diag::Sink;
-use crate::item::{
-    prologue, write_program, ItemKind, ItemMap, JsName, LinkItem, Linkage, FORMAT_VERSION,
-};
+use crate::item::{prologue, ItemKind, ItemMap, JsName, LinkItem, Linkage, FORMAT_VERSION};
 use crate::jir::semantic::{Body, BodySemantic, CallSemantic, HostPayload, Terminator};
 use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use crate::jsast;
@@ -43,28 +43,171 @@ impl UnitDest {
     }
 }
 
-/// Kind of sidecar file emitted beside a JS unit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SidecarKind {
-    SourceMap,
-    Declarations,
+/// Either borrowed references to unmodified unit items (zero-copy `dev` fast path) or owned
+/// slim copies materialized only when item renaming, allocator minification, static `let -> var`
+/// rewrites, or minified inline-runtime call rewrites mutate items.
+enum PreparedItems<'a> {
+    Borrowed(&'a [&'a LinkItem]),
+    Owned(Vec<LinkItem>),
 }
 
-impl SidecarKind {
-    const fn artifact_kind(self) -> ArtifactKind {
+impl PreparedItems<'_> {
+    fn as_refs(&self) -> Cow<'_, [&LinkItem]> {
         match self {
-            Self::SourceMap => ArtifactKind::SourceMap,
-            Self::Declarations => ArtifactKind::Declarations,
+            Self::Borrowed(items) => Cow::Borrowed(items),
+            Self::Owned(items) => Cow::Owned(items.iter().collect()),
+        }
+    }
+
+    fn make_owned(&mut self) -> &mut [LinkItem] {
+        if let Self::Borrowed(items) = *self {
+            let owned = items
+                .iter()
+                .map(|orig| slim_clone_item(orig, orig.js.clone(), orig.map.clone()))
+                .collect();
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(items) => items.as_mut_slice(),
+            Self::Borrowed(_) => unreachable!("converted to Owned above"),
         }
     }
 }
 
-/// In-memory content of a written sidecar, passed directly to [`artifact_records`] so artifact
-/// hashing never re-reads the file from disk.
-struct EmittedSidecar {
-    kind: SidecarKind,
+fn slim_clone_item(orig: &LinkItem, js: String, map: ItemMap) -> LinkItem {
+    LinkItem {
+        name: orig.name.clone(),
+        kind: orig.kind,
+        js,
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: orig.linkage.clone(),
+        debug_path: String::new(),
+        crate_name: String::new(),
+        order: orig.order.clone(),
+        map,
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: orig.allocator_provider,
+        jir: crate::item::LinkJir::Synthesized,
+    }
+}
+
+fn prepare_unit_items<'a>(
+    items: &'a [&'a LinkItem],
+    opts: &Opts,
+    renames: &BTreeMap<String, String>,
+) -> PreparedItems<'a> {
+    let needs_alloc_minify =
+        opts.link.minify.is_enabled() && items.iter().any(|item| item.kind == ItemKind::Alloc);
+    let needs_static_var = opts.is_esm()
+        && opts.esm_var_statics()
+        && items.iter().any(|item| item.kind == ItemKind::Static);
+    if renames.is_empty() && !needs_alloc_minify && !needs_static_var {
+        return PreparedItems::Borrowed(items);
+    }
+    PreparedItems::Owned(rename_unit_items(items, opts, renames))
+}
+
+fn count_newlines(text: &str) -> u32 {
+    text.bytes().filter(|&b| b == b'\n').count() as u32
+}
+
+struct AssembledUnit {
+    text: String,
+    starts: Vec<u32>,
+}
+
+struct UnitFragments<'a> {
+    inline_prelude: Option<&'a str>,
+    prologue: &'a str,
+    wide_bv_js: &'a str,
+    classes_js: &'a str,
+    exports_js: &'a str,
+    chunk_reg_js: &'a str,
+    test_main_js: Option<&'a str>,
+}
+
+/// Concatenates prelude, prologue, items, and synthesized tails in a single pre-sized allocation,
+/// recording per-item start lines only when source-map emission needs them.
+fn assemble_unit_program(
+    items: &[&LinkItem],
+    fragments: &UnitFragments<'_>,
+    need_source_map: bool,
+) -> AssembledUnit {
+    let items_bytes: usize = items.iter().map(|item| item.js.len()).sum();
+    let sm_reserve = if need_source_map { 256 } else { 0 };
+    let total_cap = fragments.inline_prelude.map_or(0, str::len)
+        + fragments.prologue.len()
+        + items_bytes
+        + fragments.wide_bv_js.len()
+        + fragments.classes_js.len()
+        + fragments.exports_js.len()
+        + fragments.chunk_reg_js.len()
+        + fragments.test_main_js.map_or(0, |s| s.len() + 1)
+        + sm_reserve;
+    let mut text = String::with_capacity(total_cap);
+    let mut line = 0u32;
+    if let Some(prelude) = fragments.inline_prelude {
+        text.push_str(prelude);
+        if need_source_map {
+            line += count_newlines(prelude);
+        }
+    }
+    text.push_str(fragments.prologue);
+    if need_source_map {
+        line += count_newlines(fragments.prologue);
+    }
+    let mut starts = if need_source_map {
+        Vec::with_capacity(items.len())
+    } else {
+        Vec::new()
+    };
+    for item in items {
+        if need_source_map {
+            starts.push(line);
+            line += count_newlines(&item.js);
+        }
+        text.push_str(&item.js);
+    }
+    text.push_str(fragments.wide_bv_js);
+    text.push_str(fragments.classes_js);
+    text.push_str(fragments.exports_js);
+    text.push_str(fragments.chunk_reg_js);
+    if let Some(snippet) = fragments.test_main_js {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(snippet);
+    }
+    AssembledUnit { text, starts }
+}
+
+struct InlineRuntimeTails<'a> {
+    wide_bv_js: &'a mut String,
+    classes_js: &'a mut String,
+    exports_js: &'a str,
+    chunk_reg_js: &'a str,
+    test_main_js: Option<&'a str>,
+}
+
+struct SourceMapPlan {
+    file: String,
+    map_name: ArtifactPath,
+    map_path: PathBuf,
+}
+
+struct ProgramMetadata {
+    imports: BTreeMap<String, Option<String>>,
+    items: BTreeSet<String>,
+    exports: BTreeSet<String>,
+    runtime: Option<RuntimeRequirement>,
+}
+
+struct PreparedDeclarations {
+    dts_path: PathBuf,
     file_name: ArtifactPath,
-    bytes: Vec<u8>,
+    contents: Vec<u8>,
 }
 
 /// One output file: the items it holds, the extra names it must export, and where it goes.
@@ -287,40 +430,57 @@ pub(super) fn print_units_with_opts(
     units: &[Unit<'_>],
     wide_byte_views: bool,
 ) -> Vec<PrintedUnit> {
+    print_units_with_box_sym_mode(dcx, opts, sources, units, wide_byte_views, None)
+}
+
+pub(super) fn print_units_with_box_sym_mode(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    units: &[Unit<'_>],
+    wide_byte_views: bool,
+    precomputed_box_sym: Option<BoxSymMode>,
+) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
     let renames = match opts.link.minify.renames_items() {
         false => BTreeMap::new(),
         true => {
-            let bodies: Vec<String> = units
-                .iter()
-                .map(|unit| write_program(&prologue(&unit.label), &unit.items).0)
-                .collect();
             let items: Vec<&LinkItem> = units
                 .iter()
                 .flat_map(|unit| unit.items.iter().copied())
                 .collect();
             warn_short_fixed_names(dcx, &items);
-            let corpus: String = bodies.iter().map(String::as_str).collect();
+            let prologues: Vec<String> = units.iter().map(|unit| prologue(&unit.label)).collect();
+            let corpus_len: usize = prologues.iter().map(String::len).sum::<usize>()
+                + items.iter().map(|item| item.js.len()).sum::<usize>();
+            let mut corpus = String::with_capacity(corpus_len);
+            for (unit, unit_prologue) in units.iter().zip(&prologues) {
+                corpus.push_str(unit_prologue);
+                for item in &unit.items {
+                    corpus.push_str(&item.js);
+                }
+            }
             crate::minify::item_renames(&corpus, &items)
         }
     };
 
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
-        let mut renamed = rename_unit_items(&unit.items, opts, &renames);
+        let mut prepared = prepare_unit_items(&unit.items, opts, &renames);
+        let item_members = {
+            let refs = prepared.as_refs();
+            let js_slices: Vec<&str> = refs.iter().map(|item| item.js.as_str()).collect();
+            crate::plan::cost::runtime_members_parallel(&js_slices)
+        };
         let mut wide_bv_js = String::new();
-        if wide_byte_views {
-            let mut item_direct = BTreeSet::new();
-            for item in &renamed {
-                item_direct.extend(crate::plan::cost::runtime_members(&item.js));
-            }
-            if !item_direct.is_empty()
-                && !crate::plan::cost::helper_closure(&item_direct).contains("_bv_enable")
-            {
-                wide_bv_js.push_str("__rt._bv_enable;\n");
-            }
+        if wide_byte_views
+            && !item_members.is_empty()
+            && !crate::plan::cost::helper_closure(&item_members).contains("_bv_enable")
+        {
+            wide_bv_js.push_str("__rt._bv_enable;\n");
         }
+        let prologue_str = prologue(&unit.label);
         // Synthesize ES6 wrapper classes for `#[js_export] impl ClassName` groups after all items
         // (preserving `starts` source-map offsets) and before the export clause.
         let mut classes_js = synthesize_classes(opts, unit, &renames);
@@ -330,82 +490,85 @@ pub(super) fn print_units_with_opts(
         let chunk_reg_js = chunk_registration(opts, unit, &renames);
         let test_main_js = test_main_export(opts, unit);
 
-        let box_sym_mode = select_box_sym_mode(opts, units.len(), unit);
-        let inline_prelude = if opts.runtime_mode() == RuntimeMode::Inline {
-            prepare_inline_runtime(
+        let mut unit_members = item_members;
+        for snippet in [
+            wide_bv_js.as_str(),
+            classes_js.as_str(),
+            exports_js.as_str(),
+            chunk_reg_js.as_str(),
+            test_main_js.as_deref().unwrap_or(""),
+        ] {
+            crate::plan::cost::runtime_members_into(snippet, &mut unit_members);
+        }
+
+        let (inline_prelude, non_inline_members) = if opts.runtime_mode() == RuntimeMode::Inline {
+            let box_sym_mode =
+                precomputed_box_sym.unwrap_or_else(|| select_box_sym_mode(opts, units.len(), unit));
+            let mut tails = InlineRuntimeTails {
+                wide_bv_js: &mut wide_bv_js,
+                classes_js: &mut classes_js,
+                exports_js: &exports_js,
+                chunk_reg_js: &chunk_reg_js,
+                test_main_js: test_main_js.as_deref(),
+            };
+            let prelude = prepare_inline_runtime(
                 dcx,
                 opts,
                 box_sym_mode,
-                &mut renamed,
-                &mut wide_bv_js,
-                &mut classes_js,
-                &[
-                    &exports_js,
-                    &chunk_reg_js,
-                    test_main_js.as_deref().unwrap_or(""),
-                ],
-            )
+                unit_members,
+                &mut prepared,
+                &mut tails,
+            );
+            (prelude, None)
         } else {
-            None
+            crate::plan::cost::runtime_members_into(&prologue_str, &mut unit_members);
+            check_non_inline_wasm_bindgen_members(dcx, &unit_members);
+            (None, Some(unit_members))
         };
 
-        let renamed_refs: Vec<&LinkItem> = renamed.iter().collect();
-        let (mut text, mut starts) = write_program(&prologue(&unit.label), &renamed_refs);
-        text.push_str(&wide_bv_js);
-        text.push_str(&classes_js);
-        text.push_str(&exports_js);
-        text.push_str(&chunk_reg_js);
-        if let Some(snippet) = &test_main_js {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(snippet);
-        }
+        let renamed_refs = prepared.as_refs();
+        let need_source_map = opts.link.source_map && matches!(unit.dest, UnitDest::File(_));
+        let fragments = UnitFragments {
+            inline_prelude: inline_prelude.as_deref(),
+            prologue: &prologue_str,
+            wide_bv_js: &wide_bv_js,
+            classes_js: &classes_js,
+            exports_js: &exports_js,
+            chunk_reg_js: &chunk_reg_js,
+            test_main_js: test_main_js.as_deref(),
+        };
+        let AssembledUnit { mut text, starts } =
+            assemble_unit_program(&renamed_refs, &fragments, need_source_map);
 
-        if let Some(prelude) = inline_prelude {
-            prepend_prelude(&prelude, &mut text, &mut starts);
-        } else if opts.runtime_mode() != RuntimeMode::Inline {
-            check_non_inline_wasm_bindgen_members(dcx, &text);
-        }
-
-        let mut sidecars = Vec::new();
-        if let UnitDest::File(path) = &unit.dest {
-            if opts.link.source_map {
-                if let Some((comment, sidecar)) =
-                    write_source_map(dcx, sources, path, &text, &renamed_refs, &starts)
-                {
-                    text.push_str(&comment);
-                    sidecars.push(sidecar);
-                }
-            }
-            // The `.d.ts` is written here because this is where a unit's surviving items and its
-            // output path are both known, which is exactly what the file describes. It is
-            // synthesized rather than emitted: nothing about `text` changes, which is why
-            // `js-dts` is not an emit-affecting option.
-            if opts.link.dts {
-                if let Some(sidecar) = write_declarations(dcx, path, unit) {
-                    sidecars.push(sidecar);
-                }
-            }
-        }
-        let item_bytes: BTreeMap<JsName, usize> = renamed
-            .iter()
-            .map(|item| (item.name.clone(), item.js.len()))
-            .collect();
+        let extra_slices = [
+            inline_prelude.as_deref().unwrap_or(""),
+            prologue_str.as_str(),
+            wide_bv_js.as_str(),
+            classes_js.as_str(),
+            exports_js.as_str(),
+            chunk_reg_js.as_str(),
+            test_main_js.as_deref().unwrap_or(""),
+        ];
+        let (item_bytes, artifacts) = finalize_unit_outputs(
+            dcx,
+            opts,
+            sources,
+            unit,
+            &mut text,
+            &renamed_refs,
+            FinalizeUnitContext {
+                starts: &starts,
+                renames: &renames,
+                extra_slices: &extra_slices,
+                non_inline_members,
+                synthesized_test_main: test_main_js.is_some(),
+            },
+        );
         let item_total: usize = item_bytes.values().sum();
         let synthesized_bytes = text
             .len()
             .checked_sub(item_total)
             .expect("renamed items are contained in their printed unit");
-        let artifacts = artifact_records(
-            dcx,
-            opts,
-            unit,
-            &text,
-            &renames,
-            &sidecars,
-            test_main_js.is_some(),
-        );
         printed.push(PrintedUnit {
             text,
             item_bytes,
@@ -416,26 +579,29 @@ pub(super) fn print_units_with_opts(
     printed
 }
 
-/// Clones, re-minifies allocator shims, and applies whole-program item renames to every item in a
-/// unit, running `apply_renames_mapped` in parallel when renaming is active while preserving exact
-/// item order and source-map positions.
+/// Builds slim emit-only copies of every item in a unit, re-minifying allocator shims and applying
+/// whole-program item renames in parallel while preserving exact item order and source-map
+/// positions. Drops `jir` (`Body` + `OriginTable` + `ItemSummary`) and non-emit metadata so
+/// multi-threaded emission never deep-clones decoded JIR bodies.
 fn rename_unit_items(
     items: &[&LinkItem],
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> Vec<LinkItem> {
-    let rename_one = |item: &LinkItem| {
-        let mut item = item.clone();
-        if item.kind == ItemKind::Alloc && opts.link.minify.is_enabled() {
-            if let Some(compact) = minify_alloc_shim_js(&item, opts) {
-                item.js = compact;
-            }
-        }
-        if !renames.is_empty() {
-            let (js, map) = crate::minify::apply_renames_mapped(&item.js, &item.map, renames);
-            item.js = js;
-            item.map = map;
-        }
+    let rename_one = |orig: &LinkItem| {
+        let minified_alloc = (orig.kind == ItemKind::Alloc && opts.link.minify.is_enabled())
+            .then(|| minify_alloc_shim_js(orig, opts))
+            .flatten();
+        let (js, map) = if !renames.is_empty() {
+            let src_js = minified_alloc.as_deref().unwrap_or(&orig.js);
+            crate::minify::apply_renames_mapped(src_js, &orig.map, renames)
+        } else {
+            (
+                minified_alloc.unwrap_or_else(|| orig.js.clone()),
+                orig.map.clone(),
+            )
+        };
+        let mut item = slim_clone_item(orig, js, map);
         rewrite_esm_static_let_to_var(&mut item, opts);
         item
     };
@@ -513,11 +679,15 @@ pub(crate) fn emit_wasm_bindgen_error(dcx: &Sink, symbols: &BTreeSet<String>) {
     }
 }
 
-fn check_non_inline_wasm_bindgen_members(dcx: &Sink, text: &str) {
+fn check_non_inline_wasm_bindgen_members(dcx: &Sink, members: &BTreeSet<String>) {
+    if members.is_empty() {
+        return;
+    }
     let helpers = crate::plan::cost::helper_bytes();
-    let wbg: BTreeSet<String> = crate::plan::cost::runtime_members(text)
-        .into_iter()
-        .filter(|member| !helpers.contains_key(member) && is_wasm_bindgen_symbol(member))
+    let wbg: BTreeSet<String> = members
+        .iter()
+        .filter(|member| !helpers.contains_key(*member) && is_wasm_bindgen_symbol(member))
+        .cloned()
         .collect();
     emit_wasm_bindgen_error(dcx, &wbg);
 }
@@ -557,15 +727,11 @@ fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_expo
 /// object by identity (e.g. scalar/void/`#[js_export]` string-only entry points with no user JS
 /// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
 /// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
-fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxSymMode {
+pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxSymMode {
     if !opts.is_optimized() || total_units != 1 || !unit.exports.is_empty() {
         return BoxSymMode::NonEnumerable;
     }
-    let by_name: BTreeMap<&str, &LinkItem> = unit
-        .items
-        .iter()
-        .map(|item| (item.name.as_str(), *item))
-        .collect();
+    let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
     for &item in &unit.items {
         if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
@@ -616,12 +782,18 @@ fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxS
         {
             (fn_body, interns, false)
         } else if item.debug_path.ends_with("(js_export wrapper)") {
+            let lookup = by_name.get_or_insert_with(|| {
+                unit.items
+                    .iter()
+                    .map(|item| (item.name.as_str(), *item))
+                    .collect()
+            });
             let prefix = format!("{}$rs", item.name.as_str());
             let mut inner_matches = item
                 .refs
                 .iter()
                 .filter(|r| r.as_str().starts_with(&prefix))
-                .filter_map(|r| by_name.get(r.as_str()).copied());
+                .filter_map(|r| lookup.get(r.as_str()).copied());
             let Some(inner) = inner_matches.next() else {
                 return BoxSymMode::NonEnumerable;
             };
@@ -667,20 +839,10 @@ fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
     box_sym_mode: BoxSymMode,
-    renamed: &mut [LinkItem],
-    wide_bv_js: &mut String,
-    classes_js: &mut String,
-    extra_tails: &[&str],
+    members: BTreeSet<String>,
+    prepared: &mut PreparedItems<'_>,
+    tails: &mut InlineRuntimeTails<'_>,
 ) -> Option<String> {
-    let mut members = BTreeSet::new();
-    for item in renamed.iter() {
-        members.extend(crate::plan::cost::runtime_members(&item.js));
-    }
-    members.extend(crate::plan::cost::runtime_members(wide_bv_js));
-    members.extend(crate::plan::cost::runtime_members(classes_js));
-    for tail in extra_tails {
-        members.extend(crate::plan::cost::runtime_members(tail));
-    }
     if members.is_empty() {
         return None;
     }
@@ -709,35 +871,46 @@ fn prepare_inline_runtime(
 
     let minify_runtime = opts.link.minify != crate::opts::MinifyMode::Off;
     if minify_runtime {
-        let has_bare = renamed
-            .iter()
-            .any(|item| has_bare_rt_ref(&item.js, &direct))
-            || has_bare_rt_ref(wide_bv_js, &direct)
-            || has_bare_rt_ref(classes_js, &direct)
-            || extra_tails
-                .iter()
-                .any(|tail| has_bare_rt_ref(tail, &direct));
+        let extra_tails = [
+            tails.wide_bv_js.as_str(),
+            tails.classes_js.as_str(),
+            tails.exports_js,
+            tails.chunk_reg_js,
+            tails.test_main_js.unwrap_or(""),
+        ];
+        let has_bare = {
+            let refs = prepared.as_refs();
+            items_have_bare_rt_ref(&refs, &direct)
+                || extra_tails
+                    .iter()
+                    .any(|tail| has_bare_rt_ref(tail, &direct))
+        };
         if !has_bare {
-            let mut program_idents: BTreeSet<String> = BTreeSet::new();
-            for item in renamed.iter() {
-                collect_idents_into(&item.js, &mut program_idents);
-            }
-            collect_idents_into(wide_bv_js, &mut program_idents);
-            collect_idents_into(classes_js, &mut program_idents);
-            for tail in extra_tails {
-                collect_idents_into(tail, &mut program_idents);
-            }
+            let program_idents = {
+                let refs = prepared.as_refs();
+                collect_program_idents(&refs, &extra_tails)
+            };
             return match crate::runtime_emit::emit_inline_direct_prelude_with_box_sym(
                 &direct,
                 &program_idents,
                 box_sym_mode,
             ) {
                 Ok(prelude) if !prelude.source.is_empty() => {
-                    for item in renamed.iter_mut() {
-                        rewrite_rt_member_calls_in_item(item, &prelude.member_idents);
+                    let owned_items = prepared.make_owned();
+                    let member_idents = &prelude.member_idents;
+                    if owned_items.len() > 1 && crate::par::num_threads() > 1 {
+                        crate::par::for_each_mut(owned_items, |item| {
+                            rewrite_rt_member_calls_in_item(item, member_idents);
+                        });
+                    } else {
+                        for item in owned_items.iter_mut() {
+                            rewrite_rt_member_calls_in_item(item, member_idents);
+                        }
                     }
-                    *wide_bv_js = rewrite_rt_member_calls_str(wide_bv_js, &prelude.member_idents);
-                    *classes_js = rewrite_rt_member_calls_str(classes_js, &prelude.member_idents);
+                    *tails.wide_bv_js =
+                        rewrite_rt_member_calls_str(tails.wide_bv_js, member_idents);
+                    *tails.classes_js =
+                        rewrite_rt_member_calls_str(tails.classes_js, member_idents);
                     Some(prelude.source)
                 }
                 Ok(_) => None,
@@ -766,23 +939,87 @@ fn prepare_inline_runtime(
     }
 }
 
-fn prepend_prelude(prelude: &str, text: &mut String, starts: &mut [u32]) {
-    let prelude_lines = prelude.bytes().filter(|&b| b == b'\n').count() as u32;
-    for start in starts {
-        *start += prelude_lines;
+fn items_have_bare_rt_ref(items: &[&LinkItem], direct: &BTreeSet<String>) -> bool {
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 64 {
+        return items.iter().any(|item| has_bare_rt_ref(&item.js, direct));
     }
-    let mut combined = String::with_capacity(prelude.len() + text.len());
-    combined.push_str(prelude);
-    combined.push_str(text);
-    *text = combined;
-}
-
-fn collect_idents_into(source: &str, out: &mut BTreeSet<String>) {
-    crate::jslex::for_each_non_trivia_token(source, |tok, text| {
-        if tok.kind == TokenKind::Ident && !out.contains(text) {
-            out.insert(text.to_owned());
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let found = AtomicBool::new(false);
+    crate::par::map(&chunks, |chunk| {
+        for &item in *chunk {
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            if has_bare_rt_ref(&item.js, direct) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     });
+    found.load(Ordering::Relaxed)
+}
+
+fn collect_idents_borrowed<'a>(source: &'a str, out: &mut BTreeSet<&'a str>) {
+    crate::jslex::for_each_non_trivia_token(source, |tok, text| {
+        if tok.kind == TokenKind::Ident {
+            out.insert(text);
+        }
+    });
+}
+
+fn collect_program_idents(items: &[&LinkItem], extra_slices: &[&str]) -> BTreeSet<String> {
+    let workers = crate::par::num_threads();
+    if workers <= 1 || items.len() <= 32 {
+        let mut borrowed = BTreeSet::new();
+        for item in items {
+            collect_idents_borrowed(&item.js, &mut borrowed);
+        }
+        for &slice in extra_slices {
+            collect_idents_borrowed(slice, &mut borrowed);
+        }
+        return borrowed.into_iter().map(str::to_owned).collect();
+    }
+    let chunks = byte_balanced_item_chunks(items, workers);
+    let partials: Vec<BTreeSet<&str>> = crate::par::map(&chunks, |chunk| {
+        let mut local = BTreeSet::new();
+        for &item in *chunk {
+            collect_idents_borrowed(&item.js, &mut local);
+        }
+        local
+    });
+    let mut merged: BTreeSet<&str> = BTreeSet::new();
+    for partial in partials {
+        merged.extend(partial);
+    }
+    for &slice in extra_slices {
+        collect_idents_borrowed(slice, &mut merged);
+    }
+    merged.into_iter().map(str::to_owned).collect()
+}
+
+fn byte_balanced_item_chunks<'a>(
+    items: &'a [&'a LinkItem],
+    workers: usize,
+) -> Vec<&'a [&'a LinkItem]> {
+    let total_bytes: usize = items.iter().map(|item| item.js.len()).sum();
+    let target = (total_bytes / (workers * 8)).max(16 * 1024);
+    let mut weighted: Vec<(usize, &'a [&'a LinkItem])> = Vec::with_capacity(workers * 8 + 1);
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        acc += item.js.len();
+        if acc >= target {
+            weighted.push((acc, &items[start..=idx]));
+            start = idx + 1;
+            acc = 0;
+        }
+    }
+    if start < items.len() {
+        weighted.push((acc, &items[start..]));
+    }
+    weighted.sort_by(|a, b| b.0.cmp(&a.0));
+    weighted.into_iter().map(|(_, chunk)| chunk).collect()
 }
 
 fn is_mutation_punct(punct: &str) -> bool {
@@ -1022,13 +1259,40 @@ fn adjust_column(line: u32, original: u32, replacements: &[ColReplacement]) -> u
     u32::try_from(i64::from(original) + delta).expect("a generated column stays nonnegative")
 }
 
+fn push_hex_u64(out: &mut String, value: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    for (idx, slot) in buf.iter_mut().enumerate() {
+        let shift = (15 - idx) * 4;
+        *slot = HEX[((value >> shift) & 0xf) as usize];
+    }
+    out.push_str(std::str::from_utf8(&buf).expect("invariant: ASCII hex"));
+}
+
+fn push_hex_u128(out: &mut String, value: u128) {
+    push_hex_u64(out, (value >> 64) as u64);
+    push_hex_u64(out, value as u64);
+}
+
 pub(super) fn root_identity(item: &LinkItem) -> String {
     match item.jir.summary().and_then(|summary| summary.key.item) {
-        Some(item) => format!(
-            "rust:{:016x}:{:016x}:{:032x}",
-            item.definition.crate_id, item.definition.local_hash, item.instantiation
-        ),
-        None => format!("export:{}", item.name),
+        Some(item) => {
+            let mut out = String::with_capacity(5 + 16 + 1 + 16 + 1 + 32);
+            out.push_str("rust:");
+            push_hex_u64(&mut out, item.definition.crate_id);
+            out.push(':');
+            push_hex_u64(&mut out, item.definition.local_hash);
+            out.push(':');
+            push_hex_u128(&mut out, item.instantiation);
+            out
+        }
+        None => {
+            let name = item.name.as_str();
+            let mut out = String::with_capacity(7 + name.len());
+            out.push_str("export:");
+            out.push_str(name);
+            out
+        }
     }
 }
 
@@ -1050,34 +1314,55 @@ fn test_main_export(opts: &Opts, unit: &Unit<'_>) -> Option<String> {
     ))
 }
 
-fn artifact_records(
-    dcx: &Sink,
+struct FinalizeUnitContext<'a> {
+    starts: &'a [u32],
+    renames: &'a BTreeMap<String, String>,
+    extra_slices: &'a [&'a str],
+    non_inline_members: Option<BTreeSet<String>>,
+    synthesized_test_main: bool,
+}
+
+fn build_item_bytes(items: &[&LinkItem]) -> BTreeMap<JsName, usize> {
+    items
+        .iter()
+        .map(|item| (item.name.clone(), item.js.len()))
+        .collect()
+}
+
+fn build_runtime_requirement(opts: &Opts, members: BTreeSet<String>) -> Option<RuntimeRequirement> {
+    if members.is_empty() {
+        return None;
+    }
+    let helpers = crate::plan::cost::helper_bytes();
+    let (direct, external): (BTreeSet<_>, BTreeSet<_>) = members
+        .into_iter()
+        .partition(|member| helpers.contains_key(member));
+    Some(RuntimeRequirement {
+        module: opts.esm_shim_module().map(str::to_owned),
+        source_sha256: crate::plan::cost::runtime_source_sha256(),
+        closure: crate::plan::cost::helper_closure(&direct),
+        direct,
+        external,
+        artifact: None,
+    })
+}
+
+fn build_program_metadata(
     opts: &Opts,
     unit: &Unit<'_>,
-    text: &str,
-    renames: &BTreeMap<String, String>,
-    sidecars: &[EmittedSidecar],
-    synthesized_test_main: bool,
-) -> BTreeMap<String, Artifact> {
-    let mut artifacts = BTreeMap::new();
-    let UnitDest::File(path) = &unit.dest else {
-        return artifacts;
-    };
-    let file = match ArtifactPath::from_file_name(path) {
-        Ok(file) => file,
-        Err(_) => {
-            dcx.err("artifact output needs a UTF-8 file name");
-            return artifacts;
-        }
-    };
-    let mut program = Artifact::new(ArtifactKind::Program, text.as_bytes());
+    renamed_refs: &[&LinkItem],
+    ctx: &FinalizeUnitContext<'_>,
+) -> ProgramMetadata {
+    let mut imports = BTreeMap::new();
+    let mut items = BTreeSet::new();
+    let mut exports = BTreeSet::new();
     // Every compiler-generated import stores its module specifier as the item's debug path.
     // This holds for extern imports, DOM imports, the runtime, and cross-chunk imports.
     for item in &unit.items {
         if item.kind == ItemKind::Import {
-            program.imports.insert(item.debug_path.clone(), None);
+            imports.insert(item.debug_path.clone(), None);
         } else {
-            program.items.insert(root_identity(item));
+            items.insert(root_identity(item));
         }
         if item.linkage.is_exported() {
             match ExportWireName::parse(export_name_of(item)) {
@@ -1085,18 +1370,18 @@ fn artifact_records(
                     is_default: true, ..
                 }
                 | ExportWireName::DefaultItem(_) => {
-                    program.exports.insert("default".to_owned());
+                    exports.insert("default".to_owned());
                 }
                 ExportWireName::Class {
                     name,
                     is_default: false,
                     ..
                 } => {
-                    program.exports.insert(name.to_owned());
+                    exports.insert(name.to_owned());
                 }
                 ExportWireName::Plain(_) => {
-                    program.exports.insert(
-                        renames
+                    exports.insert(
+                        ctx.renames
                             .get(item.name.as_str())
                             .cloned()
                             .unwrap_or_else(|| item.name.to_string()),
@@ -1105,58 +1390,323 @@ fn artifact_records(
             }
         }
         if unit.exports.contains(&item.name) {
-            program.exports.insert(
-                renames
+            exports.insert(
+                ctx.renames
                     .get(item.name.as_str())
                     .cloned()
                     .unwrap_or_else(|| item.name.to_string()),
             );
         }
     }
-    if synthesized_test_main {
-        program.exports.insert("main".to_owned());
+    if ctx.synthesized_test_main {
+        exports.insert("main".to_owned());
     }
-    for spec in collect_dynamic_relative_imports(text) {
-        program.imports.entry(spec).or_insert(None);
+    let mut dynamic_imports = BTreeSet::new();
+    for item in renamed_refs {
+        collect_dynamic_relative_imports_into(&item.js, &mut dynamic_imports);
     }
-    if opts.runtime_mode() != RuntimeMode::Inline {
-        let members = crate::plan::cost::runtime_members(text);
-        if !members.is_empty() {
-            let helpers = crate::plan::cost::helper_bytes();
-            let (direct, external): (BTreeSet<_>, BTreeSet<_>) = members
-                .into_iter()
-                .partition(|member| helpers.contains_key(member));
-            program.runtime = Some(RuntimeRequirement {
-                module: opts.esm_shim_module().map(str::to_owned),
-                source_sha256: crate::plan::cost::runtime_source_sha256(),
-                closure: crate::plan::cost::helper_closure(&direct),
-                direct,
-                external,
-                artifact: None,
-            });
+    for &slice in ctx.extra_slices {
+        collect_dynamic_relative_imports_into(slice, &mut dynamic_imports);
+    }
+    for spec in dynamic_imports {
+        imports.entry(spec).or_insert(None);
+    }
+    let runtime = if opts.runtime_mode() != RuntimeMode::Inline {
+        ctx.non_inline_members
+            .clone()
+            .and_then(|members| build_runtime_requirement(opts, members))
+    } else {
+        None
+    };
+    ProgramMetadata {
+        imports,
+        items,
+        exports,
+        runtime,
+    }
+}
+
+fn prepare_source_map_plan(dcx: &Sink, path: &Path) -> Option<SourceMapPlan> {
+    let Some(file_name) = path.file_name() else {
+        dcx.err(format!(
+            "cannot write source map for `{}`: path has no file name",
+            path.display()
+        ));
+        return None;
+    };
+    let file = file_name.to_string_lossy().into_owned();
+    let map_name = match ArtifactPath::parse(&format!("{file}.map")) {
+        Ok(name) => name,
+        Err(err) => {
+            dcx.err(format!(
+                "cannot write source map for `{}`: {err}",
+                path.display()
+            ));
+            return None;
         }
+    };
+    let map_path = path.with_file_name(map_name.as_str());
+    Some(SourceMapPlan {
+        file,
+        map_name,
+        map_path,
+    })
+}
+
+fn prepare_declarations(path: &Path, unit: &Unit<'_>) -> Result<PreparedDeclarations, String> {
+    let dts_path = dts_path_for(path);
+    let file_name = ArtifactPath::from_file_name(&dts_path).map_err(|err| {
+        format!(
+            "cannot write declarations for `{}`: {err}",
+            dts_path.display()
+        )
+    })?;
+    let contents = crate::dts::module_dts(&unit.label, &unit.items).into_bytes();
+    Ok(PreparedDeclarations {
+        dts_path,
+        file_name,
+        contents,
+    })
+}
+
+fn write_and_hash_declarations(
+    prep: Result<PreparedDeclarations, String>,
+) -> Result<(ArtifactPath, Artifact), String> {
+    let prep = prep?;
+    fs::write(&prep.dts_path, &prep.contents)
+        .map_err(|err| format!("error writing `{}`: {err}", prep.dts_path.display()))?;
+    let artifact = Artifact::new(ArtifactKind::Declarations, &prep.contents);
+    Ok((prep.file_name, artifact))
+}
+
+fn assemble_artifacts(
+    dcx: &Sink,
+    program_entry: Option<(ArtifactPath, Artifact)>,
+    meta: ProgramMetadata,
+    source_map: Option<(ArtifactPath, Artifact)>,
+    declarations: Option<(ArtifactPath, Artifact)>,
+) -> BTreeMap<String, Artifact> {
+    let mut artifacts = BTreeMap::new();
+    let Some((file, mut program)) = program_entry else {
+        dcx.err("artifact output needs a UTF-8 file name");
+        return artifacts;
+    };
+    program.imports = meta.imports;
+    program.items = meta.items;
+    program.exports = meta.exports;
+    program.runtime = meta.runtime;
+    if let Some((map_name, map_artifact)) = source_map {
+        program.source_map = Some(map_name.as_str().to_owned());
+        artifacts.insert(map_name.into_string(), map_artifact);
     }
-    for sidecar in sidecars {
-        match sidecar.kind {
-            SidecarKind::SourceMap => {
-                program.source_map = Some(sidecar.file_name.as_str().to_owned());
-            }
-            SidecarKind::Declarations => {
-                program.declarations = Some(sidecar.file_name.as_str().to_owned());
-            }
-        }
-        artifacts.insert(
-            sidecar.file_name.as_str().to_owned(),
-            Artifact::new(sidecar.kind.artifact_kind(), &sidecar.bytes),
-        );
+    if let Some((dts_name, dts_artifact)) = declarations {
+        program.declarations = Some(dts_name.as_str().to_owned());
+        artifacts.insert(dts_name.into_string(), dts_artifact);
     }
     artifacts.insert(file.into_string(), program);
     artifacts
 }
 
+fn finalize_unit_outputs(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    unit: &Unit<'_>,
+    text: &mut String,
+    renamed_refs: &[&LinkItem],
+    mut ctx: FinalizeUnitContext<'_>,
+) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
+    let UnitDest::File(path) = &unit.dest else {
+        return (build_item_bytes(renamed_refs), BTreeMap::new());
+    };
+    let source_map_plan = opts
+        .link
+        .source_map
+        .then(|| prepare_source_map_plan(dcx, path))
+        .flatten();
+    let parallel = crate::par::num_threads() > 1;
+    let program_file = ArtifactPath::from_file_name(path).ok();
+
+    let Some(plan) = source_map_plan else {
+        let item_bytes = build_item_bytes(renamed_refs);
+        let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+        let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+        let (dts_outcome, program_entry) = if parallel && dts_prep.is_some() {
+            std::thread::scope(|scope| {
+                let dts_handle = scope.spawn(|| dts_prep.map(write_and_hash_declarations));
+                let program_entry = program_file
+                    .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
+                (
+                    dts_handle.join().expect("dts sidecar worker panicked"),
+                    program_entry,
+                )
+            })
+        } else {
+            let dts_outcome = dts_prep.map(write_and_hash_declarations);
+            let program_entry = program_file
+                .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
+            (dts_outcome, program_entry)
+        };
+        let dts_sidecar = match dts_outcome {
+            Some(Ok(sidecar)) => Some(sidecar),
+            Some(Err(msg)) => {
+                dcx.err(msg);
+                None
+            }
+            None => None,
+        };
+        let artifacts = assemble_artifacts(dcx, program_entry, meta, None, dts_sidecar);
+        return (item_bytes, artifacts);
+    };
+
+    // Stage A: overlap source-map generation with item-byte accounting, metadata extraction, and
+    // `.d.ts` synthesis.
+    let (map_bytes, item_bytes, mut meta, dts_prep) = if parallel {
+        std::thread::scope(|scope| {
+            let sm_handle = scope.spawn(|| {
+                crate::sourcemap::build_bytes(sources, text, renamed_refs, ctx.starts, &plan.file)
+            });
+            let item_bytes = build_item_bytes(renamed_refs);
+            let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+            let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+            let map_bytes = sm_handle.join().expect("source map worker panicked");
+            (map_bytes, item_bytes, meta, dts_prep)
+        })
+    } else {
+        let map_bytes =
+            crate::sourcemap::build_bytes(sources, text, renamed_refs, ctx.starts, &plan.file);
+        let item_bytes = build_item_bytes(renamed_refs);
+        let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+        let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+        (map_bytes, item_bytes, meta, dts_prep)
+    };
+
+    // Stage B: append `//# sourceMappingURL=...` optimistically into the pre-reserved slack so
+    // disk write of `.map`, SHA-256 of `.map`, `.d.ts` write+hash, and SHA-256 of the program all
+    // run concurrently. If writing `.map` fails, truncate back and re-hash on the cold error path.
+    let comment = format!("//# sourceMappingURL={}\n", plan.map_name);
+    let len_before_comment = text.len();
+    text.push_str(&comment);
+    let (map_write_res, map_artifact, dts_outcome, mut program_entry) = if parallel {
+        std::thread::scope(|scope| {
+            let write_handle = scope.spawn(|| fs::write(&plan.map_path, &map_bytes));
+            let hash_map_handle =
+                scope.spawn(|| Artifact::new(ArtifactKind::SourceMap, &map_bytes));
+            let dts_handle =
+                dts_prep.map(|prep| scope.spawn(move || write_and_hash_declarations(prep)));
+            let program_entry = program_file
+                .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
+            let map_write_res = write_handle
+                .join()
+                .expect("source map disk writer panicked");
+            let map_artifact = hash_map_handle
+                .join()
+                .expect("source map hash worker panicked");
+            let dts_outcome = dts_handle.map(|h| h.join().expect("dts sidecar worker panicked"));
+            (map_write_res, map_artifact, dts_outcome, program_entry)
+        })
+    } else {
+        let map_write_res = fs::write(&plan.map_path, &map_bytes);
+        let map_artifact = Artifact::new(ArtifactKind::SourceMap, &map_bytes);
+        let dts_outcome = dts_prep.map(write_and_hash_declarations);
+        let program_entry =
+            program_file.map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
+        (map_write_res, map_artifact, dts_outcome, program_entry)
+    };
+
+    let map_sidecar = match map_write_res {
+        Ok(()) => {
+            let mut comment_imports = BTreeSet::new();
+            collect_dynamic_relative_imports_into(&comment, &mut comment_imports);
+            for spec in comment_imports {
+                meta.imports.entry(spec).or_insert(None);
+            }
+            if opts.runtime_mode() != RuntimeMode::Inline
+                && crate::plan::cost::has_rt_member_candidate(&comment)
+            {
+                if let Some(members) = ctx.non_inline_members.as_mut() {
+                    crate::plan::cost::runtime_members_into(&comment, members);
+                    meta.runtime = build_runtime_requirement(opts, members.clone());
+                }
+            }
+            Some((plan.map_name, map_artifact))
+        }
+        Err(err) => {
+            dcx.err(format!(
+                "error writing `{}`: {err}",
+                plan.map_path.display()
+            ));
+            text.truncate(len_before_comment);
+            if let Some((_, artifact)) = program_entry.as_mut() {
+                *artifact = Artifact::new(ArtifactKind::Program, text.as_bytes());
+            }
+            None
+        }
+    };
+    let dts_sidecar = match dts_outcome {
+        Some(Ok(sidecar)) => Some(sidecar),
+        Some(Err(msg)) => {
+            dcx.err(msg);
+            None
+        }
+        None => None,
+    };
+    let artifacts = assemble_artifacts(dcx, program_entry, meta, map_sidecar, dts_sidecar);
+    (item_bytes, artifacts)
+}
+
+/// Fast conservative pre-check for whether `text` could contain a static relative dynamic
+/// import (`import("./...")` or `import('./...')`).
+///
+/// Guarantees zero false negatives with respect to the full `jslex` scan: returns `true` whenever
+/// `"import"` is followed (after optional ASCII whitespace) by `(`, `/` (possible comment), or any
+/// non-ASCII byte (possible Unicode whitespace/line terminator), and after `(` (plus optional
+/// ASCII whitespace) by `"./`, `'./`, `/`, or any non-ASCII byte.
+fn has_dynamic_import_candidate(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("import") {
+        let after_import = search + rel + 6;
+        let mut i = after_import;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+        }
+        match bytes.get(i).copied() {
+            Some(b'/' | 0x80..=0xff) => return true,
+            Some(b'(') => {
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    i += 1;
+                }
+                match bytes.get(i).copied() {
+                    Some(b'/' | 0x80..=0xff) => return true,
+                    Some(b'"' | b'\'') => {
+                        if bytes.get(i + 1..i + 3) == Some(b"./") {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        search = after_import;
+    }
+    false
+}
+
 /// Scans emitted JavaScript for static relative dynamic imports (`import("./<file>")` or
 /// `import('./<file>')`) so `ArtifactManifest` binds dynamically loaded chunks automatically.
+#[cfg(test)]
 fn collect_dynamic_relative_imports(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_dynamic_relative_imports_into(text, &mut out);
+    out
+}
+
+fn collect_dynamic_relative_imports_into(text: &str, out: &mut BTreeSet<String>) {
     #[derive(Clone, Copy)]
     enum State<'a> {
         Idle,
@@ -1165,7 +1715,9 @@ fn collect_dynamic_relative_imports(text: &str) -> BTreeSet<String> {
         AfterSpecifier(&'a str),
     }
 
-    let mut out = BTreeSet::new();
+    if !has_dynamic_import_candidate(text) {
+        return;
+    }
     let mut state = State::Idle;
     let mut prev_is_dot = false;
     crate::jslex::for_each_non_trivia_token(text, |tok, slice| {
@@ -1190,7 +1742,6 @@ fn collect_dynamic_relative_imports(text: &str) -> BTreeSet<String> {
         };
         prev_is_dot = tok.kind == TokenKind::Punct && matches!(slice, "." | "?.");
     });
-    out
 }
 
 /// The `import * as __rt from "..."` an ES module program calls the runtime shim through.
@@ -1423,82 +1974,6 @@ fn warn_short_fixed_names(dcx: &Sink, items: &[&LinkItem]) {
             ));
         }
     }
-}
-
-/// Writes the `.map` beside the program and returns both the trailing comment and the in-memory
-/// sidecar bytes for artifact hashing.
-///
-/// The comment goes last, as the format requires, and a finished program carries no `rcgjs` footer
-/// for it to collide with — the footer belongs to object files, which never get a map because
-/// nothing steps through an intermediate.
-fn write_source_map(
-    dcx: &Sink,
-    sources: &BTreeMap<String, String>,
-    path: &Path,
-    program: &str,
-    items: &[&LinkItem],
-    starts: &[u32],
-) -> Option<(String, EmittedSidecar)> {
-    let Some(file_name) = path.file_name() else {
-        dcx.err(format!(
-            "cannot write source map for `{}`: path has no file name",
-            path.display()
-        ));
-        return None;
-    };
-    let file = file_name.to_string_lossy().into_owned();
-    let map_name = match ArtifactPath::parse(&format!("{file}.map")) {
-        Ok(name) => name,
-        Err(err) => {
-            dcx.err(format!(
-                "cannot write source map for `{}`: {err}",
-                path.display()
-            ));
-            return None;
-        }
-    };
-    let map_path = path.with_file_name(map_name.as_str());
-
-    let json = crate::sourcemap::build(sources, program, items, starts, &file);
-    if let Err(err) = fs::write(&map_path, json.as_bytes()) {
-        dcx.err(format!("error writing `{}`: {err}", map_path.display()));
-        return None;
-    }
-    let comment = format!("//# sourceMappingURL={map_name}\n");
-    Some((
-        comment,
-        EmittedSidecar {
-            kind: SidecarKind::SourceMap,
-            file_name: map_name,
-            bytes: json.into_bytes(),
-        },
-    ))
-}
-
-/// Writes the `.d.ts` / `.d.mts` declaration sidecar beside `path` and returns its in-memory
-/// bytes for artifact hashing.
-fn write_declarations(dcx: &Sink, path: &Path, unit: &Unit<'_>) -> Option<EmittedSidecar> {
-    let dts_path = dts_path_for(path);
-    let file_name = match ArtifactPath::from_file_name(&dts_path) {
-        Ok(name) => name,
-        Err(err) => {
-            dcx.err(format!(
-                "cannot write declarations for `{}`: {err}",
-                dts_path.display()
-            ));
-            return None;
-        }
-    };
-    let contents = crate::dts::module_dts(&unit.label, &unit.items);
-    if let Err(err) = fs::write(&dts_path, contents.as_bytes()) {
-        dcx.err(format!("error writing `{}`: {err}", dts_path.display()));
-        return None;
-    }
-    Some(EmittedSidecar {
-        kind: SidecarKind::Declarations,
-        file_name,
-        bytes: contents.into_bytes(),
-    })
 }
 
 /// Declaration sidecar path for a printed program or chunk (`*.mjs` → `*.d.mts`, else `*.d.ts`).
@@ -2668,6 +3143,10 @@ assert.strictEqual(bare('ok'), 'ok');
         );
         assert_eq!(renamed_esm[0].js, "var $r1;\n");
         assert_eq!(renamed_esm[0].map.segments[0].col, 4);
+        assert!(matches!(
+            renamed_esm[0].jir,
+            crate::item::LinkJir::Synthesized
+        ));
         assert_eq!(renamed_esm[1].js, "// hi\nvar $__mires_i64_hi = 0;\n");
         assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
 
@@ -2935,5 +3414,237 @@ assert.strictEqual(bare('ok'), 'ok');
             select_box_sym_mode(&opt_inline, 1, &plain_unit),
             BoxSymMode::NonEnumerable
         );
+    }
+
+    #[test]
+    fn fast_dynamic_import_precheck_matches_full_lexer_on_edge_cases() {
+        fn ref_collect(text: &str) -> BTreeSet<String> {
+            #[derive(Clone, Copy)]
+            enum State<'a> {
+                Idle,
+                AfterImport,
+                AfterOpenParen,
+                AfterSpecifier(&'a str),
+            }
+            let mut out = BTreeSet::new();
+            let mut state = State::Idle;
+            let mut prev_is_dot = false;
+            crate::jslex::for_each_non_trivia_token(text, |tok, slice| {
+                state = match (state, tok.kind, slice) {
+                    (State::AfterImport, TokenKind::Punct, "(") => State::AfterOpenParen,
+                    (State::AfterOpenParen, TokenKind::String, lit) => State::AfterSpecifier(lit),
+                    (State::AfterSpecifier(lit), TokenKind::Punct, ")" | ",") => {
+                        if let Some(unquoted) = lit
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .or_else(|| lit.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        {
+                            if unquoted.len() > 2
+                                && unquoted.starts_with("./")
+                                && !unquoted.contains('\\')
+                            {
+                                out.insert(unquoted.to_owned());
+                            }
+                        }
+                        State::Idle
+                    }
+                    (_, TokenKind::Ident, "import") if !prev_is_dot => State::AfterImport,
+                    _ => State::Idle,
+                };
+                prev_is_dot = tok.kind == TokenKind::Punct && matches!(slice, "." | "?.");
+            });
+            out
+        }
+
+        // Fast-skip negatives: zero `jslex` needed.
+        for negative in [
+            "",
+            "function important(x) { return x + 1; }\n",
+            "import * as __rt from \"./shim.js\";\n",
+            "import { a, b } from './shared.mjs';\n",
+            "const p = import(\"node:fs\");\n",
+            "const q = import('../parent.mjs');\n",
+            "const r = import(dynamicPath);\n",
+        ] {
+            assert!(
+                !has_dynamic_import_candidate(negative),
+                "unexpected candidate hit for `{negative}`"
+            );
+            assert!(ref_collect(negative).is_empty());
+            assert!(collect_dynamic_relative_imports(negative).is_empty());
+        }
+
+        let cases = [
+            "// import(\"./commented.mjs\")\n",
+            "/* import('./block.mjs') */\n",
+            "const s = \"import(\\\"./in_double.mjs\\\")\";\n",
+            "const t = 'import(\"./in_single.mjs\")';\n",
+            "const tpl = `import(\"./in_tpl.mjs\") ${import(\"./inside_tpl.mjs\")}`;\n",
+            "foo.import(\"./method.mjs\");\n",
+            "foo?.import('./opt.mjs');\n",
+            "import(\"./chunk.mjs\");\n",
+            "import ( './a.mjs' );\n",
+            "import /* c */ (\"./after_comment.mjs\");\n",
+            "import( /* c */ './before_spec.mjs' );\n",
+            "import\u{00a0}(\"./after_nbsp.mjs\");\n",
+            "import(\u{2028}\"./after_ls.mjs\");\n",
+            "import(\"./\");\n",
+            "import(\"./esc\\\\a.mjs\");\n",
+            "import(import(\"./nested.mjs\"));\n",
+            "import(\"foo\" + import(\"./second.mjs\"));\n",
+            "0nimport(\"./after_bigint.mjs\");\n",
+        ];
+        for case in cases {
+            assert_eq!(
+                collect_dynamic_relative_imports(case),
+                ref_collect(case),
+                "mismatch on `{case}`"
+            );
+        }
+        let combined = cases.concat();
+        assert_eq!(
+            collect_dynamic_relative_imports(&combined),
+            ref_collect(&combined)
+        );
+    }
+
+    #[test]
+    fn fast_root_identity_matches_formatted_hex() {
+        use rcgjs_object::jir::semantic::{DefinitionId, ItemId};
+
+        let plain = make_exported_fn(
+            "my_export".to_owned(),
+            "function my_export(){}\n".to_owned(),
+        );
+        assert_eq!(root_identity(&plain), "export:my_export");
+
+        for (crate_id, local_hash, instantiation) in [
+            (0u64, 0u64, 0u128),
+            (u64::MAX, u64::MAX, u128::MAX),
+            (
+                0x0123_4567_89ab_cdef,
+                0x0000_00ff_dead_beef,
+                0x0011_2233_4455_6677_8899_aabb_ccdd_eeff,
+            ),
+        ] {
+            let mut item = make_exported_fn("f".to_owned(), "function f(){}\n".to_owned());
+            item.jir =
+                crate::item::LinkJir::from_summary(crate::jir::ItemSummary::synthetic_available(
+                    JsName::new("f".to_owned()),
+                    Some(ItemId {
+                        definition: DefinitionId {
+                            crate_id,
+                            local_hash,
+                        },
+                        instantiation,
+                    }),
+                ));
+            assert_eq!(
+                root_identity(&item),
+                format!("rust:{crate_id:016x}:{local_hash:016x}:{instantiation:032x}")
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_sidecar_emission_and_source_map_write_error_rollback() {
+        let dir = temp_dir("sidecar-emit");
+        let out_path = dir.join("bundle.mjs");
+        let mut run_fn = make_exported_fn(
+            "run".to_owned(),
+            "function run(x) {\n  return __rt.bstr_in(x);\n}\n".to_owned(),
+        );
+        run_fn.map = ItemMap {
+            sources: vec!["src/main.rs".to_owned()],
+            names: vec!["run".to_owned()],
+            segments: vec![crate::item::MapSegment {
+                line: 0,
+                col: 0,
+                source: 0,
+                src_line: 1,
+                src_col: 0,
+                name: Some(0),
+            }],
+        };
+        let sources = BTreeMap::from([("src/main.rs".to_owned(), "pub fn run() {}\n".to_owned())]);
+        let opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::External {
+                shim_module: "./shim.mjs".to_owned(),
+            },
+            source_map: true,
+            dts: true,
+            ..LinkOpts::default()
+        });
+
+        let dcx = Sink::new();
+        let printed = print_units_with_opts(
+            &dcx,
+            &opts,
+            &sources,
+            &[Unit {
+                label: "bundle".to_owned(),
+                dest: UnitDest::File(out_path.clone()),
+                items: vec![&run_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+                test_main: None,
+            }],
+            true,
+        );
+        assert_eq!(dcx.errors(), 0);
+        let unit = &printed[0];
+        assert!(unit.text.ends_with("//# sourceMappingURL=bundle.mjs.map\n"));
+        assert!(unit.text.contains("__rt._bv_enable;"));
+        let map_disk = fs::read(dir.join("bundle.mjs.map")).expect("read .map");
+        let dts_disk = fs::read(dir.join("bundle.d.mts")).expect("read .d.mts");
+        assert_eq!(
+            unit.artifacts["bundle.mjs"].sha256,
+            mires_jsast::artifact::Sha256Hex::digest(unit.text.as_bytes())
+        );
+        assert_eq!(
+            unit.artifacts["bundle.mjs.map"].sha256,
+            mires_jsast::artifact::Sha256Hex::digest(&map_disk)
+        );
+        assert_eq!(
+            unit.artifacts["bundle.d.mts"].sha256,
+            mires_jsast::artifact::Sha256Hex::digest(&dts_disk)
+        );
+        let rt = unit.artifacts["bundle.mjs"]
+            .runtime
+            .as_ref()
+            .expect("external runtime requirement");
+        assert!(rt.direct.contains("bstr_in"));
+        assert!(rt.direct.contains("_bv_enable"));
+
+        // Missing parent directory triggers `.map` write failure rollback: no trailing comment,
+        // no `source_map` artifact, and program SHA-256 matches the rolled-back text.
+        let bad_path = dir.join("missing_parent").join("bundle.mjs");
+        let dcx_err = Sink::new();
+        let printed_err = print_units_with_opts(
+            &dcx_err,
+            &opts,
+            &sources,
+            &[Unit {
+                label: "bundle".to_owned(),
+                dest: UnitDest::File(bad_path),
+                items: vec![&run_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+                test_main: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx_err.errors(), 2, "expected .map and .d.mts write errors");
+        let err_unit = &printed_err[0];
+        assert!(!err_unit.text.contains("sourceMappingURL"));
+        assert!(err_unit.artifacts["bundle.mjs"].source_map.is_none());
+        assert!(err_unit.artifacts["bundle.mjs"].declarations.is_none());
+        assert_eq!(
+            err_unit.artifacts["bundle.mjs"].sha256,
+            mires_jsast::artifact::Sha256Hex::digest(err_unit.text.as_bytes())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

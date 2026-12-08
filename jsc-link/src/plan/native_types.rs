@@ -38,7 +38,7 @@ use rcgjs_object::jir::semantic::{
 };
 use rcgjs_object::jir::types::{
     AdtKind, AllocatorIdentity, FieldKey, NominalAbi, PinnedBoundary, RepresentationCandidate,
-    TypeId, TypeKind, TypeTable, TypeWalk,
+    TypeDescriptor, TypeId, TypeKind, TypeTable, TypeWalk,
 };
 
 use crate::analysis::type_escape::TypeTableKey;
@@ -611,21 +611,103 @@ fn deref_candidate(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandi
 /// Monotone per-`TypeTable` visited caches for `audit_reachable_items`.
 ///
 /// Each `disqualified_*` set only grows during an audit pass, so once a `TypeId` (and every type
-/// transitively reachable from it via `TypeWalk::WithAdtArgs`) has been visited for a given
+/// transitively reachable from it under a given [`TypeWalk`]) has been visited for a given
 /// disqualification predicate in a given `TypeTable`, re-visiting it cannot discover any new type.
+/// `contains_iter_by_value` caches the pure boolean by-value iterator containment query for the
+/// pass's immutable `active_iter_types`.
 #[derive(Default)]
 struct AuditTypeMemo {
     all_maps: HashMap<TypeTableKey, HashSet<TypeId>>,
     all_boxes: HashMap<TypeTableKey, HashSet<TypeId>>,
+    iter_maps_by_value: HashMap<TypeTableKey, HashSet<TypeId>>,
+    iter_maps_with_adt_args: HashMap<TypeTableKey, HashSet<TypeId>>,
+    contains_iter_by_value: HashMap<TypeTableKey, HashMap<TypeId, bool>>,
 }
 
-/// Visits `ty` and every non-ZST type transitively reachable via `TypeWalk::WithAdtArgs`, skipping
-/// any `TypeId` already recorded in `visited`. Because `visited` is updated only when a node and
-/// all of its children are scheduled onto `stack`, skipping an already-visited node is exact
-/// whenever `f` populates a monotone set.
+#[derive(Clone, Copy)]
+enum ZstPolicy {
+    /// Zero-sized marker types (`PhantomData<BTreeMap<K, V>>`, `serde`'s `MapVisitor`, etc.)
+    /// carry no runtime value of their type arguments and must not disqualify `BTreeMap`/`Box`.
+    SkipChildren,
+    /// Match [`TypeTable::visit_types`] unconditionally.
+    Traverse,
+}
+
+fn for_each_walk_child(desc: &TypeDescriptor, walk: TypeWalk, mut push: impl FnMut(TypeId)) {
+    let follow_ptrs = matches!(walk, TypeWalk::ThroughPointers | TypeWalk::WithAdtArgs);
+    let follow_adt_args = matches!(walk, TypeWalk::WithAdtArgs);
+    match &desc.kind {
+        TypeKind::Tuple(elements) => {
+            for &elem in elements.iter().rev() {
+                push(elem);
+            }
+        }
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) | TypeKind::Pattern(element) => {
+            push(*element)
+        }
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            if follow_ptrs {
+                push(*pointee);
+            }
+        }
+        TypeKind::Adt { args, kind, .. } => {
+            match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for field in fields.iter().rev() {
+                        push(field.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants.iter().rev() {
+                        for field in variant.fields.iter().rev() {
+                            push(field.ty);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
+            }
+            if follow_adt_args {
+                for &arg in args.iter().rev() {
+                    push(arg);
+                }
+            }
+        }
+        TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+            for &upvar in upvars.iter().rev() {
+                push(upvar);
+            }
+        }
+        TypeKind::Coroutine(coro) => {
+            for saved in coro.saved_locals.iter().rev() {
+                push(saved.ty);
+            }
+            for &upvar in coro.upvars.iter().rev() {
+                push(upvar);
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_) => {}
+    }
+}
+
+/// Visits `ty` and every type transitively reachable under `walk` / `zst_policy`, skipping any
+/// `TypeId` already recorded in `visited`. Because `visited` is updated only when a node and all
+/// of its children are scheduled onto `stack`, skipping an already-visited node is exact whenever
+/// `f` populates a monotone set.
 fn visit_types_with_memo(
     table: &TypeTable,
     ty: TypeId,
+    walk: TypeWalk,
+    zst_policy: ZstPolicy,
     visited: &mut HashSet<TypeId>,
     f: &mut impl FnMut(TypeId),
 ) {
@@ -638,97 +720,157 @@ fn visit_types_with_memo(
         let Some(descriptor) = table.get(current) else {
             continue;
         };
-        // Zero-sized marker types (`PhantomData<BTreeMap<K, V>>`, `serde`'s `MapVisitor`, etc.)
-        // carry no runtime value of their type arguments and must not disqualify `BTreeMap`/`Box`.
-        if descriptor.layout.is_zst() {
+        if matches!(zst_policy, ZstPolicy::SkipChildren) && descriptor.layout.is_zst() {
             continue;
         }
-        let mut push = |child: TypeId| {
+        for_each_walk_child(descriptor, walk, |child| {
             if visited.insert(child) {
                 stack.push(child);
             }
-        };
-        match &descriptor.kind {
-            TypeKind::Tuple(elements) => {
-                for &elem in elements.iter().rev() {
-                    push(elem);
-                }
-            }
-            TypeKind::Array { element, .. }
-            | TypeKind::Slice(element)
-            | TypeKind::Pattern(element) => push(*element),
-            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                push(*pointee);
-            }
-            TypeKind::Adt { args, kind, .. } => {
-                match kind {
-                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                        for field in fields.iter().rev() {
-                            push(field.ty);
-                        }
-                    }
-                    AdtKind::Enum { variants, .. } => {
-                        for variant in variants.iter().rev() {
-                            for field in variant.fields.iter().rev() {
-                                push(field.ty);
-                            }
-                        }
-                    }
-                    AdtKind::Opaque => {}
-                }
-                for &arg in args.iter().rev() {
-                    push(arg);
-                }
-            }
-            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-                for &upvar in upvars.iter().rev() {
-                    push(upvar);
-                }
-            }
-            TypeKind::Coroutine(coro) => {
-                for saved in coro.saved_locals.iter().rev() {
-                    push(saved.ty);
-                }
-                for &upvar in coro.upvars.iter().rev() {
-                    push(upvar);
-                }
-            }
-            TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
-            | TypeKind::Str
-            | TypeKind::Never
-            | TypeKind::Opaque
-            | TypeKind::FnDef { .. }
-            | TypeKind::FnPtr { .. }
-            | TypeKind::Dynamic { .. }
-            | TypeKind::Foreign(_) => {}
-        }
+        });
     }
 }
 
 impl AuditTypeMemo {
     fn collect_boxes(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
         let visited = self.all_boxes.entry(TypeTableKey::of(table)).or_default();
-        visit_types_with_memo(table, ty, visited, &mut |current| {
-            let peeled = table.peeled(current);
-            if table
-                .get(peeled)
-                .is_some_and(|desc| desc.candidate() == RepresentationCandidate::Box)
-            {
-                out.insert(peeled);
-            }
-        });
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::WithAdtArgs,
+            ZstPolicy::SkipChildren,
+            visited,
+            &mut |current| {
+                let peeled = table.peeled(current);
+                if table
+                    .get(peeled)
+                    .is_some_and(|desc| desc.candidate() == RepresentationCandidate::Box)
+                {
+                    out.insert(peeled);
+                }
+            },
+        );
     }
 
     fn collect_collections(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
         let visited = self.all_maps.entry(TypeTableKey::of(table)).or_default();
-        visit_types_with_memo(table, ty, visited, &mut |current| {
-            if let Some((_, id)) = map::collection_kind_of(table, current) {
-                out.insert(id);
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::WithAdtArgs,
+            ZstPolicy::SkipChildren,
+            visited,
+            &mut |current| {
+                if let Some((_, id)) = map::collection_kind_of(table, current) {
+                    out.insert(id);
+                }
+            },
+        );
+    }
+
+    fn collect_iter_maps_by_value(
+        &mut self,
+        table: &TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, TypeId>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        if active_iter_types.is_empty() {
+            return;
+        }
+        let visited = self
+            .iter_maps_by_value
+            .entry(TypeTableKey::of(table))
+            .or_default();
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::ByValue,
+            ZstPolicy::Traverse,
+            visited,
+            &mut |current| {
+                let peeled = table.peeled(current);
+                if let Some(&map_ty) = active_iter_types.get(&peeled) {
+                    out.insert(map_ty);
+                }
+            },
+        );
+    }
+
+    fn collect_iter_maps_with_adt_args(
+        &mut self,
+        table: &TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, TypeId>,
+        out: &mut BTreeSet<TypeId>,
+    ) {
+        if active_iter_types.is_empty() {
+            return;
+        }
+        let visited = self
+            .iter_maps_with_adt_args
+            .entry(TypeTableKey::of(table))
+            .or_default();
+        visit_types_with_memo(
+            table,
+            ty,
+            TypeWalk::WithAdtArgs,
+            ZstPolicy::Traverse,
+            visited,
+            &mut |current| {
+                let peeled = table.peeled(current);
+                if let Some(&map_ty) = active_iter_types.get(&peeled) {
+                    out.insert(map_ty);
+                }
+            },
+        );
+    }
+
+    fn contains_iter_map(
+        &mut self,
+        table: &TypeTable,
+        ty: TypeId,
+        active_iter_types: &BTreeMap<TypeId, TypeId>,
+    ) -> bool {
+        if active_iter_types.is_empty() {
+            return false;
+        }
+        let cache = self
+            .contains_iter_by_value
+            .entry(TypeTableKey::of(table))
+            .or_default();
+        if let Some(&cached) = cache.get(&ty) {
+            return cached;
+        }
+        let mut seen = HashSet::new();
+        seen.insert(ty);
+        let mut stack = vec![ty];
+        while let Some(current) = stack.pop() {
+            if let Some(&cached) = cache.get(&current) {
+                if cached {
+                    cache.insert(ty, true);
+                    return true;
+                }
+                continue;
             }
-        });
+            let peeled = table.peeled(current);
+            if active_iter_types.contains_key(&peeled) {
+                cache.insert(ty, true);
+                return true;
+            }
+            let Some(descriptor) = table.get(current) else {
+                continue;
+            };
+            for_each_walk_child(descriptor, TypeWalk::ByValue, |child| {
+                if seen.insert(child) {
+                    stack.push(child);
+                }
+            });
+        }
+        for visited in seen {
+            cache.insert(visited, false);
+        }
+        false
     }
 }
 
@@ -1158,24 +1300,6 @@ fn collect_const_tree_links<'a>(
     }
 }
 
-fn collect_contained_iter_maps(
-    table: &TypeTable,
-    ty: TypeId,
-    walk: TypeWalk,
-    active_iter_types: &BTreeMap<TypeId, TypeId>,
-    out: &mut BTreeSet<TypeId>,
-) {
-    if active_iter_types.is_empty() {
-        return;
-    }
-    table.visit_types(ty, walk, &mut |current| {
-        let peeled = table.peeled(current);
-        if let Some(&map_ty) = active_iter_types.get(&peeled) {
-            out.insert(map_ty);
-        }
-    });
-}
-
 fn deref_iter_map(
     table: &TypeTable,
     ty: TypeId,
@@ -1599,10 +1723,9 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             if let Some(body) = item.jir.body() {
                 let mut record_ty = |ty: TypeId| {
                     memo.collect_collections(types, ty, &mut audit.disqualified_maps);
-                    collect_contained_iter_maps(
+                    memo.collect_iter_maps_with_adt_args(
                         types,
                         ty,
-                        TypeWalk::WithAdtArgs,
                         active_iter_types,
                         &mut audit.disqualified_maps,
                     );
@@ -1686,10 +1809,9 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                     };
                     let mut disqualify_ty = |ty: TypeId| {
                         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
-                        collect_contained_iter_maps(
+                        memo.collect_iter_maps_with_adt_args(
                             types,
                             ty,
-                            TypeWalk::WithAdtArgs,
                             active_iter_types,
                             &mut audit.disqualified_maps,
                         );
@@ -2395,10 +2517,9 @@ fn audit_func(
             if let Some((_, map_ty)) = map::collection_kind_of(types, cell_def.ty) {
                 audit.disqualified_maps.insert(map_ty);
             }
-            collect_contained_iter_maps(
+            memo.collect_iter_maps_by_value(
                 types,
                 cell_def.ty,
-                TypeWalk::ByValue,
                 active_iter_types,
                 &mut audit.disqualified_maps,
             );
@@ -2409,10 +2530,9 @@ fn audit_func(
     let mut lazy_uses: Option<FuncUses<'_>> = None;
     let disqualify_all_maps = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
-        collect_contained_iter_maps(
+        memo.collect_iter_maps_with_adt_args(
             types,
             ty,
-            TypeWalk::WithAdtArgs,
             active_iter_types,
             &mut audit.disqualified_maps,
         );
@@ -2454,20 +2574,18 @@ fn audit_func(
                     // cloning one by baseline fields would read `.range` / `.length`.
                     if let Some(ty) = val_ty(*src) {
                         if matches!(op.kind, OpKind::Copy(_)) {
-                            collect_contained_iter_maps(
+                            memo.collect_iter_maps_by_value(
                                 types,
                                 ty,
-                                TypeWalk::ByValue,
                                 active_iter_types,
                                 &mut audit.disqualified_maps,
                             );
                         }
                     }
                     if let Some(ty) = res_ty {
-                        collect_contained_iter_maps(
+                        memo.collect_iter_maps_by_value(
                             types,
                             ty,
-                            TypeWalk::ByValue,
                             active_iter_types,
                             &mut audit.disqualified_maps,
                         );
@@ -2475,19 +2593,17 @@ fn audit_func(
                 }
                 OpKind::Repeat { v, .. } => {
                     if let Some(ty) = val_ty(*v) {
-                        collect_contained_iter_maps(
+                        memo.collect_iter_maps_by_value(
                             types,
                             ty,
-                            TypeWalk::ByValue,
                             active_iter_types,
                             &mut audit.disqualified_maps,
                         );
                     }
                     if let Some(ty) = res_ty {
-                        collect_contained_iter_maps(
+                        memo.collect_iter_maps_by_value(
                             types,
                             ty,
-                            TypeWalk::ByValue,
                             active_iter_types,
                             &mut audit.disqualified_maps,
                         );
@@ -2594,7 +2710,7 @@ fn audit_func(
                     if let Some(v_ty) = val_ty(*v) {
                         let is_direct_map_or_iter_store = map::collection_kind_of(types, v_ty)
                             .is_some()
-                            || contains_iter_map(types, v_ty, active_iter_types);
+                            || memo.contains_iter_map(types, v_ty, active_iter_types);
                         let is_member_store = if !is_direct_map_or_iter_store {
                             true
                         } else {
@@ -2607,10 +2723,9 @@ fn audit_func(
                             if let Some((_, map_ty)) = map::collection_kind_of(types, v_ty) {
                                 audit.disqualified_maps.insert(map_ty);
                             }
-                            collect_contained_iter_maps(
+                            memo.collect_iter_maps_by_value(
                                 types,
                                 v_ty,
-                                TypeWalk::ByValue,
                                 active_iter_types,
                                 &mut audit.disqualified_maps,
                             );
@@ -3141,19 +3256,6 @@ fn is_inlined_non_transparent_member_store(
         }
         _ => false,
     }
-}
-
-fn contains_iter_map(
-    table: &TypeTable,
-    ty: TypeId,
-    active_iter_types: &BTreeMap<TypeId, TypeId>,
-) -> bool {
-    if active_iter_types.is_empty() {
-        return false;
-    }
-    let mut found = BTreeSet::new();
-    collect_contained_iter_maps(table, ty, TypeWalk::ByValue, active_iter_types, &mut found);
-    !found.is_empty()
 }
 
 /// Checks if a projection path steps `Proj::Field` directly into a native collection or active
@@ -4355,5 +4457,152 @@ mod tests {
             );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         });
+    }
+
+    #[test]
+    fn audit_type_memo_iter_maps_and_contains_match_unmemoized_walks() {
+        let mut f = build_plan_fixture();
+        let f_next = f.interns.intern_str("next");
+        let f_it = f.interns.intern_str("it");
+        let s_node = f.interns.intern_str("Node");
+        let s_wrap = f.interns.intern_str("Wrap");
+        let s_phantom = f.interns.intern_str("PhantomIter");
+
+        // Cyclic non-iter struct: `Node { next: *const Node }`
+        let node_ty = TypeId(100);
+        let node_ptr = TypeId(101);
+        f.interns.types.insert(mk_desc(
+            101,
+            TypeKind::RawPointer {
+                pointee: node_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        f.interns.types.insert(mk_desc(
+            100,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1000,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_next),
+                        ty: node_ptr,
+                        offset: 0,
+                    }],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+
+        // By-value wrapper containing `iter_ty`
+        let by_val_wrap = TypeId(102);
+        f.interns.types.insert(mk_desc(
+            102,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1002,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_it),
+                        ty: f.iter_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        ));
+
+        // ZST phantom carrying `iter_ty` only in `Adt::args` (WithAdtArgs finds it, ByValue does not)
+        let phantom_iter = TypeId(103);
+        let mut phantom_desc = mk_desc(
+            103,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1003,
+                },
+                args: vec![f.iter_ty],
+                kind: AdtKind::Struct {
+                    name: s_phantom,
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            0,
+            false,
+        );
+        phantom_desc.layout = LayoutFacts::zst();
+        f.interns.types.insert(phantom_desc);
+
+        // Pair `(Node, ByValWrap)`: first branch is false, second branch is true.
+        let pair_ty = TypeId(104);
+        f.interns.types.insert(mk_desc(
+            104,
+            TypeKind::Tuple(vec![node_ty, by_val_wrap]),
+            20,
+            true,
+        ));
+
+        let active_iters = BTreeMap::from([(f.iter_ty, f.map_ty)]);
+        let table = &f.interns.types;
+        let mut memo = AuditTypeMemo::default();
+
+        // `contains_iter_map` must match unmemoized `TypeWalk::ByValue` across repeated/mixed queries.
+        for ty in [
+            pair_ty,
+            node_ty,
+            f.iter_ref,
+            phantom_iter,
+            by_val_wrap,
+            pair_ty,
+            node_ty,
+        ] {
+            let mut expected = false;
+            table.visit_types(ty, TypeWalk::ByValue, &mut |cur| {
+                if active_iters.contains_key(&table.peeled(cur)) {
+                    expected = true;
+                }
+            });
+            assert_eq!(
+                memo.contains_iter_map(table, ty, &active_iters),
+                expected,
+                "contains_iter_map mismatch for {ty:?}"
+            );
+        }
+
+        // `collect_iter_maps_by_value` must NOT follow pointers or `Adt::args`.
+        let mut by_val_out = BTreeSet::new();
+        memo.collect_iter_maps_by_value(table, node_ty, &active_iters, &mut by_val_out);
+        memo.collect_iter_maps_by_value(table, f.iter_ref, &active_iters, &mut by_val_out);
+        memo.collect_iter_maps_by_value(table, phantom_iter, &active_iters, &mut by_val_out);
+        assert!(by_val_out.is_empty());
+        memo.collect_iter_maps_by_value(table, pair_ty, &active_iters, &mut by_val_out);
+        assert_eq!(by_val_out, BTreeSet::from([f.map_ty]));
+
+        // `collect_iter_maps_with_adt_args` matches `TypeTable::visit_types(WithAdtArgs)` including ZST `Adt::args`.
+        let mut with_args_out = BTreeSet::new();
+        memo.collect_iter_maps_with_adt_args(table, node_ty, &active_iters, &mut with_args_out);
+        assert!(with_args_out.is_empty());
+        memo.collect_iter_maps_with_adt_args(
+            table,
+            phantom_iter,
+            &active_iters,
+            &mut with_args_out,
+        );
+        assert_eq!(with_args_out, BTreeSet::from([f.map_ty]));
     }
 }

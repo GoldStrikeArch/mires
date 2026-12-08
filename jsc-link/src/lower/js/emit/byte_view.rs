@@ -418,11 +418,8 @@ impl<'a> JsCx<'a> {
             {
                 let arr_len = types
                     .first()
-                    .and_then(|t| value::kind(self.table, self.table.peeled(*t)))
-                    .and_then(|k| match k {
-                        TypeKind::Array { length, .. } => Some(*length),
-                        _ => None,
-                    });
+                    .and_then(|t| self.flat_array_shape(*t))
+                    .map(|(_, length)| length);
                 let Some(len) = arr_len else {
                     return Ok(None);
                 };

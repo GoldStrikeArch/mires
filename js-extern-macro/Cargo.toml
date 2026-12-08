@@ -2,7 +2,7 @@
 name = "js-extern-macro"
 version = "0.1.0"
 edition = "2021"
-description = "Procedural macros for #[js_extern], #[js_export], and js_bindings! in mires"
+description = "Procedural macros for js_bindings!, #[js_export], #[js_opaque], #[js_interface], and #[derive(ToJs, FromJs)] in mires"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"

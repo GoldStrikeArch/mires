@@ -25,6 +25,7 @@ use crate::jir::types::{RepresentationCandidate, TypeDescriptor, TypeKind, TypeT
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
 use crate::opt::pipeline::OPass;
+use crate::plan::ir_cost::{cost_mode, estimate_inline_cost, AnalyticalCostMode};
 
 use super::driver::{lower_input, Ctx, TableUndoLog};
 use super::report::OGroup;
@@ -74,6 +75,13 @@ impl OGroupCache {
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ) {
         if self.byte_views == byte_views && &self.heap == heap {
+            return;
+        }
+        // Analytical inline sizing depends solely on `(Func, Interns, renames, Opts)` and not on
+        // `ByteViewPlan`/`HeapPlan`, so analysis refreshes need not invalidate cached sizes.
+        if cost_mode() == AnalyticalCostMode::Analytical {
+            self.byte_views = byte_views;
+            self.heap = heap.clone();
             return;
         }
         let (old_globals, old_sets) = self.heap.split_cache_key();
@@ -717,12 +725,21 @@ struct InlineRoundState {
 }
 
 impl InlineRoundState {
-    fn new(table: &BTreeMap<JsName, LinkItem>, live: &BTreeSet<JsName>) -> Self {
-        // Use the same reserved/public-name policy as final emission. One deterministic name map
-        // is shared by every probe in this group, so symbol length cannot masquerade as a body win.
-        let items: Vec<_> = live.iter().filter_map(|name| table.get(name)).collect();
-        let (program, _) = write_program("", &items);
-        let inline_renames = crate::minify::item_renames(&program, &items);
+    fn new(
+        table: &BTreeMap<JsName, LinkItem>,
+        live: &BTreeSet<JsName>,
+        opts: &crate::opts::Opts,
+    ) -> Self {
+        let inline_renames =
+            if cost_mode() == AnalyticalCostMode::Analytical && !opts.link.minify.renames_items() {
+                BTreeMap::new()
+            } else {
+                // Use the same reserved/public-name policy as final emission. One deterministic name map
+                // is shared by every probe in this group, so symbol length cannot masquerade as a body win.
+                let items: Vec<_> = live.iter().filter_map(|name| table.get(name)).collect();
+                let (program, _) = write_program("", &items);
+                crate::minify::item_renames(&program, &items)
+            };
         Self {
             inline_renames,
             cached_sizes: BTreeMap::new(),
@@ -760,15 +777,28 @@ impl InlineRoundState {
         // when a large function sits late in alphabetical `BTreeMap` order.
         work.sort_by_key(|(_, func)| std::cmp::Reverse(func.blocks.len()));
         let inline_renames = &self.inline_renames;
+        let use_analytical = cost_mode() == AnalyticalCostMode::Analytical;
         let measured_items = crate::par::map(&work, |&(name, func)| {
             let measured = table.get(name).and_then(|item| {
-                let input = lower_input(
-                    name,
-                    item,
-                    ctx,
-                    crate::lower::LoweringPhase::InlineSizingProbe,
-                )?;
-                crate::plan::cost::measure_inline_item(&input, func, inline_renames)
+                if use_analytical {
+                    let interns = item.jir.interns()?;
+                    item.jir.summary()?;
+                    item.jir.body()?;
+                    Some(estimate_inline_cost(
+                        func.as_func(),
+                        interns,
+                        inline_renames,
+                        ctx.opts,
+                    ))
+                } else {
+                    let input = lower_input(
+                        name,
+                        item,
+                        ctx,
+                        crate::lower::LoweringPhase::InlineSizingProbe,
+                    )?;
+                    crate::plan::cost::measure_inline_item(&input, func, inline_renames)
+                }
             });
             (name, measured)
         });
@@ -949,26 +979,38 @@ impl InlineRoundState {
                     ))
                 })
                 .collect();
+            let use_analytical = cost_mode() == AnalyticalCostMode::Analytical;
             let measure_imported =
                 |name: &JsName, func: &VerifiedFunc<PreAbi>, metadata: &Metadata<'_>| {
                     let item = table.get(name)?;
-                    let mut input = lower_input(
-                        name,
-                        item,
-                        ocx.ctx,
-                        crate::lower::LoweringPhase::InlineSizingProbe,
-                    )?;
-                    input.interns = &metadata.interns;
-                    input.table = &metadata.interns.types;
-                    input.origins = metadata.origins.as_deref();
-                    if let Some(summary) = metadata.summary.as_deref() {
-                        input.summary = summary;
+                    if use_analytical {
+                        item.jir.summary()?;
+                        item.jir.body()?;
+                        Some(estimate_inline_cost(
+                            func.as_func(),
+                            &metadata.interns,
+                            &self.inline_renames,
+                            ocx.ctx.opts,
+                        ))
+                    } else {
+                        let mut input = lower_input(
+                            name,
+                            item,
+                            ocx.ctx,
+                            crate::lower::LoweringPhase::InlineSizingProbe,
+                        )?;
+                        input.interns = &metadata.interns;
+                        input.table = &metadata.interns.types;
+                        input.origins = metadata.origins.as_deref();
+                        if let Some(summary) = metadata.summary.as_deref() {
+                            input.summary = summary;
+                        }
+                        crate::plan::cost::measure_inline_item_precleaned(
+                            &input,
+                            func,
+                            &self.inline_renames,
+                        )
                     }
-                    crate::plan::cost::measure_inline_item_precleaned(
-                        &input,
-                        func,
-                        &self.inline_renames,
-                    )
                 };
             let (round_inline, shared_interns) = crate::profile::time("o.inline_run", || {
                 crate::opt::inline::run_with_shared_interns_filtered(
@@ -1595,7 +1637,7 @@ pub(super) fn o_group_with_cache(
         }
         None => OGroupCache {
             round_state: crate::profile::time("o.inline_state_new", || {
-                InlineRoundState::new(table, live)
+                InlineRoundState::new(table, live, ctx.opts)
             }),
             byte_views: ctx.byte_views,
             heap: ctx.heap.clone(),
@@ -1713,4 +1755,63 @@ pub(super) fn o_group_with_cache(
         }
     }
     group
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{ItemKind, ItemMap, Linkage};
+    use crate::opts::{LinkOpts, MinifyMode, Opts};
+
+    fn dummy_item(name: &str) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: format!("function {name}() {{ return 1; }}\n"),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: format!("test::{name}"),
+            crate_name: "test".to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        }
+    }
+
+    #[test]
+    fn inline_round_state_skips_item_renames_when_item_minification_is_disabled() {
+        let item_name = JsName::new("helper$h0123456789abcdef".to_owned());
+        let table = BTreeMap::from([(item_name.clone(), dummy_item(item_name.as_str()))]);
+        let live = BTreeSet::from([item_name.clone()]);
+
+        let opts_off = Opts::from_link(LinkOpts {
+            minify: MinifyMode::Off,
+            ..LinkOpts::default()
+        });
+        let opts_locals = Opts::from_link(LinkOpts {
+            minify: MinifyMode::Locals,
+            ..LinkOpts::default()
+        });
+        let opts_all = Opts::from_link(LinkOpts {
+            minify: MinifyMode::All,
+            ..LinkOpts::default()
+        });
+
+        let state_off = InlineRoundState::new(&table, &live, &opts_off);
+        let state_locals = InlineRoundState::new(&table, &live, &opts_locals);
+        let state_all = InlineRoundState::new(&table, &live, &opts_all);
+
+        assert!(state_all.inline_renames.contains_key(item_name.as_str()));
+        if cost_mode() == AnalyticalCostMode::Analytical {
+            assert!(state_off.inline_renames.is_empty());
+            assert!(state_locals.inline_renames.is_empty());
+        } else {
+            assert!(state_off.inline_renames.contains_key(item_name.as_str()));
+            assert!(state_locals.inline_renames.contains_key(item_name.as_str()));
+        }
+    }
 }

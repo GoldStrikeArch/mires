@@ -19,7 +19,7 @@ use super::eligibility::{
     is_host_boundary_op, is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver,
     location_param_fields, unused_caller_location,
 };
-use super::remap::{InternsView, Metadata};
+use super::remap::{InternsView, MetaRef};
 use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
 
 /// Read-only site-collection context shared by [`InlineCx`] (serial pre-step) and
@@ -47,7 +47,7 @@ impl SiteCollector<'_> {
         &self,
         caller: &JsName,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
+        caller_metadata: MetaRef<'_>,
         lookup: SiteLookup<'_, '_>,
         mut stats: Option<&mut InlineStats>,
     ) -> Vec<Site> {
@@ -570,7 +570,7 @@ impl SiteCollector<'_> {
 pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller: &'a JsName,
     pub(super) func: &'a Func,
-    pub(super) caller_metadata: &'a Metadata<'m>,
+    pub(super) caller_metadata: MetaRef<'a>,
     pub(super) caller_interns: &'a Interns,
     pub(super) lookup: SiteLookup<'a, 'm>,
     pub(super) caller_retargets: Option<&'a crate::lower::CallRetargets>,

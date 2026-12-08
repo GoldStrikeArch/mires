@@ -2429,15 +2429,7 @@ fn local_binding_state_transitions_enforce_single_write_consistent_and_read_orde
     assert_eq!(loop_read_first.verified_read(), Some(&"prop"));
     loop_read_first.bind_consistent("other");
     assert!(loop_read_first.is_disqualified());
-
-    // Single-write binding rejects a second write even with the same value.
-    let mut single = LocalBindingState::<i32>::Declared;
-    single.bind_once(42);
-    assert_eq!(single.clone().into_bound(), Some(42));
-    assert_eq!(single.verified_read(), None);
-    single.bind_once(42);
-    assert!(single.is_disqualified());
-    assert_eq!(single.into_bound(), None);
+    assert_eq!(loop_read_first.into_bound(), None);
 }
 
 #[test]
@@ -3539,7 +3531,7 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
                     ),
                     Box::new(Expr::Num(99.0)),
                 )),
-                Stmt::Raw("void RAW_PAIRS;".to_owned()),
+                Stmt::ExprStmt(Expr::Raw("void RAW_PAIRS".to_owned())),
                 Stmt::Return(Some(jsast::array(vec![
                     jsast::id("ESC_U8"),
                     jsast::id("STATIC_MUT"),
@@ -3988,7 +3980,10 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
                 Box::new(Expr::Num(1.0)),
             )));
             // Raw JS ref on bad7.
-            stmts.push(Stmt::Raw(format!("void {};", bad_specs[7].0)));
+            stmts.push(Stmt::ExprStmt(Expr::Raw(format!(
+                "void {}",
+                bad_specs[7].0
+            ))));
             uses.push(Expr::Object(vec![
                 ("$b".to_owned(), jsast::id(&bad_specs[7].0)),
                 ("$o".to_owned(), Expr::Num(0.0)),
@@ -4225,5 +4220,437 @@ fn hoists_and_deduplicates_pod_dag_literals_across_helpers_and_functions() {
             && f1_item.refs.contains("$hc_1")
             && f2_item.refs.contains("$hc_1"),
         "lowered item refs must record hoisted POD DAG consts"
+    );
+}
+
+#[test]
+fn fold_readonly_bigint_tables_handles_outlined_arrows_es2018_and_coalesced_locals() {
+    let unpack_lo = |e: Expr| {
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![jsast::num(32.0), e],
+                )],
+            ),
+            jsast::num(0.0),
+        )
+    };
+    let unpack_hi =
+        |e: Expr| unpack_lo(jsast::binary(BinOp::Shr, e, Expr::BigInt("32".to_owned())));
+    let unpack_hi_es18 = |e: Expr| {
+        unpack_lo(jsast::binary(
+            BinOp::Shr,
+            e,
+            jsast::call(jsast::id("BigInt"), vec![jsast::string("32")]),
+        ))
+    };
+
+    // 0x428a2f98d728ae22u64 => lo = -685199838, hi = 1116352408
+    let k0_dec = 0x428a_2f98_d728_ae22_u64.to_string();
+    // 0x7137449123ef65cdu64 => lo = 602891725, hi = 1899447441
+    let k1_dec = 0x7137_4491_23ef_65cd_u64.to_string();
+    // 0xb5c0fbcfec4d3b2fu64 => lo = -330482897, hi = -1245643825
+    let k2_dec = 0xb5c0_fbcf_ec4d_3b2f_u64.to_string();
+
+    let tbl = jsast::const_(
+        "$b",
+        jsast::array(vec![
+            Expr::BigInt(k0_dec),
+            Expr::BigInt(k1_dec),
+            Expr::BigInt(k2_dec),
+        ]),
+    );
+
+    // Outlined straight-line arrow chunk with coalesced self-overwriting `A` and reused `y`:
+    //   A = $b; A = A[0]; lo0 = unpack_lo(A); hi0 = unpack_hi(A);
+    //   A = $b; A = A[1]; lo1 = unpack_lo(A); hi1 = unpack_hi(A);
+    //   y = $b[1]; ... y = $b[2]; ...
+    //   A = (p0 + p1) | 0; return (lo0 + hi0 + lo1 + hi1 + y_sum + A) | 0;
+    let outlined_arrow = jsast::const_(
+        "$W",
+        Expr::Arrow(
+            vec!["p0".to_owned(), "p1".to_owned()],
+            ArrowBody::Block(vec![
+                jsast::lets(vec![
+                    ("A".to_owned(), None),
+                    ("y".to_owned(), None),
+                    ("acc".to_owned(), None),
+                ]),
+                jsast::assign_stmt(AssignTarget::ident("A"), jsast::id("$b")),
+                jsast::assign_stmt(
+                    AssignTarget::ident("A"),
+                    jsast::index(jsast::id("A"), jsast::num(0.0)),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(
+                        BinOp::Add,
+                        unpack_lo(jsast::id("A")),
+                        unpack_hi(jsast::id("A")),
+                    ),
+                ),
+                jsast::assign_stmt(AssignTarget::ident("A"), jsast::id("$b")),
+                jsast::assign_stmt(
+                    AssignTarget::ident("A"),
+                    jsast::index(jsast::id("A"), jsast::num(1.0)),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(BinOp::Add, jsast::id("acc"), unpack_lo(jsast::id("A"))),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("y"),
+                    jsast::index(jsast::id("$b"), jsast::num(1.0)),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(BinOp::Add, jsast::id("acc"), unpack_hi(jsast::id("y"))),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("y"),
+                    jsast::index(jsast::id("$b"), jsast::num(2.0)),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("acc"),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("acc"),
+                        jsast::binary(
+                            BinOp::BitXor,
+                            unpack_lo(jsast::id("y")),
+                            unpack_hi(jsast::id("y")),
+                        ),
+                    ),
+                ),
+                // Reuse coalesced `A` for a completely unrelated non-table value.
+                jsast::assign_stmt(
+                    AssignTarget::ident("A"),
+                    jsast::binary(BinOp::Add, jsast::id("p0"), jsast::id("p1")),
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Add,
+                    jsast::id("acc"),
+                    jsast::id("A"),
+                ))),
+            ]),
+        ),
+    );
+
+    // ES2018-guarded outlined arrow helper `const $W_es18 = typeof BigInt === "function" ? (...) => { ... } : undefined;`
+    let outlined_arrow_es18 = jsast::const_(
+        "$W_es18",
+        jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, jsast::id("BigInt")),
+                jsast::string("function"),
+            ),
+            Expr::Arrow(
+                vec!["p0".to_owned()],
+                ArrowBody::Block(vec![
+                    jsast::lets(vec![("A".to_owned(), None)]),
+                    jsast::assign_stmt(AssignTarget::ident("A"), jsast::id("$b")),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("A"),
+                        jsast::index(jsast::id("A"), jsast::num(2.0)),
+                    ),
+                    Stmt::Return(Some(jsast::binary(
+                        BinOp::Add,
+                        jsast::id("p0"),
+                        unpack_hi_es18(jsast::id("A")),
+                    ))),
+                ]),
+            ),
+            Expr::Undefined,
+        ),
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let (_, lowered, _, _, _) = test_run(
+        opts,
+        vec![
+            ("$b", tbl),
+            ("$W", outlined_arrow),
+            ("$W_es18", outlined_arrow_es18),
+        ],
+    );
+
+    let w_item = lowered
+        .iter()
+        .find(|(n, _, _, _)| n.as_str() == "$W")
+        .and_then(|(_, r, _, _)| r.as_ref().ok())
+        .expect("$W");
+    let w_js = jsast::stmt_to_string(&w_item.decl);
+    for lit in [
+        "-685199838",
+        "1116352408",
+        "602891725",
+        "1899447441",
+        "-330482897",
+        "-1245643825",
+    ] {
+        assert!(
+            w_js.contains(lit),
+            "expected folded signed i32 literal `{lit}` in outlined arrow:\n{w_js}"
+        );
+    }
+    assert!(
+        !w_js.contains("$b") && !w_js.contains("BigInt") && !w_item.refs.contains("$b"),
+        "expected dead table refs & BigInt unpacks completely eliminated from `$W`:\n{w_js}"
+    );
+    assert!(
+        w_js.contains("A = p0 + p1;"),
+        "unrelated coalesced reuse of `A` must remain intact:\n{w_js}"
+    );
+
+    let es18_item = lowered
+        .iter()
+        .find(|(n, _, _, _)| n.as_str() == "$W_es18")
+        .and_then(|(_, r, _, _)| r.as_ref().ok())
+        .expect("$W_es18");
+    let es18_js = jsast::stmt_to_string(&es18_item.decl);
+    assert!(
+        es18_js.contains("-1245643825")
+            && !es18_js.contains("$b")
+            && !es18_item.refs.contains("$b"),
+        "expected ES2018-guarded outlined arrow folded with zero `$b` refs:\n{es18_js}"
+    );
+}
+
+#[test]
+fn fold_readonly_bigint_tables_invalidates_loops_branches_try_catch_and_arrow_escapes() {
+    let unpack_lo = |e: Expr| {
+        jsast::binary(
+            BinOp::BitOr,
+            jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![jsast::num(32.0), e],
+                )],
+            ),
+            jsast::num(0.0),
+        )
+    };
+    let k0_dec = "4794697086780616226"; // lo = -685199838
+    let k1_dec = "8158064640168781261"; // lo = 602891725
+    let mk_tbl = |name: &str| {
+        jsast::const_(
+            name,
+            jsast::array(vec![
+                Expr::BigInt(k0_dec.to_owned()),
+                Expr::BigInt(k1_dec.to_owned()),
+            ]),
+        )
+    };
+
+    // 1. Mutated via coalesced alias inside an outlined arrow -> `$tbl_mut_arrow` MUST NOT fold.
+    let arrow_mut = jsast::const_(
+        "$arr_mut",
+        Expr::Arrow(
+            vec![],
+            ArrowBody::Block(vec![
+                jsast::lets(vec![("A".to_owned(), None), ("t".to_owned(), None)]),
+                jsast::assign_stmt(AssignTarget::ident("A"), jsast::id("$tbl_mut_arrow")),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::id("A"), jsast::num(0.0)),
+                    Expr::BigInt("0".to_owned()),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("t"),
+                    jsast::index(jsast::id("$tbl_mut_arrow"), jsast::num(1.0)),
+                ),
+                Stmt::Return(Some(unpack_lo(jsast::id("t")))),
+            ]),
+        ),
+    );
+
+    // 2. Conditional alias escape (`A = $tbl_esc; if (c) { A = 1; } sink(A);`) -> MUST NOT fold.
+    let arrow_esc = jsast::const_(
+        "$arr_esc",
+        Expr::Arrow(
+            vec!["c".to_owned()],
+            ArrowBody::Block(vec![
+                jsast::lets(vec![("A".to_owned(), None)]),
+                jsast::assign_stmt(AssignTarget::ident("A"), jsast::id("$tbl_esc")),
+                Stmt::If(
+                    jsast::id("c"),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("A"),
+                        jsast::num(1.0),
+                    )],
+                    None,
+                ),
+                Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("A")])),
+                Stmt::Return(Some(unpack_lo(jsast::index(
+                    jsast::id("$tbl_esc"),
+                    jsast::num(0.0),
+                )))),
+            ]),
+        ),
+    );
+
+    // 3. Control-flow hazards on a genuinely read-only table `$tbl_ok`:
+    //    - loop back-edge mutation (`y = $tbl_ok[0]; while (c) { r = unpack_lo(y); y = $tbl_ok[1]; }`)
+    //    - branch join with differing indices (`if (c) { b = $tbl_ok[0]; } else { b = $tbl_ok[1]; } unpack_lo(b)`)
+    //    - try/catch exception before overwrite (`z = $tbl_ok[0]; try { boom(); z = $tbl_ok[1]; } catch (e) { unpack_lo(z); }`)
+    //    - live-out value after loop (`while (c) { L = $tbl_ok; L = L[0]; folded = unpack_lo(L); } return L;`)
+    let fn_cfg = jsast::function(
+        "cfg_soundness",
+        vec!["c".to_owned()],
+        vec![
+            jsast::lets(vec![
+                ("y".to_owned(), None),
+                ("r".to_owned(), None),
+                ("b".to_owned(), None),
+                ("z".to_owned(), None),
+                ("L".to_owned(), None),
+                ("folded".to_owned(), None),
+            ]),
+            // Loop mutation: MUST NOT fold `unpack_lo(y)`!
+            jsast::assign_stmt(
+                AssignTarget::ident("y"),
+                jsast::index(jsast::id("$tbl_ok"), jsast::num(0.0)),
+            ),
+            Stmt::While(
+                jsast::id("c"),
+                vec![
+                    jsast::assign_stmt(AssignTarget::ident("r"), unpack_lo(jsast::id("y"))),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("y"),
+                        jsast::index(jsast::id("$tbl_ok"), jsast::num(1.0)),
+                    ),
+                ],
+            ),
+            // Branch join with differing values: MUST NOT fold `unpack_lo(b)`!
+            Stmt::If(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("b"),
+                    jsast::index(jsast::id("$tbl_ok"), jsast::num(0.0)),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    AssignTarget::ident("b"),
+                    jsast::index(jsast::id("$tbl_ok"), jsast::num(1.0)),
+                )]),
+            ),
+            jsast::assign_stmt(AssignTarget::ident("r"), unpack_lo(jsast::id("b"))),
+            // Try/catch exception before overwrite: MUST NOT fold `unpack_lo(z)` in catch!
+            jsast::assign_stmt(
+                AssignTarget::ident("z"),
+                jsast::index(jsast::id("$tbl_ok"), jsast::num(0.0)),
+            ),
+            Stmt::TryCatch {
+                body: vec![
+                    Stmt::ExprStmt(jsast::call(jsast::id("boom"), vec![])),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("z"),
+                        jsast::index(jsast::id("$tbl_ok"), jsast::num(1.0)),
+                    ),
+                ],
+                binding: "e".to_owned(),
+                handler: vec![jsast::assign_stmt(
+                    AssignTarget::ident("r"),
+                    unpack_lo(jsast::id("z")),
+                )],
+            },
+            // Live-out after loop: `folded = unpack_lo(L)` folds to `-685199838`, `L = $tbl_ok`
+            // is dead-eliminated, AND `L = $tbl_ok[0]` MUST be preserved because `return L` reads it!
+            Stmt::While(
+                jsast::id("c"),
+                vec![
+                    jsast::assign_stmt(AssignTarget::ident("L"), jsast::id("$tbl_ok")),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("L"),
+                        jsast::index(jsast::id("L"), jsast::num(0.0)),
+                    ),
+                    jsast::assign_stmt(AssignTarget::ident("folded"), unpack_lo(jsast::id("L"))),
+                ],
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("r"),
+                jsast::id("folded"),
+                jsast::id("L"),
+            ]))),
+        ],
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let (_, lowered, _, _, _) = test_run(
+        opts,
+        vec![
+            ("$tbl_mut_arrow", mk_tbl("$tbl_mut_arrow")),
+            ("$tbl_esc", mk_tbl("$tbl_esc")),
+            ("$tbl_ok", mk_tbl("$tbl_ok")),
+            ("$arr_mut", arrow_mut),
+            ("$arr_esc", arrow_esc),
+            ("cfg_soundness", fn_cfg),
+        ],
+    );
+
+    let mut_js = jsast::stmt_to_string(
+        &lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == "$arr_mut")
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .expect("$arr_mut")
+            .decl,
+    );
+    assert!(
+        mut_js.contains("$tbl_mut_arrow[1]") && !mut_js.contains("602891725"),
+        "table mutated through alias in outlined arrow must NOT fold:\n{mut_js}"
+    );
+
+    let esc_js = jsast::stmt_to_string(
+        &lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == "$arr_esc")
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .expect("$arr_esc")
+            .decl,
+    );
+    assert!(
+        esc_js.contains("$tbl_esc[0]") && !esc_js.contains("-685199838"),
+        "table conditionally escaping through alias must NOT fold:\n{esc_js}"
+    );
+
+    let cfg_js = jsast::stmt_to_string(
+        &lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == "cfg_soundness")
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .expect("cfg_soundness")
+            .decl,
+    );
+    assert!(
+        cfg_js.contains("BigInt.asIntN(32, y)"),
+        "loop-mutated temp `y` must NOT fold:\n{cfg_js}"
+    );
+    assert!(
+        cfg_js.contains("BigInt.asIntN(32, b)"),
+        "differing-branch temp `b` must NOT fold:\n{cfg_js}"
+    );
+    assert!(
+        cfg_js.contains("BigInt.asIntN(32, z)"),
+        "try/catch temp `z` overwritten after throwing call must NOT fold:\n{cfg_js}"
+    );
+    assert!(
+        cfg_js.contains("folded = -685199838;"),
+        "straight-line loop-local unpack of `L` must fold:\n{cfg_js}"
+    );
+    assert!(
+        !cfg_js.contains("L = $tbl_ok;") && cfg_js.contains("L = $tbl_ok[0];"),
+        "dead alias `L = $tbl_ok` should strip while live-out `L = $tbl_ok[0]` is preserved:\n{cfg_js}"
     );
 }

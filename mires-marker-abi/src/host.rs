@@ -77,10 +77,6 @@ define_map_intrinsics! {
     Set => "set",
     /// `rcgjs.map.del`: delete a key (`map.delete(key)`).
     Del => "del",
-    /// `rcgjs.map.get`: unchecked shared entry lookup (`map.get(key)`).
-    Get => "get",
-    /// `rcgjs.map.getmut`: unchecked mutable entry lookup (`map.get(key)`).
-    GetMut => "getmut",
     /// `rcgjs.map.try_get`: checked shared entry lookup returning `Option<&V>`.
     TryGet => "try_get",
     /// `rcgjs.map.try_getmut`: checked mutable entry lookup returning `Option<&mut V>`.
@@ -206,19 +202,13 @@ define_host_intrinsics! {
         /// `rcgjs.host.abort`: terminate execution with a registered compiler abort.
         Abort => "abort",
 
-        // Byte array and base64url crossings
+        // Byte array crossings
         /// `rcgjs.host.u8arrayfrombytes`: copy a Rust byte slice into a fresh `Uint8Array`.
         Uint8ArrayFromBytes => "u8arrayfrombytes",
         /// `rcgjs.host.u8arraylength`: read a `Uint8Array`'s internal byte length.
         Uint8ArrayLength => "u8arraylength",
         /// `rcgjs.host.u8arrayintobytes`: copy a `Uint8Array`'s bytes into a Rust byte slice.
         Uint8ArrayIntoBytes => "u8arrayintobytes",
-        /// `rcgjs.host.base64url`: encode bytes as unpadded base64url via runtime helper.
-        Base64Url => "base64url",
-        /// `rcgjs.host.base64urlnative`: encode a `Uint8Array` via native `toBase64`.
-        Base64UrlNative => "base64urlnative",
-        /// `rcgjs.host.base64urlsupported`: feature-detect `Uint8Array.prototype.toBase64`.
-        Base64UrlSupported => "base64urlsupported",
 
         // Object, array, property, and Vec-to-Array structural operations
         /// `rcgjs.host.objlit`: construct a plain JavaScript object literal `{ k: v, ... }`.
@@ -277,8 +267,6 @@ define_host_intrinsics! {
         SpawnScoped => "spawnscoped",
         /// `rcgjs.host.futurepromise`: drive a Rust `Future` into a `JsPromise`.
         FuturePromise => "futurepromise",
-        /// `rcgjs.host.futurenativepromise`: drive a Rust `Future` into a native JS `Promise`.
-        FutureNativePromise => "futurenativepromise",
 
         // GC-managed `HostBox<T>` cells
         /// `rcgjs.host.boxnew`: allocate a GC-managed `HostBox<T>` cell.
@@ -308,7 +296,7 @@ define_host_intrinsics! {
         /// `rcgjs.host.importchunk`: emit a typed dynamic `import("./<chunk>.<ext>")`.
         ImportChunk => "importchunk",
     },
-    map: [New, Len, Clear, Has, Set, Del, Get, GetMut, TryGet, TryGetMut, Keys, Values],
+    map: [New, Len, Clear, Has, Set, Del, TryGet, TryGetMut, Keys, Values],
 }
 
 impl HostIntrinsic {
@@ -323,13 +311,10 @@ impl HostIntrinsic {
     }
 
     /// Returns `true` for async future-driver markers whose safe Rust bodies optimizer modes may
-    /// replace (`spawn`, `spawnscoped`, `futurepromise`, `futurenativepromise`).
+    /// replace (`spawn`, `spawnscoped`, `futurepromise`).
     #[must_use]
     pub const fn is_async_driver(self) -> bool {
-        matches!(
-            self,
-            Self::Spawn | Self::SpawnScoped | Self::FuturePromise | Self::FutureNativePromise
-        )
+        matches!(self, Self::Spawn | Self::SpawnScoped | Self::FuturePromise)
     }
 
     /// Returns `true` for GC-managed `HostBox<T>` cell markers (`box*`).
@@ -485,7 +470,6 @@ mod tests {
                 HostIntrinsic::Spawn,
                 HostIntrinsic::SpawnScoped,
                 HostIntrinsic::FuturePromise,
-                HostIntrinsic::FutureNativePromise,
             ]
         );
 

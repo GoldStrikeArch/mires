@@ -1,0 +1,5952 @@
+//! Differential Node execution, source-map, and fail-closed fallback tests for [`super`].
+
+#![expect(
+    clippy::too_many_lines,
+    reason = "unit tests construct multi-block JIR fixtures inline"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::process::Command;
+
+use mires_jsast::jsast;
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::item::{ItemKind, JsName, LinkItem, LinkJir, Linkage};
+use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::origin::{CallerLocation, Origin, OriginKind, OriginTable, SourceFact};
+use rcgjs_object::jir::semantic::{
+    AbiSignature, AggregateKind, AssertMessage, BasicBlock, BinaryOp, Body, BodySemantic,
+    BorrowKind, Call, CallSemantic, Callee, CastKind, ConstTree, Constant, DefinitionId,
+    DirectItemRef, DropGlue, FnBody, GlobalReference, HostPayload, InlineHint, ItemId, Local,
+    LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind, Rvalue, Signature,
+    SpreadArgument, StandardOperation, Statement, StatementKind, StaticRef, TerminateReason,
+    Terminator, UnaryOp, Unwind,
+};
+use rcgjs_object::jir::summary::ItemSummary;
+use rcgjs_object::jir::types::{
+    AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth,
+    JsFacts, LayoutFacts, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor,
+    TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
+};
+use rcgjs_object::opts::{EcmaTarget, LinkOpts, MinifyMode, OptimizerConfig, Opts, StrRepr};
+
+use crate::analysis::byte_views::ByteViewPlan;
+use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+use crate::lower::js::unsize::EMPTY_VTABLES;
+use crate::lower::{
+    lower_item, LowerInput, LoweringPhase, NestedClone, StrWireRepr, EMPTY_CALL_RETARGETS,
+};
+
+use super::{try_lower_fn, FastDevInput, FastDevItem, FastDevOutcome};
+
+const UNIT: TypeId = TypeId(1);
+const BOOL: TypeId = TypeId(2);
+const CHAR: TypeId = TypeId(3);
+const I8: TypeId = TypeId(4);
+const I16: TypeId = TypeId(5);
+const I32: TypeId = TypeId(6);
+const I64: TypeId = TypeId(7);
+const ISIZE: TypeId = TypeId(8);
+const U8: TypeId = TypeId(9);
+const U16: TypeId = TypeId(10);
+const U32: TypeId = TypeId(11);
+const U64: TypeId = TypeId(12);
+const USIZE: TypeId = TypeId(13);
+const F32: TypeId = TypeId(14);
+const F64: TypeId = TypeId(15);
+const STR: TypeId = TypeId(16);
+const REF_STR: TypeId = TypeId(17);
+const ORDERING: TypeId = TypeId(18);
+const OVF_I8: TypeId = TypeId(19);
+const OVF_U8: TypeId = TypeId(20);
+const OVF_I32: TypeId = TypeId(21);
+const OVF_U32: TypeId = TypeId(22);
+const OVF_I64: TypeId = TypeId(23);
+const OVF_U64: TypeId = TypeId(24);
+const POINT: TypeId = TypeId(25);
+const PAIR_I32: TypeId = TypeId(26);
+const WRAP_I32: TypeId = TypeId(27);
+const ARR_I32_4: TypeId = TypeId(28);
+const ARR_POINT_2: TypeId = TypeId(29);
+const SLICE_I32: TypeId = TypeId(30);
+const REF_SLICE_I32: TypeId = TypeId(31);
+const REF_MUT_SLICE_I32: TypeId = TypeId(32);
+const REF_ARR_I32_4: TypeId = TypeId(33);
+const REF_MUT_I32: TypeId = TypeId(34);
+const REF_MUT_POINT: TypeId = TypeId(35);
+const REF_MUT_U8: TypeId = TypeId(36);
+const REF_MUT_I8: TypeId = TypeId(37);
+const SLICE_U8: TypeId = TypeId(38);
+const REF_SLICE_U8: TypeId = TypeId(39);
+const COLOR_TAG: TypeId = TypeId(40);
+const SIGN_NUM: TypeId = TypeId(41);
+const OPT_I32: TypeId = TypeId(42);
+const RES_POINT_U8: TypeId = TypeId(43);
+const SINGLE_VAR: TypeId = TypeId(44);
+const NEVER: TypeId = TypeId(45);
+const TUPLE_STRUCT: TypeId = TypeId(46);
+const FNPTR_I32: TypeId = TypeId(47);
+const FNDEF_INC: TypeId = TypeId(48);
+const BOX_STRUCT: TypeId = TypeId(49);
+const LOCATION: TypeId = TypeId(50);
+
+fn dummy_def(id: u64) -> DefinitionId {
+    DefinitionId {
+        crate_id: 1,
+        local_hash: id,
+    }
+}
+
+fn dummy_item(id: u64) -> ItemId {
+    ItemId {
+        definition: dummy_def(id),
+        instantiation: u128::from(id),
+    }
+}
+
+fn desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
+    TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts::sized(size, NonZeroU64::new(size.clamp(1, 8)).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    }
+}
+
+fn int_desc(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
+    let bytes = u64::from(width.bits() / 8);
+    let mut d = desc(id, TypeKind::Integer { signed, width }, bytes);
+    d.js.int = Some(IntFacts { signed, width });
+    d.js.byte_element = width == IntWidth::W8;
+    d
+}
+
+fn ref_desc(id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm) -> TypeDescriptor {
+    let mut d = desc(id, TypeKind::Reference { pointee, mutable }, 4);
+    d.js.pointer_form = Some(form);
+    d
+}
+
+fn fd(key: FieldKey, ty: TypeId) -> FieldDescriptor {
+    FieldDescriptor { key, ty, offset: 0 }
+}
+
+fn vd(name: StrId, fields: Vec<FieldDescriptor>, logical_discr: i128) -> VariantDescriptor {
+    VariantDescriptor {
+        name,
+        fields,
+        logical_discr,
+    }
+}
+
+fn build_world() -> Interns {
+    let mut interns = Interns::default();
+
+    let mut u = desc(UNIT, TypeKind::Tuple(Vec::new()), 0);
+    u.layout = LayoutFacts::sized(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(u);
+
+    interns.types.insert(desc(BOOL, TypeKind::Bool, 1));
+    interns.types.insert(desc(CHAR, TypeKind::Char, 4));
+    interns.types.insert(int_desc(I8, true, IntWidth::W8));
+    interns.types.insert(int_desc(I16, true, IntWidth::W16));
+    interns.types.insert(int_desc(I32, true, IntWidth::W32));
+    interns.types.insert(int_desc(I64, true, IntWidth::W64));
+    interns.types.insert(int_desc(ISIZE, true, IntWidth::W32));
+    interns.types.insert(int_desc(U8, false, IntWidth::W8));
+    interns.types.insert(int_desc(U16, false, IntWidth::W16));
+    interns.types.insert(int_desc(U32, false, IntWidth::W32));
+    interns.types.insert(int_desc(U64, false, IntWidth::W64));
+    interns.types.insert(int_desc(USIZE, false, IntWidth::W32));
+    interns
+        .types
+        .insert(desc(F32, TypeKind::Float(FloatWidth::F32), 4));
+    interns
+        .types
+        .insert(desc(F64, TypeKind::Float(FloatWidth::F64), 8));
+
+    let mut nev = desc(NEVER, TypeKind::Never, 0);
+    nev.layout = LayoutFacts::sized(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(nev);
+
+    let mut str_d = desc(STR, TypeKind::Str, 0);
+    str_d.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(str_d);
+    interns
+        .types
+        .insert(ref_desc(REF_STR, STR, false, PointerForm::Thin));
+
+    // Ordering (Number repr i8: Less=-1, Equal=0, Greater=1)
+    let s_less = interns.intern_str("Less");
+    let s_eq = interns.intern_str("Equal");
+    let s_gt = interns.intern_str("Greater");
+    let s_ord = interns.intern_str("core::cmp::Ordering");
+    let mut ord = desc(
+        ORDERING,
+        TypeKind::Adt {
+            def: dummy_def(100),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_less, vec![], -1),
+                    vd(s_eq, vec![], 0),
+                    vd(s_gt, vec![], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        1,
+    );
+    ord.name = Some(s_ord);
+    ord.js.enum_repr = Some(WireEnumRepr::Number {
+        width: IntWidth::W8,
+        signed: true,
+    });
+    interns.types.insert(ord);
+
+    // Overflow tuples (T, bool)
+    for (id, elem) in [
+        (OVF_I8, I8),
+        (OVF_U8, U8),
+        (OVF_I32, I32),
+        (OVF_U32, U32),
+        (OVF_I64, I64),
+        (OVF_U64, U64),
+    ] {
+        let mut t = desc(id, TypeKind::Tuple(vec![elem, BOOL]), 8);
+        t.js.is_indirect = true;
+        t.js.needs_clone = true;
+        t.js.fields = vec![fd(FieldKey::Index(0), elem), fd(FieldKey::Index(1), BOOL)];
+        interns.types.insert(t);
+    }
+
+    // Struct Point { x: i32, y: i32 }
+    let sx = interns.intern_str("x");
+    let sy = interns.intern_str("y");
+    let spoint = interns.intern_str("Point");
+    let pfields = vec![fd(FieldKey::Name(sx), I32), fd(FieldKey::Name(sy), I32)];
+    let mut point = desc(
+        POINT,
+        TypeKind::Adt {
+            def: dummy_def(101),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: spoint,
+                fields: pfields.clone(),
+            },
+        },
+        8,
+    );
+    point.name = Some(spoint);
+    point.js.is_indirect = true;
+    point.js.needs_clone = true;
+    point.js.fields = pfields;
+    interns.types.insert(point);
+
+    // Nested struct BoxStruct { p: Point, tag: u8 }
+    let sp = interns.intern_str("p");
+    let stag = interns.intern_str("tag");
+    let sbox = interns.intern_str("BoxStruct");
+    let bfields = vec![fd(FieldKey::Name(sp), POINT), fd(FieldKey::Name(stag), U8)];
+    let mut bstruct = desc(
+        BOX_STRUCT,
+        TypeKind::Adt {
+            def: dummy_def(102),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: sbox,
+                fields: bfields.clone(),
+            },
+        },
+        12,
+    );
+    bstruct.name = Some(sbox);
+    bstruct.js.is_indirect = true;
+    bstruct.js.needs_clone = true;
+    bstruct.js.fields = bfields;
+    interns.types.insert(bstruct);
+
+    // Tuple (i32, i32)
+    let mut pair = desc(PAIR_I32, TypeKind::Tuple(vec![I32, I32]), 8);
+    pair.js.is_indirect = true;
+    pair.js.needs_clone = true;
+    pair.js.fields = vec![fd(FieldKey::Index(0), I32), fd(FieldKey::Index(1), I32)];
+    interns.types.insert(pair);
+
+    // Tuple struct TupleStruct(_0: i32, _1: bool)
+    let s0 = interns.intern_str("_0");
+    let s1 = interns.intern_str("_1");
+    let sts = interns.intern_str("TupleStruct");
+    let ts_fields = vec![fd(FieldKey::Name(s0), I32), fd(FieldKey::Name(s1), BOOL)];
+    let mut tstruct = desc(
+        TUPLE_STRUCT,
+        TypeKind::Adt {
+            def: dummy_def(103),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: sts,
+                fields: ts_fields.clone(),
+            },
+        },
+        8,
+    );
+    tstruct.name = Some(sts);
+    tstruct.js.is_indirect = true;
+    tstruct.js.needs_clone = true;
+    tstruct.js.fields = ts_fields;
+    interns.types.insert(tstruct);
+
+    // Transparent newtype WrapI32(i32)
+    let swrap = interns.intern_str("WrapI32");
+    let wfields = vec![fd(FieldKey::Transparent, I32)];
+    let mut wrap = desc(
+        WRAP_I32,
+        TypeKind::Adt {
+            def: dummy_def(104),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: swrap,
+                fields: wfields.clone(),
+            },
+        },
+        4,
+    );
+    wrap.name = Some(swrap);
+    wrap.js.transparent = Some(TransparentField { field: 0, ty: I32 });
+    wrap.js.peeled = I32;
+    wrap.js.int = Some(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    wrap.js.fields = wfields;
+    interns.types.insert(wrap);
+
+    // Arrays
+    let mut arr4 = desc(
+        ARR_I32_4,
+        TypeKind::Array {
+            element: I32,
+            length: 4,
+        },
+        16,
+    );
+    arr4.js.is_indirect = true;
+    arr4.js.needs_clone = true;
+    interns.types.insert(arr4);
+
+    let mut arr_p2 = desc(
+        ARR_POINT_2,
+        TypeKind::Array {
+            element: POINT,
+            length: 2,
+        },
+        16,
+    );
+    arr_p2.js.is_indirect = true;
+    arr_p2.js.needs_clone = true;
+    interns.types.insert(arr_p2);
+
+    // Slices & Refs
+    let mut sl_i32 = desc(SLICE_I32, TypeKind::Slice(I32), 0);
+    sl_i32.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap());
+    sl_i32.js.is_indirect = true;
+    interns.types.insert(sl_i32);
+
+    let mut sl_u8 = desc(SLICE_U8, TypeKind::Slice(U8), 0);
+    sl_u8.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    sl_u8.js.is_indirect = true;
+    interns.types.insert(sl_u8);
+
+    interns.types.insert(ref_desc(
+        REF_SLICE_I32,
+        SLICE_I32,
+        false,
+        PointerForm::FatSlice,
+    ));
+    interns.types.insert(ref_desc(
+        REF_MUT_SLICE_I32,
+        SLICE_I32,
+        true,
+        PointerForm::FatSlice,
+    ));
+    interns.types.insert(ref_desc(
+        REF_SLICE_U8,
+        SLICE_U8,
+        false,
+        PointerForm::FatSlice,
+    ));
+    interns
+        .types
+        .insert(ref_desc(REF_ARR_I32_4, ARR_I32_4, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(ref_desc(REF_MUT_I32, I32, true, PointerForm::Slot));
+    interns
+        .types
+        .insert(ref_desc(REF_MUT_POINT, POINT, true, PointerForm::Thin));
+    interns
+        .types
+        .insert(ref_desc(REF_MUT_U8, U8, true, PointerForm::Slot));
+    interns
+        .types
+        .insert(ref_desc(REF_MUT_I8, I8, true, PointerForm::Slot));
+
+    // Fieldless Tag enum Color { Red, Green, Blue }
+    let s_red = interns.intern_str("Red");
+    let s_green = interns.intern_str("Green");
+    let s_blue = interns.intern_str("Blue");
+    let s_color = interns.intern_str("Color");
+    let mut color = desc(
+        COLOR_TAG,
+        TypeKind::Adt {
+            def: dummy_def(105),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_red, vec![], 0),
+                    vd(s_green, vec![], 1),
+                    vd(s_blue, vec![], 2),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        1,
+    );
+    color.name = Some(s_color);
+    color.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+    interns.types.insert(color);
+
+    // Number enum Sign { Neg = -1, Zero = 0, Pos = 1 }
+    let s_neg = interns.intern_str("Neg");
+    let s_zero = interns.intern_str("Zero");
+    let s_pos = interns.intern_str("Pos");
+    let s_sign = interns.intern_str("Sign");
+    let mut sign = desc(
+        SIGN_NUM,
+        TypeKind::Adt {
+            def: dummy_def(106),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_neg, vec![], -1),
+                    vd(s_zero, vec![], 0),
+                    vd(s_pos, vec![], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        1,
+    );
+    sign.name = Some(s_sign);
+    sign.js.enum_repr = Some(WireEnumRepr::Number {
+        width: IntWidth::W8,
+        signed: true,
+    });
+    interns.types.insert(sign);
+
+    // Payload Tag enum Option<i32> { None, Some(_0: i32) }
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_opt = interns.intern_str("Option");
+    let mut opt = desc(
+        OPT_I32,
+        TypeKind::Adt {
+            def: dummy_def(107),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_none, vec![], 0),
+                    vd(s_some, vec![fd(FieldKey::Name(s0), I32)], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        8,
+    );
+    opt.name = Some(s_opt);
+    opt.js.is_indirect = true;
+    opt.js.needs_clone = true;
+    opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt);
+
+    // Payload Tag enum Result<Point, u8> { Ok(_0: Point), Err(_0: u8) }
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_res = interns.intern_str("Result");
+    let mut res = desc(
+        RES_POINT_U8,
+        TypeKind::Adt {
+            def: dummy_def(108),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_ok, vec![fd(FieldKey::Name(s0), POINT)], 0),
+                    vd(s_err, vec![fd(FieldKey::Name(s0), U8)], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+        },
+        12,
+    );
+    res.name = Some(s_res);
+    res.js.is_indirect = true;
+    res.js.needs_clone = true;
+    res.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res);
+
+    // Single-inhabited-variant enum Result<i32, !>
+    let s_single = interns.intern_str("SingleVar");
+    let mut single = desc(
+        SINGLE_VAR,
+        TypeKind::Adt {
+            def: dummy_def(109),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_ok, vec![fd(FieldKey::Name(s0), I32)], 0),
+                    vd(s_err, vec![fd(FieldKey::Name(s0), NEVER)], 1),
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        4,
+    );
+    single.name = Some(s_single);
+    single.js.is_indirect = true;
+    single.js.needs_clone = true;
+    single.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(single);
+
+    // FnPtr fn(i32) -> i32 and FnDef inc
+    let sig_id = interns.intern_sig(SigDescriptor {
+        inputs: vec![I32],
+        output: I32,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    interns
+        .types
+        .insert(desc(FNPTR_I32, TypeKind::FnPtr { sig: sig_id }, 4));
+    let inc_name = interns.intern_str("helper_inc");
+    let mut fndef = desc(
+        FNDEF_INC,
+        TypeKind::FnDef {
+            def: dummy_def(110),
+            sig: sig_id,
+            instance: Some(DirectItemRef {
+                item: dummy_item(110),
+                link_name: inc_name,
+            }),
+        },
+        0,
+    );
+    fndef.layout = LayoutFacts::sized(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(fndef);
+
+    // Location { file: &str, line: u32, col: u32 }
+    let s_loc = interns.intern_str("core::panic::Location");
+    let s_loc_short = interns.intern_str("Location");
+    let s_file = interns.intern_str("file");
+    let s_line = interns.intern_str("line");
+    let s_col = interns.intern_str("col");
+    let loc_fields = vec![
+        fd(FieldKey::Name(s_file), REF_STR),
+        fd(FieldKey::Name(s_line), U32),
+        fd(FieldKey::Name(s_col), U32),
+    ];
+    let mut loc = desc(
+        LOCATION,
+        TypeKind::Adt {
+            def: dummy_def(111),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_loc_short,
+                fields: loc_fields.clone(),
+            },
+        },
+        16,
+    );
+    loc.name = Some(s_loc);
+    loc.js.is_indirect = true;
+    loc.js.fields = loc_fields;
+    interns.types.insert(loc);
+
+    interns
+}
+
+fn dev_opts() -> Opts {
+    Opts::from_link(LinkOpts::default())
+}
+
+fn pl(local: u32, ty: TypeId) -> Place {
+    Place {
+        local: LocalId(local),
+        projection: Vec::new(),
+        ty,
+    }
+}
+
+fn pl_proj(local: u32, projection: Vec<Projection>, ty: TypeId) -> Place {
+    Place {
+        local: LocalId(local),
+        projection,
+        ty,
+    }
+}
+
+fn op_copy(local: u32, ty: TypeId) -> Operand {
+    Operand {
+        ty,
+        kind: OperandKind::Copy(pl(local, ty)),
+    }
+}
+
+fn op_move(local: u32, ty: TypeId) -> Operand {
+    Operand {
+        ty,
+        kind: OperandKind::Move(pl(local, ty)),
+    }
+}
+
+fn op_scalar(bits: u128, ty: TypeId) -> Operand {
+    Operand {
+        ty,
+        kind: OperandKind::Constant(Constant::Scalar { bits, bytes: 8 }),
+    }
+}
+
+fn op_zst(ty: TypeId) -> Operand {
+    Operand {
+        ty,
+        kind: OperandKind::Constant(Constant::ZeroSized),
+    }
+}
+
+fn stmt_assign(destination: Place, value: Rvalue) -> Statement {
+    Statement {
+        kind: StatementKind::Assign { destination, value },
+    }
+}
+
+fn make_fn(
+    args: Vec<TypeId>,
+    result: TypeId,
+    temps: Vec<TypeId>,
+    blocks: Vec<BasicBlock>,
+) -> FnBody {
+    let mut locals = vec![Local {
+        role: LocalRole::Return,
+        ty: result,
+    }];
+    for &ty in &args {
+        locals.push(Local {
+            role: LocalRole::Argument,
+            ty,
+        });
+    }
+    for ty in temps {
+        locals.push(Local {
+            role: LocalRole::Temporary,
+            ty,
+        });
+    }
+    FnBody {
+        item: dummy_item(1),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: args.clone(),
+            result,
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+        locals: IndexVec::from(locals),
+        blocks: IndexVec::from(blocks),
+    }
+}
+
+fn run_both(
+    name: &str,
+    fn_body: &FnBody,
+    interns: &Interns,
+    origins: Option<&OriginTable>,
+    opts: &Opts,
+    fat_str: bool,
+    deps: Vec<JsName>,
+) -> (FastDevItem, String) {
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    run_both_ex(
+        name, fn_body, interns, origins, opts, fat_str, false, deps, &items, &drop_glue,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness helper forwarding full FastDevInput/LowerInput options"
+)]
+fn run_both_ex(
+    name: &str,
+    fn_body: &FnBody,
+    interns: &Interns,
+    origins: Option<&OriginTable>,
+    opts: &Opts,
+    fat_str: bool,
+    track_panic_unwind: bool,
+    deps: Vec<JsName>,
+    items: &ItemIndex,
+    drop_glue: &DropGlueIndex,
+) -> (FastDevItem, String) {
+    let js_name = JsName::new(name.to_owned());
+    let mut summary = ItemSummary::synthetic_available(js_name.clone(), Some(fn_body.item));
+    summary.deps = deps;
+    let mut link_table = BTreeMap::new();
+    link_table.insert(
+        js_name.clone(),
+        LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::Internal,
+            debug_path: format!("crate::{name}"),
+            crate_name: "test_crate".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::SummaryOnly {
+                summary: Box::new(summary.clone()),
+                linked_interns: None,
+            },
+        },
+    );
+
+    let fast = match try_lower_fn(&FastDevInput {
+        name: &js_name,
+        body: fn_body,
+        interns,
+        origins,
+        table: &interns.types,
+        items,
+        drop_glue,
+        opts,
+        fat_str,
+        track_panic_unwind,
+        link_table: &link_table,
+    }) {
+        FastDevOutcome::Emitted(item) => item,
+        FastDevOutcome::Fallback => panic!("expected fast_dev to emit `{name}`, got Fallback"),
+    };
+    assert!(fast.zombies.is_empty(), "fast_dev must not emit zombies");
+    assert!(
+        fast.bigints.is_empty(),
+        "fast_dev must not emit ES2018 hoisted bigints"
+    );
+    assert!(
+        !fast.refs.contains(name),
+        "fast_dev refs must exclude self `{name}`"
+    );
+    for r in &fast.refs {
+        assert!(
+            fast.js.contains(r.as_str()),
+            "fast_dev recorded spurious ref `{}` not present in JS:\n{}",
+            r.as_str(),
+            fast.js
+        );
+    }
+
+    let body = Body::Function(fn_body.clone());
+    let str_repr = if fat_str {
+        StrWireRepr::FatSlice
+    } else {
+        StrWireRepr::from_opts(opts)
+    };
+    let mut lowered = lower_item(&LowerInput {
+        name: &js_name,
+        summary: &summary,
+        body: &body,
+        origins,
+        interns,
+        table: &interns.types,
+        opts,
+        items,
+        drop_glue,
+        vtables: &EMPTY_VTABLES,
+        phase: LoweringPhase::Final {
+            abi: None,
+            bigints: None,
+        },
+        call_retargets: EMPTY_CALL_RETARGETS,
+        byte_views: ByteViewPlan::RawByteDerefs,
+        heap: None,
+        nested_clone: NestedClone::default(),
+        str_repr,
+        track_panic_unwind,
+    })
+    .expect("full lower_item must succeed");
+    if !fat_str && crate::lower::bstr::enabled_for(opts) {
+        let empty = BTreeSet::new();
+        let _ = crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, &empty);
+    }
+    let (ref_js, _) = jsast::render_item_mapped(
+        &lowered.decl,
+        ItemKind::Fn,
+        &format!("crate::{name}"),
+        lowered.loc,
+        &lowered.names,
+        opts.link.comments,
+        opts,
+    );
+    (fast, ref_js)
+}
+
+fn run_node_diff(name: &str, fast_js: &str, ref_js: &str, prelude: &str, harness: &str) {
+    let i64_helpers = crate::lower::js::i64_pair::helper_preamble_js();
+    let script = format!(
+        r#"
+{shim}
+{i64_helpers}
+{prelude}
+const fast_fn = (() => {{
+{fast_js}
+return {name};
+}})();
+const ref_fn = (() => {{
+{ref_js}
+return {name};
+}})();
+function deepEq(a, b) {{
+  if (Object.is(a, b)) return true;
+  if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {{
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!deepEq(a[k], b[k])) return false;
+  }}
+  return true;
+}}
+function check(...args) {{
+  const fa = structuredClone(args);
+  const ra = structuredClone(args);
+  const fr = fast_fn(...fa);
+  const rr = ref_fn(...ra);
+  if (!deepEq(fr, rr)) {{
+    throw new Error(`return mismatch for args=${{JSON.stringify(args, (_, v) => typeof v === 'bigint' ? v.toString() + 'n' : v)}}: fast=${{fr}} ref=${{rr}}`);
+  }}
+  if (!deepEq(fa, ra)) {{
+    throw new Error(`mutated-arg mismatch: fast=${{JSON.stringify(fa)}} ref=${{JSON.stringify(ra)}}`);
+  }}
+}}
+{harness}
+"#,
+        shim = crate::runtime_shim::SHIM,
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must execute differential test");
+    assert!(
+        out.status.success(),
+        "Node differential test failed for `{name}`:\n--- FAST JS ---\n{fast_js}\n--- REF JS ---\n{ref_js}\n--- STDERR ---\n{}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn diff_single_block_scalars_and_wrapping_ops() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // Test every integer width with wrapping add/sub/mul/div/rem/bitops/shifts/neg/not/cmp/casts.
+    let int_tys = [I8, I16, I32, ISIZE, U8, U16, U32, USIZE, I64, U64];
+    for (idx, &ty) in int_tys.iter().enumerate() {
+        let is_64 = matches!(ty, I64 | U64);
+        let is_signed = matches!(ty, I8 | I16 | I32 | ISIZE | I64);
+        let ops = [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Rem,
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+            BinaryOp::Shl,
+            BinaryOp::Shr,
+        ];
+        for (oi, &bop) in ops.iter().enumerate() {
+            let rhs_ty = if matches!(bop, BinaryOp::Shl | BinaryOp::Shr) {
+                U32
+            } else {
+                ty
+            };
+            let body = make_fn(
+                vec![ty, rhs_ty],
+                ty,
+                vec![],
+                vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![stmt_assign(
+                        pl(0, ty),
+                        Rvalue::Binary {
+                            op: bop,
+                            left: op_copy(1, ty),
+                            right: op_copy(2, rhs_ty),
+                        },
+                    )],
+                    terminator: Terminator::Return,
+                }],
+            );
+            let fname = format!("int_op_{idx}_{oi}");
+            let (fast, ref_js) = run_both(&fname, &body, &interns, None, &opts, false, vec![]);
+            assert!(
+                !fast.js.contains("while (true)") && !fast.js.contains("$bb"),
+                "single-block `{fname}` must emit straight-line JS without trampoline:\n{}",
+                fast.js
+            );
+            let harness = if matches!(bop, BinaryOp::Shl | BinaryOp::Shr) {
+                if is_64 {
+                    if is_signed {
+                        "for (const a of [0n, 1n, -1n, 0x7fffffffffffffffn, -0x8000000000000000n, 123456789012345n]) for (const s of [0, 1, 7, 31, 63, 64, 65]) check(a, s);"
+                    } else {
+                        "for (const a of [0n, 1n, 0xffffffffffffffffn, 0x8000000000000000n, 123456789012345n]) for (const s of [0, 1, 7, 31, 63, 64, 65]) check(a, s);"
+                    }
+                } else if is_signed {
+                    "for (const a of [0, 1, -1, 42, -42, 127, -128]) for (const s of [0, 1, 3, 7, 8, 15, 31, 33]) check(a, s);"
+                } else {
+                    "for (const a of [0, 1, 42, 127, 128, 255]) for (const s of [0, 1, 3, 7, 8, 15, 31, 33]) check(a, s);"
+                }
+            } else if is_64 {
+                if is_signed {
+                    "for (const a of [0n, 1n, -1n, 7n, -7n, 0x7fffffffffffffffn, -0x8000000000000000n]) for (const b of [1n, -1n, 2n, -3n, 0x100000000n]) { if (a === -0x8000000000000000n && b === -1n) continue; check(a, b); }"
+                } else {
+                    "for (const a of [0n, 1n, 7n, 0xffffffffffffffffn, 0x8000000000000000n]) for (const b of [1n, 2n, 3n, 0x100000001n]) check(a, b);"
+                }
+            } else if is_signed {
+                "for (const a of [0, 1, -1, 7, -7, 127, -128]) for (const b of [1, -1, 2, -3, 127]) { if (a === -128 && b === -1) continue; check(a, b); }"
+            } else {
+                "for (const a of [0, 1, 7, 128, 255]) for (const b of [1, 2, 3, 255]) check(a, b);"
+            };
+            run_node_diff(&fname, &fast.js, &ref_js, "", harness);
+        }
+    }
+
+    // 32-bit Math.imul wrapping edge cases (u32::MAX * u32::MAX, 0x10001 * 0x10001)
+    let mul_u32 = make_fn(
+        vec![U32, U32],
+        U32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, U32),
+                Rvalue::Binary {
+                    op: BinaryOp::Mul,
+                    left: op_copy(1, U32),
+                    right: op_copy(2, U32),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("mul_u32", &mul_u32, &interns, None, &opts, false, vec![]);
+    assert!(fast.refs.contains("Math"));
+    run_node_diff(
+        "mul_u32",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(0xffffffff, 0xffffffff); check(0x10001, 0x10001); check(0x80000001, 3);",
+    );
+
+    // Three-way Cmp returning Ordering + IntToInt casts (bool -> i64, i64 -> u8, i8 -> u32)
+    let cmp_body = make_fn(
+        vec![I32, I32],
+        ORDERING,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, ORDERING),
+                Rvalue::Binary {
+                    op: BinaryOp::Cmp,
+                    left: op_copy(1, I32),
+                    right: op_copy(2, I32),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("cmp_i32", &cmp_body, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "cmp_i32",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(-5, 5); check(5, 5); check(10, -1);",
+    );
+
+    let cast_body = make_fn(
+        vec![I64, BOOL],
+        I32,
+        vec![I64, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, I64),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(2, BOOL),
+                        result: I64,
+                    },
+                ),
+                stmt_assign(
+                    pl(4, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(1, I64),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(4, I32),
+                        right: op_copy(4, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("casts", &cast_body, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "casts",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(0x1_0000_0001n, true); check(-1n, false); check(0x7fffffffn, true);",
+    );
+}
+
+#[test]
+fn diff_checked_overflow_ops() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    for (ty, ovf_ty, tag, harness) in [
+        (
+            I8,
+            OVF_I8,
+            "i8",
+            "for (const a of [-128, -1, 0, 1, 100, 127]) for (const b of [-128, -1, 0, 1, 2, 127]) check(a, b);",
+        ),
+        (
+            U8,
+            OVF_U8,
+            "u8",
+            "for (const a of [0, 1, 16, 200, 255]) for (const b of [0, 1, 2, 16, 255]) check(a, b);",
+        ),
+        (
+            I32,
+            OVF_I32,
+            "i32",
+            "for (const a of [-2147483648, -1, 0, 1, 65536, 2147483647]) for (const b of [-2147483648, -1, 0, 1, 2, 65536, 2147483647]) check(a, b);",
+        ),
+        (
+            U32,
+            OVF_U32,
+            "u32",
+            "for (const a of [0, 1, 65536, 0x80000000, 0xffffffff]) for (const b of [0, 1, 2, 65536, 0xffffffff]) check(a, b);",
+        ),
+        (
+            I64,
+            OVF_I64,
+            "i64",
+            "for (const a of [-0x8000000000000000n, -1n, 0n, 1n, 0x7fffffffffffffffn]) for (const b of [-1n, 0n, 1n, 2n, 0x100000000n]) check(a, b);",
+        ),
+        (
+            U64,
+            OVF_U64,
+            "u64",
+            "for (const a of [0n, 1n, 0x100000000n, 0xffffffffffffffffn]) for (const b of [0n, 1n, 2n, 0x100000000n, 0xffffffffffffffffn]) check(a, b);",
+        ),
+    ] {
+        for (op, op_name) in [
+            (BinaryOp::AddWithOverflow, "add"),
+            (BinaryOp::SubWithOverflow, "sub"),
+            (BinaryOp::MulWithOverflow, "mul"),
+        ] {
+            let body = make_fn(
+                vec![ty, ty],
+                ovf_ty,
+                vec![],
+                vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![stmt_assign(
+                        pl(0, ovf_ty),
+                        Rvalue::Binary {
+                            op,
+                            left: op_copy(1, ty),
+                            right: op_copy(2, ty),
+                        },
+                    )],
+                    terminator: Terminator::Return,
+                }],
+            );
+            let fname = format!("ovf_{tag}_{op_name}");
+            let (fast, ref_js) = run_both(&fname, &body, &interns, None, &opts, false, vec![]);
+            run_node_diff(&fname, &fast.js, &ref_js, "", harness);
+        }
+    }
+}
+
+#[test]
+fn diff_floats_and_casts() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // f32 Math.fround arithmetic + negation + float-to-int + int64-to-f32
+    let f32_add = make_fn(
+        vec![F32, F32],
+        F32,
+        vec![F32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, F32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(1, F32),
+                        right: op_copy(2, F32),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, F32),
+                    Rvalue::Unary {
+                        op: UnaryOp::Neg,
+                        value: op_copy(3, F32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "f32_add_neg",
+        &f32_add,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "f32_add_neg",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(0.1, 0.2); check(0.0, 0.0); check(-0.0, -0.0); check(1e38, 1e38); check(NaN, 1.0);",
+    );
+
+    // Non-canonical NaN payload constant + FloatToInt + IntToFloat(i64 -> f32)
+    let f_casts = make_fn(
+        vec![F64, I64],
+        F32,
+        vec![I32, F32, F32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::FloatToInt,
+                        value: op_copy(1, F64),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(4, F32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToFloat,
+                        value: op_copy(2, I64),
+                        result: F32,
+                    },
+                ),
+                stmt_assign(
+                    pl(5, F32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToFloat,
+                        value: op_copy(3, I32),
+                        result: F32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, F32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(4, F32),
+                        right: op_copy(5, F32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("f_casts", &f_casts, &interns, None, &opts, false, vec![]);
+    assert!(fast.refs.contains("__rt"));
+    run_node_diff(
+        "f_casts",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(42.9, 1000000000000n); check(1e20, -9007199254740993n); check(NaN, 0n); check(-Infinity, 5n);",
+    );
+
+    // Non-canonical f32 NaN payload preserved bit-for-bit
+    let payload_nan: u32 = 0x7fc0_1234;
+    let nan_fn = make_fn(
+        vec![],
+        F32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, F32),
+                Rvalue::Use(op_scalar(u128::from(payload_nan), F32)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("nan_payload", &nan_fn, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "nan_payload",
+        &fast.js,
+        &ref_js,
+        "",
+        "const fb = new Uint32Array(Float32Array.of(fast_fn()).buffer)[0]; const rb = new Uint32Array(Float32Array.of(ref_fn()).buffer)[0]; if (fb !== rb || fb !== 0x7fc01234) throw new Error(`nan bits ${fb} vs ${rb}`);",
+    );
+}
+
+#[test]
+fn diff_bool_char_and_zst() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // Eager bool bitwise ops & | ^ !
+    let bool_ops = make_fn(
+        vec![BOOL, BOOL],
+        BOOL,
+        vec![BOOL, BOOL, BOOL],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::BitAnd,
+                        left: op_copy(1, BOOL),
+                        right: op_copy(2, BOOL),
+                    },
+                ),
+                stmt_assign(
+                    pl(4, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::BitOr,
+                        left: op_copy(1, BOOL),
+                        right: op_copy(2, BOOL),
+                    },
+                ),
+                stmt_assign(
+                    pl(5, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::BitXor,
+                        left: op_copy(3, BOOL),
+                        right: op_copy(4, BOOL),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, BOOL),
+                    Rvalue::Unary {
+                        op: UnaryOp::Not,
+                        value: op_copy(5, BOOL),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("bool_ops", &bool_ops, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "bool_ops",
+        &fast.js,
+        &ref_js,
+        "",
+        "for (const a of [false, true]) for (const b of [false, true]) check(a, b);",
+    );
+
+    // ZST argument and unit return
+    let zst_fn = make_fn(
+        vec![UNIT, I32],
+        UNIT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(pl(0, UNIT), Rvalue::Use(op_zst(UNIT)))],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("zst_fn", &zst_fn, &interns, None, &opts, false, vec![]);
+    run_node_diff("zst_fn", &fast.js, &ref_js, "", "check(undefined, 99);");
+}
+
+#[test]
+fn diff_structs_tuples_transparent_arrays_and_copy_isolation() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // Build Point, Copy it, mutate copy.x, return (orig, copy) as tuple, plus transparent unwrap
+    // and Repeat([Point; 2]) where mutating arr[0].x must NOT mutate arr[1].x!
+    let body = make_fn(
+        vec![I32, WRAP_I32],
+        ARR_POINT_2,
+        vec![POINT, POINT, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // Read inner i32 through transparent wrapper
+                stmt_assign(
+                    pl(5, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            2,
+                            vec![Projection::Field { field: 0, ty: I32 }],
+                            I32,
+                        )),
+                    }),
+                ),
+                // p1 = Point { x: arg1, y: unwrap(arg2) }
+                stmt_assign(
+                    pl(3, POINT),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Adt {
+                            definition: dummy_def(101),
+                            variant: 0,
+                            active_field: None,
+                        },
+                        result: POINT,
+                        operands: vec![op_copy(1, I32), op_copy(5, I32)],
+                    },
+                ),
+                // p2 = Copy(p1) (must clone!)
+                stmt_assign(pl(4, POINT), Rvalue::Use(op_copy(3, POINT))),
+                // Mutate p2.x = 999
+                stmt_assign(
+                    pl_proj(4, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                    Rvalue::Use(op_scalar(999, I32)),
+                ),
+                // Repeat [p1; 2] (must clone each element independently!)
+                stmt_assign(
+                    pl(0, ARR_POINT_2),
+                    Rvalue::Repeat {
+                        value: op_copy(3, POINT),
+                        count: 2,
+                    },
+                ),
+                // Mutate _0[0].y = p2.x (should NOT affect _0[1].y)
+                stmt_assign(
+                    pl_proj(
+                        0,
+                        vec![
+                            Projection::ConstantIndex {
+                                offset: 0,
+                                min_length: 2,
+                                from_end: false,
+                            },
+                            Projection::Field { field: 1, ty: I32 },
+                        ],
+                        I32,
+                    ),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            4,
+                            vec![Projection::Field { field: 0, ty: I32 }],
+                            I32,
+                        )),
+                    }),
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("agg_clone", &body, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "agg_clone",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(10, 20); check(-5, 42);",
+    );
+
+    // Tuple (JS array) + TupleStruct ({ _0, _1 }) + Copy of nested Array<[Point; 2]> inside BoxStruct
+    let arr_clone = make_fn(
+        vec![ARR_POINT_2],
+        ARR_POINT_2,
+        vec![ARR_POINT_2],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(pl(2, ARR_POINT_2), Rvalue::Use(op_copy(1, ARR_POINT_2))),
+                stmt_assign(
+                    pl_proj(
+                        2,
+                        vec![
+                            Projection::ConstantIndex {
+                                offset: 0,
+                                min_length: 2,
+                                from_end: false,
+                            },
+                            Projection::Field { field: 0, ty: I32 },
+                        ],
+                        I32,
+                    ),
+                    Rvalue::Use(op_scalar(777, I32)),
+                ),
+                stmt_assign(pl(0, ARR_POINT_2), Rvalue::Use(op_move(2, ARR_POINT_2))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "arr_deep_clone",
+        &arr_clone,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "arr_deep_clone",
+        &fast.js,
+        &ref_js,
+        "",
+        "check([{x: 1, y: 2}, {x: 3, y: 4}]);",
+    );
+
+    // Tuple and TupleStruct representation check
+    let tup_fn = make_fn(
+        vec![I32, BOOL],
+        TUPLE_STRUCT,
+        vec![PAIR_I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, PAIR_I32),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        result: PAIR_I32,
+                        operands: vec![op_copy(1, I32), op_scalar(7, I32)],
+                    },
+                ),
+                stmt_assign(
+                    pl(0, TUPLE_STRUCT),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Adt {
+                            definition: dummy_def(103),
+                            variant: 0,
+                            active_field: None,
+                        },
+                        result: TUPLE_STRUCT,
+                        operands: vec![
+                            Operand {
+                                ty: I32,
+                                kind: OperandKind::Copy(pl_proj(
+                                    3,
+                                    vec![Projection::Field { field: 1, ty: I32 }],
+                                    I32,
+                                )),
+                            },
+                            op_copy(2, BOOL),
+                        ],
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "tup_and_struct",
+        &tup_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "tup_and_struct",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(5, true); check(-2, false);",
+    );
+}
+
+#[test]
+fn diff_enums_option_result_discriminant_and_assembly() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // Option<i32> discriminant + SwitchInt + in-place assembly with Downcast + SetDiscriminant
+    let opt_map = make_fn(
+        vec![OPT_I32],
+        OPT_I32,
+        vec![U8, I32, I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(2, U8), Rvalue::Discriminant(pl(1, OPT_I32)))],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(2, U8),
+                    targets: vec![(0, rcgjs_object::jir::semantic::BlockId(1))],
+                    otherwise: rcgjs_object::jir::semantic::BlockId(2),
+                },
+            },
+            // None -> SetDiscriminant(_0, 0)
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::SetDiscriminant {
+                        place: pl(0, OPT_I32),
+                        variant: 0,
+                    },
+                }],
+                terminator: Terminator::Return,
+            },
+            // Some(v) -> (_0 as Some)._0 = v + 10; SetDiscriminant(_0, 1)
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(3, I32),
+                        Rvalue::Use(Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(pl_proj(
+                                1,
+                                vec![
+                                    Projection::Downcast { variant: 1 },
+                                    Projection::Field { field: 0, ty: I32 },
+                                ],
+                                I32,
+                            )),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(4, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(3, I32),
+                            right: op_scalar(10, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl_proj(
+                            0,
+                            vec![
+                                Projection::Downcast { variant: 1 },
+                                Projection::Field { field: 0, ty: I32 },
+                            ],
+                            I32,
+                        ),
+                        Rvalue::Use(op_copy(4, I32)),
+                    ),
+                    Statement {
+                        kind: StatementKind::SetDiscriminant {
+                            place: pl(0, OPT_I32),
+                            variant: 1,
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("opt_map", &opt_map, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "opt_map",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"check({ TAG: "None" }); check({ TAG: "Some", _0: 32 }); check({ TAG: "Some", _0: -10 });"#,
+    );
+
+    // Fieldless Tag enum (Color: bare string "Red"/"Green"/"Blue") + Number enum (Sign: -1/0/1)
+    let color_to_sign = make_fn(
+        vec![COLOR_TAG],
+        SIGN_NUM,
+        vec![U8],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(2, U8),
+                    Rvalue::Discriminant(pl(1, COLOR_TAG)),
+                )],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(2, U8),
+                    targets: vec![
+                        (0, rcgjs_object::jir::semantic::BlockId(1)),
+                        (1, rcgjs_object::jir::semantic::BlockId(2)),
+                    ],
+                    otherwise: rcgjs_object::jir::semantic::BlockId(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, SIGN_NUM),
+                    Rvalue::Use(op_scalar((-1i8 as u8) as u128, SIGN_NUM)),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, SIGN_NUM),
+                    Rvalue::Use(op_scalar(0, SIGN_NUM)),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, SIGN_NUM),
+                    Rvalue::Use(op_scalar(1, SIGN_NUM)),
+                )],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "color_to_sign",
+        &color_to_sign,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "color_to_sign",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"check("Red"); check("Green"); check("Blue");"#,
+    );
+
+    // Deep-cloning Copy on Result<Point, u8> (payload enum with indirect Point) + single-inhabited discriminant
+    let res_copy = make_fn(
+        vec![RES_POINT_U8, SINGLE_VAR],
+        RES_POINT_U8,
+        vec![RES_POINT_U8, U8],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(pl(4, U8), Rvalue::Discriminant(pl(2, SINGLE_VAR))),
+                stmt_assign(pl(3, RES_POINT_U8), Rvalue::Use(op_copy(1, RES_POINT_U8))),
+                stmt_assign(pl(0, RES_POINT_U8), Rvalue::Use(op_move(3, RES_POINT_U8))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("res_copy", &res_copy, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "res_copy",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+        const orig = { TAG: "Ok", _0: { x: 1, y: 2 } };
+        const single = { TAG: "Ok", _0: 5 };
+        const copy = fast_fn(orig, single);
+        copy._0.x = 999;
+        if (orig._0.x !== 1) throw new Error("Result<Point, u8> copy aliased Point!");
+        check({ TAG: "Ok", _0: { x: 3, y: 4 } }, single);
+        check({ TAG: "Err", _0: 7 }, single);
+        "#,
+    );
+}
+
+#[test]
+fn diff_control_flow_loops_switch_and_recursion() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    // Iterative sum loop: sum(n) = 1 + 2 + ... + n
+    let sum_loop = make_fn(
+        vec![I32],
+        I32,
+        vec![I32, I32, BOOL],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(pl(2, I32), Rvalue::Use(op_scalar(0, I32))),
+                    stmt_assign(pl(3, I32), Rvalue::Use(op_copy(1, I32))),
+                ],
+                terminator: Terminator::Goto(bb(1)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(4, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::Gt,
+                        left: op_copy(3, I32),
+                        right: op_scalar(0, I32),
+                    },
+                )],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(4, BOOL),
+                    targets: vec![(0, bb(3))],
+                    otherwise: bb(2),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(2, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(2, I32),
+                            right: op_copy(3, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(3, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Sub,
+                            left: op_copy(3, I32),
+                            right: op_scalar(1, I32),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Goto(bb(1)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(2, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("sum_loop", &sum_loop, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "sum_loop",
+        &fast.js,
+        &ref_js,
+        "",
+        "for (const n of [-3, 0, 1, 5, 100]) check(n);",
+    );
+
+    // SwitchInt on signed negative i32 and on BigInt i64
+    let switch_i32 = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![((-1i32 as u32) as u128, bb(1)), (0, bb(2)), (42, bb(2))],
+                    otherwise: bb(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(100, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(200, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(300, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "switch_i32",
+        &switch_i32,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "switch_i32",
+        &fast.js,
+        &ref_js,
+        "",
+        "for (const x of [-2, -1, 0, 1, 42, 43]) check(x);",
+    );
+
+    // Recursive factorial (self Direct call) + Indirect call via FnDef->FnPtr coercion + Nop call
+    let fact_sym = interns.intern_str("fact_rec");
+    let fact_rec = make_fn(
+        vec![I32],
+        I32,
+        vec![BOOL, I32, I32, FNPTR_I32, UNIT],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(2, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::Le,
+                        left: op_copy(1, I32),
+                        right: op_scalar(1, I32),
+                    },
+                )],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(2, BOOL),
+                    targets: vec![(0, bb(2))],
+                    otherwise: bb(1),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(5, FNPTR_I32),
+                    Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: op_zst(FNDEF_INC),
+                        result: FNPTR_I32,
+                    },
+                )],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(op_copy(5, FNPTR_I32)),
+                        signature: FNPTR_I32,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_scalar(0, I32)],
+                    destination: pl(0, I32),
+                    target: Some(bb(4)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(3, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Sub,
+                        left: op_copy(1, I32),
+                        right: op_scalar(1, I32),
+                    },
+                )],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(1),
+                        link_name: fact_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(3, I32)],
+                    destination: pl(4, I32),
+                    target: Some(bb(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Mul,
+                        left: op_copy(1, I32),
+                        right: op_copy(4, I32),
+                    },
+                )],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(6, UNIT),
+                    target: Some(bb(4)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("fact_rec", &fact_rec, &interns, None, &opts, false, vec![]);
+    assert!(
+        !fast.refs.contains("fact_rec"),
+        "self name excluded from refs"
+    );
+    assert!(
+        fast.refs.contains("helper_inc"),
+        "FnDef target recorded in refs"
+    );
+    run_node_diff(
+        "fact_rec",
+        &fast.js,
+        &ref_js,
+        "function helper_inc(x) { return (x + 1) | 0; }",
+        "for (const n of [0, 1, 2, 5, 10]) check(n);",
+    );
+}
+
+#[test]
+fn diff_refs_mut_refs_bytes_and_slices() {
+    let interns = build_world();
+    let opts = dev_opts();
+
+    // Boxed direct local (&mut x) + indirect &mut Point (whole overwrite + field write)
+    let mut_refs = make_fn(
+        vec![I32, REF_MUT_POINT],
+        I32,
+        vec![REF_MUT_I32, POINT, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // r = &mut arg1 (forces arg1 to be boxed!)
+                stmt_assign(
+                    pl(3, REF_MUT_I32),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Mutable,
+                        place: pl(1, I32),
+                    },
+                ),
+                // *r = *r + 7
+                stmt_assign(
+                    pl(5, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(pl_proj(3, vec![Projection::Deref], I32)),
+                        },
+                        right: op_scalar(7, I32),
+                    },
+                ),
+                stmt_assign(
+                    pl_proj(3, vec![Projection::Deref], I32),
+                    Rvalue::Use(op_copy(5, I32)),
+                ),
+                // *arg2 = Point { x: arg1, y: 42 } (must use __rt.overwrite to preserve identity!)
+                stmt_assign(
+                    pl(4, POINT),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Adt {
+                            definition: dummy_def(101),
+                            variant: 0,
+                            active_field: None,
+                        },
+                        result: POINT,
+                        operands: vec![op_copy(1, I32), op_scalar(42, I32)],
+                    },
+                ),
+                stmt_assign(
+                    pl_proj(2, vec![Projection::Deref], POINT),
+                    Rvalue::Use(op_move(4, POINT)),
+                ),
+                stmt_assign(pl(0, I32), Rvalue::Use(op_copy(1, I32))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("mut_refs", &mut_refs, &interns, None, &opts, false, vec![]);
+    assert!(fast.refs.contains("__rt"));
+    run_node_diff(
+        "mut_refs",
+        &fast.js,
+        &ref_js,
+        "",
+        "const p = { x: 0, y: 0 }; const alias = p; const r = fast_fn(10, p); if (r !== 17 || alias.x !== 17 || alias.y !== 42) throw new Error('identity lost'); check(10, { x: 1, y: 2 });",
+    );
+
+    // &mut u8 and &mut i8 slot derefs (must use __rt.read_byte / __rt.write_byte!)
+    let byte_refs = make_fn(
+        vec![REF_MUT_U8, REF_MUT_I8],
+        I32,
+        vec![U8, I8, I32, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, U8),
+                    Rvalue::Use(Operand {
+                        ty: U8,
+                        kind: OperandKind::Copy(pl_proj(1, vec![Projection::Deref], U8)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(4, I8),
+                    Rvalue::Use(Operand {
+                        ty: I8,
+                        kind: OperandKind::Copy(pl_proj(2, vec![Projection::Deref], I8)),
+                    }),
+                ),
+                stmt_assign(
+                    pl_proj(1, vec![Projection::Deref], U8),
+                    Rvalue::Use(op_scalar(0xAB, U8)),
+                ),
+                stmt_assign(
+                    pl(5, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(3, U8),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(6, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(4, I8),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(5, I32),
+                        right: op_copy(6, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "byte_refs",
+        &byte_refs,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.js.contains("__rt.read_byte"));
+    assert!(fast.js.contains("__rt.write_byte"));
+    run_node_diff(
+        "byte_refs",
+        &fast.js,
+        &ref_js,
+        "",
+        "check({ $b: [200], $o: 0 }, { $b: [-5], $o: 0 });",
+    );
+
+    // Array -> Slice coercion + Subslice (from_end) + Index + ConstantIndex(from_end) + PtrMetadata
+    let slice_ops = make_fn(
+        vec![ARR_I32_4, USIZE],
+        I32,
+        vec![REF_ARR_I32_4, REF_SLICE_I32, REF_SLICE_I32, USIZE, I32, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, REF_ARR_I32_4),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared,
+                        place: pl(1, ARR_I32_4),
+                    },
+                ),
+                stmt_assign(
+                    pl(4, REF_SLICE_I32),
+                    Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: op_copy(3, REF_ARR_I32_4),
+                        result: REF_SLICE_I32,
+                    },
+                ),
+                // sub = &(*slice)[1..len-1]
+                stmt_assign(
+                    pl(5, REF_SLICE_I32),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared,
+                        place: pl_proj(
+                            4,
+                            vec![
+                                Projection::Deref,
+                                Projection::Subslice {
+                                    from: 1,
+                                    to: 1,
+                                    from_end: true,
+                                },
+                            ],
+                            SLICE_I32,
+                        ),
+                    },
+                ),
+                // len = PtrMetadata(sub)
+                stmt_assign(
+                    pl(6, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(5, REF_SLICE_I32),
+                    },
+                ),
+                // a = (*sub)[arg2]
+                stmt_assign(
+                    pl(7, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            5,
+                            vec![Projection::Deref, Projection::Index(LocalId(2))],
+                            I32,
+                        )),
+                    }),
+                ),
+                // b = (*sub)[len - 1] (ConstantIndex from_end)
+                stmt_assign(
+                    pl(8, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            5,
+                            vec![
+                                Projection::Deref,
+                                Projection::ConstantIndex {
+                                    offset: 1,
+                                    min_length: 1,
+                                    from_end: true,
+                                },
+                            ],
+                            I32,
+                        )),
+                    }),
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(7, I32),
+                        right: op_copy(8, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "slice_ops",
+        &slice_ops,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "slice_ops",
+        &fast.js,
+        &ref_js,
+        "",
+        "check([10, 20, 30, 40], 0); check([10, 20, 30, 40], 1);",
+    );
+
+    // Reborrowing &[u8] must emit __rt.byte_slice_ref in conservative dev!
+    let byte_slice_reborrow = make_fn(
+        vec![REF_SLICE_U8],
+        REF_SLICE_U8,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, REF_SLICE_U8),
+                Rvalue::Reborrow {
+                    mutable: false,
+                    place: pl_proj(1, vec![Projection::Deref], SLICE_U8),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "u8_slice_reborrow",
+        &byte_slice_reborrow,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.js.contains("__rt.byte_slice_ref"));
+    run_node_diff(
+        "u8_slice_reborrow",
+        &fast.js,
+        &ref_js,
+        "",
+        "check({ $b: [1, 2, 3], $o: 0, $l: 3 });",
+    );
+}
+
+#[test]
+fn diff_strings_bytes_and_utf16_and_hoisting() {
+    let mut interns = build_world();
+    let short_utf8 = interns.intern_str("hi🦀");
+    let long_ascii_str = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let long_utf8_str = "héllo_world_with_non_ascii_🦀_padding_12345";
+    let long_ascii_id = interns.intern_str(long_ascii_str);
+    let long_utf8_id = interns.intern_str(long_utf8_str);
+
+    let s_ascii_hoist = JsName::new(crate::lower::js::constant::hoisted_name(
+        "s",
+        long_ascii_str,
+    ));
+    let s_utf8_hoist = JsName::new(crate::lower::js::constant::hoisted_name("s", long_utf8_str));
+    let bs_utf8_hoist = JsName::new(crate::lower::js::constant::hoisted_name(
+        "bs",
+        long_utf8_str,
+    ));
+
+    // Test both StrRepr::Bytes and StrRepr::Utf16 for literal + PtrMetadata(len) + hoisted strings.
+    for str_repr in [StrRepr::Bytes, StrRepr::Utf16] {
+        let opts = Opts::from_link(LinkOpts {
+            str_repr,
+            ..LinkOpts::default()
+        });
+        let str_len_fn = make_fn(
+            vec![],
+            USIZE,
+            vec![REF_STR],
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(1, REF_STR),
+                        Rvalue::Use(Operand {
+                            ty: REF_STR,
+                            kind: OperandKind::Constant(Constant::String(short_utf8)),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(0, USIZE),
+                        Rvalue::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            value: op_copy(1, REF_STR),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Return,
+            }],
+        );
+        let (fast, ref_js) = run_both(
+            "str_len_lit",
+            &str_len_fn,
+            &interns,
+            None,
+            &opts,
+            false,
+            vec![],
+        );
+        if str_repr == StrRepr::Bytes {
+            assert!(
+                !fast.refs.contains("__rt"),
+                "js-str=bytes must use .length, never __rt.str_len"
+            );
+            assert!(!fast.js.contains("__rt.str_len"));
+        } else {
+            assert!(fast.refs.contains("__rt"));
+        }
+        run_node_diff("str_len_lit", &fast.js, &ref_js, "", "check();");
+
+        // Hoisted >= 32 byte ASCII and non-ASCII strings
+        let hoisted_fn = make_fn(
+            vec![BOOL],
+            REF_STR,
+            vec![],
+            vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Switch {
+                        discriminant: op_copy(1, BOOL),
+                        targets: vec![(0, rcgjs_object::jir::semantic::BlockId(2))],
+                        otherwise: rcgjs_object::jir::semantic::BlockId(1),
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![stmt_assign(
+                        pl(0, REF_STR),
+                        Rvalue::Use(Operand {
+                            ty: REF_STR,
+                            kind: OperandKind::Constant(Constant::String(long_ascii_id)),
+                        }),
+                    )],
+                    terminator: Terminator::Return,
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![stmt_assign(
+                        pl(0, REF_STR),
+                        Rvalue::Use(Operand {
+                            ty: REF_STR,
+                            kind: OperandKind::Constant(Constant::String(long_utf8_id)),
+                        }),
+                    )],
+                    terminator: Terminator::Return,
+                },
+            ],
+        );
+        let deps = vec![s_ascii_hoist.clone(), s_utf8_hoist.clone()];
+        let (fast, ref_js) = run_both(
+            "hoisted_str",
+            &hoisted_fn,
+            &interns,
+            None,
+            &opts,
+            false,
+            deps,
+        );
+        assert!(fast.refs.contains(&s_ascii_hoist));
+        if str_repr == StrRepr::Bytes {
+            assert!(fast.refs.contains(&bs_utf8_hoist));
+        } else {
+            assert!(fast.refs.contains(&s_utf8_hoist));
+        }
+        let prelude = format!(
+            "const {sa} = 'A'; const {su} = 'U'; const {bsu} = 'B';",
+            sa = s_ascii_hoist.as_str(),
+            su = s_utf8_hoist.as_str(),
+            bsu = bs_utf8_hoist.as_str(),
+        );
+        run_node_diff(
+            "hoisted_str",
+            &fast.js,
+            &ref_js,
+            &prelude,
+            "check(true); check(false);",
+        );
+    }
+}
+
+#[test]
+fn diff_drop_assert_and_unreachable() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+    let drop_sym = interns.intern_str("drop_point$h0123456789abcdef");
+
+    // DropGlue::Direct + Assert (no panic lang item -> __rt.js_abort) + Unreachable
+    let drop_assert_fn = make_fn(
+        vec![POINT, BOOL],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Assert {
+                    condition: op_copy(2, BOOL),
+                    expected: true,
+                    message: AssertMessage::DivisionByZero(op_scalar(0, I32)),
+                    target: bb(1),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(99, I32)))],
+                terminator: Terminator::Drop {
+                    place: pl(1, POINT),
+                    target: bb(2),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(999),
+                        link_name: drop_sym,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "drop_and_assert",
+        &drop_assert_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.refs.contains("drop_point$h0123456789abcdef"));
+    assert!(fast.refs.contains("__rt"));
+    run_node_diff(
+        "drop_and_assert",
+        &fast.js,
+        &ref_js,
+        "function drop_point$h0123456789abcdef(p) { p.x = -1; }",
+        r#"
+        check({ x: 5, y: 6 }, true);
+        let f_threw = false, r_threw = false;
+        try { fast_fn({ x: 1, y: 2 }, false); } catch (e) { f_threw = true; }
+        try { ref_fn({ x: 1, y: 2 }, false); } catch (e) { r_threw = true; }
+        if (!f_threw || !r_threw) throw new Error("expected assert abort");
+        "#,
+    );
+
+    // Assert with resolved panic lang item (`panic_bounds_check`) + Location
+    let file_id = interns.intern_str("src/lib.rs");
+    let fact_id = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 42,
+        col: 7,
+    });
+    let panic_dep = JsName::new("core$panicking$panic_bounds_check$h0123456789abcdef".to_owned());
+    let bounds_fn = make_fn(
+        vec![USIZE, USIZE],
+        USIZE,
+        vec![BOOL],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(3, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::Lt,
+                        left: op_copy(1, USIZE),
+                        right: op_copy(2, USIZE),
+                    },
+                )],
+                terminator: Terminator::Assert {
+                    condition: op_copy(3, BOOL),
+                    expected: true,
+                    message: AssertMessage::BoundsCheck {
+                        length: op_copy(2, USIZE),
+                        index: op_copy(1, USIZE),
+                    },
+                    target: bb(1),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(fact_id),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, USIZE), Rvalue::Use(op_copy(1, USIZE)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "bounds_assert",
+        &bounds_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![panic_dep.clone()],
+    );
+    assert!(fast.refs.contains(&panic_dep));
+    run_node_diff(
+        "bounds_assert",
+        &fast.js,
+        &ref_js,
+        "function core$panicking$panic_bounds_check$h0123456789abcdef(idx, len, loc) { throw new Error(`${idx}/${len}@${loc.file}:${loc.line}:${loc.col}`); }",
+        r#"
+        check(1, 5);
+        let fe = null, re = null;
+        try { fast_fn(7, 5); } catch (e) { fe = e.message; }
+        try { ref_fn(7, 5); } catch (e) { re = e.message; }
+        if (fe !== re || fe !== "7/5@src/lib.rs:42:8") throw new Error(`panic mismatch: ${fe} vs ${re}`);
+        "#,
+    );
+
+    // Unreachable terminator
+    let unreach_fn = make_fn(
+        vec![],
+        UNIT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![],
+            terminator: Terminator::Unreachable,
+        }],
+    );
+    let (fast, ref_js) = run_both("unreach", &unreach_fn, &interns, None, &opts, false, vec![]);
+    assert!(fast.refs.contains("__rt"));
+    run_node_diff(
+        "unreach",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+        let ft = false, rt = false;
+        try { fast_fn(); } catch (e) { ft = true; }
+        try { ref_fn(); } catch (e) { rt = true; }
+        if (!ft || !rt) throw new Error("expected unreachable throw");
+        "#,
+    );
+}
+
+#[test]
+fn source_map_and_readable_local_names_and_collisions() {
+    let mut interns = build_world();
+    let file_id = interns.intern_str("src/demo.rs");
+    let item_path = interns.intern_str("demo::collide");
+    let root_fact = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 10,
+        col: 0,
+    });
+    let stmt_fact = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 11,
+        col: 4,
+    });
+    let term_fact = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 12,
+        col: 4,
+    });
+    let n_ret = interns.intern_str("class"); // JS reserved word!
+    let n_p1 = interns.intern_str("Math"); // JS builtin!
+    let n_p2 = interns.intern_str("collide"); // Function's own name!
+    let n_tmp = interns.intern_str("__rt"); // Runtime namespace!
+
+    let mut origins = OriginTable::empty(item_path);
+    origins.root = Some(root_fact);
+    let o_stmt = origins.origins.push(Origin {
+        kind: OriginKind::Statement,
+        source: Some(stmt_fact),
+        local_name: None,
+        inline_stack: vec![],
+    });
+    let o_term = origins.origins.push(Origin {
+        kind: OriginKind::Terminator,
+        source: Some(term_fact),
+        local_name: None,
+        inline_stack: vec![],
+    });
+    let o_l0 = origins.origins.push(Origin {
+        kind: OriginKind::Local,
+        source: None,
+        local_name: Some(n_ret),
+        inline_stack: vec![],
+    });
+    let o_l1 = origins.origins.push(Origin {
+        kind: OriginKind::Argument,
+        source: None,
+        local_name: Some(n_p1),
+        inline_stack: vec![],
+    });
+    let o_l2 = origins.origins.push(Origin {
+        kind: OriginKind::Argument,
+        source: None,
+        local_name: Some(n_p2),
+        inline_stack: vec![],
+    });
+    let o_l3 = origins.origins.push(Origin {
+        kind: OriginKind::Local,
+        source: None,
+        local_name: Some(n_tmp),
+        inline_stack: vec![],
+    });
+    origins.statements = vec![o_stmt, o_stmt];
+    origins.terminators = IndexVec::from(vec![o_term]);
+    origins.locals = IndexVec::from(vec![o_l0, o_l1, o_l2, o_l3]);
+
+    let body = make_fn(
+        vec![I32, I32],
+        I32,
+        vec![I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Mul,
+                        left: op_copy(1, I32),
+                        right: op_copy(2, I32),
+                    },
+                ),
+                stmt_assign(pl(0, I32), Rvalue::Use(op_copy(3, I32))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+
+    let opts = Opts::from_link(LinkOpts {
+        source_map: true,
+        comments: true,
+        ..LinkOpts::default()
+    });
+    let (fast, ref_js) = run_both(
+        "collide",
+        &body,
+        &interns,
+        Some(&origins),
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.js.starts_with("// crate::collide\n"));
+    assert!(fast.map.sources.contains(&"src/demo.rs".to_owned()));
+    assert!(!fast.map.segments.is_empty());
+    // Root segment must map to 1-based line 10 and record the debug_path name.
+    assert!(fast.map.segments.iter().any(|s| s.src_line == 10));
+    assert!(fast.map.segments.iter().any(|s| s.src_line == 11));
+    assert!(fast.map.segments.iter().any(|s| s.src_line == 12));
+    // Must not shadow Math, __rt, class, or collide!
+    run_node_diff(
+        "collide",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(6, 7); check(-100000, 100000);",
+    );
+
+    // Minify enabled omits readable local names and falls back to `_0`, `_1`, ...
+    let min_opts = Opts::from_link(LinkOpts {
+        minify: MinifyMode::Locals,
+        ..LinkOpts::default()
+    });
+    let (fast_min, _) = run_both(
+        "collide",
+        &body,
+        &interns,
+        Some(&origins),
+        &min_opts,
+        false,
+        vec![],
+    );
+    assert!(fast_min.js.contains("function collide(_1, _2)"));
+}
+
+#[test]
+fn fail_closed_fallbacks() {
+    let mut interns = build_world();
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    let link_table = BTreeMap::new();
+    let name = JsName::new("fallback_fn".to_owned());
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    let assert_fallback =
+        |interns: &Interns, body: &FnBody, opts: &Opts, fat_str: bool, label: &str| {
+            let out = try_lower_fn(&FastDevInput {
+                name: &name,
+                body,
+                interns,
+                origins: None,
+                table: &interns.types,
+                items: &items,
+                drop_glue: &drop_glue,
+                opts,
+                fat_str,
+                track_panic_unwind: false,
+                link_table: &link_table,
+            });
+            assert!(
+                matches!(out, FastDevOutcome::Fallback),
+                "expected Fallback for `{label}`"
+            );
+        };
+
+    let simple_i32 = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(1, I32)))],
+            terminator: Terminator::Return,
+        }],
+    );
+
+    // 1. Optimized mode and js-fast-dev=off
+    let mut opt_opts = dev_opts();
+    opt_opts.link.optimizer = OptimizerConfig::on();
+    assert_fallback(
+        &interns,
+        &simple_i32,
+        &opt_opts,
+        false,
+        "opts.is_optimized()",
+    );
+    let mut off_opts = dev_opts();
+    off_opts.link.fast_dev = false;
+    assert_fallback(
+        &interns,
+        &simple_i32,
+        &off_opts,
+        false,
+        "opts.link.fast_dev == false",
+    );
+
+    // 2. Es2018 with i64
+    let i64_fn = make_fn(
+        vec![I64],
+        I64,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(pl(0, I64), Rvalue::Use(op_copy(1, I64)))],
+            terminator: Terminator::Return,
+        }],
+    );
+    let es2018_opts = Opts::from_link(LinkOpts {
+        ecma_target: EcmaTarget::Es2018,
+        ..LinkOpts::default()
+    });
+    assert_fallback(&interns, &i64_fn, &es2018_opts, false, "Es2018 + i64");
+
+    // 3. i128
+    let i128_ty = TypeId(500);
+    interns
+        .types
+        .insert(int_desc(i128_ty, true, IntWidth::W128));
+    let i128_fn = make_fn(
+        vec![i128_ty],
+        i128_ty,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, i128_ty),
+                Rvalue::Use(op_copy(1, i128_ty)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let opts = dev_opts();
+    assert_fallback(&interns, &i128_fn, &opts, false, "i128");
+
+    // 4. UnwindTerminate(InCleanup) (still fails closed)
+    let drop_sym = interns.intern_str("drop_point_in_cleanup");
+    let cleanup_abort_fn = make_fn(
+        vec![POINT],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(1, POINT),
+                    target: bb(1),
+                    unwind: Unwind::Cleanup(bb(2)),
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(400),
+                        link_name: drop_sym,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::UnwindTerminate(TerminateReason::InCleanup),
+            },
+        ],
+    );
+    assert_fallback(
+        &interns,
+        &cleanup_abort_fn,
+        &opts,
+        false,
+        "UnwindTerminate(InCleanup)",
+    );
+
+    // 5. BodySemantic::PanicImpl, JsExport, and special-handled Standard(SliceSort)
+    let mut panic_impl = simple_i32.clone();
+    panic_impl.semantic = BodySemantic::PanicImpl;
+    assert_fallback(
+        &interns,
+        &panic_impl,
+        &opts,
+        false,
+        "BodySemantic::PanicImpl",
+    );
+    let mut js_export = simple_i32.clone();
+    js_export.semantic = BodySemantic::JsExport;
+    assert_fallback(&interns, &js_export, &opts, false, "BodySemantic::JsExport");
+    let mut slice_sort = simple_i32.clone();
+    slice_sort.semantic = BodySemantic::Standard(StandardOperation::SliceSort);
+    assert_fallback(
+        &interns,
+        &slice_sort,
+        &opts,
+        false,
+        "BodySemantic::Standard(SliceSort)",
+    );
+
+    // 6. HostPayload call
+    let sec_id = interns.intern_str("rcgjs.host.eval");
+    let host_call = make_fn(
+        vec![],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: sec_id,
+                        def: dummy_def(200),
+                        helpers: vec![],
+                    }),
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert_fallback(&interns, &host_call, &opts, false, "HostPayload");
+
+    // 7. Unsupported CastKind::Transmute (float bitcast u32 -> f32 and indirect raw -> ref)
+    let transmute_fn = make_fn(
+        vec![U32],
+        F32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, F32),
+                Rvalue::Cast {
+                    kind: CastKind::Transmute,
+                    value: op_copy(1, U32),
+                    result: F32,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &transmute_fn,
+        &opts,
+        false,
+        "CastKind::Transmute u32 -> f32",
+    );
+
+    // 8. Unsupported RawPointer (homogeneous POD field needing pod_elem_view) and PtrToPtr erasure
+    //    on struct with offset-0 strict prefix (needing __rt.note_prefix)
+    let raw_i32 = TypeId(501);
+    let mut raw_d = desc(
+        raw_i32,
+        TypeKind::RawPointer {
+            pointee: I32,
+            mutable: false,
+        },
+        4,
+    );
+    raw_d.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(raw_d);
+    let raw_point = TypeId(505);
+    let mut raw_pt_d = desc(
+        raw_point,
+        TypeKind::RawPointer {
+            pointee: POINT,
+            mutable: false,
+        },
+        4,
+    );
+    raw_pt_d.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(raw_pt_d);
+    let raw_unit = TypeId(506);
+    let mut raw_u_d = desc(
+        raw_unit,
+        TypeKind::RawPointer {
+            pointee: UNIT,
+            mutable: false,
+        },
+        4,
+    );
+    raw_u_d.js.pointer_form = Some(PointerForm::Thin);
+    interns.types.insert(raw_u_d);
+
+    let pod_raw_fn = make_fn(
+        vec![POINT],
+        raw_i32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, raw_i32),
+                Rvalue::RawPointer {
+                    kind: RawPointerKind::Const,
+                    place: pl_proj(1, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &pod_raw_fn,
+        &opts,
+        false,
+        "RawPointer on homogeneous POD struct field",
+    );
+    let prefix_erase_fn = make_fn(
+        vec![raw_point],
+        raw_unit,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, raw_unit),
+                Rvalue::Cast {
+                    kind: CastKind::PtrToPtr,
+                    value: op_copy(1, raw_point),
+                    result: raw_unit,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &prefix_erase_fn,
+        &opts,
+        false,
+        "PtrToPtr erase on offset-0 strict prefix struct",
+    );
+    let raw_to_ref_ind = make_fn(
+        vec![raw_point],
+        REF_MUT_POINT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, REF_MUT_POINT),
+                Rvalue::Cast {
+                    kind: CastKind::Transmute,
+                    value: op_copy(1, raw_point),
+                    result: REF_MUT_POINT,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &raw_to_ref_ind,
+        &opts,
+        false,
+        "Transmute raw indirect ptr -> ref",
+    );
+
+    // 9. Union
+    let union_ty = TypeId(502);
+    let s_u = interns.intern_str("MyUnion");
+    let s_f = interns.intern_str("a");
+    let mut u_d = desc(
+        union_ty,
+        TypeKind::Adt {
+            def: dummy_def(502),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Union {
+                name: s_u,
+                fields: vec![fd(FieldKey::Name(s_f), I32)],
+            },
+        },
+        4,
+    );
+    u_d.name = Some(s_u);
+    u_d.js.is_indirect = true;
+    interns.types.insert(u_d);
+    let union_fn = make_fn(
+        vec![union_ty],
+        UNIT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(&interns, &union_fn, &opts, false, "AdtKind::Union");
+
+    // 10. "__proto__" struct field
+    let proto_ty = TypeId(503);
+    let s_proto = interns.intern_str("__proto__");
+    let s_ps = interns.intern_str("ProtoStruct");
+    let mut p_d = desc(
+        proto_ty,
+        TypeKind::Adt {
+            def: dummy_def(503),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_ps,
+                fields: vec![fd(FieldKey::Name(s_proto), I32)],
+            },
+        },
+        4,
+    );
+    p_d.name = Some(s_ps);
+    p_d.js.is_indirect = true;
+    interns.types.insert(p_d);
+    let proto_fn = make_fn(
+        vec![proto_ty],
+        UNIT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(&interns, &proto_fn, &opts, false, "__proto__ field");
+
+    // 11. fat_str = true with &str
+    let str_fn = make_fn(
+        vec![REF_STR],
+        REF_STR,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, REF_STR),
+                Rvalue::Use(op_copy(1, REF_STR)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(&interns, &str_fn, &opts, true, "fat_str with &str");
+
+    // 12. Unsupported Callee::Intrinsic and non-dyn Callee::Virtual
+    let intr_name = interns.intern_str("copy_nonoverlapping");
+    let intr_fn = make_fn(
+        vec![raw_i32, raw_i32, USIZE],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: intr_name,
+                        types: vec![I32],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, raw_i32), op_copy(2, raw_i32), op_copy(3, USIZE)],
+                    destination: pl(0, UNIT),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert_fallback(
+        &interns,
+        &intr_fn,
+        &opts,
+        false,
+        "unsupported Callee::Intrinsic",
+    );
+
+    let virt_fn = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Virtual {
+                        slot: 3,
+                        receiver: I32,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, I32)],
+                    destination: pl(0, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert_fallback(
+        &interns,
+        &virt_fn,
+        &opts,
+        false,
+        "Callee::Virtual non-dyn receiver",
+    );
+
+    // 13. DropGlue::Dynamic
+    let dyn_drop_fn = make_fn(
+        vec![POINT],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(1, POINT),
+                    target: bb(1),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Dynamic,
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert_fallback(&interns, &dyn_drop_fn, &opts, false, "DropGlue::Dynamic");
+
+    // 14. CallerLocation::Forward without caller_location ABI, and malformed spread ABI
+    let callee_sym = interns.intern_str("tc_callee");
+    let bad_fwd_fn = make_fn(
+        vec![],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(401),
+                        link_name: callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Forward,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    assert_fallback(
+        &interns,
+        &bad_fwd_fn,
+        &opts,
+        false,
+        "CallerLocation::Forward without caller_location ABI",
+    );
+    let mut sp_fn = simple_i32;
+    sp_fn.signature.abi.spread = Some(SpreadArgument {
+        local: LocalId(1),
+        arity: 2,
+    });
+    assert_fallback(&interns, &sp_fn, &opts, false, "malformed spread ABI");
+
+    // 15. Large deep-clone enum (> 8 variants)
+    let big_enum = TypeId(504);
+    let s_big = interns.intern_str("BigEnum");
+    let s_v0 = interns.intern_str("_0");
+    let mut variants = Vec::new();
+    for i in 0..9 {
+        let vn = interns.intern_str(&format!("V{i}"));
+        variants.push(vd(vn, vec![fd(FieldKey::Name(s_v0), POINT)], i as i128));
+    }
+    let mut be_d = desc(
+        big_enum,
+        TypeKind::Adt {
+            def: dummy_def(504),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants,
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        12,
+    );
+    be_d.name = Some(s_big);
+    be_d.js.is_indirect = true;
+    be_d.js.needs_clone = true;
+    be_d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(be_d);
+    let big_clone_fn = make_fn(
+        vec![big_enum],
+        big_enum,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, big_enum),
+                Rvalue::Use(op_copy(1, big_enum)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &big_clone_fn,
+        &opts,
+        false,
+        "large deep-clone enum (>8 variants)",
+    );
+
+    // 16. Identity-preserved indirect local (borrowed + overwritten whole twice)
+    let id_pres_fn = make_fn(
+        vec![POINT, POINT],
+        UNIT,
+        vec![POINT, REF_MUT_POINT],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(pl(3, POINT), Rvalue::Use(op_move(1, POINT))),
+                stmt_assign(
+                    pl(4, REF_MUT_POINT),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Mutable,
+                        place: pl(3, POINT),
+                    },
+                ),
+                stmt_assign(pl(3, POINT), Rvalue::Use(op_move(2, POINT))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &id_pres_fn,
+        &opts,
+        false,
+        "identity-preserved indirect local",
+    );
+
+    // 17. Nested uninitialized field-by-field assembly (_0.p.x = 1)
+    let nested_asm_fn = make_fn(
+        vec![I32],
+        BOX_STRUCT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl_proj(
+                    0,
+                    vec![
+                        Projection::Field {
+                            field: 0,
+                            ty: POINT,
+                        },
+                        Projection::Field { field: 0, ty: I32 },
+                    ],
+                    I32,
+                ),
+                Rvalue::Use(op_copy(1, I32)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &nested_asm_fn,
+        &opts,
+        false,
+        "nested uninitialized assembly",
+    );
+}
+
+#[test]
+fn diff_switch_i64_char_static_consts_and_loop_storage_live() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    // SwitchInt on i64 BigInt (including negative value)
+    let sw_i64 = make_fn(
+        vec![I64],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I64),
+                    targets: vec![((-1i64 as u64) as u128, bb(1)), (0x1_0000_0000u128, bb(2))],
+                    otherwise: bb(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(10, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(20, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(30, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("sw_i64", &sw_i64, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "sw_i64",
+        &fast.js,
+        &ref_js,
+        "",
+        "for (const x of [-2n, -1n, 0n, 0x100000000n, 0x100000001n]) check(x);",
+    );
+
+    // SwitchInt on char
+    let sw_char = make_fn(
+        vec![CHAR],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, CHAR),
+                    targets: vec![
+                        (u128::from('a' as u32), bb(1)),
+                        (u128::from('🦀' as u32), bb(2)),
+                    ],
+                    otherwise: bb(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(1, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(2, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(3, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("sw_char", &sw_char, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "sw_char",
+        &fast.js,
+        &ref_js,
+        "",
+        "for (const c of [97, 98, 0x1f980, 0]) check(c);",
+    );
+
+    // ConstTree::Global static refs (boxed scalar static & indirect struct static) + empty Slice
+    let stat_i32_name = interns.intern_str("STAT_I32");
+    let stat_pt_name = interns.intern_str("STAT_PT");
+    let stat_fn = make_fn(
+        vec![],
+        I32,
+        vec![REF_MUT_I32, REF_MUT_POINT, REF_SLICE_I32, I32, I32, USIZE],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(1, REF_MUT_I32),
+                    Rvalue::Use(Operand {
+                        ty: REF_MUT_I32,
+                        kind: OperandKind::Constant(Constant::Pointer {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: dummy_def(700),
+                                link_name: stat_i32_name,
+                            }),
+                            offset: 0,
+                        }),
+                    }),
+                ),
+                stmt_assign(
+                    pl(2, REF_MUT_POINT),
+                    Rvalue::Use(Operand {
+                        ty: REF_MUT_POINT,
+                        kind: OperandKind::Constant(Constant::Pointer {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: dummy_def(701),
+                                link_name: stat_pt_name,
+                            }),
+                            offset: 0,
+                        }),
+                    }),
+                ),
+                stmt_assign(
+                    pl(3, REF_SLICE_I32),
+                    Rvalue::Use(Operand {
+                        ty: REF_SLICE_I32,
+                        kind: OperandKind::Constant(Constant::Memory(ConstTree::Slice(vec![]))),
+                    }),
+                ),
+                stmt_assign(
+                    pl(4, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(1, vec![Projection::Deref], I32)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(5, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            2,
+                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            I32,
+                        )),
+                    }),
+                ),
+                stmt_assign(
+                    pl(6, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(3, REF_SLICE_I32),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(4, I32),
+                        right: op_copy(5, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "stat_consts",
+        &stat_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(fast.refs.contains("STAT_I32"));
+    assert!(fast.refs.contains("STAT_PT"));
+    run_node_diff(
+        "stat_consts",
+        &fast.js,
+        &ref_js,
+        "const STAT_I32 = [11]; const STAT_PT = { x: 22, y: 33 };",
+        "check();",
+    );
+
+    // StorageLive in a loop re-initializes an in-place assembled Point so iterations never alias.
+    let loop_asm = make_fn(
+        vec![],
+        ARR_POINT_2,
+        vec![USIZE, BOOL, POINT],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(1, USIZE), Rvalue::Use(op_scalar(0, USIZE)))],
+                terminator: Terminator::Goto(bb(1)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(2, BOOL),
+                    Rvalue::Binary {
+                        op: BinaryOp::Lt,
+                        left: op_copy(1, USIZE),
+                        right: op_scalar(2, USIZE),
+                    },
+                )],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(2, BOOL),
+                    targets: vec![(0, bb(3))],
+                    otherwise: bb(2),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::StorageLive(LocalId(3)),
+                    },
+                    stmt_assign(
+                        pl_proj(3, vec![Projection::Field { field: 0, ty: I32 }], I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(1, USIZE),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl_proj(3, vec![Projection::Field { field: 1, ty: I32 }], I32),
+                        Rvalue::Use(op_scalar(100, I32)),
+                    ),
+                    stmt_assign(
+                        pl_proj(0, vec![Projection::Index(LocalId(1))], POINT),
+                        Rvalue::Use(op_move(3, POINT)),
+                    ),
+                    Statement {
+                        kind: StatementKind::StorageDead(LocalId(3)),
+                    },
+                    stmt_assign(
+                        pl(1, USIZE),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(1, USIZE),
+                            right: op_scalar(1, USIZE),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Goto(bb(1)),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("loop_asm", &loop_asm, &interns, None, &opts, false, vec![]);
+    run_node_diff(
+        "loop_asm",
+        &fast.js,
+        &ref_js,
+        "",
+        "const r = fast_fn(); if (r[0] === r[1] || r[0].x !== 0 || r[1].x !== 1) throw new Error('loop StorageLive aliased!'); check();",
+    );
+}
+
+#[test]
+fn diff_unwind_cleanup_resume_and_terminate() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    let might_throw = interns.intern_str("might_throw");
+    let drop_pt = interns.intern_str("drop_point");
+    let drop_pt2 = interns.intern_str("drop_point_2");
+
+    // 1. Call + Unwind::Cleanup -> Drop::Direct -> UnwindResume (both track_panic_unwind=false & true)
+    let call_cleanup = make_fn(
+        vec![POINT, I32],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(800),
+                        link_name: might_throw,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(0, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Cleanup(bb(2)),
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(1, POINT),
+                    target: bb(3),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(801),
+                        link_name: drop_pt,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::UnwindResume,
+            },
+        ],
+    );
+
+    let items = ItemIndex::new();
+    let drop_glue = DropGlueIndex::new();
+    for track_unwind in [false, true] {
+        let name = if track_unwind {
+            "unwind_call_tracked"
+        } else {
+            "unwind_call_plain"
+        };
+        let (fast, ref_js) = run_both_ex(
+            name,
+            &call_cleanup,
+            &interns,
+            None,
+            &opts,
+            false,
+            track_unwind,
+            vec![],
+            &items,
+            &drop_glue,
+        );
+        assert!(fast.refs.contains("might_throw"));
+        assert!(fast.refs.contains("drop_point"));
+        assert!(fast.refs.contains("__rt"));
+        assert!(fast.refs.contains("Error"));
+        run_node_diff(
+            name,
+            &fast.js,
+            &ref_js,
+            r#"
+const symErr = Symbol("err");
+const objErr = { kind: "custom" };
+let trace = [];
+const origEnter = __rt.unwind_enter;
+const origExit = __rt.unwind_exit;
+__rt.unwind_enter = (e) => { trace.push(["enter", e]); return origEnter(e); };
+__rt.unwind_exit = (e) => { trace.push(["exit", e]); return origExit(e); };
+function drop_point(p) { trace.push(["drop", p.x, p.y]); p.x += 100; }
+function might_throw(mode) {
+  if (mode === 0) return 42;
+  if (mode === 1) throw new Error("boom");
+  if (mode === 2) throw undefined;
+  if (mode === 3) throw null;
+  if (mode === 4) throw symErr;
+  if (mode === 5) throw objErr;
+  if (mode === 6) __rt.js_abort("fatal abort");
+  return mode;
+}
+function runOne(fn, mode) {
+  trace = [];
+  const pt = { x: 7, y: 9 };
+  let threw = false, err = null, ret = null;
+  try { ret = fn(pt, mode); } catch (e) { threw = true; err = e; }
+  return { threw, err, ret, pt, trace };
+}
+"#,
+            r#"
+for (const mode of [0, 1, 2, 3, 4, 5, 6]) {
+  const fr = runOne(fast_fn, mode);
+  const rr = runOne(ref_fn, mode);
+  if (fr.threw !== rr.threw) throw new Error(`mode=${mode} threw mismatch`);
+  if (!fr.threw) {
+    if (!deepEq(fr.ret, rr.ret)) throw new Error(`mode=${mode} ret mismatch`);
+  } else if (mode === 1 || mode === 6) {
+    if (String(fr.err) !== String(rr.err)) throw new Error(`mode=${mode} err msg mismatch`);
+  } else {
+    if (!Object.is(fr.err, rr.err)) throw new Error(`mode=${mode} err identity mismatch`);
+  }
+  if (!deepEq(fr.pt, rr.pt)) throw new Error(`mode=${mode} pt mismatch`);
+  if (fr.trace.length !== rr.trace.length) throw new Error(`mode=${mode} trace len mismatch: ${JSON.stringify(fr.trace)} vs ${JSON.stringify(rr.trace)}`);
+  for (let i = 0; i < fr.trace.length; i++) {
+    if (fr.trace[i][0] !== rr.trace[i][0]) throw new Error(`mode=${mode} trace[${i}] mismatch`);
+  }
+  if (mode === 6 && fr.pt.x !== 7) throw new Error("abort must bypass cleanup");
+  if (mode >= 1 && mode <= 5 && fr.pt.x !== 107) throw new Error("catchable error must run cleanup");
+}
+"#,
+        );
+    }
+
+    // 2. Drop::Direct with Unwind::Cleanup -> second Drop::Direct -> UnwindTerminate(Abi)
+    let drop_abi_term = make_fn(
+        vec![POINT, POINT],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(1, POINT),
+                    target: bb(1),
+                    unwind: Unwind::Cleanup(bb(2)),
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(802),
+                        link_name: drop_pt,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(2, POINT),
+                    target: bb(3),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(803),
+                        link_name: drop_pt2,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::UnwindTerminate(TerminateReason::Abi),
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both_ex(
+        "drop_abi_term",
+        &drop_abi_term,
+        &interns,
+        None,
+        &opts,
+        false,
+        true,
+        vec![],
+        &items,
+        &drop_glue,
+    );
+    run_node_diff(
+        "drop_abi_term",
+        &fast.js,
+        &ref_js,
+        r#"
+const hostErr = { host: true };
+function drop_point(p) { if (p.x < 0) throw hostErr; p.x += 1; }
+function drop_point_2(p) { p.y += 50; }
+"#,
+        r#"
+check({ x: 3, y: 4 }, { x: 1, y: 2 });
+let fErr, rErr;
+const fp1 = { x: -1, y: 0 }, fp2 = { x: 1, y: 2 };
+const rp1 = { x: -1, y: 0 }, rp2 = { x: 1, y: 2 };
+try { fast_fn(fp1, fp2); } catch (e) { fErr = e; }
+try { ref_fn(rp1, rp2); } catch (e) { rErr = e; }
+if (!Object.is(fErr, hostErr) || !Object.is(rErr, hostErr)) throw new Error("Abi terminate must preserve hostErr");
+if (!deepEq(fp2, rp2) || fp2.y !== 52) throw new Error("cleanup drop_point_2 did not match");
+"#,
+    );
+
+    // 3. Assert with Unwind::Cleanup (LangCall catchable panic runs cleanup; Abort bypasses cleanup)
+    let file_id = interns.intern_str("src/unwind.rs");
+    let fact_id = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 12,
+        col: 3,
+    });
+    let item_path = interns.intern_str("crate::assert_cleanup");
+    let mut origins = OriginTable::empty(item_path);
+    let o_term = origins.origins.push(Origin {
+        kind: OriginKind::Terminator,
+        source: Some(fact_id),
+        local_name: None,
+        inline_stack: vec![],
+    });
+    origins.terminators = IndexVec::from(vec![o_term; 4]);
+    let assert_cleanup = make_fn(
+        vec![BOOL, POINT],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Assert {
+                    condition: op_copy(1, BOOL),
+                    expected: true,
+                    message: AssertMessage::DivisionByZero(op_scalar(0, I32)),
+                    target: bb(1),
+                    unwind: Unwind::Cleanup(bb(2)),
+                    track_caller: CallerLocation::Site(fact_id),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_scalar(99, I32)))],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place: pl(2, POINT),
+                    target: bb(3),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: dummy_item(804),
+                        link_name: drop_pt,
+                    }),
+                },
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::UnwindResume,
+            },
+        ],
+    );
+    let panic_div =
+        JsName::new("core$panicking$panic_const_div_by_zero$h1111111111111111".to_owned());
+    let (fast_lang, ref_lang) = run_both_ex(
+        "assert_cleanup_lang",
+        &assert_cleanup,
+        &interns,
+        Some(&origins),
+        &opts,
+        false,
+        false,
+        vec![panic_div.clone()],
+        &items,
+        &drop_glue,
+    );
+    assert!(fast_lang.refs.contains(panic_div.as_str()));
+    run_node_diff(
+        "assert_cleanup_lang",
+        &fast_lang.js,
+        &ref_lang,
+        r#"
+function core$panicking$panic_const_div_by_zero$h1111111111111111(loc) { throw { kind: "div0", loc }; }
+function drop_point(p) { p.x += 10; }
+"#,
+        r#"
+check(true, { x: 1, y: 2 });
+let fErr, rErr;
+const fp = { x: 1, y: 2 }, rp = { x: 1, y: 2 };
+try { fast_fn(false, fp); } catch (e) { fErr = e; }
+try { ref_fn(false, rp); } catch (e) { rErr = e; }
+if (!deepEq(fErr, rErr) || fp.x !== 11 || rp.x !== 11) throw new Error("Assert LangCall cleanup mismatch");
+"#,
+    );
+    // Without panic lang fn in deps -> AssertPlan::Abort -> bypasses cleanup
+    let (fast_abort, ref_abort) = run_both_ex(
+        "assert_cleanup_abort",
+        &assert_cleanup,
+        &interns,
+        Some(&origins),
+        &opts,
+        false,
+        false,
+        vec![],
+        &items,
+        &drop_glue,
+    );
+    run_node_diff(
+        "assert_cleanup_abort",
+        &fast_abort.js,
+        &ref_abort,
+        "function drop_point(p) { p.x += 10; }",
+        r#"
+check(true, { x: 1, y: 2 });
+let fThrew = false, rThrew = false;
+const fp = { x: 1, y: 2 }, rp = { x: 1, y: 2 };
+try { fast_fn(false, fp); } catch (_) { fThrew = true; }
+try { ref_fn(false, rp); } catch (_) { rThrew = true; }
+if (!fThrew || !rThrew || fp.x !== 1 || rp.x !== 1) throw new Error("Assert Abort must bypass cleanup");
+"#,
+    );
+
+    // 4. FalseUnwind ignores imaginary unwind edge
+    let false_unwind = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(1, I32)))],
+                terminator: Terminator::FalseUnwind {
+                    real: bb(1),
+                    unwind: Unwind::Cleanup(bb(2)),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::UnwindResume,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "false_unwind",
+        &false_unwind,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "false_unwind",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(123); check(-5);",
+    );
+}
+
+#[test]
+fn diff_track_caller_and_spread_abi() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    let ref_loc = TypeId(600);
+    interns
+        .types
+        .insert(ref_desc(ref_loc, LOCATION, false, PointerForm::Thin));
+
+    let short_file = interns.intern_str("src/tc.rs");
+    let short_fact = interns.intern_source_fact(SourceFact {
+        file: short_file,
+        line: 42,
+        col: 7,
+    });
+    let long_path = "crates/some_deeply_nested_package/src/module/submodule/track_caller_file.rs";
+    let long_file = interns.intern_str(long_path);
+    let long_fact = interns.intern_source_fact(SourceFact {
+        file: long_file,
+        line: 99,
+        col: 13,
+    });
+
+    let tc_callee_sym = interns.intern_str("tc_callee");
+    let plain_callee_sym = interns.intern_str("plain_callee");
+    let intr_caller_loc = interns.intern_str("caller_location");
+
+    let mut items = ItemIndex::new();
+    let tc_item = dummy_item(810);
+    let plain_item = dummy_item(811);
+    items.insert(
+        tc_item,
+        ItemEntry {
+            name: "tc_callee".to_owned(),
+            params: Some(2),
+            result: Some(I32),
+            arguments: vec![I32],
+            caller_location: true,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    items.insert(
+        plain_item,
+        ItemEntry {
+            name: "plain_callee".to_owned(),
+            params: Some(1),
+            result: Some(I32),
+            arguments: vec![I32],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    let drop_glue = DropGlueIndex::new();
+
+    // 1. #[track_caller] fn forwarding $loc via Forward, None (ItemIndex), and reading via caller_location intrinsic
+    let mut tc_body = make_fn(
+        vec![I32],
+        I32,
+        vec![I32, I32, ref_loc, U32, U32, I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: tc_item,
+                        link_name: tc_callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, I32)],
+                    destination: pl(2, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Forward,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: plain_item,
+                        link_name: plain_callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(3, I32),
+                    target: Some(bb(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: intr_caller_loc,
+                        types: vec![],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(4, ref_loc),
+                    target: Some(bb(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(5, U32),
+                        Rvalue::Use(Operand {
+                            ty: U32,
+                            kind: OperandKind::Copy(pl_proj(
+                                4,
+                                vec![Projection::Deref, Projection::Field { field: 1, ty: U32 }],
+                                U32,
+                            )),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(6, U32),
+                        Rvalue::Use(Operand {
+                            ty: U32,
+                            kind: OperandKind::Copy(pl_proj(
+                                4,
+                                vec![Projection::Deref, Projection::Field { field: 2, ty: U32 }],
+                                U32,
+                            )),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(7, I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(5, U32),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(3, I32),
+                            right: op_copy(7, I32),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    tc_body.signature.abi.caller_location = true;
+    tc_body.signature.abi.parameters = 2;
+
+    let (fast, ref_js) = run_both_ex(
+        "tc_forwarder",
+        &tc_body,
+        &interns,
+        None,
+        &opts,
+        false,
+        false,
+        vec![],
+        &items,
+        &drop_glue,
+    );
+    assert!(fast.refs.contains("tc_callee"));
+    assert!(fast.refs.contains("plain_callee"));
+    run_node_diff(
+        "tc_forwarder",
+        &fast.js,
+        &ref_js,
+        r#"
+function tc_callee(x, loc) { return x + loc.line * 100 + loc.col + loc.file.length; }
+function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_callee must not get $loc"); return x + 1; }
+"#,
+        r#"check(5, { file: "src/app.rs", line: 12, col: 4 });"#,
+    );
+
+    // 2. Non-track_caller caller passing inline Site and hoisted loc$h* Site
+    let loc_hoisted = crate::lower::js::constant::hoisted_name(
+        "loc",
+        &format!("loc\u{1}{long_path}\u{1}99\u{1}14"),
+    );
+    let site_caller = make_fn(
+        vec![I32],
+        I32,
+        vec![I32, I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: tc_item,
+                        link_name: tc_callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, I32)],
+                    destination: pl(2, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(short_fact),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: tc_item,
+                        link_name: tc_callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(3, I32),
+                    target: Some(bb(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(long_fact),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(3, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both_ex(
+        "tc_site_caller",
+        &site_caller,
+        &interns,
+        None,
+        &opts,
+        false,
+        false,
+        vec![JsName::new(loc_hoisted.clone())],
+        &items,
+        &drop_glue,
+    );
+    assert!(fast.refs.contains(loc_hoisted.as_str()));
+    run_node_diff(
+        "tc_site_caller",
+        &fast.js,
+        &ref_js,
+        &format!(
+            r#"
+const {loc_hoisted} = {{ file: "{long_path}", line: 99, col: 14 }};
+function tc_callee(x, loc) {{ return x + loc.line * 10 + loc.col + loc.file.length; }}
+"#
+        ),
+        "check(1); check(-7);",
+    );
+
+    // 3. abi.spread (0-arg ZST tuple, 2-arg tuple, and combined spread + caller_location)
+    let mut spread0 = make_fn(
+        vec![I32, UNIT],
+        I32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(1, I32)))],
+            terminator: Terminator::Return,
+        }],
+    );
+    spread0.signature.abi.spread = Some(SpreadArgument {
+        local: LocalId(2),
+        arity: 0,
+    });
+    spread0.signature.abi.parameters = 1;
+    let (fast, ref_js) = run_both("spread0", &spread0, &interns, None, &opts, false, vec![]);
+    run_node_diff("spread0", &fast.js, &ref_js, "", "check(77);");
+
+    let mut spread2_tc = make_fn(
+        vec![I32, PAIR_I32],
+        I32,
+        vec![I32, I32, I32, I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(3, I32),
+                        Rvalue::Use(Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(pl_proj(
+                                2,
+                                vec![Projection::Field { field: 0, ty: I32 }],
+                                I32,
+                            )),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(4, I32),
+                        Rvalue::Use(Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(pl_proj(
+                                2,
+                                vec![Projection::Field { field: 1, ty: I32 }],
+                                I32,
+                            )),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(5, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(1, I32),
+                            right: op_copy(3, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(6, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(5, I32),
+                            right: op_copy(4, I32),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: tc_item,
+                        link_name: tc_callee_sym,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(6, I32)],
+                    destination: pl(0, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Forward,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    spread2_tc.signature.abi.spread = Some(SpreadArgument {
+        local: LocalId(2),
+        arity: 2,
+    });
+    spread2_tc.signature.abi.caller_location = true;
+    spread2_tc.signature.abi.parameters = 4;
+    let (fast, ref_js) = run_both_ex(
+        "spread2_tc",
+        &spread2_tc,
+        &interns,
+        None,
+        &opts,
+        false,
+        false,
+        vec![],
+        &items,
+        &drop_glue,
+    );
+    run_node_diff(
+        "spread2_tc",
+        &fast.js,
+        &ref_js,
+        "function tc_callee(x, loc) { return x * 100 + loc.line; }",
+        r#"check(1, 2, 3, { file: "a.rs", line: 55, col: 1 });"#,
+    );
+}
+
+#[test]
+fn diff_raw_pointers_transmute_ptr2ptr_and_offset() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
+        let mut d = desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+        d.js.pointer_form = Some(form);
+        d
+    };
+
+    let raw_i32 = TypeId(610);
+    let raw_mut_i32 = TypeId(611);
+    let raw_u8 = TypeId(612);
+    let raw_mut_i8 = TypeId(613);
+    let raw_unit = TypeId(614);
+    let raw_point = TypeId(615);
+    let raw_mut_point = TypeId(616);
+    let raw_slice_i32 = TypeId(617);
+    let raw_slice_u8 = TypeId(618);
+    let raw_arr_i32_4 = TypeId(619);
+    let raw_str = TypeId(620);
+    let raw_opt = TypeId(621);
+    let header_ty = TypeId(622);
+    let raw_header = TypeId(623);
+    let arr_i32_0 = TypeId(624);
+    let ref_arr_i32_0 = TypeId(625);
+    let ptr_holder = TypeId(626);
+    let ref_point = TypeId(627);
+
+    interns
+        .types
+        .insert(raw_desc(raw_i32, I32, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_mut_i32, I32, true, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_u8, U8, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_mut_i8, I8, true, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_unit, UNIT, false, PointerForm::Thin));
+    interns
+        .types
+        .insert(raw_desc(raw_point, POINT, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_mut_point, POINT, true, PointerForm::Slot));
+    interns.types.insert(raw_desc(
+        raw_slice_i32,
+        SLICE_I32,
+        false,
+        PointerForm::FatSlice,
+    ));
+    interns.types.insert(raw_desc(
+        raw_slice_u8,
+        SLICE_U8,
+        false,
+        PointerForm::FatSlice,
+    ));
+    interns
+        .types
+        .insert(raw_desc(raw_arr_i32_4, ARR_I32_4, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_str, STR, false, PointerForm::FatSlice));
+    interns
+        .types
+        .insert(raw_desc(raw_opt, OPT_I32, true, PointerForm::Slot));
+    interns
+        .types
+        .insert(ref_desc(ref_point, POINT, false, PointerForm::Thin));
+
+    // Non-homogeneous struct Header { tag: u8 (off 0), val: i32 (off 4) } for field_ptr tests
+    let s_hdr = interns.intern_str("Header");
+    let s_tag = interns.intern_str("tag");
+    let s_val = interns.intern_str("val");
+    let hdr_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(s_tag),
+            ty: U8,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(s_val),
+            ty: I32,
+            offset: 4,
+        },
+    ];
+    let mut hdr = desc(
+        header_ty,
+        TypeKind::Adt {
+            def: dummy_def(622),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_hdr,
+                fields: hdr_fields.clone(),
+            },
+        },
+        8,
+    );
+    hdr.name = Some(s_hdr);
+    hdr.js.is_indirect = true;
+    hdr.js.needs_clone = true;
+    hdr.js.fields = hdr_fields;
+    interns.types.insert(hdr);
+    interns
+        .types
+        .insert(raw_desc(raw_header, header_ty, false, PointerForm::Slot));
+
+    // Empty array [i32; 0] and &[i32; 0]
+    let mut arr0 = desc(
+        arr_i32_0,
+        TypeKind::Array {
+            element: I32,
+            length: 0,
+        },
+        0,
+    );
+    arr0.layout = LayoutFacts::sized(0, NonZeroU64::new(4).unwrap());
+    interns.types.insert(arr0);
+    interns
+        .types
+        .insert(ref_desc(ref_arr_i32_0, arr_i32_0, false, PointerForm::Thin));
+
+    // Struct holding a RawPointer field (like Vec/String/NonNull)
+    let s_holder = interns.intern_str("PtrHolder");
+    let s_ptr = interns.intern_str("ptr");
+    let s_len = interns.intern_str("len");
+    let hfields = vec![
+        fd(FieldKey::Name(s_ptr), raw_u8),
+        fd(FieldKey::Name(s_len), USIZE),
+    ];
+    let mut holder = desc(
+        ptr_holder,
+        TypeKind::Adt {
+            def: dummy_def(626),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: hfields.clone(),
+            },
+        },
+        8,
+    );
+    holder.name = Some(s_holder);
+    holder.js.is_indirect = true;
+    holder.js.needs_clone = true;
+    holder.js.fields = hfields;
+    interns.types.insert(holder);
+
+    // 1. Struct containing RawPointer field passed and returned cleanly
+    let holder_fn = make_fn(
+        vec![ptr_holder],
+        USIZE,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, USIZE),
+                Rvalue::Use(Operand {
+                    ty: USIZE,
+                    kind: OperandKind::Copy(pl_proj(
+                        1,
+                        vec![Projection::Field {
+                            field: 1,
+                            ty: USIZE,
+                        }],
+                        USIZE,
+                    )),
+                }),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "holder_len",
+        &holder_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "holder_len",
+        &fast.js,
+        &ref_js,
+        "",
+        "check({ ptr: { $b: [1, 2], $o: 0 }, len: 2 });",
+    );
+
+    // 2. Rvalue::RawPointer (boxed local, indirect __rt.box, field_ptr, owned $f:1, slice, str, unit)
+    let raw_ops_fn = make_fn(
+        vec![I32, POINT, BOX_STRUCT, raw_header, REF_SLICE_I32, REF_STR],
+        I32,
+        vec![
+            raw_mut_i32,
+            raw_point,
+            raw_point,
+            raw_i32,
+            raw_slice_i32,
+            raw_str,
+            UNIT,
+            raw_unit,
+            I32,
+            I32,
+            I32,
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // &raw mut local_i32; *p = 11
+                stmt_assign(
+                    pl(7, raw_mut_i32),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Mutable,
+                        place: pl(1, I32),
+                    },
+                ),
+                stmt_assign(
+                    pl_proj(7, vec![Projection::Deref], I32),
+                    Rvalue::Use(op_scalar(11, I32)),
+                ),
+                // &raw const local_point (__rt.box)
+                stmt_assign(
+                    pl(8, raw_point),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl(2, POINT),
+                    },
+                ),
+                // &raw const box_struct.p ({ $b, $o: "p", $f: 1 })
+                stmt_assign(
+                    pl(9, raw_point),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(
+                            3,
+                            vec![Projection::Field {
+                                field: 0,
+                                ty: POINT,
+                            }],
+                            POINT,
+                        ),
+                    },
+                ),
+                // &raw const (*raw_header).val (__rt.field_ptr with offset 4)
+                stmt_assign(
+                    pl(10, raw_i32),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(
+                            4,
+                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            I32,
+                        ),
+                    },
+                ),
+                // &raw const *slice_i32 and &raw const *str_ref and &raw const unit
+                stmt_assign(
+                    pl(11, raw_slice_i32),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(5, vec![Projection::Deref], SLICE_I32),
+                    },
+                ),
+                stmt_assign(
+                    pl(12, raw_str),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(6, vec![Projection::Deref], STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(14, raw_unit),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl(13, UNIT),
+                    },
+                ),
+                // Read back through raw pointers: local_i32 + (*p8).x + (*p9).y + (*p10)
+                stmt_assign(
+                    pl(15, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            8,
+                            vec![Projection::Deref, Projection::Field { field: 0, ty: I32 }],
+                            I32,
+                        )),
+                    }),
+                ),
+                stmt_assign(
+                    pl(16, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            9,
+                            vec![Projection::Deref, Projection::Field { field: 1, ty: I32 }],
+                            I32,
+                        )),
+                    }),
+                ),
+                stmt_assign(
+                    pl(17, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(10, vec![Projection::Deref], I32)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(1, I32),
+                        right: op_copy(15, I32),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(0, I32),
+                        right: op_copy(16, I32),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(0, I32),
+                        right: op_copy(17, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both("raw_ops", &raw_ops_fn, &interns, None, &opts, false, vec![]);
+    assert!(fast.refs.contains("__rt"));
+    run_node_diff(
+        "raw_ops",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(
+  1,
+  { x: 20, y: 30 },
+  { p: { x: 4, y: 50 }, tag: 9 },
+  { $b: [{ tag: 7, val: 100 }], $o: 0 },
+  { $b: [1, 2, 3], $o: 0, $l: 3 },
+  "hello"
+);
+"#,
+    );
+
+    // 3. Raw Deref writes (IndirectSlot __rt.put, ByteSlot __rt.write_byte) & enum downcast
+    let raw_deref_fn = make_fn(
+        vec![raw_mut_point, raw_mut_i8, raw_opt, POINT],
+        I32,
+        vec![I8, I32, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // *raw_mut_point = pt (__rt.put)
+                stmt_assign(
+                    pl_proj(1, vec![Projection::Deref], POINT),
+                    Rvalue::Use(op_move(4, POINT)),
+                ),
+                // *raw_mut_i8 = -7 (__rt.write_byte)
+                stmt_assign(
+                    pl_proj(2, vec![Projection::Deref], I8),
+                    Rvalue::Use(op_scalar((-7i8 as u8) as u128, I8)),
+                ),
+                // Read back *raw_mut_i8
+                stmt_assign(
+                    pl(5, I8),
+                    Rvalue::Use(Operand {
+                        ty: I8,
+                        kind: OperandKind::Copy(pl_proj(2, vec![Projection::Deref], I8)),
+                    }),
+                ),
+                // Read enum downcast field through *mut Option<i32>
+                stmt_assign(
+                    pl(6, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(
+                            3,
+                            vec![
+                                Projection::Deref,
+                                Projection::Downcast { variant: 1 },
+                                Projection::Field { field: 0, ty: I32 },
+                            ],
+                            I32,
+                        )),
+                    }),
+                ),
+                stmt_assign(
+                    pl(7, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(5, I8),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(6, I32),
+                        right: op_copy(7, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "raw_deref",
+        &raw_deref_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "raw_deref",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(
+  { $b: [{ x: 0, y: 0 }], $o: 0 },
+  { $b: [0], $o: 0 },
+  { $b: [{ $t: "Some", _0: 50 }], $o: 0 },
+  { x: 9, y: 8 }
+);
+"#,
+    );
+
+    // 4. BinaryOp::Offset (ZST size==0, byte size==1 preserving $s, i32 size==4 + count==0 guard)
+    let offset_fn = make_fn(
+        vec![raw_unit, raw_u8, raw_i32, ISIZE],
+        I32,
+        vec![raw_unit, raw_u8, raw_i32, U8, I32, I32],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(5, raw_unit),
+                    Rvalue::Binary {
+                        op: BinaryOp::Offset,
+                        left: op_copy(1, raw_unit),
+                        right: op_copy(4, ISIZE),
+                    },
+                ),
+                stmt_assign(
+                    pl(6, raw_u8),
+                    Rvalue::Binary {
+                        op: BinaryOp::Offset,
+                        left: op_copy(2, raw_u8),
+                        right: op_copy(4, ISIZE),
+                    },
+                ),
+                stmt_assign(
+                    pl(7, raw_i32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Offset,
+                        left: op_copy(3, raw_i32),
+                        right: op_copy(4, ISIZE),
+                    },
+                ),
+                stmt_assign(
+                    pl(8, U8),
+                    Rvalue::Use(Operand {
+                        ty: U8,
+                        kind: OperandKind::Copy(pl_proj(6, vec![Projection::Deref], U8)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(9, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(7, vec![Projection::Deref], I32)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(10, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(8, U8),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(9, I32),
+                        right: op_copy(10, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "ptr_offset",
+        &offset_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "ptr_offset",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+for (const off of [0, 1, 2]) {
+  check(1, { $b: [10, 20, 30], $o: 0 }, { $b: [100, 200, 300], $o: 0 }, off);
+}
+"#,
+    );
+
+    // 5. CastKind::PtrToPtr + PointerCoercion (as_ptr, empty array, ArrayToPointer, erase/thin)
+    let ptr_casts_fn = make_fn(
+        vec![raw_slice_i32, raw_arr_i32_4, raw_opt, ref_arr_i32_0],
+        I32,
+        vec![
+            raw_i32,
+            raw_i32,
+            raw_unit,
+            raw_i32,
+            raw_unit,
+            raw_mut_i8,
+            REF_SLICE_I32,
+            I32,
+            I32,
+            I32,
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // *const [i32] -> *const i32
+                stmt_assign(
+                    pl(5, raw_i32),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(1, raw_slice_i32),
+                        result: raw_i32,
+                    },
+                ),
+                // *const [i32; 4] -> *const i32 (ArrayToPointer)
+                stmt_assign(
+                    pl(6, raw_i32),
+                    Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: op_copy(2, raw_arr_i32_4),
+                        result: raw_i32,
+                    },
+                ),
+                // *const i32 -> *const () (__rt.erase) -> *const i32 (__rt.thin)
+                stmt_assign(
+                    pl(7, raw_unit),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(5, raw_i32),
+                        result: raw_unit,
+                    },
+                ),
+                stmt_assign(
+                    pl(8, raw_i32),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(7, raw_unit),
+                        result: raw_i32,
+                    },
+                ),
+                // *mut Option<i32> -> *const () (__rt.erase_indirect) -> *mut i8 (__rt.thin signed_byte)
+                stmt_assign(
+                    pl(9, raw_unit),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(3, raw_opt),
+                        result: raw_unit,
+                    },
+                ),
+                stmt_assign(
+                    pl(10, raw_mut_i8),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(9, raw_unit),
+                        result: raw_mut_i8,
+                    },
+                ),
+                // &[i32; 0] -> &[i32]
+                stmt_assign(
+                    pl(11, REF_SLICE_I32),
+                    Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: op_copy(4, ref_arr_i32_0),
+                        result: REF_SLICE_I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(12, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(8, vec![Projection::Deref], I32)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(13, I32),
+                    Rvalue::Use(Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(pl_proj(6, vec![Projection::Deref], I32)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(14, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(12, I32),
+                        right: op_copy(13, I32),
+                    },
+                ),
+                stmt_assign(pl(0, I32), Rvalue::Use(op_copy(14, I32))),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "ptr_casts",
+        &ptr_casts_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "ptr_casts",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(
+  { $b: [42, 43], $o: 0, $l: 2 },
+  { $b: [[7, 8, 9, 10]], $o: 0 },
+  { $b: [{ $t: "None" }], $o: 0 },
+  undefined
+);
+"#,
+    );
+
+    // 6. CastKind::Transmute (peeled, int<->int, bool<->u8, char<->u32, Number enum<->i8,
+    //    FnPtr->FnPtr, int<->ptr __rt.addr, preserve_ref &Point->*const (), *const [u8]->&[u8])
+    let transmute_ok = make_fn(
+        vec![
+            WRAP_I32,
+            BOOL,
+            CHAR,
+            SIGN_NUM,
+            FNPTR_I32,
+            ref_point,
+            raw_slice_u8,
+            ISIZE,
+        ],
+        I32,
+        vec![
+            I32,
+            U32,
+            U8,
+            BOOL,
+            U32,
+            CHAR,
+            I8,
+            SIGN_NUM,
+            FNPTR_I32,
+            raw_unit,
+            USIZE,
+            raw_i32,
+            REF_SLICE_U8,
+            UNIT,
+            USIZE,
+            I32,
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                // WrapI32 -> i32 -> u32
+                stmt_assign(
+                    pl(9, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(1, WRAP_I32),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(10, U32),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(9, I32),
+                        result: U32,
+                    },
+                ),
+                // bool -> u8 -> bool
+                stmt_assign(
+                    pl(11, U8),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(2, BOOL),
+                        result: U8,
+                    },
+                ),
+                stmt_assign(
+                    pl(12, BOOL),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(11, U8),
+                        result: BOOL,
+                    },
+                ),
+                // char -> u32 -> char
+                stmt_assign(
+                    pl(13, U32),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(3, CHAR),
+                        result: U32,
+                    },
+                ),
+                stmt_assign(
+                    pl(14, CHAR),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(13, U32),
+                        result: CHAR,
+                    },
+                ),
+                // Sign <-> i8
+                stmt_assign(
+                    pl(15, I8),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(4, SIGN_NUM),
+                        result: I8,
+                    },
+                ),
+                stmt_assign(
+                    pl(16, SIGN_NUM),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(15, I8),
+                        result: SIGN_NUM,
+                    },
+                ),
+                // FnPtr -> FnPtr
+                stmt_assign(
+                    pl(17, FNPTR_I32),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(5, FNPTR_I32),
+                        result: FNPTR_I32,
+                    },
+                ),
+                // &Point -> *const () (preserve_ref)
+                stmt_assign(
+                    pl(18, raw_unit),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(6, ref_point),
+                        result: raw_unit,
+                    },
+                ),
+                // *const () -> usize (__rt.addr) & isize -> *const i32 (>>> 0)
+                stmt_assign(
+                    pl(19, USIZE),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(18, raw_unit),
+                        result: USIZE,
+                    },
+                ),
+                stmt_assign(
+                    pl(20, raw_i32),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(8, ISIZE),
+                        result: raw_i32,
+                    },
+                ),
+                // *const [u8] -> &[u8] (__rt.byte_slice_ref)
+                stmt_assign(
+                    pl(21, REF_SLICE_U8),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(7, raw_slice_u8),
+                        result: REF_SLICE_U8,
+                    },
+                ),
+                // i32 -> () (ZST target)
+                stmt_assign(
+                    pl(22, UNIT),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(9, I32),
+                        result: UNIT,
+                    },
+                ),
+                // len of &[u8]
+                stmt_assign(
+                    pl(23, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(21, REF_SLICE_U8),
+                    },
+                ),
+                stmt_assign(
+                    pl(24, I32),
+                    Rvalue::Cast {
+                        kind: CastKind::IntToInt,
+                        value: op_copy(23, USIZE),
+                        result: I32,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, I32),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(9, I32),
+                        right: op_copy(24, I32),
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "transmute_ok",
+        &transmute_ok,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "transmute_ok",
+        &fast.js,
+        &ref_js,
+        "function fn_dummy(x) { return x; }",
+        r#"
+const pt = { x: 1, y: 2 };
+const sl = { $b: [65, 66, 67], $o: 0, $l: 3 };
+const fr = fast_fn(-5, true, 97, -1, fn_dummy, pt, sl, -4);
+const rr = ref_fn(-5, true, 97, -1, fn_dummy, pt, sl, -4);
+if (fr !== rr || fr !== -2) throw new Error(`transmute_ok mismatch: ${fr} vs ${rr}`);
+"#,
+    );
+}
+
+#[test]
+fn diff_virtual_intrinsics_runtime_and_standard_semantic() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    let dyn_trait = TypeId(640);
+    let mut dyn_d = desc(
+        dyn_trait,
+        TypeKind::Dynamic {
+            principal: Some(dummy_def(640)),
+            auto: vec![],
+        },
+        0,
+    );
+    dyn_d.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    interns.types.insert(dyn_d);
+
+    let ref_dyn = TypeId(641);
+    interns
+        .types
+        .insert(ref_desc(ref_dyn, dyn_trait, false, PointerForm::FatDyn));
+    let raw_dyn = TypeId(642);
+    let mut rd_d = desc(
+        raw_dyn,
+        TypeKind::RawPointer {
+            pointee: dyn_trait,
+            mutable: false,
+        },
+        8,
+    );
+    rd_d.js.pointer_form = Some(PointerForm::FatDyn);
+    interns.types.insert(rd_d);
+
+    let file_id = interns.intern_str("src/virt.rs");
+    let fact_id = interns.intern_source_fact(SourceFact {
+        file: file_id,
+        line: 88,
+        col: 5,
+    });
+
+    // 1. Callee::Virtual (including &*dyn reborrow, &raw const *dyn, and #[track_caller] Site)
+    let virt_fn = make_fn(
+        vec![ref_dyn, I32],
+        I32,
+        vec![ref_dyn, raw_dyn, I32, I32],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(3, ref_dyn),
+                        Rvalue::Reference {
+                            kind: BorrowKind::Shared,
+                            place: pl_proj(1, vec![Projection::Deref], dyn_trait),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(4, raw_dyn),
+                        Rvalue::RawPointer {
+                            kind: RawPointerKind::Const,
+                            place: pl_proj(1, vec![Projection::Deref], dyn_trait),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Virtual {
+                        slot: 3,
+                        receiver: ref_dyn,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(3, ref_dyn), op_copy(2, I32)],
+                    destination: pl(5, I32),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Virtual {
+                        slot: 4,
+                        receiver: ref_dyn,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, ref_dyn), op_copy(5, I32)],
+                    destination: pl(6, I32),
+                    target: Some(bb(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(fact_id),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(pl(0, I32), Rvalue::Use(op_copy(6, I32)))],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "virt_dispatch",
+        &virt_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "virt_dispatch",
+        &fast.js,
+        &ref_js,
+        r#"
+const vt = [null, 4, 4, (self, x) => self.base + x, (self, x, loc) => self.base + x + loc.line];
+const dynObj = { $p: { base: 10 }, $m: vt };
+"#,
+        r#"
+const fr = fast_fn(dynObj, 5);
+const rr = ref_fn(dynObj, 5);
+if (fr !== rr || fr !== 113) throw new Error(`virt_dispatch mismatch: ${fr} vs ${rr}`);
+"#,
+    );
+
+    // 2. Safe Callee::Intrinsic battery
+    let intr = |interns: &mut Interns, s: &str, types: Vec<TypeId>| Callee::Intrinsic {
+        name: interns.intern_str(s),
+        types,
+        fallback: None,
+    };
+    let c_cold = intr(&mut interns, "cold_path", vec![]);
+    let c_assume = intr(&mut interns, "assume", vec![]);
+    let c_forget = intr(&mut interns, "forget", vec![I32]);
+    let c_inhab = intr(&mut interns, "assert_inhabited", vec![I32]);
+    let c_likely = intr(&mut interns, "likely", vec![]);
+    let c_bb = intr(&mut interns, "black_box", vec![I32]);
+    let c_sel = intr(&mut interns, "select_unpredictable", vec![I32]);
+    let c_known = intr(&mut interns, "is_val_statically_known", vec![I32]);
+    let c_ub = intr(&mut interns, "ub_checks", vec![]);
+    let c_ovf = intr(&mut interns, "overflow_checks", vec![]);
+    let c_ovf_on = intr(&mut interns, "overflow_checks_on", vec![]);
+    let c_sz = intr(&mut interns, "size_of", vec![POINT]);
+    let c_al = intr(&mut interns, "align_of", vec![POINT]);
+    let c_vc = intr(&mut interns, "variant_count", vec![COLOR_TAG]);
+    let c_nd = intr(&mut interns, "needs_drop", vec![POINT]);
+
+    let intr_battery = make_fn(
+        vec![BOOL, I32, I32],
+        I32,
+        vec![
+            UNIT, BOOL, I32, I32, BOOL, BOOL, BOOL, BOOL, USIZE, USIZE, USIZE, BOOL, I32,
+        ],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_cold,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(4, UNIT),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_assume,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, BOOL)],
+                    destination: pl(4, UNIT),
+                    target: Some(bb(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_forget,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(4, UNIT),
+                    target: Some(bb(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_inhab,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(4, UNIT),
+                    target: Some(bb(4)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_likely,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(1, BOOL)],
+                    destination: pl(5, BOOL),
+                    target: Some(bb(5)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_bb,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(6, I32),
+                    target: Some(bb(6)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_sel,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(5, BOOL), op_copy(6, I32), op_copy(3, I32)],
+                    destination: pl(7, I32),
+                    target: Some(bb(7)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_known,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![op_copy(2, I32)],
+                    destination: pl(8, BOOL),
+                    target: Some(bb(8)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_ub,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(9, BOOL),
+                    target: Some(bb(9)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_ovf,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(10, BOOL),
+                    target: Some(bb(10)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_ovf_on,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(11, BOOL),
+                    target: Some(bb(11)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_sz,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(12, USIZE),
+                    target: Some(bb(12)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_al,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(13, USIZE),
+                    target: Some(bb(13)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_vc,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(14, USIZE),
+                    target: Some(bb(14)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_nd,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(15, BOOL),
+                    target: Some(bb(15)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(16, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(7, I32),
+                            right: op_scalar(0, I32),
+                        },
+                    ),
+                    // Combine sz + al + vc + ovf_on - ub - known - ovf - nd
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(12, USIZE),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(0, I32),
+                            right: op_copy(16, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(16, I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(13, USIZE),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(0, I32),
+                            right: op_copy(16, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(16, I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(14, USIZE),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(0, I32),
+                            right: op_copy(16, I32),
+                        },
+                    ),
+                    stmt_assign(
+                        pl(16, I32),
+                        Rvalue::Cast {
+                            kind: CastKind::IntToInt,
+                            value: op_copy(11, BOOL),
+                            result: I32,
+                        },
+                    ),
+                    stmt_assign(
+                        pl(0, I32),
+                        Rvalue::Binary {
+                            op: BinaryOp::Add,
+                            left: op_copy(0, I32),
+                            right: op_copy(16, I32),
+                        },
+                    ),
+                ],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "intr_battery",
+        &intr_battery,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "intr_battery",
+        &fast.js,
+        &ref_js,
+        "",
+        "check(true, 100, 200); check(false, 100, 200);",
+    );
+
+    // 3. Diverging intrinsics (assert_inhabited::<Never>, abort, unreachable) + Callee::Runtime
+    let c_uninhab = intr(&mut interns, "assert_inhabited", vec![NEVER]);
+    let c_abort = intr(&mut interns, "abort", vec![]);
+    let c_unreach = intr(&mut interns, "unreachable", vec![]);
+    let rt_abort = interns.intern_str("js_abort");
+    let diverge_fn = make_fn(
+        vec![I32],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![(0, bb(1)), (1, bb(2)), (2, bb(3))],
+                    otherwise: bb(4),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_uninhab,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_abort,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_unreach,
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Runtime {
+                        member: rt_abort,
+                        sysroot: false,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(file_id)),
+                    }],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+        ],
+    );
+    let utf16_opts = Opts::from_link(LinkOpts {
+        str_repr: StrRepr::Utf16,
+        ..LinkOpts::default()
+    });
+    let (fast, ref_js) = run_both(
+        "diverge_ops",
+        &diverge_fn,
+        &interns,
+        None,
+        &utf16_opts,
+        false,
+        vec![],
+    );
+    assert!(fast.refs.contains("__rt"));
+    assert!(fast.refs.contains("Error"));
+    // Under bstr (StrRepr::Bytes), Callee::Runtime receiving &str must fail closed.
+    let empty_items = ItemIndex::new();
+    let empty_dg = DropGlueIndex::new();
+    let empty_lt = BTreeMap::new();
+    let bstr_diverge = try_lower_fn(&FastDevInput {
+        name: &JsName::new("diverge_ops_bstr".to_owned()),
+        body: &diverge_fn,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &empty_items,
+        drop_glue: &empty_dg,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &empty_lt,
+    });
+    assert!(matches!(bstr_diverge, FastDevOutcome::Fallback));
+    run_node_diff(
+        "diverge_ops",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+for (const mode of [0, 1, 2, 3]) {
+  let fe, re;
+  try { fast_fn(mode); } catch (e) { fe = e; }
+  try { ref_fn(mode); } catch (e) { re = e; }
+  if (!fe || !re || !__rt.is_abort(fe) || !__rt.is_abort(re)) {
+    throw new Error(`mode=${mode} must throw abort error`);
+  }
+}
+"#,
+    );
+
+    // 4. BodySemantic::Standard(VecNew) lowers cleanly in dev
+    let mut std_fn = make_fn(
+        vec![I32],
+        I32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, I32),
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: op_copy(1, I32),
+                    right: op_scalar(1, I32),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    std_fn.semantic = BodySemantic::Standard(StandardOperation::VecNew);
+    let (fast, ref_js) = run_both("std_vec_new", &std_fn, &interns, None, &opts, false, vec![]);
+    run_node_diff("std_vec_new", &fast.js, &ref_js, "", "check(0); check(41);");
+}
+
+#[test]
+fn diff_nested_enum_clone_does_not_hoist_out_of_variant_guard() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+
+    // Outer tagged enum `Outer::None | Outer::Some(ResPointU8)` where `ResPointU8` is a
+    // tagged enum needing deep clone (`Ok(Point) | Err(u8)`). Copying `Outer` must NOT hoist
+    // `_1._0._0` outside `_1.TAG === "Some"`, or `Outer::None` throws
+    // `TypeError: Cannot read properties of undefined (reading '_0')`.
+    let outer_name = interns.intern_str("Outer");
+    let v_none = interns.intern_str("None");
+    let v_some = interns.intern_str("Some");
+    let f0 = interns.intern_str("_0");
+    let outer_ty = TypeId(701);
+    let mut outer_desc = desc(
+        outer_ty,
+        TypeKind::Adt {
+            def: dummy_def(701),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(v_none, vec![], 0),
+                    vd(v_some, vec![fd(FieldKey::Name(f0), RES_POINT_U8)], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        16,
+    );
+    outer_desc.name = Some(outer_name);
+    outer_desc.js.needs_clone = true;
+    outer_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(outer_desc);
+
+    let clone_nested = make_fn(
+        vec![outer_ty],
+        outer_ty,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, outer_ty),
+                Rvalue::Use(op_copy(1, outer_ty)),
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "clone_nested_enum",
+        &clone_nested,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    run_node_diff(
+        "clone_nested_enum",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check({ TAG: "None" });
+check({ TAG: "Some", _0: { TAG: "Err", _0: 7 } });
+const orig = { TAG: "Some", _0: { TAG: "Ok", _0: { x: 10, y: 20 } } };
+check(orig);
+const cloned = fast_fn(orig);
+orig._0._0.x = 999;
+if (cloned._0._0.x !== 10) {
+  throw new Error("deep clone aliased inner struct field");
+}
+"#,
+    );
+}

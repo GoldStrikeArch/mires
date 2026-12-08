@@ -91,9 +91,7 @@ impl HostHandle {
 pub mod collections;
 pub mod web;
 
-pub use js_extern_macro::{
-    js_bindings, js_export, js_extern, js_interface, js_opaque, FromJs, ToJs,
-};
+pub use js_extern_macro::{js_bindings, js_export, js_interface, js_opaque, FromJs, ToJs};
 
 mod codec;
 mod executor;

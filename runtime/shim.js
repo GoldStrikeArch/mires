@@ -2141,7 +2141,7 @@ globalThis.__rt._scales = (a, b, op) => {
 globalThis.__rt.copy = (dst, src, count, clone, plain) => {
   if (count === 0) return;
   if (
-    clone === undefined && !_has_views &&
+    clone === undefined &&
     typeof dst === "object" && dst !== null &&
     typeof src === "object" && src !== null &&
     dst.$s === undefined && src.$s === undefined &&
@@ -2153,14 +2153,15 @@ globalThis.__rt.copy = (dst, src, count, clone, plain) => {
       doff >= 0 && soff >= 0 &&
       typeof db === "object" && db !== null &&
       typeof sb === "object" && sb !== null &&
-      doff + count <= db.length && soff + count <= sb.length
+      doff + count <= db.length && soff + count <= sb.length &&
+      (!_has_views || (db[globalThis.__rt._view_sym] === undefined && sb[globalThis.__rt._view_sym] === undefined))
     ) {
       const dBlk = globalThis.__rt._blk_get(db);
       if (db === sb) {
         if (doff === soff) return;
         if (dBlk === undefined || dBlk.typed === undefined || dBlk.typed === db) {
           if (db instanceof Uint8Array) {
-            if (dBlk !== undefined || (!_has_freed_ta && !_has_retyped)) {
+            if (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))) {
               if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
               if (count <= 8) {
                 if (doff > soff) { for (let i = count - 1; i >= 0; i--) db[doff + i] = db[soff + i]; }
@@ -2168,12 +2169,19 @@ globalThis.__rt.copy = (dst, src, count, clone, plain) => {
               } else db.copyWithin(doff, soff, soff + count);
               return;
             }
-          } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
+          } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db)) && (dBlk === undefined || dBlk.split === undefined)) {
             if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
             if (count <= 8) {
               if (doff > soff) { for (let i = count - 1; i >= 0; i--) db[doff + i] = db[soff + i]; }
               else { for (let i = 0; i < count; i++) db[doff + i] = db[soff + i]; }
             } else db.copyWithin(doff, soff, soff + count);
+            return;
+          } else if (
+            ArrayBuffer.isView(db) && !(db instanceof DataView) &&
+            (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true)))
+          ) {
+            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
+            db.copyWithin(doff, soff, soff + count);
             return;
           }
         }
@@ -2184,31 +2192,41 @@ globalThis.__rt.copy = (dst, src, count, clone, plain) => {
           (sBlk === undefined || sBlk.typed === undefined || sBlk.typed === sb)
         ) {
           if (db instanceof Uint8Array) {
-            if (dBlk !== undefined || (!_has_freed_ta && !_has_retyped)) {
-              if (sb instanceof Uint8Array && (sBlk !== undefined || (!_has_freed_ta && !_has_retyped))) {
+            if (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))) {
+              if (sb instanceof Uint8Array && (sBlk !== undefined || ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))) {
                 if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
                 if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
                 else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
                 return;
               }
-              if (Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1)) {
+              if (Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || (sBlk.es === 1 && sBlk.split === undefined))) {
                 if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
                 for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
                 return;
               }
             }
-          } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
-            if (Array.isArray(sb)) {
+          } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db)) && (dBlk === undefined || dBlk.split === undefined)) {
+            if (Array.isArray(sb) && (sBlk === undefined || sBlk.split === undefined)) {
               if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
               for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
               return;
             }
             if (sb instanceof Uint8Array && (dBlk === undefined || dBlk.es === 1)
-                && (sBlk !== undefined ? sBlk.es === 1 : (!_has_freed_ta && !_has_retyped))) {
+                && (sBlk !== undefined ? sBlk.es === 1 : ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))) {
               if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
               for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
               return;
             }
+          } else if (
+            ArrayBuffer.isView(db) && !(db instanceof DataView) &&
+            ArrayBuffer.isView(sb) && db.constructor === sb.constructor &&
+            (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))) &&
+            (sBlk !== undefined || ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))
+          ) {
+            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
+            if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
+            else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
+            return;
           }
         }
       }
@@ -2230,47 +2248,6 @@ function _copy_slow(dst, src, count, clone, plain) {
     }
   }
   if (globalThis.__rt._copy_window(dst, src, count, clone, plain, true)) return;
-  if (clone === undefined && typeof dst === "object" && dst !== null && typeof src === "object" && src !== null
-      && dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined) {
-    const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
-    if (typeof doff === "number" && typeof soff === "number"
-        && typeof db === "object" && db !== null && typeof sb === "object" && sb !== null
-        && doff >= 0 && soff >= 0
-        && doff + count <= db.length && soff + count <= sb.length
-        && (!_has_views || (db[globalThis.__rt._view_sym] === undefined && sb[globalThis.__rt._view_sym] === undefined))
-        && (!(_has_retyped || _has_freed_ta)
-            || (db[globalThis.__rt._retyped] !== true && db[globalThis.__rt._freed] !== true
-                && sb[globalThis.__rt._retyped] !== true && sb[globalThis.__rt._freed] !== true))) {
-      const dBlk = globalThis.__rt._blk_get(db), sBlk = globalThis.__rt._blk_get(sb);
-      if ((dBlk === undefined || dBlk.typed === undefined || dBlk.typed === db)
-          && (sBlk === undefined || sBlk.typed === undefined || sBlk.typed === sb)) {
-        if (db === sb) {
-          if (doff === soff) return;
-          if ((ArrayBuffer.isView(db) && !(db instanceof DataView))
-              || (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db)))) {
-            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-            db.copyWithin(doff, soff, soff + count);
-            return;
-          }
-        } else if (ArrayBuffer.isView(db) && !(db instanceof DataView) && ArrayBuffer.isView(sb) && db.constructor === sb.constructor) {
-          if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-          if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
-          else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
-          return;
-        } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
-          if (Array.isArray(sb) || (sb instanceof Uint8Array && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1))) {
-            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-            for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
-            return;
-          }
-        } else if (db instanceof Uint8Array && Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1)) {
-          if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-          for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
-          return;
-        }
-      }
-    }
-  }
   let effCl = clone, fromNs = false;
   if (clone === undefined && globalThis.__rt._bv !== null) {
     const r = globalThis.__rt._bv.prep_copy_pair(dst, src, count);
@@ -2497,7 +2474,7 @@ globalThis.__rt.dyn_from_raw = (data, meta) => {
 globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
   if (count === 0) return;
   if (
-    clone === undefined && !_has_views &&
+    clone === undefined &&
     typeof dst === "object" && dst !== null &&
     typeof src === "object" && src !== null &&
     dst.$s === undefined && src.$s === undefined &&
@@ -2509,7 +2486,8 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
       doff >= 0 && soff >= 0 &&
       typeof db === "object" && db !== null &&
       typeof sb === "object" && sb !== null &&
-      doff + count <= db.length && soff + count <= sb.length
+      doff + count <= db.length && soff + count <= sb.length &&
+      (!_has_views || (db[globalThis.__rt._view_sym] === undefined && sb[globalThis.__rt._view_sym] === undefined))
     ) {
       const dBlk = globalThis.__rt._blk_get(db), sBlk = globalThis.__rt._blk_get(sb);
       if (
@@ -2517,31 +2495,41 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
         (sBlk === undefined || sBlk.typed === undefined || sBlk.typed === sb)
       ) {
         if (db instanceof Uint8Array) {
-          if (dBlk !== undefined || (!_has_freed_ta && !_has_retyped)) {
-            if (sb instanceof Uint8Array && (sBlk !== undefined || (!_has_freed_ta && !_has_retyped))) {
+          if (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))) {
+            if (sb instanceof Uint8Array && (sBlk !== undefined || ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))) {
               if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
               if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
               else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
               return;
             }
-            if (Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1)) {
+            if (Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || (sBlk.es === 1 && sBlk.split === undefined))) {
               if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
               for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
               return;
             }
           }
-        } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
-          if (Array.isArray(sb)) {
+        } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db)) && (dBlk === undefined || dBlk.split === undefined)) {
+          if (Array.isArray(sb) && (sBlk === undefined || sBlk.split === undefined)) {
             if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
             for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
             return;
           }
           if (sb instanceof Uint8Array && (dBlk === undefined || dBlk.es === 1)
-              && (sBlk !== undefined ? sBlk.es === 1 : (!_has_freed_ta && !_has_retyped))) {
+              && (sBlk !== undefined ? sBlk.es === 1 : ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))) {
             if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
             for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
             return;
           }
+        } else if (
+          ArrayBuffer.isView(db) && !(db instanceof DataView) &&
+          ArrayBuffer.isView(sb) && db.constructor === sb.constructor &&
+          (dBlk !== undefined || ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))) &&
+          (sBlk !== undefined || ((!_has_freed_ta || sb[globalThis.__rt._freed] !== true) && (!_has_retyped || sb[globalThis.__rt._retyped] !== true)))
+        ) {
+          if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
+          if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
+          else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
+          return;
         }
       }
     }
@@ -2562,41 +2550,14 @@ function _copy_no_slow(dst, src, count, clone, plain) {
     }
   }
   if (globalThis.__rt._copy_window(dst, src, count, clone, plain, false)) return;
-  if (clone === undefined && typeof dst === "object" && dst !== null && typeof src === "object" && src !== null
-      && dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined) {
+  if (
+    clone === undefined &&
+    count > 1 &&
+    typeof dst === "object" && dst !== null && typeof src === "object" && src !== null &&
+    dst.$s === undefined && src.$s === undefined && dst.$w === undefined && src.$w === undefined
+  ) {
     const db = dst.$b, sb = src.$b, doff = dst.$o, soff = src.$o;
-    if (typeof doff === "number" && typeof soff === "number") {
-      if (typeof db === "object" && db !== null && typeof sb === "object" && sb !== null
-          && doff >= 0 && soff >= 0
-          && doff + count <= db.length && soff + count <= sb.length
-          && (!_has_views || (db[globalThis.__rt._view_sym] === undefined && sb[globalThis.__rt._view_sym] === undefined))
-          && (!(_has_retyped || _has_freed_ta)
-              || (db[globalThis.__rt._retyped] !== true && db[globalThis.__rt._freed] !== true
-                  && sb[globalThis.__rt._retyped] !== true && sb[globalThis.__rt._freed] !== true))) {
-        const dBlk = globalThis.__rt._blk_get(db), sBlk = globalThis.__rt._blk_get(sb);
-        if ((dBlk === undefined || dBlk.typed === undefined || dBlk.typed === db)
-            && (sBlk === undefined || sBlk.typed === undefined || sBlk.typed === sb)) {
-          if (ArrayBuffer.isView(db) && !(db instanceof DataView) && ArrayBuffer.isView(sb) && db.constructor === sb.constructor) {
-            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-            if (count <= 32) { for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i]; }
-            else db.set(soff === 0 && count === sb.length ? sb : sb.subarray(soff, soff + count), doff);
-            return;
-          }
-          if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
-            if (Array.isArray(sb) || (sb instanceof Uint8Array && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1))) {
-              if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-              for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
-              return;
-            }
-          } else if (db instanceof Uint8Array && Array.isArray(sb) && (dBlk === undefined || dBlk.es === 1) && (sBlk === undefined || sBlk.es === 1)) {
-            if (dBlk !== undefined && dBlk.fresh) dBlk.fresh = false;
-            for (let i = 0; i < count; i++) db[doff + i] = sb[soff + i];
-            return;
-          }
-        }
-      }
-    } else if (
-      count > 1 &&
+    if (
       typeof doff === "string" && typeof soff === "number" &&
       db !== null && typeof db === "object" &&
       (!Object.prototype.hasOwnProperty.call(db, doff) || db[doff] === undefined) &&
@@ -2754,11 +2715,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
     } else {
       const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.raw_buf(dst.$b) : dst.$b;
       const total = count * w;
-      if (Array.isArray(buf) || (ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
-        buf.fill(value, dst.$o, dst.$o + total);
-      } else {
-        for (let k = 0; k < total; k++) buf[dst.$o + k] = value;
-      }
+      _write_bytes_fill(buf, dst.$o, total, value);
     }
     return;
   }
@@ -2779,7 +2736,7 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
           : ((zero !== undefined || blk.es === 1) && (blk.typed === undefined || blk.typed === db))
       ) {
         if (zero === undefined && blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
-        db.fill(value, doff, doff + count);
+        _write_bytes_fill(db, doff, count, value);
         return;
       }
     }
@@ -2804,12 +2761,37 @@ globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
     if (d.n > 0) globalThis.__rt._set_prop(d.buf, d.off, value);
     return;
   }
-  if (Array.isArray(d.buf) || ArrayBuffer.isView(d.buf)) {
-    d.buf.fill(value, d.off, d.off + d.n);
+  _write_bytes_fill(d.buf, d.off, d.n, value);
+};
+function _write_bytes_clone(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (ArrayBuffer.isView(v)) return v.slice();
+  if (Array.isArray(v)) {
+    const n = v.length, out = new Array(n);
+    for (let i = 0; i < n; i++) out[i] = _write_bytes_clone(v[i]);
+    return out;
+  }
+  const out = {};
+  for (const k in v) {
+    if (Object.prototype.hasOwnProperty.call(v, k)) globalThis.__rt._set_prop(out, k, _write_bytes_clone(v[k]));
+  }
+  return out;
+}
+function _write_bytes_fill(buf, off, n, value) {
+  if (value === null || typeof value !== "object") {
+    if (Array.isArray(buf) || (ArrayBuffer.isView(buf) && !(buf instanceof DataView))) {
+      buf.fill(value, off, off + n);
+    } else {
+      for (let i = 0; i < n; i++) buf[off + i] = value;
+    }
     return;
   }
-  for (let i = 0; i < d.n; i++) d.buf[d.off + i] = value;
-};
+  if (ArrayBuffer.isView(value)) {
+    for (let i = 0; i < n; i++) buf[off + i] = value.slice();
+    return;
+  }
+  for (let i = 0; i < n; i++) buf[off + i] = _write_bytes_clone(value);
+}
 
 // _bytes(p): a byte pointer as the byte view of its buffer. Usually it is one
 // already: an unscaled slot over bytes, or the scaled slot an `as *const u8`
@@ -8252,7 +8234,11 @@ globalThis.__rt.unwindow = (p, width) => {
       if (ev !== undefined) return { $b: ev.buf, $o: ev.off };
     }
     if (off === 0 && buf.length === 1 && held !== undefined) {
-      if ((ArrayBuffer.isView(held) || width === undefined) && globalThis.__rt._blk_get(buf) === undefined) {
+      if (
+        (ArrayBuffer.isView(held) || width === undefined ||
+          (Array.isArray(held) && held.length === width && (!_has_views || buf[globalThis.__rt._view_sym] === undefined))) &&
+        globalThis.__rt._blk_get(buf) === undefined
+      ) {
         return { $b: held, $o: 0 };
       }
     }
@@ -11730,78 +11716,6 @@ globalThis.__rt.t_dealloc_maybe = (p) => {
 };
 
 // ---------------------------------------------------------------------------
-// The string sink
-// ---------------------------------------------------------------------------
-//
-// Building a `String` a character at a time through the heap works, but it
-// spends an array element per byte and a UTF-8 encode per push. A sink is the
-// direct route: a host-side string builder a `fmt::Write` implementation can
-// push into, and one string at the end.
-//
-// The handle is an index rather than the builder itself, so the whole surface
-// is `usize`-shaped and an `extern "C"` declaration can name it.
-globalThis.__rt._sinks = [];
-globalThis.__rt._sinks_free = [];
-
-// sb_new() -> handle
-globalThis.__rt.sb_new = () => {
-  const sinks = globalThis.__rt._sinks;
-  const free = globalThis.__rt._sinks_free;
-  while (free.length > 0) {
-    const h = free.pop();
-    if (h < sinks.length && sinks[h] === undefined) {
-      sinks[h] = "";
-      return h;
-    }
-  }
-  sinks.push("");
-  return sinks.length - 1;
-};
-
-// sb_push(h, s): appends a `&str`, which is already a JavaScript string.
-// Also handles reuse of a handle after `sb_take(h)` cleared its slot.
-globalThis.__rt.sb_push = (h, s) => {
-  const sinks = globalThis.__rt._sinks;
-  const cur = sinks[h];
-  sinks[h] = cur === undefined ? s : cur + s;
-};
-
-// sb_push_char(h, c): appends a `char`, which is a code point number.
-globalThis.__rt.sb_push_char = (h, c) => {
-  const sinks = globalThis.__rt._sinks;
-  const cur = sinks[h];
-  const ch = String.fromCodePoint(c);
-  sinks[h] = cur === undefined ? ch : cur + ch;
-};
-
-// sb_take(h) -> string: the finished string, and the handle is spent.
-globalThis.__rt.sb_take = (h) => {
-  const sinks = globalThis.__rt._sinks;
-  const text = sinks[h];
-  if (text === undefined) return "";
-  sinks[h] = undefined;
-  const free = globalThis.__rt._sinks_free;
-  if (h === sinks.length - 1) {
-    sinks.pop();
-    while (sinks.length > 0 && sinks[sinks.length - 1] === undefined) {
-      sinks.pop();
-    }
-    if (sinks.length === 0) {
-      free.length = 0;
-    } else if (free.length > sinks.length) {
-      let w = 0;
-      for (let i = 0; i < free.length; i++) {
-        if (free[i] < sinks.length) free[w++] = free[i];
-      }
-      free.length = w;
-    }
-  } else {
-    free.push(h);
-  }
-  return text;
-};
-
-// ---------------------------------------------------------------------------
 // Host collections
 // ---------------------------------------------------------------------------
 //
@@ -11911,20 +11825,6 @@ globalThis.__rt.host_add = (left, right) => {
 };
 
 globalThis.__rt.host_is_error = (value) => value instanceof Error;
-
-// A typed Uint8Array operation with complete capability and fallback accounting. The native path
-// emits unpadded Base64URL directly. The compatibility path chunks the variadic conversion to
-// avoid argument limits, then normalizes ordinary Base64 to the same result.
-globalThis.__rt.host_base64url = (bytes) => {
-  if (typeof bytes.toBase64 === "function") {
-    return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
-  }
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 32768) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
 
 globalThis.__rt.host_local_waker = (f) => ({
   data: f,
@@ -12046,73 +11946,6 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
     };
     step();
   });
-
-// A proven nonsuspending generated coroutine cannot observe this waker. Keep the original poll
-// and drop callbacks, including exception priority and Promise adoption, without scheduler state.
-globalThis.__rt.host_future_ready = (future, poll, drop) =>
-  new Promise((resolve, reject) => {
-    const state = { future };
-    let result;
-    try {
-      result = poll(state, globalThis.__rt.host_local_waker(() => {}))._0;
-    } finally {
-      try {
-        if (drop !== undefined) drop(state);
-      } finally {
-        state.future = undefined;
-      }
-    }
-    (result.TAG === "Ok" ? resolve : reject)(result._0);
-  });
-
-// Opt-in continuation trial: keep the concrete Rust state machine and exact poll/drop callbacks,
-// but let one native async function own suspension and resumption. Synchronous and repeated wakes
-// are coalesced exactly like host_future_promise; a late wake after completion is ignored.
-globalThis.__rt.host_future_async = async (future, poll, drop) => {
-  const state = { future, done: false, notified: false, resume: undefined };
-  const finish = () => {
-    if (state.done) return;
-    state.done = true;
-    state.resume = undefined;
-    try {
-      if (drop !== undefined) drop(state);
-    } finally {
-      state.future = undefined;
-    }
-  };
-  const schedule = () => {
-    if (state.done || state.notified) return;
-    state.notified = true;
-    const resume = state.resume;
-    state.resume = undefined;
-    if (resume !== undefined) resume();
-  };
-  const waker = globalThis.__rt.host_local_waker(schedule);
-  try {
-    while (true) {
-      state.notified = false;
-      const settled = poll(state, waker);
-      if (settled.TAG === "Ready") {
-        const result = settled._0;
-        if (result.TAG === "Ok") return result._0;
-        throw result._0;
-      }
-      if (state.notified) {
-        await undefined;
-      } else {
-        await new Promise((resume) => {
-          state.resume = resume;
-          if (state.notified) {
-            state.resume = undefined;
-            resume();
-          }
-        });
-      }
-    }
-  } finally {
-    finish();
-  }
-};
 
 globalThis.__rt.host_task = (f) => {
   const channel = new MessageChannel();
@@ -12623,13 +12456,6 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     for (let i = 0; i < len; i++) buf[off + i] = a[i];
   }
 };
-
-// slice_sort(buf, off, len, isLess, cmpFn, isIndirect): backward-compatible
-// dispatcher over `slice_sort_val` / `slice_sort_ind`.
-globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) =>
-  isIndirect
-    ? globalThis.__rt.slice_sort_ind(buf, off, len, isLess, cmpFn)
-    : globalThis.__rt.slice_sort_val(buf, off, len, isLess, cmpFn);
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
@@ -13291,7 +13117,6 @@ globalThis.__rt.js_panic_error = (msg) => {
   set.add(error);
   throw error;
 };
-globalThis.__rt.js_throw_error = (msg) => { throw new Error(msg); };
 globalThis.__rt.js_now_ms = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 globalThis.__rt.js_epoch_ms = () => Date.now();
 globalThis.__rt.js_catch_unwind = (fn, arg) => {
@@ -13482,14 +13307,6 @@ globalThis.__rt.box_drop = (cell) => {
   if (d !== undefined) d(v);
 };
 globalThis.__rt.box_alive = (cell) => !!cell && typeof cell.$b === "number" && cell.$b !== -2;
-globalThis.__rt.cls_reg = (obj, drop, ptr) => {
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null) reg.register(obj, { f: drop, p: ptr }, obj);
-};
-globalThis.__rt.cls_unreg = (obj) => {
-  const reg = globalThis.__rt._drop_fr();
-  if (reg !== null) reg.unregister(obj);
-};
 
 // Wave 7A: CSPRNG primitive backed by WebCrypto (`globalThis.crypto.getRandomValues`).
 // Append below, do not reorder.

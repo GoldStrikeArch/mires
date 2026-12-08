@@ -29,11 +29,6 @@ impl SimpleLit {
     pub(super) fn from_expr(expr: &Expr) -> Option<Self> {
         match expr {
             Expr::Num(n) if n.is_finite() => Some(Self::Num(*n)),
-            Expr::RawNum(s) => s
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite() && !(*n == 0.0 && n.is_sign_negative()))
-                .map(Self::Num),
             Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
                 Expr::Num(n) if n.is_finite() => Some(Self::Num(-*n)),
                 _ => None,
@@ -207,7 +202,6 @@ pub(in super::super) fn is_proven_nonneg_i31(expr: &Expr) -> bool {
                 && *n >= 0.0
                 && *n <= 2147483647.0
         }
-        Expr::RawNum(s) => s.parse::<u32>().ok().is_some_and(|v| v <= 0x7fff_ffff),
         Expr::Binary(BinOp::BitAnd, l, r) => is_proven_nonneg_i31(l) || is_proven_nonneg_i31(r),
         Expr::Binary(BinOp::UShr, _, r) => exact_u32(r).is_some_and(|k| (k & 31) >= 1),
         Expr::Binary(BinOp::BitOr | BinOp::BitXor, l, r) => {
@@ -243,7 +237,6 @@ pub(super) fn is_guaranteed_int_expr(expr: &Expr) -> bool {
                 && *n >= -2147483648.0
                 && *n <= 4294967295.0
         }
-        Expr::RawNum(s) => s.parse::<i64>().is_ok(),
         Expr::Unary(UnOp::BitNot, _) => true,
         Expr::Binary(
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
@@ -434,7 +427,6 @@ fn fold_expr_children(expr: &mut Expr, zero_locals: &HashSet<String>) -> bool {
 fn is_pure_discardable_elem(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)

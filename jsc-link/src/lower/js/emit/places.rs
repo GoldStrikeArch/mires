@@ -73,21 +73,23 @@ fn op_reads_pointer_twice(kind: &OpKind, v: ValueId) -> bool {
 
 fn cell_type_eligible_for_identity(
     table: &rcgjs_object::jir::types::TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
     cell_ty: TypeId,
 ) -> bool {
     table.is_indirect(cell_ty)
         && !table.is_zst(cell_ty)
         && !table.crosses_transparent_union(cell_ty)
-        && matches!(
-            table.get(table.peeled(cell_ty)).map(|d| &d.kind),
-            Some(
-                TypeKind::Adt {
-                    kind: AdtKind::Struct { .. },
-                    ..
-                } | TypeKind::Tuple(_)
-                    | TypeKind::Array { .. }
-            )
-        )
+        && (pod_flat.is_some_and(|pf| pf.contains(table, cell_ty))
+            || matches!(
+                table.get(table.peeled(cell_ty)).map(|d| &d.kind),
+                Some(
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    } | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                )
+            ))
 }
 
 impl<'a> JsCx<'a> {
@@ -480,6 +482,27 @@ impl<'a> JsCx<'a> {
                 return Ok(punned);
             }
         }
+        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if let Some(layout) = self.pod_flat_layout(base_ty) {
+                let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("PodFlat field {field} out of bounds"),
+                    ));
+                };
+                return Ok(match field_kind {
+                    crate::plan::pod_flat::PodFlatFieldKind::Zst => jsast::undefined(),
+                    crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset } => {
+                        let base_expr = self.expr_of(base)?;
+                        jsast::index(base_expr, jsast::num(offset as f64))
+                    }
+                    crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, ty } => {
+                        let base_expr = self.expr_of(base)?;
+                        self.read_flat_sub(base_expr, jsast::num(offset as f64), len, ty)
+                    }
+                });
+            }
+        }
         let base_expr = self.expr_of(base)?;
         let expr = value::field_expr(self.interns, base_expr, descriptor.key);
         if variant.is_none()
@@ -786,16 +809,13 @@ impl<'a> JsCx<'a> {
             && matches!(
                 (
                     value::pointee_of(table, pointer_ty)
-                        .and_then(|pointee| value::kind(table, pointee)),
+                        .and_then(|pointee| self.flat_array_shape(pointee)),
                     value::kind(table, pointee),
                 ),
                 (
-                    Some(TypeKind::Array {
-                        element: arr_element,
-                        ..
-                    }),
+                    Some((arr_element, _)),
                     Some(TypeKind::Slice(slice_element)),
-                ) if table.peeled(*arr_element) == table.peeled(*slice_element)
+                ) if table.peeled(arr_element) == table.peeled(*slice_element)
             );
         if array_reference {
             Ok(ptr::fat_slice(data, jsast::num(0), len))
@@ -937,6 +957,45 @@ impl<'a> JsCx<'a> {
             );
             return Ok(stmts);
         }
+        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if let Some(layout) = self.pod_flat_layout(base_ty) {
+                let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("PodFlat field {field} out of bounds"),
+                    ));
+                };
+                return match field_kind {
+                    crate::plan::pod_flat::PodFlatFieldKind::Zst => {
+                        let val = self.expr_of(v)?;
+                        Ok(if jsast::is_droppable(&val) {
+                            Vec::new()
+                        } else {
+                            vec![jsast::expr_stmt(val)]
+                        })
+                    }
+                    crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset } => {
+                        let val = self.expr_of(v)?;
+                        let base_expr = self.expr_of(base)?;
+                        self.write_place(
+                            JsPlace::Var(jsast::index(base_expr, jsast::num(offset as f64))),
+                            descriptor.ty,
+                            val,
+                        )
+                    }
+                    crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, .. } => {
+                        let val = self.expr_of(v)?;
+                        let base_expr = self.expr_of(base)?;
+                        Ok(self.write_flat_sub_stmts(
+                            base_expr,
+                            jsast::num(offset as f64),
+                            len,
+                            val,
+                        ))
+                    }
+                };
+            }
+        }
         let value = self.expr_of(v)?;
         let value = if variant.is_none()
             && self.is_smi_u32_field(base_ty, field)
@@ -1071,7 +1130,7 @@ impl<'a> JsCx<'a> {
     /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
     /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
     pub(super) fn cell_preserves_identity(&mut self, cell: CellId, cell_ty: TypeId) -> bool {
-        if !cell_type_eligible_for_identity(self.env.table, cell_ty) {
+        if !cell_type_eligible_for_identity(self.env.table, self.env.pod_flat, cell_ty) {
             return false;
         }
         debug_assert_eq!(self.env.func.cells.get(cell).map(|c| c.ty), Some(cell_ty));
@@ -1082,7 +1141,7 @@ impl<'a> JsCx<'a> {
                 .func
                 .cells
                 .iter()
-                .map(|c| cell_type_eligible_for_identity(env.table, c.ty))
+                .map(|c| cell_type_eligible_for_identity(env.table, env.pod_flat, c.ty))
                 .collect();
             let mut stores = IndexVec::from_elem(0u32, n);
             let mut bare_borrowed = IndexVec::from_elem(false, n);

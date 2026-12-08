@@ -113,48 +113,17 @@ pub fn program_to_string_with_options(stmts: &[Stmt], options: PrintOptions) -> 
     printer.out
 }
 
-/// Returns the exact UTF-8 byte length that [`program_to_string_with_options`] would produce,
-/// without allocating an output buffer.
-pub fn program_printed_len_with_options(stmts: &[Stmt], options: PrintOptions) -> usize {
-    let mut printer = Printer::new_counting(options);
-    print_program(&mut printer, stmts);
-    printer.out.len()
-}
-
-/// Returns the exact UTF-8 byte length that [`program_to_string_with_str_repr`] would produce,
-/// without allocating an output buffer.
-pub fn program_printed_len_with_str_repr(
-    stmts: &[Stmt],
-    style: Style,
-    target: EcmaTarget,
-    str_repr: StrRepr,
-) -> usize {
-    program_printed_len_with_options(
-        stmts,
-        PrintOptions {
-            style,
-            target,
-            str_repr,
-        },
-    )
-}
-
-/// Returns the exact compact UTF-8 byte length of `stmts` (matching
-/// `program_to_string_with_str_repr(stmts, Style::Compact, target, str_repr).len()`), without
-/// allocating an output buffer.
-pub fn program_compact_len_with_str_repr(
-    stmts: &[Stmt],
-    target: EcmaTarget,
-    str_repr: StrRepr,
-) -> usize {
-    program_printed_len_with_str_repr(stmts, Style::Compact, target, str_repr)
-}
-
 /// Returns the exact compact UTF-8 byte length of a single top-level declaration (matching
 /// `program_to_string_with_str_repr(std::slice::from_ref(decl), Style::Compact, target, str_repr).len()`),
 /// without cloning `decl` or allocating an output buffer.
 pub fn decl_compact_len_with_str_repr(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> usize {
-    program_compact_len_with_str_repr(std::slice::from_ref(decl), target, str_repr)
+    let mut printer = Printer::new_counting(PrintOptions {
+        style: Style::Compact,
+        target,
+        str_repr,
+    });
+    print_program(&mut printer, std::slice::from_ref(decl));
+    printer.out.len()
 }
 
 /// Renders a program and the source map entries for it.
@@ -185,45 +154,14 @@ pub fn program_to_string_mapped_styled(
     at: Option<Loc>,
     style: Style,
 ) -> (String, Vec<Mapping>) {
-    program_to_string_mapped_styled_for_target(items, names, at, style, EcmaTarget::Latest)
-}
-
-/// Renders a mapped program in the requested style and JavaScript syntax target.
-pub fn program_to_string_mapped_styled_for_target(
-    items: &[Stmt],
-    names: BTreeMap<String, String>,
-    at: Option<Loc>,
-    style: Style,
-    target: EcmaTarget,
-) -> (String, Vec<Mapping>) {
     render_mapped(
         items,
         names,
         at,
         PrintOptions {
             style,
-            target,
+            target: EcmaTarget::Latest,
             str_repr: StrRepr::Bytes,
-        },
-    )
-}
-
-/// Renders a mapped program in the requested style, JavaScript syntax target, and string
-/// representation.
-pub fn program_to_string_mapped_with_str_repr(
-    stmts: &[Stmt],
-    style: Style,
-    target: EcmaTarget,
-    str_repr: StrRepr,
-) -> (String, Vec<Mapping>) {
-    render_mapped(
-        stmts,
-        BTreeMap::new(),
-        None,
-        PrintOptions {
-            style,
-            target,
-            str_repr,
         },
     )
 }
@@ -250,68 +188,6 @@ pub fn program_to_string_mapped_for(
     )
 }
 
-/// Renders a mapped program with explicit [`PrintOptions`].
-pub fn program_to_string_mapped_with_options(
-    items: &[Stmt],
-    names: BTreeMap<String, String>,
-    at: Option<Loc>,
-    options: PrintOptions,
-) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, options)
-}
-
-/// Renders a mapped program from statement references without cloning the statements.
-pub fn program_refs_to_string_mapped_styled_for_target(
-    items: &[&Stmt],
-    names: BTreeMap<String, String>,
-    at: Option<Loc>,
-    style: Style,
-    target: EcmaTarget,
-) -> (String, Vec<Mapping>) {
-    render_mapped(
-        items,
-        names,
-        at,
-        PrintOptions {
-            style,
-            target,
-            str_repr: StrRepr::Bytes,
-        },
-    )
-}
-
-/// Renders a mapped program from statement references with explicit style, syntax target, and
-/// string representation without cloning the statements.
-pub fn program_refs_to_string_mapped_for(
-    items: &[&Stmt],
-    names: BTreeMap<String, String>,
-    at: Option<Loc>,
-    style: Style,
-    target: EcmaTarget,
-    str_repr: StrRepr,
-) -> (String, Vec<Mapping>) {
-    render_mapped(
-        items,
-        names,
-        at,
-        PrintOptions {
-            style,
-            target,
-            str_repr,
-        },
-    )
-}
-
-/// Renders a mapped program from statement references with explicit [`PrintOptions`].
-pub fn program_refs_to_string_mapped_with_options(
-    items: &[&Stmt],
-    names: BTreeMap<String, String>,
-    at: Option<Loc>,
-    options: PrintOptions,
-) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, options)
-}
-
 /// Renders one top-level declaration and its source-map entries using `opts`.
 ///
 /// Prepends a `// <debug_path>` header comment when `comments` is true and `kind != ItemKind::Const`.
@@ -329,9 +205,9 @@ pub fn render_item_mapped(
     let print_opts = PrintOptions::from_opts(opts);
     if comments {
         let header = super::build::comment(debug_path.to_owned());
-        program_refs_to_string_mapped_with_options(&[&header, decl], names, loc, print_opts)
+        render_mapped(&[&header, decl], names, loc, print_opts)
     } else {
-        program_to_string_mapped_with_options(std::slice::from_ref(decl), names, loc, print_opts)
+        render_mapped(std::slice::from_ref(decl), names, loc, print_opts)
     }
 }
 
@@ -424,29 +300,13 @@ pub fn stmt_to_string_styled(stmt: &Stmt, style: Style) -> String {
 
 /// Renders a statement in the requested style and JavaScript syntax target.
 pub fn stmt_to_string_styled_for_target(stmt: &Stmt, style: Style, target: EcmaTarget) -> String {
-    stmt_to_string_with_options(
-        stmt,
-        PrintOptions {
-            style,
-            target,
-            str_repr: StrRepr::Bytes,
-        },
-    )
-}
-
-/// Renders a single statement using explicit [`PrintOptions`].
-pub fn stmt_to_string_with_options(stmt: &Stmt, options: PrintOptions) -> String {
-    let mut printer = Printer::new(options);
+    let mut printer = Printer::new(PrintOptions {
+        style,
+        target,
+        str_repr: StrRepr::Bytes,
+    });
     printer.stmt(stmt);
     printer.out
-}
-
-/// Returns the exact UTF-8 byte length that [`stmt_to_string_with_options`] would produce,
-/// without allocating an output buffer.
-pub fn stmt_printed_len_with_options(stmt: &Stmt, options: PrintOptions) -> usize {
-    let mut printer = Printer::new_counting(options);
-    printer.stmt(stmt);
-    printer.out.len()
 }
 
 /// Renders a single expression.
@@ -1047,7 +907,6 @@ impl<W: PrintSink> Printer<W> {
     fn expr_bare(&mut self, expr: &Expr) {
         match expr {
             Expr::Num(n) => write_number(&mut self.out, *n),
-            Expr::RawNum(s) => self.out.push_str(s),
             Expr::BigInt(digits) => self.bigint_expr(digits),
             Expr::Str(s) => self.out.push_js_string(s, self.str_repr),
             // `!0`/`!1` are the shortest spellings of the booleans, and `void 0` of `undefined`,
@@ -1285,7 +1144,7 @@ impl<W: PrintSink> Printer<W> {
     /// Writes the object of a member access, an index or a call. A number literal always gets
     /// parentheses so that `1 .toString()` never comes out as `1.toString()`.
     fn object_of_access(&mut self, obj: &Expr) {
-        if matches!(obj, Expr::Num(_) | Expr::RawNum(_) | Expr::BigInt(_)) {
+        if matches!(obj, Expr::Num(_) | Expr::BigInt(_)) {
             self.out.push_char('(');
             self.expr_bare(obj);
             self.out.push_char(')');
@@ -1441,7 +1300,6 @@ impl<W: PrintSink> Printer<W> {
             Stmt::Import { specifiers, source } => self.import_stmt(specifiers, source),
             Stmt::Block(stmts) => self.block_stmt(stmts),
             Stmt::Comment(text) => self.comment_stmt(text),
-            Stmt::Raw(text) => self.raw_stmt(text),
             // Handled by `stmt`, which never reaches here with one.
             Stmt::Loc(_) => {}
         }
@@ -1636,16 +1494,6 @@ impl<W: PrintSink> Printer<W> {
                 });
         }
         self.out.push_char('\n');
-    }
-
-    fn raw_stmt(&mut self, text: &str) {
-        for (i, line) in text.lines().enumerate() {
-            if i > 0 {
-                self.write_indent();
-            }
-            self.out.push_str(line);
-            self.out.push_char('\n');
-        }
     }
 
     fn declaration<'a>(
@@ -2063,16 +1911,20 @@ mod str_repr_tests {
             "let s = \"caf\u{e9} \u{1f600}\";\n"
         );
 
-        let (mapped_bytes, _) = program_to_string_mapped_with_str_repr(
+        let (mapped_bytes, _) = program_to_string_mapped_for(
             &stmts,
+            BTreeMap::new(),
+            None,
             Style::Compact,
             EcmaTarget::Es2018,
             StrRepr::Bytes,
         );
         assert_eq!(mapped_bytes, "let s=\"caf\\xe9 \u{1f600}\";\n");
 
-        let (mapped_utf16, _) = program_to_string_mapped_with_str_repr(
+        let (mapped_utf16, _) = program_to_string_mapped_for(
             &stmts,
+            BTreeMap::new(),
+            None,
             Style::Compact,
             EcmaTarget::Es2018,
             StrRepr::Utf16,
@@ -2092,22 +1944,21 @@ mod str_repr_tests {
                             str_repr,
                         };
                         let printed = program_to_string_with_options(stmts, opts);
-                        let counted = program_printed_len_with_options(stmts, opts);
+                        let mut counter = Printer::new_counting(opts);
+                        print_program(&mut counter, stmts);
+                        let counted = counter.out.len();
                         assert_eq!(
                             counted,
                             printed.len(),
                             "program len mismatch for {opts:?}:\n{printed}"
                         );
-                        if style == Style::Compact {
-                            assert_eq!(
-                                program_compact_len_with_str_repr(stmts, target, str_repr),
-                                printed.len(),
-                                "program_compact_len mismatch for {opts:?}"
-                            );
-                        }
                         for stmt in stmts {
-                            let s_printed = stmt_to_string_with_options(stmt, opts);
-                            let s_counted = stmt_printed_len_with_options(stmt, opts);
+                            let mut s_printer = Printer::new(opts);
+                            s_printer.stmt(stmt);
+                            let s_printed = s_printer.out;
+                            let mut s_counter = Printer::new_counting(opts);
+                            s_counter.stmt(stmt);
+                            let s_counted = s_counter.out.len();
                             assert_eq!(
                                 s_counted,
                                 s_printed.len(),
@@ -2284,7 +2135,6 @@ mod str_repr_tests {
                         Expr::Num(f64::from_bits(1)),
                         Expr::Num(f64::MAX),
                         Expr::Num(1_230_000.0),
-                        Expr::RawNum("0xff".into()),
                     ]),
                 ),
                 jsast::let_(
@@ -2308,7 +2158,7 @@ mod str_repr_tests {
                 Stmt::TryCatch {
                     body: vec![Stmt::Block(vec![jsast::expr_stmt(jsast::id("s"))])],
                     binding: "err".into(),
-                    handler: vec![Stmt::Raw("/* raw */\nlet r = 1;".into())],
+                    handler: vec![jsast::let_("r", jsast::num(1))],
                 },
                 Stmt::Return(Some(jsast::id("o"))),
             ],
@@ -2328,7 +2178,6 @@ mod str_repr_tests {
 
         assert_exact_all_modes(&[]);
         assert_exact_all_modes(&[Stmt::Comment("only comment".into())]);
-        assert_exact_all_modes(&[Stmt::Raw(String::new())]);
         assert_exact_all_modes(&[import_ns.clone(), import_named.clone(), fusion_fn.clone()]);
         assert_exact_all_modes(&[
             Stmt::Comment("intro".into()),

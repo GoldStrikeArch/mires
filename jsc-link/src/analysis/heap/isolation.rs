@@ -23,6 +23,7 @@ use crate::analysis::std_index::{visit_const_fn_names, StdCrateIndex};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
+use crate::plan::pod_flat::PodFlatPlan;
 
 use super::boxes::target_is_dynamic;
 use super::{
@@ -312,7 +313,13 @@ fn ty_is_all_byte_fields(table: &TypeTable, ty: TypeId) -> bool {
 /// Whether a pointer cast `from -> to` emits a Tier-A-incompatible byte-to-non-scalar retype
 /// (`__rt.unscale`, `__rt.unscale_uninit`, `__rt.unscale_1_ind`, or `__rt.retype`) that expects
 /// either a `_blocks`-registered heap block or a `scale`d pointer (`p.$s !== undefined`).
-fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, to: TypeId) -> bool {
+fn is_tier_a_byte_retype_cast(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
     if !matches!(
         kind,
         CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute
@@ -338,7 +345,10 @@ fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
         Some(TypeKind::Slice(el)) => table.peeled(*el),
         _ => from_peeled,
     };
-    if value::size_of(table, from_elem) != Some(1) || table.is_indirect(from_elem) {
+    let from_is_pod_flat = pod_flat.is_some_and(|pf| pf.contains(table, from_elem));
+    if !from_is_pod_flat
+        && (value::size_of(table, from_elem) != Some(1) || table.is_indirect(from_elem))
+    {
         return false;
     }
     let to_peeled = table.peeled(to_pointee);
@@ -347,6 +357,11 @@ fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
         || value::is_str(table, to_peeled)
         || table.unsized_tail(to_peeled).is_some()
     {
+        return false;
+    }
+    if pod_flat.is_some_and(|pf| pf.contains(table, to_peeled)) {
+        // Casting from a 1-byte scalar or `PodFlat` pointer into a `PodFlat` struct/tuple lowers
+        // to `window` + optional `byte_sign` (never `unscale`/`unscale_1_ind`/`retype`).
         return false;
     }
     let target_pt = match value::kind(table, to_peeled) {
@@ -365,24 +380,18 @@ fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
             // `*mut u8 -> *mut ByteStruct` (`unscale_1_ind`).
             return true;
         }
-        // `*mut u8 -> *mut i8` uses `byte_sign`; `*mut u8 -> *mut bool` uses `retype`.
-        let both_byte_int = matches!(
-            (
-                value::kind(table, from_elem),
-                value::kind(table, target_peeled)
-            ),
-            (
-                Some(TypeKind::Integer {
-                    width: IntWidth::W8,
-                    ..
-                }),
-                Some(TypeKind::Integer {
-                    width: IntWidth::W8,
-                    ..
-                }),
-            )
+        // `*mut u8 -> *mut i8` uses `byte_sign`; `*mut bool -> *mut u8` / `*mut Enum1 -> *mut u8`
+        // (e.g. `Box<T>::drop` / `Box<[T]>::drop` on 1-byte enums or `bool`) is an identity cast
+        // (`cast.rs`: `non_byte_zero_factory(u8|i8)` is always `None`). Only casting into a
+        // non-`u8`/`i8` 1-byte scalar (`*mut u8 -> *mut bool`) may emit `__rt.retype(p, 1, zero)`.
+        let target_is_byte_int = matches!(
+            value::kind(table, target_peeled),
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            })
         );
-        return !both_byte_int;
+        return !target_is_byte_int;
     }
     // `target_size > 1`: `unscale_scalar` works natively on Tier-A buffers unless `from_pointee`
     // crosses a transparent union (`MaybeUninit<u8>` -> `unscale_uninit`).
@@ -392,7 +401,13 @@ fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
 /// Whether `from -> to` casts a multi-byte non-all-byte pointer to a 1-byte pointer via
 /// `__rt.scale` / `__rt.scale_scalar` (producing `p.$s !== undefined`, which `__rt.unscale`
 /// reverses without consulting `_blocks`).
-fn is_wide_to_byte_scale_cast(table: &TypeTable, kind: CastKind, from: TypeId, to: TypeId) -> bool {
+fn is_wide_to_byte_scale_cast(
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
     if !matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion) {
         return false;
     }
@@ -410,6 +425,7 @@ fn is_wide_to_byte_scale_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
             value::kind(table, from_peeled),
             Some(TypeKind::Array { .. })
         )
+        && !pod_flat.is_some_and(|pf| pf.contains(table, from_peeled))
         && !ty_is_all_byte_fields(table, from_peeled)
 }
 
@@ -1034,6 +1050,7 @@ fn compute_func_ptr_prov(
     link_table: &BTreeMap<JsName, LinkItem>,
     policy: InterceptedOpPolicy,
     func_ret_prov: &BTreeMap<JsName, PtrProv>,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> (Vec<PtrProv>, Vec<PtrProv>, PtrProv) {
     let table = &interns.types;
     let reached = &info.rpo_blocks;
@@ -1230,7 +1247,7 @@ fn compute_func_ptr_prov(
                     OpKind::Cast {
                         kind, v, from, to, ..
                     } => {
-                        if is_wide_to_byte_scale_cast(table, *kind, *from, *to) {
+                        if is_wide_to_byte_scale_cast(table, pod_flat, *kind, *from, *to) {
                             PtrProv::scaled()
                         } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion) {
                             val_prov[v.0 as usize].clone()
@@ -2439,6 +2456,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     byte_views: ByteViewPlan,
     policy: InterceptedOpPolicy,
     reach: &ReachOutcome,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> TierAIsolation {
     let mut eff_non_rc_raw_alloc = false;
     let mut byte_buf_retyped = reach.has_fallback_byte_retype;
@@ -2479,7 +2497,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             };
             for op in block.all_ops() {
                 if let OpKind::Cast { kind, from, to, .. } = &op.kind {
-                    if is_tier_a_byte_retype_cast(&interns.types, *kind, *from, *to) {
+                    if is_tier_a_byte_retype_cast(&interns.types, pod_flat, *kind, *from, *to) {
                         has_any_byte_retype_cast = true;
                         break;
                     }
@@ -2530,8 +2548,15 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                 continue;
             };
             let func: &Func = func.borrow();
-            let (vprov, cprov, rprov) =
-                compute_func_ptr_prov(func, interns, prov_info, table, policy, &func_ret_prov);
+            let (vprov, cprov, rprov) = compute_func_ptr_prov(
+                func,
+                interns,
+                prov_info,
+                table,
+                policy,
+                &func_ret_prov,
+                pod_flat,
+            );
             val_prov_map.insert(name.clone(), vprov);
             cell_prov_map.insert(name.clone(), cprov);
             let entry = func_ret_prov
@@ -2613,7 +2638,13 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                     OpKind::Cast {
                         kind, v, from, to, ..
                     } if !byte_buf_retyped
-                        && is_tier_a_byte_retype_cast(&interns.types, *kind, *from, *to) =>
+                        && is_tier_a_byte_retype_cast(
+                            &interns.types,
+                            pod_flat,
+                            *kind,
+                            *from,
+                            *to,
+                        ) =>
                     {
                         let mask = param_reaches_retype.entry(name.clone()).or_insert(0);
                         if let Err(err) = check_prov_at_sink(
@@ -2794,5 +2825,642 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
         byte_buf_retyped_on_tier_a: byte_buf_retyped,
         debug_reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::analysis::heap::{analyze_reachable_with_str_prov_and_pod_flat_ex, TypedHeapMode};
+    use crate::item::{AllocatorProvider, ItemKind, LinkJir};
+    use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
+    use mires_jir_ssa::repr::{Carrier, Op, RBlock, ValueDef};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, FnBody, ItemId, Signature,
+    };
+    use rcgjs_object::jir::types::{
+        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, VariantDescriptor, WireEnumRepr,
+    };
+    use rcgjs_object::object::Linkage;
+
+    fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let id = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: id,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn ptr_desc(id: u128, pointee: TypeId, form: PointerForm) -> TypeDescriptor {
+        let mut d = make_desc(
+            id,
+            TypeKind::RawPointer {
+                pointee,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        d.js.pointer_form = Some(form);
+        d
+    }
+
+    #[test]
+    fn tier_a_byte_retype_allows_one_byte_to_u8_and_pod_flat_while_failing_closed_on_bool_retype() {
+        let mut table = TypeTable::default();
+        let u8_ty = TypeId(1);
+        let i8_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let enum1_ty = TypeId(4);
+        let ind_byte_ty = TypeId(5);
+        let pod_ty = TypeId(6);
+        let non_pod_ty = TypeId(7);
+        let dyn_ty = TypeId(8);
+        let slice_bool_ty = TypeId(9);
+        let u32_ty = TypeId(10);
+
+        table.insert(make_desc(
+            u8_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        table.insert(make_desc(
+            i8_ty.0,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        table.insert(make_desc(bool_ty.0, TypeKind::Bool, 1, false));
+        table.insert(make_desc(
+            u32_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+
+        let mut enum1 = make_desc(
+            enum1_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: rcgjs_object::jir::StrId(0),
+                            logical_discr: 0,
+                            fields: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: rcgjs_object::jir::StrId(0),
+                            logical_discr: 1,
+                            fields: Vec::new(),
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            1,
+            false,
+        );
+        enum1.js.enum_repr = Some(WireEnumRepr::Number {
+            width: IntWidth::W8,
+            signed: false,
+        });
+        table.insert(enum1);
+
+        table.insert(make_desc(
+            ind_byte_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u8_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            1,
+            true,
+        ));
+
+        table.insert(make_desc(
+            pod_ty.0,
+            TypeKind::Tuple(vec![u8_ty, u8_ty, u8_ty, u8_ty]),
+            4,
+            true,
+        ));
+        table.insert(make_desc(
+            non_pod_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 102,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+        table.insert(TypeDescriptor {
+            id: dyn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: dyn_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: slice_bool_ty,
+            name: None,
+            kind: TypeKind::Slice(bool_ty),
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: slice_bool_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+
+        let p_u8 = TypeId(20);
+        let p_i8 = TypeId(21);
+        let p_bool = TypeId(22);
+        let p_enum1 = TypeId(23);
+        let p_ind_byte = TypeId(24);
+        let p_pod = TypeId(25);
+        let p_non_pod = TypeId(26);
+        let p_dyn = TypeId(27);
+        let p_slice_bool = TypeId(28);
+        for (id, pt, form) in [
+            (p_u8.0, u8_ty, PointerForm::Slot),
+            (p_i8.0, i8_ty, PointerForm::Slot),
+            (p_bool.0, bool_ty, PointerForm::Slot),
+            (p_enum1.0, enum1_ty, PointerForm::Slot),
+            (p_ind_byte.0, ind_byte_ty, PointerForm::Slot),
+            (p_pod.0, pod_ty, PointerForm::Slot),
+            (p_non_pod.0, non_pod_ty, PointerForm::Slot),
+            (p_dyn.0, dyn_ty, PointerForm::FatDyn),
+            (p_slice_bool.0, slice_bool_ty, PointerForm::FatSlice),
+        ] {
+            table.insert(ptr_desc(id, pt, form));
+        }
+
+        let mut layouts = BTreeMap::new();
+        layouts.insert(
+            pod_ty,
+            PodFlatLayout {
+                elem: PodFlatElem::U8,
+                len: 4,
+                depth: 1,
+                fields: (0..4)
+                    .map(|offset| PodFlatFieldKind::ByteLeaf { offset })
+                    .collect(),
+                nested_pod_flat: Vec::new(),
+            },
+        );
+        let pod_flat = PodFlatPlan::from_layouts(layouts);
+
+        // `Box<bool>::drop`, `Box<[bool]>::drop`, `Box<Enum1>::drop`, `Box<dyn Trait>::drop` cast
+        // `*mut T -> *mut u8` (identity in `cast.rs`, never `__rt.retype`).
+        for (from, to, label) in [
+            (p_bool, p_u8, "*mut bool -> *mut u8"),
+            (p_slice_bool, p_u8, "*mut [bool] -> *mut u8"),
+            (p_enum1, p_u8, "*mut Enum1 -> *mut u8"),
+            (p_dyn, p_u8, "*mut dyn Trait -> *mut u8"),
+            (p_u8, p_i8, "*mut u8 -> *mut i8"),
+            (p_u8, p_pod, "*mut u8 -> *mut PodFlat"),
+            (p_pod, p_u8, "*mut PodFlat -> *mut u8"),
+            (p_pod, p_i8, "*mut PodFlat -> *mut i8"),
+        ] {
+            assert!(
+                !is_tier_a_byte_retype_cast(&table, Some(&pod_flat), CastKind::PtrToPtr, from, to),
+                "{label} must NOT trigger byte retype cast"
+            );
+        }
+
+        // Fail-closed: casts that actually emit `__rt.retype` / `__rt.unscale_1_ind` / `__rt.unscale`.
+        for (from, to, label) in [
+            (p_u8, p_bool, "*mut u8 -> *mut bool"),
+            (p_u8, p_enum1, "*mut u8 -> *mut Enum1"),
+            (p_u8, p_ind_byte, "*mut u8 -> *mut IndirectByteStruct"),
+            (p_pod, p_bool, "*mut PodFlat -> *mut bool"),
+            (p_pod, p_non_pod, "*mut PodFlat -> *mut NonPodStruct"),
+        ] {
+            assert!(
+                is_tier_a_byte_retype_cast(&table, Some(&pod_flat), CastKind::PtrToPtr, from, to),
+                "{label} MUST trigger byte retype cast fail-closed"
+            );
+        }
+    }
+
+    fn build_box_drop_interns() -> (Interns, TypeId, TypeId, TypeId, TypeId, TypeId, TypeId) {
+        let mut interns = Interns::default();
+        let unit_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let enum1_ty = TypeId(4);
+        let slice_bool_ty = TypeId(5);
+        let dyn_ty = TypeId(6);
+        let p_u8 = TypeId(10);
+        let p_enum1 = TypeId(11);
+        let p_slice_bool = TypeId(12);
+        let p_dyn = TypeId(13);
+        let p_bool = TypeId(14);
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, false).js,
+        });
+        interns.types.insert(make_desc(
+            u8_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns
+            .types
+            .insert(make_desc(bool_ty.0, TypeKind::Bool, 1, false));
+        let mut enum1 = make_desc(
+            enum1_ty.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 200,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: rcgjs_object::jir::StrId(0),
+                            logical_discr: 0,
+                            fields: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: rcgjs_object::jir::StrId(0),
+                            logical_discr: 1,
+                            fields: Vec::new(),
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            1,
+            false,
+        );
+        enum1.js.enum_repr = Some(WireEnumRepr::Number {
+            width: IntWidth::W8,
+            signed: false,
+        });
+        interns.types.insert(enum1);
+        interns.types.insert(TypeDescriptor {
+            id: slice_bool_ty,
+            name: None,
+            kind: TypeKind::Slice(bool_ty),
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: slice_bool_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: dyn_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        for (id, pt, form) in [
+            (p_u8.0, u8_ty, PointerForm::Slot),
+            (p_enum1.0, enum1_ty, PointerForm::Slot),
+            (p_slice_bool.0, slice_bool_ty, PointerForm::FatSlice),
+            (p_dyn.0, dyn_ty, PointerForm::FatDyn),
+            (p_bool.0, bool_ty, PointerForm::Slot),
+        ] {
+            interns.types.insert(ptr_desc(id, pt, form));
+        }
+        (interns, unit_ty, p_u8, p_enum1, p_slice_bool, p_dyn, p_bool)
+    }
+
+    #[test]
+    fn box_drop_on_one_byte_enum_slice_bool_and_dyn_keeps_tier_a_and_native_vec() {
+        let build_case = |retype_into_bool: bool| {
+            let (mut interns, unit_ty, p_u8, p_enum1, p_slice_bool, p_dyn, p_bool) =
+                build_box_drop_interns();
+            let dealloc_str = interns.intern_str("rcgjs_typed_dealloc_raw");
+            let dealloc_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            };
+
+            let mut values = IndexVec::new();
+            let v_enum = values.push(ValueDef {
+                ty: p_enum1,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_slice = values.push(ValueDef {
+                ty: p_slice_bool,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_dyn = values.push(ValueDef {
+                ty: p_dyn,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_u8_a = values.push(ValueDef {
+                ty: p_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_u8_b = values.push(ValueDef {
+                ty: p_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_u8_c = values.push(ValueDef {
+                ty: p_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let mut ops = vec![
+                Op {
+                    result: Some(v_u8_a),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: v_enum,
+                        from: p_enum1,
+                        to: p_u8,
+                    },
+                },
+                Op {
+                    result: Some(v_u8_b),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: v_slice,
+                        from: p_slice_bool,
+                        to: p_u8,
+                    },
+                },
+                Op {
+                    result: Some(v_u8_c),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: v_dyn,
+                        from: p_dyn,
+                        to: p_u8,
+                    },
+                },
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dealloc_item,
+                            link_name: dealloc_str,
+                        },
+                        args: vec![v_u8_a],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                    },
+                },
+            ];
+            if retype_into_bool {
+                let v_retyped = values.push(ValueDef {
+                    ty: p_bool,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                });
+                ops.push(Op {
+                    result: Some(v_retyped),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: v_u8_a,
+                        from: p_u8,
+                        to: p_bool,
+                    },
+                });
+            }
+
+            let entry_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                arguments: vec![p_enum1, p_slice_bool, p_dyn],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            };
+            let mut blocks = IndexVec::new();
+            blocks.push(RBlock {
+                params: vec![v_enum, v_slice, v_dyn],
+                plain_ops: ops,
+                term: RTerm::Return(None),
+            });
+            let func = Func {
+                item: entry_item,
+                sig: sig.clone(),
+                values,
+                cells: IndexVec::new(),
+                blocks,
+            };
+
+            let name = JsName::new("box_drop_root".to_owned());
+            let body = Body::Function(FnBody {
+                item: entry_item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            let linkage = Linkage::rooted(name.clone());
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(entry_item),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(rcgjs_object::jir::StrId(0)),
+                std::sync::Arc::new(interns),
+                crate::opts::StrRepr::Bytes,
+            );
+            let mut table = BTreeMap::new();
+            table.insert(
+                name.clone(),
+                LinkItem {
+                    name: name.clone(),
+                    kind: ItemKind::Fn,
+                    crate_name: "alloc".to_owned(),
+                    debug_path: "alloc::boxed::Box::drop".to_owned(),
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage,
+                    order: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    jir,
+                },
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(name.clone(), Ok(func));
+            let native_bodies: BTreeMap<JsName, crate::plan::native_types::NativeBody> =
+                BTreeMap::new();
+            let mut opts = Opts::default();
+            opts.link.optimizer = opts.link.optimizer.enabled();
+            opts.link.roots.push(name.as_str().to_owned());
+            analyze_reachable_with_str_prov_and_pod_flat_ex(
+                &table,
+                &funcs,
+                &native_bodies,
+                &opts,
+                ByteViewPlan::ProxyFreeElideScalar,
+                false,
+                false,
+                None,
+            )
+        };
+
+        let clean = build_case(false);
+        assert!(
+            clean.plan.typed_heap_enabled,
+            "Box<Enum1|bool|[bool]|dyn>::drop must keep typed_heap_enabled"
+        );
+        assert_eq!(clean.plan.typed_heap_mode, TypedHeapMode::Unregistered);
+        assert!(
+            clean.plan.native_vec_enabled,
+            "Box<Enum1|bool|[bool]|dyn>::drop must keep native_vec_enabled"
+        );
+
+        let retyped = build_case(true);
+        assert_ne!(
+            retyped.plan.typed_heap_mode,
+            TypedHeapMode::Unregistered,
+            "*mut u8 -> *mut bool with Top provenance must NOT stay Unregistered"
+        );
     }
 }

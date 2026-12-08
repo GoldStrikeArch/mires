@@ -1,19 +1,55 @@
 //! Pure-std file-watching loop for `cargo mires watch`.
 
 use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
+
 use crate::build;
 use crate::cli::BuildCliOptions;
 use crate::error::Result;
+use crate::link;
 use crate::metadata;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
+
+/// Environment variable consumed by `jsc-link` clients to forward links to a running daemon.
+pub const ENV_DAEMON_SOCK: &str = "MIRES_DAEMON_SOCK";
+
+/// Environment variable disabling automatic daemon startup in `cargo mires watch`.
+pub const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
+
+/// Safe upper bound below macOS's 104-byte `sockaddr_un.sun_path` limit.
+const MAX_UNIX_SOCK_PATH_LEN: usize = 96;
+
+/// Framed `DaemonRequest::Ping` (`len=3`, protocol v1, tag=0, payload=None).
+#[cfg(unix)]
+const PING_FRAME: [u8; 7] = [0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+
+/// Framed `DaemonRequest::Shutdown` (`len=3`, protocol v1, tag=1, payload=None).
+#[cfg(unix)]
+const SHUTDOWN_FRAME: [u8; 7] = [0x03, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00];
+
+#[cfg(unix)]
+const DAEMON_PROTOCOL_VERSION: u8 = 1;
+#[cfg(unix)]
+const DAEMON_RESP_PONG_TAG: u8 = 0;
+
+#[cfg(unix)]
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const DAEMON_POLL_STEP: Duration = Duration::from_millis(10);
+#[cfg(unix)]
+const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
+#[cfg(unix)]
+const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Lightweight metadata stamp used to detect source edits without hashing file bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +66,8 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let ctx = metadata::load_package_context(opts)?;
     let roots = watched_roots(&ctx.workspace_root, &ctx.package.manifest_dir);
     let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];
+
+    let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
     let mut last_snapshot = snapshot_files(&roots, &ignore_dirs);
     run_once(opts);
@@ -60,8 +98,323 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         } else {
             eprintln!("\nchange detected; rebuilding...");
         }
+        if let Some(guard) = daemon.as_mut() {
+            guard.restart_if_exited(opts.verbose);
+        }
         run_once(opts);
     }
+}
+
+/// Computes the Unix domain socket path for a watch-managed `jsc-link --daemon`.
+///
+/// Prefers `<target_directory>/mires-daemon-<pid>.sock`, falling back to a short deterministic
+/// path under the OS temp directory when the target path would exceed Unix `SUN_LEN` limits.
+#[must_use]
+pub fn daemon_socket_path(target_directory: &Path, pid: u32) -> PathBuf {
+    let candidate = target_directory.join(format!("mires-daemon-{pid}.sock"));
+    if candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+        return candidate;
+    }
+    let digest = Sha256::digest(target_directory.to_string_lossy().as_bytes());
+    let short_hash = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    let short_name = format!("mires-d-{pid}-{short_hash}.sock");
+    let temp_candidate = env::temp_dir().join(&short_name);
+    if temp_candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+        temp_candidate
+    } else {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/tmp").join(short_name)
+        }
+        #[cfg(not(unix))]
+        {
+            temp_candidate
+        }
+    }
+}
+
+fn daemon_disabled_in_env() -> bool {
+    env::var(ENV_DAEMON_DISABLE).ok().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !(trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("no"))
+    })
+}
+
+fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option<DaemonGuard> {
+    if daemon_disabled_in_env() {
+        return None;
+    }
+    if env::var_os(ENV_DAEMON_SOCK).is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    if !cfg!(unix) {
+        return None;
+    }
+    let jsc_link = match link::resolve_jsc_link_bin(opts.mires_root.as_deref(), opts.verbose) {
+        Ok(path) => path,
+        Err(err) => {
+            if opts.verbose {
+                eprintln!(
+                    "cargo-mires (watch): continuing without linker daemon (could not locate jsc-link: {err})"
+                );
+            }
+            return None;
+        }
+    };
+    let sock_path = daemon_socket_path(target_directory, std::process::id());
+    match DaemonGuard::start(&jsc_link, sock_path, opts.verbose) {
+        Some(guard) => {
+            if opts.verbose {
+                eprintln!(
+                    "cargo-mires (watch): persistent linker daemon active at {}",
+                    guard.socket_path().display()
+                );
+            }
+            Some(guard)
+        }
+        None => {
+            if opts.verbose {
+                eprintln!(
+                    "cargo-mires (watch): linker daemon failed to start; falling back to per-build linking"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// RAII guard owning a background `jsc-link --daemon` process and its `MIRES_DAEMON_SOCK` export.
+///
+/// Dropping the guard restores `MIRES_DAEMON_SOCK`, requests graceful daemon shutdown (falling
+/// back to terminating and reaping the child), and removes any leftover socket file.
+pub struct DaemonGuard {
+    #[cfg(unix)]
+    jsc_link: PathBuf,
+    #[cfg(unix)]
+    child: Option<std::process::Child>,
+    socket_path: PathBuf,
+    prev_env: Option<OsString>,
+    env_installed: bool,
+}
+
+impl DaemonGuard {
+    /// Returns the socket path managed by this guard.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Spawns `jsc-link --daemon --socket <socket_path>`, waits up to 2s for `Ping` readiness,
+    /// and sets `MIRES_DAEMON_SOCK` for child `cargo` builds spawned in this single-threaded watch
+    /// loop. Returns `None` cleanly on failure or on non-Unix platforms.
+    #[cfg(unix)]
+    pub fn start(jsc_link: &Path, socket_path: PathBuf, verbose: bool) -> Option<Self> {
+        let child = spawn_and_wait_daemon(jsc_link, &socket_path, verbose)?;
+        let prev_env = env::var_os(ENV_DAEMON_SOCK);
+        env::set_var(ENV_DAEMON_SOCK, &socket_path);
+        Some(Self {
+            jsc_link: jsc_link.to_path_buf(),
+            child: Some(child),
+            socket_path,
+            prev_env,
+            env_installed: true,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn start(_jsc_link: &Path, _socket_path: PathBuf, _verbose: bool) -> Option<Self> {
+        None
+    }
+
+    /// Restarts the daemon if it exited unexpectedly between watch rebuilds.
+    #[cfg(unix)]
+    pub fn restart_if_exited(&mut self, verbose: bool) {
+        let exited = match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => true,
+        };
+        if !exited {
+            return;
+        }
+        self.child = spawn_and_wait_daemon(&self.jsc_link, &self.socket_path, verbose);
+        if self.child.is_none() && verbose {
+            eprintln!(
+                "cargo-mires (watch): linker daemon restart failed; falling back to per-build linking"
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn restart_if_exited(&mut self, _verbose: bool) {}
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if self.env_installed {
+            match self.prev_env.take() {
+                Some(prev) => env::set_var(ENV_DAEMON_SOCK, prev),
+                None => env::remove_var(ENV_DAEMON_SOCK),
+            }
+            self.env_installed = false;
+        }
+        #[cfg(unix)]
+        {
+            send_daemon_shutdown(&self.socket_path);
+            if let Some(mut child) = self.child.take() {
+                let deadline = std::time::Instant::now() + DAEMON_SHUTDOWN_WAIT;
+                let mut reaped = false;
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            reaped = true;
+                            break;
+                        }
+                        Ok(None) => thread::sleep(DAEMON_POLL_STEP),
+                        Err(_) => break,
+                    }
+                }
+                if !reaped {
+                    if child.kill().is_err() {
+                        // Child may have exited concurrently right before kill.
+                    }
+                    if child.wait().is_err() {
+                        // Best-effort wait to avoid leaving a zombie process.
+                    }
+                }
+            }
+        }
+        if self.socket_path.exists() && fs::remove_file(&self.socket_path).is_err() {
+            // Best-effort removal if the daemon already unlinked the socket on exit.
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_and_wait_daemon(
+    jsc_link: &Path,
+    socket_path: &Path,
+    verbose: bool,
+) -> Option<std::process::Child> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+    }
+    let mut cmd = Command::new(jsc_link);
+    cmd.arg("--daemon")
+        .arg("--socket")
+        .arg(socket_path)
+        .env_remove(ENV_DAEMON_SOCK)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            if verbose {
+                eprintln!(
+                    "cargo-mires (watch): failed to spawn `{}`: {err}",
+                    jsc_link.display()
+                );
+            }
+            return None;
+        }
+    };
+
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Ok(Some(_status)) = child.try_wait() {
+            return None;
+        }
+        if probe_daemon_ping(socket_path) {
+            return Some(child);
+        }
+        thread::sleep(DAEMON_POLL_STEP);
+    }
+
+    send_daemon_shutdown(socket_path);
+    if child.kill().is_err() {
+        // Child may already have exited while timing out.
+    }
+    if child.wait().is_err() {
+        // Best-effort reap after failed readiness probe.
+    }
+    if socket_path.exists() && fs::remove_file(socket_path).is_err() {
+        // Best-effort cleanup of unready socket file.
+    }
+    None
+}
+
+#[cfg(unix)]
+fn probe_daemon_ping(socket_path: &Path) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
+            .is_err()
+    {
+        return false;
+    }
+    if stream.write_all(&PING_FRAME).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if !(3..=4096).contains(&len) {
+        return false;
+    }
+    let mut payload = vec![0u8; len];
+    if stream.read_exact(&mut payload).is_err() {
+        return false;
+    }
+    payload[0] == DAEMON_PROTOCOL_VERSION && payload[1] == DAEMON_RESP_PONG_TAG
+}
+
+#[cfg(unix)]
+fn send_daemon_shutdown(socket_path: &Path) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
+            .is_err()
+    {
+        return false;
+    }
+    if stream.write_all(&SHUTDOWN_FRAME).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).is_err() {
+        // Daemon may close immediately while shutting down.
+    }
+    true
 }
 
 fn run_once(opts: &BuildCliOptions) {
@@ -213,5 +566,135 @@ mod tests {
         assert!(changed.contains(&extra_rs));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_socket_path_uses_target_dir_and_bounds_long_paths() {
+        let short_target = PathBuf::from("proj").join("target");
+        let short_sock = daemon_socket_path(&short_target, 4242);
+        assert_eq!(short_sock, short_target.join("mires-daemon-4242.sock"));
+
+        let mut deep = PathBuf::from("a");
+        for i in 0..20 {
+            deep = deep.join(format!("nested_segment_{i}"));
+        }
+        let deep_sock = daemon_socket_path(&deep, 4242);
+        assert_eq!(deep_sock, daemon_socket_path(&deep, 4242));
+        assert!(
+            deep_sock.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN,
+            "fallback socket path too long ({} bytes): {}",
+            deep_sock.as_os_str().len(),
+            deep_sock.display()
+        );
+        assert_eq!(deep_sock.extension().and_then(|e| e.to_str()), Some("sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_guard_probe_and_drop_cleanup_over_unix_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sock_name = format!(
+            "mires-watch-test-{}-{}.sock",
+            std::process::id(),
+            nanos % 100_000
+        );
+        let sock_path = {
+            let candidate = env::temp_dir().join(&sock_name);
+            if candidate.as_os_str().len() <= MAX_UNIX_SOCK_PATH_LEN {
+                candidate
+            } else {
+                PathBuf::from("/tmp").join(sock_name)
+            }
+        };
+        if sock_path.exists() {
+            fs::remove_file(&sock_path).expect("remove stale test socket");
+        }
+
+        let listener = UnixListener::bind(&sock_path).expect("bind mock daemon socket");
+        let saw_shutdown = Arc::new(AtomicBool::new(false));
+        let saw_shutdown_bg = Arc::clone(&saw_shutdown);
+
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut frame = [0u8; 7];
+                if stream.read_exact(&mut frame).is_err() {
+                    continue;
+                }
+                if frame == PING_FRAME {
+                    // Minimal valid Pong response header (`version=1`, `tag=0`, `Some(...)`).
+                    let pong_payload = [
+                        DAEMON_PROTOCOL_VERSION,
+                        DAEMON_RESP_PONG_TAG,
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ];
+                    let len = (pong_payload.len() as u32).to_le_bytes();
+                    stream.write_all(&len).expect("write pong len");
+                    stream.write_all(&pong_payload).expect("write pong payload");
+                    stream.flush().expect("flush pong");
+                } else if frame == SHUTDOWN_FRAME {
+                    saw_shutdown_bg.store(true, Ordering::SeqCst);
+                    let reply = [DAEMON_PROTOCOL_VERSION, 1, 0, 0, 0];
+                    let len = (reply.len() as u32).to_le_bytes();
+                    if stream.write_all(&len).is_ok()
+                        && stream.write_all(&reply).is_ok()
+                        && stream.flush().is_err()
+                    {
+                        // Client may close right after reading shutdown ack.
+                    }
+                    break;
+                }
+            }
+        });
+
+        assert!(
+            probe_daemon_ping(&sock_path),
+            "expected Ping probe to succeed"
+        );
+
+        let prev_env = env::var_os(ENV_DAEMON_SOCK);
+        env::set_var(ENV_DAEMON_SOCK, &sock_path);
+        {
+            let guard = DaemonGuard {
+                jsc_link: PathBuf::new(),
+                child: None,
+                socket_path: sock_path.clone(),
+                prev_env: prev_env.clone(),
+                env_installed: true,
+            };
+            assert_eq!(guard.socket_path(), sock_path.as_path());
+            assert_eq!(
+                env::var_os(ENV_DAEMON_SOCK).as_deref(),
+                Some(sock_path.as_os_str())
+            );
+        }
+
+        server.join().expect("mock daemon thread panicked");
+        assert!(
+            saw_shutdown.load(Ordering::SeqCst),
+            "DaemonGuard::drop should send Shutdown frame"
+        );
+        assert!(
+            !sock_path.exists(),
+            "DaemonGuard::drop should remove socket file"
+        );
+        assert_eq!(
+            env::var_os(ENV_DAEMON_SOCK),
+            prev_env,
+            "DaemonGuard::drop should restore previous MIRES_DAEMON_SOCK"
+        );
     }
 }

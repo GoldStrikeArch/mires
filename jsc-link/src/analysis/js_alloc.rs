@@ -346,7 +346,7 @@ fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
             };
             bits.hash(state);
         }
-        Expr::RawNum(s) | Expr::BigInt(s) | Expr::Str(s) | Expr::Ident(s) | Expr::Raw(s) => {
+        Expr::BigInt(s) | Expr::Str(s) | Expr::Ident(s) | Expr::Raw(s) => {
             s.hash(state);
         }
         Expr::Bool(b) => b.hash(state),
@@ -492,7 +492,6 @@ impl Walker<'_> {
                 self.stmts(handler);
             }
             Stmt::Block(body) => self.stmts(body),
-            Stmt::Raw(_) => self.sites.raw(self.depth),
             Stmt::Import { .. }
             | Stmt::Continue(_)
             | Stmt::Break(_)
@@ -590,7 +589,6 @@ impl Walker<'_> {
             }
             Expr::Raw(_) => self.sites.raw(self.depth),
             Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)

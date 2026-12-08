@@ -311,12 +311,7 @@ pub(super) fn collect_first_eval_prop_bases_expr(
     out: &mut HashSet<String>,
 ) -> bool {
     match expr {
-        Expr::Num(_)
-        | Expr::RawNum(_)
-        | Expr::Str(_)
-        | Expr::Bool(_)
-        | Expr::Null
-        | Expr::Undefined => true,
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined => true,
         Expr::Ident(id) => local_names.contains(id),
         Expr::Member(obj, _) => {
             if !collect_first_eval_prop_bases_expr(obj, local_names, out) {
@@ -705,13 +700,6 @@ pub(super) fn count_all_ident_reads_in_fn(stmts: &[Stmt]) -> (HashMap<String, us
         has_raw: bool,
     }
     impl Visit for Counter {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if matches!(stmt, Stmt::Raw(_)) {
-                self.has_raw = true;
-                return;
-            }
-            jsast::walk_stmt(self, stmt);
-        }
         fn visit_expr(&mut self, expr: &Expr) {
             match expr {
                 Expr::Raw(_) => {

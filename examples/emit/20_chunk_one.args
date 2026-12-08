@@ -1,2 +1,0 @@
-js-modules=esm
-js-chunk=only:rust_entry

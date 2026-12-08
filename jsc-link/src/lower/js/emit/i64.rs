@@ -88,6 +88,36 @@ impl<'a> JsCx<'a> {
                     return self.emit_pair_array_elem_read(res, elem_ptr).map(Some);
                 }
             }
+            let meta_ptr = match &op.kind {
+                OpKind::Unary {
+                    op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } => Some(*v),
+                OpKind::Intrinsic { name, args, .. }
+                    if self.interns.str(*name) == Some("ptr_metadata") =>
+                {
+                    args.first().copied()
+                }
+                _ => None,
+            };
+            if let Some(ptr) = meta_ptr {
+                if let Some(&root) = self.pair_arrays().whole_ptrs.get(&ptr) {
+                    if let Some(info) = self.pair_arrays().get(root) {
+                        let ptr_ty = self.ty_of(ptr)?;
+                        if matches!(
+                            super::super::value::pointee_of(self.table, ptr_ty)
+                                .and_then(|pt| super::super::value::kind(self.table, pt)),
+                            Some(TypeKind::Slice(_))
+                        ) {
+                            let len_expr = jsast::num(info.len as f64);
+                            return self
+                                .bind_scalar_result(res, Vec::new(), len_expr, false)
+                                .map(Some);
+                        }
+                    }
+                }
+            }
             return Ok(None);
         }
         match &op.kind {
@@ -837,13 +867,12 @@ impl<'a> JsCx<'a> {
             }
         }
         if let (Some(result), OpKind::Cast { kind, v, from, to }) = (op.result, &op.kind) {
-            let result_ty = self.ty_of(result)?;
-            if self.is_i64_ty(result_ty) {
+            if self.is_i64_pair_value(result) {
                 let mut stmts = Vec::new();
                 let pair = self.i64_cast_pair_stmts(&mut stmts, *kind, *from, *to, *v)?;
                 return self.bind_i64_pair_result(result, stmts, pair).map(Some);
             }
-            if self.is_i64_ty(*from) {
+            if self.is_i64_pair_value(*v) {
                 let mut stmts = Vec::new();
                 let expr = self.i64_cast_expr_stmts(&mut stmts, *kind, *from, *to, *v)?;
                 return self

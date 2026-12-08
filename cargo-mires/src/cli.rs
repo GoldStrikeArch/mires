@@ -375,6 +375,7 @@ pub struct BuildCliOptions {
     pub profile: Option<ProfileSelection>,
     pub debug_names: bool,
     pub format: Option<OutputFormat>,
+    pub dev_esm: Option<bool>,
     pub runtime: Option<RuntimeMode>,
     pub out_dir: Option<PathBuf>,
     pub dts: Option<bool>,
@@ -754,7 +755,7 @@ impl CommonBuildFlags<'_> {
                     flag,
                     inline_value,
                     Profile::parse,
-                    "`dev`, `release`, `release-speed`, or `release-size`",
+                    "`dev`, `release`, `release-fast`, `release-speed`, or `release-size`",
                 )?;
                 ProfileSelection::merge_profile(slot, parsed);
             }
@@ -961,6 +962,14 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             "--no-npm" => {
                 reject_value(flag, inline_value)?;
                 opts.npm = Some(false);
+            }
+            "--dev-esm" => {
+                reject_value(flag, inline_value)?;
+                opts.dev_esm = Some(true);
+            }
+            "--no-dev-esm" => {
+                reject_value(flag, inline_value)?;
+                opts.dev_esm = Some(false);
             }
             "--lib" => {
                 reject_value(flag, inline_value)?;
@@ -1709,7 +1718,7 @@ Usage: cargo mires sysroot [OPTIONS]
 Options:
       --clean               Delete and rebuild the matching sysroot cache entry
       --release             Target the `release-speed` profile
-      --profile <PROFILE>   Profile: dev|release|release-speed|release-size
+      --profile <PROFILE>   Profile: dev|release|release-fast|release-speed|release-size
       --panic <MODE>        Panic strategy: abort|unwind (default: abort)
       --panic-fmt <MODE>    Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --mires-root <PATH>   Path to the Mires toolchain checkout or installed bundle
@@ -1735,7 +1744,7 @@ Options:
       --bins                  Test all binary targets
       --bin <NAME>            Test only the named binary target (repeatable)
       --release               Compile tests with release optimizations (release-speed)
-      --profile <PROFILE>     Profile: dev|release|release-speed|release-size
+      --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
       --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
@@ -1766,7 +1775,7 @@ Options:
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
       --release               Enable release defaults (release-speed: `--opt on --minify on`)
-      --profile <PROFILE>     Profile defaults: dev|release|release-speed|release-size
+      --profile <PROFILE>     Profile defaults: dev|release|release-fast|release-speed|release-size
       --opt <on|off>          Whole-program optimizer mode (overrides profile default)
       --minify <on|locals|off>
                               JavaScript minification level (overrides profile default)
@@ -1788,7 +1797,7 @@ Usage: cargo mires compile <INPUT.rs> [OPTIONS]
 Options:
   -o, --out <PATH>            Output JS path (default: <stem>.mjs for esm, <stem>.js for script)
       --release               Build with release optimizations (default profile: release-speed)
-      --profile <PROFILE>     Profile: dev|release|release-speed|release-size
+      --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
       --format <FORMAT>       Output module format: esm|script (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
@@ -1819,9 +1828,11 @@ Options:
   -p, --package <NAME>        Package to compile
       --manifest-path <PATH>  Path to Cargo.toml
       --release               Build with release optimizations (default profile: release-speed)
-      --profile <PROFILE>     Profile: dev|release|release-speed|release-size
+      --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --format <FORMAT>       Output module format: esm|script (default: esm)
+      --dev-esm / --no-dev-esm
+                              Emit incremental per-partition ES modules in dev builds (`<stem>.parts/`)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (e.g. `./runtime.mjs` or `solid-js/web`)
       --out-dir <DIR>         Output directory (default: <target_dir>/mires)
@@ -2335,6 +2346,8 @@ mod tests {
     #[test]
     fn parses_profiles_and_deprecated_release_aliases() {
         assert_eq!(Profile::parse("dev"), Some(Profile::Dev));
+        assert_eq!(Profile::parse("release-fast"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
         assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
         assert_eq!(
@@ -2345,11 +2358,40 @@ mod tests {
         assert_eq!(Profile::parse("report"), None);
 
         assert_eq!(Profile::Dev.as_str(), "dev");
+        assert_eq!(Profile::ReleaseFast.as_str(), "release-fast");
         assert_eq!(Profile::ReleaseSpeed.as_str(), "release-speed");
         assert_eq!(Profile::ReleaseSize.as_str(), "release-size");
         assert!(!Profile::Dev.is_release());
+        assert!(Profile::ReleaseFast.is_release());
         assert!(Profile::ReleaseSpeed.is_release());
         assert!(Profile::ReleaseSize.is_release());
+
+        assert_eq!(
+            serde_json::to_string(&Profile::ReleaseFast).unwrap(),
+            "\"release-fast\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Profile>("\"release-fast\"").unwrap(),
+            Profile::ReleaseFast
+        );
+        assert_eq!(
+            serde_json::from_str::<Profile>("\"fast-release\"").unwrap(),
+            Profile::ReleaseFast
+        );
+
+        for flag in ["--profile=release-fast", "--profile=fast-release"] {
+            let Command::Build(opts) = parse_args(["cargo-mires", "build", flag]).unwrap() else {
+                panic!("expected Build command for {flag}");
+            };
+            assert_eq!(
+                opts.profile,
+                Some(ProfileSelection::Explicit {
+                    profile: Profile::ReleaseFast,
+                    cargo_release: true,
+                }),
+                "{flag}"
+            );
+        }
     }
 
     #[test]
@@ -2579,6 +2621,10 @@ mod tests {
         assert_eq!(PanicFmt::Full.as_str(), "full");
         assert_eq!(PanicFmt::default_for_profile(Profile::Dev), PanicFmt::Full);
         assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseFast),
+            PanicFmt::Minimal
+        );
+        assert_eq!(
             PanicFmt::default_for_profile(Profile::ReleaseSpeed),
             PanicFmt::Minimal
         );
@@ -2691,5 +2737,30 @@ mod tests {
         assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--chunk", "nocolon"]).is_err());
         assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--root", ""]).is_err());
         assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_dev_esm_flags_for_build_and_watch() {
+        let Command::Build(build_on) = parse_args(["cargo-mires", "build", "--dev-esm"]).unwrap()
+        else {
+            panic!("expected Build command");
+        };
+        assert_eq!(build_on.dev_esm, Some(true));
+
+        let Command::Build(build_off) =
+            parse_args(["cargo-mires", "build", "--no-dev-esm"]).unwrap()
+        else {
+            panic!("expected Build command");
+        };
+        assert_eq!(build_off.dev_esm, Some(false));
+
+        let Command::Watch(watch_on) = parse_args(["cargo-mires", "watch", "--dev-esm"]).unwrap()
+        else {
+            panic!("expected Watch command");
+        };
+        assert_eq!(watch_on.dev_esm, Some(true));
+
+        assert!(parse_args(["cargo-mires", "build", "--dev-esm=true"]).is_err());
+        assert!(parse_args(["cargo-mires", "watch", "--no-dev-esm=false"]).is_err());
     }
 }

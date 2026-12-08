@@ -391,7 +391,7 @@ impl Intrinsic<'_, '_> {
             self.int32_only && int.repr == IntRepr::Number && !int.signed && int.bits == 32;
         if int.repr == IntRepr::Number && int.bits == 32 {
             let raw = value::strip_32bit_wrap(self.arg(0)?);
-            let value = if matches!(raw, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+            let value = if matches!(raw, Expr::Ident(_) | Expr::Num(_)) {
                 raw
             } else {
                 self.temp(raw)

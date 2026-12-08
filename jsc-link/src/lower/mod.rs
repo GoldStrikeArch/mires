@@ -39,6 +39,7 @@
 pub mod assembly;
 pub mod bigint;
 pub mod bstr;
+pub(crate) mod fast_dev;
 pub mod fuse;
 pub mod js;
 pub mod plan;
@@ -344,21 +345,36 @@ pub struct LoweredItem {
 ///
 /// A `static` and a vtable are lowered from the body's own tree; a function runs the pipeline
 /// `ssa::build → fuse::plan → structure::structure → js::function::lower`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public lowering entrypoint preserved for unit tests without PodFlatPlan"
+    )
+)]
 pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    match input.body {
-        crate::jir::Body::Static(_) => js::function::lower_static(input, &plan::Plan::default()),
-        crate::jir::Body::Vtable(_) => js::function::lower_vtable(input),
-        crate::jir::Body::Function(_) => lower_function(input),
-    }
+    lower_item_with_pod_flat(input, None)
 }
 
-/// The function pipeline: `ssa::build → fuse::plan → structure::structure → js::function::lower`.
-///
-/// Runtime checks (`ub_checks` `SwitchInt` on a `RuntimeCheck` operand) are folded only when
-/// `OptimizerPass::AstDce` is enabled, keeping unoptimized (`js-opt=off`) output faithful to the
-/// MIR CFG while letting optimized builds eliminate dead precondition checks.
-fn lower_function(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    lower_func(input, &build_func(input)?)
+/// [`lower_item`] carrying an optional whole-program [`crate::plan::pod_flat::PodFlatPlan`].
+pub fn lower_item_with_pod_flat(
+    input: &LowerInput<'_>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Result<LoweredItem, Decline> {
+    match input.body {
+        crate::jir::Body::Static(_) => {
+            js::function::lower_static(input, &plan::Plan::default(), pod_flat)
+        }
+        crate::jir::Body::Vtable(_) => js::function::lower_vtable(input),
+        crate::jir::Body::Function(_) => lower_func_with_pass_plans(
+            input,
+            &build_func(input)?,
+            LowerPassPlans {
+                pod_flat,
+                ..LowerPassPlans::default()
+            },
+        ),
+    }
 }
 
 /// The front half of the function pipeline: the verified JIR-R [`VerifiedFunc<PreAbi>`] of
@@ -380,6 +396,13 @@ pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Declin
 
 /// The back half: `fuse::plan → structure::structure → js::function::lower` over a verified
 /// [`VerifiedFunc`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public lowering entrypoint preserved for unit tests without whole-program plans"
+    )
+)]
 pub fn lower_func<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,
@@ -388,6 +411,13 @@ pub fn lower_func<S>(
 }
 
 /// [`lower_func`] carrying whole-program ASCII facts (`js-str=bytes`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public lowering entrypoint preserved for ASCII unit tests"
+    )
+)]
 pub fn lower_func_with_ascii<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,
@@ -402,6 +432,7 @@ pub fn lower_func_with_ascii<S>(
 pub struct LowerPassPlans<'a> {
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
@@ -412,6 +443,7 @@ impl Default for LowerPassPlans<'_> {
         Self {
             ascii: None,
             soa: None,
+            pod_flat: None,
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             readonly_callees: None,
@@ -420,6 +452,13 @@ impl Default for LowerPassPlans<'_> {
 }
 
 /// [`lower_func`] carrying whole-program ASCII facts and an optional SoA `Vec` plan.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public lowering entrypoint preserved for unit tests without LowerPassPlans"
+    )
+)]
 pub fn lower_func_with_plans<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,

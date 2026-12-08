@@ -923,3 +923,128 @@ test("POD DAG compact _dag_sig, lazy Proxy _dag_alias, phase-keyed pod_unbyte_vi
   assert.equal(peUnwrap.$b, fBuf);
   assert.equal(peUnwrap.$o, 2);
 });
+
+test("unwindow 1-element plain-Array fast path avoids Proxy while preserving multi-row, mismatch, heap, and view soundness", () => {
+  const rt = makeRuntime();
+
+  // 1. 1-element plain-Array cell `[ [u8; 4] ]` with matching width=4 unwraps directly without Proxy
+  const inner = [10, 20, 30, 40];
+  const cell = [inner];
+  const uw = rt.unwindow({ $b: cell, $o: 0 }, 4);
+  assert.equal(uw.$b, inner);
+  assert.equal(uw.$o, 0);
+  assert.equal(uw.$b[rt._view_sym], undefined);
+  uw.$b[2] = 99;
+  assert.equal(inner[2], 99);
+
+  // 2. Multi-element 2D array still flattens via _flatten_view across rows
+  const mat = [[1, 2], [3, 4]];
+  const flatMat = rt.unwindow({ $b: mat, $o: 0 }, 2);
+  assert.notEqual(flatMat.$b, mat[0]);
+  assert.equal(flatMat.$b[rt._view_sym], 1);
+  assert.equal(flatMat.$b[0], 1);
+  assert.equal(flatMat.$b[3], 4);
+  flatMat.$b[2] = 77;
+  assert.equal(mat[1][0], 77);
+
+  // 3. Width mismatch (nested `[[[u8; 2]; 2]; 1]` asked for width=4) does NOT bypass _flatten_view
+  const nested = [[[1, 2], [3, 4]]];
+  const flatNested = rt.unwindow({ $b: nested, $o: 0 }, 4);
+  assert.notEqual(flatNested.$b, nested[0]);
+  assert.equal(flatNested.$b[rt._view_sym], 1);
+
+  // 4. Heap-registered 1-element array still goes through _flatten_view (may grow via realloc)
+  const heapArr = [[5, 6, 7, 8]];
+  const heapSlot = rt._register(heapArr, 16, false, 16);
+  const flatHeap = rt.unwindow(heapSlot, 4);
+  assert.notEqual(flatHeap.$b, heapArr[0]);
+  assert.equal(flatHeap.$b[rt._view_sym], 1);
+  assert.equal(flatHeap.$b[3], 8);
+});
+
+test("write_bytes never aliases mutable TypedArray, Array, or Object zero values across slots", () => {
+  const rt = makeRuntime();
+
+  // 1. PodFlat-style Uint8Array zero template over fast-path Array destination
+  const taSlots = [undefined, undefined, undefined];
+  const zeroTa = new Uint8Array(4);
+  rt.write_bytes({ $b: taSlots, $o: 0 }, 0, 3, zeroTa);
+  assert.ok(taSlots[0] instanceof Uint8Array);
+  assert.ok(taSlots[1] instanceof Uint8Array);
+  assert.ok(taSlots[2] instanceof Uint8Array);
+  assert.notEqual(taSlots[0], taSlots[1]);
+  assert.notEqual(taSlots[1], taSlots[2]);
+  assert.notEqual(taSlots[0], zeroTa);
+  taSlots[0][1] = 42;
+  assert.equal(taSlots[1][1], 0);
+  assert.equal(taSlots[2][1], 0);
+
+  // 2. Plain Array and nested Object zero templates over fast-path destination
+  const arrSlots = [undefined, undefined];
+  rt.write_bytes({ $b: arrSlots, $o: 0 }, 0, 2, [0, new Uint8Array(2)]);
+  assert.notEqual(arrSlots[0], arrSlots[1]);
+  assert.notEqual(arrSlots[0][1], arrSlots[1][1]);
+  arrSlots[0][0] = 7;
+  arrSlots[0][1][0] = 9;
+  assert.equal(arrSlots[1][0], 0);
+  assert.equal(arrSlots[1][1][0], 0);
+
+  const objSlots = [undefined, undefined];
+  rt.write_bytes({ $b: objSlots, $o: 0 }, 0, 2, { a: 0, b: new Uint8Array(2) });
+  assert.notEqual(objSlots[0], objSlots[1]);
+  assert.notEqual(objSlots[0].b, objSlots[1].b);
+  objSlots[0].a = 11;
+  objSlots[0].b[1] = 22;
+  assert.equal(objSlots[1].a, 0);
+  assert.equal(objSlots[1].b[1], 0);
+
+  // 3. Slow path through a _flatten_view Proxy (non-fast-path destination)
+  const nestedRows = [[undefined, undefined], [undefined, undefined]];
+  const flatView = rt.unwindow({ $b: nestedRows, $o: 0 }, 2);
+  rt.write_bytes(flatView, 0, 4, new Uint8Array(3));
+  assert.notEqual(nestedRows[0][0], nestedRows[0][1]);
+  assert.notEqual(nestedRows[0][0], nestedRows[1][0]);
+  nestedRows[0][0][2] = 55;
+  assert.equal(nestedRows[0][1][2], 0);
+  assert.equal(nestedRows[1][0][2], 0);
+});
+
+test("copy and copy_nonoverlapping stay sound after freeing Uint8Arrays and creating views", () => {
+  const rt = makeRuntime();
+
+  // Trigger both `_has_freed_ta = true` and `_has_views = true`
+  const freedTa = rt.alloc_zeroed(16, 1);
+  rt.dealloc(freedTa, 16, 1);
+  const dummyView = rt.unwindow({ $b: [[1, 2], [3, 4]], $o: 0 }, 2);
+  assert.equal(dummyView.$b[rt._view_sym], 1);
+
+  // 1. Live unregistered Uint8Array -> live registered Uint8Array (both <=32 and >32 bytes)
+  const dstReg = rt.t_alloc_ta_blk(64, 0);
+  const srcStack = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) srcStack[i] = (i * 3) & 255;
+  rt.copy_nonoverlapping({ $b: dstReg.$b, $o: 4 }, { $b: srcStack, $o: 2 }, 8);
+  assert.deepEqual(Array.from(dstReg.$b.slice(4, 12)), Array.from(srcStack.slice(2, 10)));
+  rt.copy_nonoverlapping({ $b: dstReg.$b, $o: 0 }, { $b: srcStack, $o: 0 }, 64);
+  assert.deepEqual(Array.from(dstReg.$b), Array.from(srcStack));
+
+  // 2. Overlapping copy on Uint8Array & Uint32Array after _has_freed_ta + _has_views
+  rt.copy({ $b: dstReg.$b, $o: 2 }, { $b: dstReg.$b, $o: 0 }, 6);
+  assert.deepEqual(Array.from(dstReg.$b.slice(2, 8)), Array.from(srcStack.slice(0, 6)));
+
+  const u32Dst = new Uint32Array(40);
+  const u32Src = new Uint32Array(40);
+  for (let i = 0; i < 40; i++) u32Src[i] = 1000 + i;
+  rt.copy_nonoverlapping({ $b: u32Dst, $o: 0 }, { $b: u32Src, $o: 0 }, 40);
+  assert.deepEqual(Array.from(u32Dst), Array.from(u32Src));
+
+  // 3. Use-after-free on freedTa MUST still abort fail-closed
+  assert.throws(
+    () => rt.copy_nonoverlapping(freedTa, { $b: srcStack, $o: 0 }, 4),
+    /heap block that has been freed/,
+  );
+  assert.throws(
+    () => rt.copy_nonoverlapping({ $b: srcStack, $o: 0 }, freedTa, 4),
+    /heap block that has been freed/,
+  );
+  rt.dealloc(dstReg, 64, 1);
+});

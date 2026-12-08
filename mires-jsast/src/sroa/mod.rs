@@ -40,11 +40,6 @@ use self::box_sink::sink_boxed_array_inits_in_place;
 use self::pod_slot::scalarize_pod_init_slots_in_place;
 use self::rewrite::split_locals_in_place;
 
-pub struct Analysis {
-    pub decl: Stmt,
-    pub changed: bool,
-}
-
 /// Runs the finished-AST rewrite for a JIR-lowered declaration with explicit speed-priority loop
 /// allocation policy, reporting whether any iterative SROA round modified the AST.
 ///
@@ -476,14 +471,6 @@ fn optimize_jir_with_mode(
     // reads and never introduces new uninit slot/offset temporaries that `run_post_sroa_passes`
     // matches).
     (result, any_accepted)
-}
-
-/// Runs the finished-AST rewrite for a JIR-lowered declaration using default release printing
-/// policy (`EcmaTarget::Es2018`, `StrRepr::Bytes`).
-pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
-    let (decl, changed) =
-        optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, StrRepr::Bytes, false);
-    Analysis { decl, changed }
 }
 
 /// Compact size and hot allocation sites for one hypothetical split round.

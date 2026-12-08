@@ -14,7 +14,8 @@
 //!    `!= 0`), the JIR lowerer can emit Proxy-free `__rt.scale(p, size)` instead of
 //!    `__rt.scale_scalar(p, size, kind)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use mires_jir_ssa::repr::{CellId, Func, RBlockId, ValueId};
@@ -22,6 +23,7 @@ use rcgjs_object::jir::decline::Decline;
 
 use crate::item::{JsName, LinkItem};
 use crate::plan::native_types::NativeBody;
+use crate::plan::pod_flat::PodFlatPlan;
 
 mod classify;
 mod effects;
@@ -31,7 +33,7 @@ mod reach;
 #[cfg(test)]
 mod tests;
 
-use classify::analyze_func;
+use classify::analyze_func_with_pod_flat;
 pub(crate) use classify::find_local_scalar_byte_copies;
 pub(crate) use reach::{
     build_vtable_ref_map, collect_reachable_items, collect_std_crate_ids,
@@ -85,9 +87,12 @@ impl ByteViewPlan {
     }
 
     /// Full raw byte dereference helpers and `__rt._bv_enable` retained.
-    #[expect(
-        dead_code,
-        reason = "ergonomic constructor for ByteViewPlan::RawByteDerefs"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "ergonomic constructor for ByteViewPlan::RawByteDerefs used by tests"
+        )
     )]
     pub const fn raw_byte_derefs_plan() -> Self {
         Self::RawByteDerefs
@@ -278,18 +283,29 @@ pub(super) fn bv_debug_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RCGJS_BV_DEBUG").is_some())
 }
 
-/// Computes the conservative whole-program [`ByteViewPlan`] over items reachable from program roots.
+/// Computes the conservative whole-program [`ByteViewPlan`] over items reachable from program
+/// roots, treating selected [`PodFlatPlan`] structs/tuples as flat byte arrays.
 pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
+    pod_flat: Option<&PodFlatPlan>,
 ) -> ByteViewPlan {
     let std_crate_ids = collect_std_crate_ids(table);
     let reachable_items = collect_reachable_items(table, funcs, native_bodies, extra_roots);
-    let debug = bv_debug_enabled();
-    let mut hazards = ByteViewHazard::default();
+    if bv_debug_enabled() {
+        return analyze_reachable_debug(
+            table,
+            funcs,
+            native_bodies,
+            &reachable_items,
+            &std_crate_ids,
+            pod_flat,
+        );
+    }
 
+    let mut work: Vec<(&LinkItem, &Func, &rcgjs_object::jir::interns::Interns)> = Vec::new();
     for name in &reachable_items {
         if native_bodies.contains_key(name) {
             continue;
@@ -304,38 +320,127 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
             continue;
         };
         let Ok(func) = entry else {
-            if debug {
-                eprintln!("[bv] declined func: {}", name.as_str());
-                hazards.raw_byte_derefs = true;
-                hazards.scalar_byte_views = true;
-                continue;
-            }
             return ByteViewPlan::RawByteDerefs;
         };
         let Some(item) = table.get(name) else {
-            if debug {
-                eprintln!("[bv] missing item: {}", name.as_str());
-                hazards.raw_byte_derefs = true;
-                hazards.scalar_byte_views = true;
-                continue;
-            }
             return ByteViewPlan::RawByteDerefs;
         };
         let Some(interns) = item.jir.interns() else {
-            if debug {
-                eprintln!("[bv] missing interns: {}", name.as_str());
-                hazards.raw_byte_derefs = true;
-                hazards.scalar_byte_views = true;
-                continue;
-            }
             return ByteViewPlan::RawByteDerefs;
         };
-        let fn_hazards = analyze_func(item, func.borrow(), interns, table, &std_crate_ids, debug);
-        hazards.merge(fn_hazards);
-        if hazards.raw_byte_derefs && !debug {
-            return ByteViewPlan::RawByteDerefs;
+        work.push((item, func.borrow(), interns));
+    }
+
+    let mut hazards = ByteViewHazard::default();
+    if work.len() > 32 && crate::par::num_threads() > 1 {
+        let raw_found = AtomicBool::new(false);
+        let n_chunks = (crate::par::num_threads() * 8).clamp(1, work.len());
+        let chunk_size = work.len().div_ceil(n_chunks);
+        let chunks: Vec<std::ops::Range<usize>> = (0..work.len())
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(work.len()))
+            .collect();
+        let work_ref = &work;
+        let partials = crate::par::map(&chunks, |range| {
+            let mut local = ByteViewHazard::default();
+            for &(item, func, interns) in &work_ref[range.clone()] {
+                if raw_found.load(Ordering::Relaxed) {
+                    break;
+                }
+                let fn_hazards = analyze_func_with_pod_flat(
+                    item,
+                    func,
+                    interns,
+                    table,
+                    &std_crate_ids,
+                    pod_flat,
+                    false,
+                );
+                local.merge(fn_hazards);
+                if local.raw_byte_derefs {
+                    raw_found.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            local
+        });
+        for partial in partials {
+            hazards.merge(partial);
+            if hazards.raw_byte_derefs {
+                return ByteViewPlan::RawByteDerefs;
+            }
+        }
+    } else {
+        for &(item, func, interns) in &work {
+            let fn_hazards = analyze_func_with_pod_flat(
+                item,
+                func,
+                interns,
+                table,
+                &std_crate_ids,
+                pod_flat,
+                false,
+            );
+            hazards.merge(fn_hazards);
+            if hazards.raw_byte_derefs {
+                return ByteViewPlan::RawByteDerefs;
+            }
         }
     }
 
+    hazards.into_plan()
+}
+
+fn analyze_reachable_debug<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    reachable_items: &BTreeSet<JsName>,
+    std_crate_ids: &BTreeSet<u64>,
+    pod_flat: Option<&PodFlatPlan>,
+) -> ByteViewPlan {
+    let mut hazards = ByteViewHazard::default();
+    for name in reachable_items {
+        if native_bodies.contains_key(name) {
+            continue;
+        }
+        if table
+            .get(name)
+            .is_some_and(|item| crate::analysis::reach::is_host_delegated_body(item, true))
+        {
+            continue;
+        }
+        let Some(entry) = funcs.get(name) else {
+            continue;
+        };
+        let Ok(func) = entry else {
+            eprintln!("[bv] declined func: {}", name.as_str());
+            hazards.raw_byte_derefs = true;
+            hazards.scalar_byte_views = true;
+            continue;
+        };
+        let Some(item) = table.get(name) else {
+            eprintln!("[bv] missing item: {}", name.as_str());
+            hazards.raw_byte_derefs = true;
+            hazards.scalar_byte_views = true;
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            eprintln!("[bv] missing interns: {}", name.as_str());
+            hazards.raw_byte_derefs = true;
+            hazards.scalar_byte_views = true;
+            continue;
+        };
+        let fn_hazards = analyze_func_with_pod_flat(
+            item,
+            func.borrow(),
+            interns,
+            table,
+            std_crate_ids,
+            pod_flat,
+            true,
+        );
+        hazards.merge(fn_hazards);
+    }
     hazards.into_plan()
 }

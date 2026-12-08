@@ -313,7 +313,7 @@ impl<'a> JsCx<'a> {
                 (ptr::slot_buf(s.clone()), ptr::slot_off(s))
             };
         let b = self.bind_temp_if_needed(b_raw, stmts);
-        let o = if matches!(o_raw, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        let o = if matches!(o_raw, Expr::Ident(_) | Expr::Num(_)) {
             o_raw
         } else {
             let (bind, id) = self.temp(o_raw);
@@ -347,7 +347,7 @@ impl<'a> JsCx<'a> {
             seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
             jsast::id(name)
         };
-        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
             off
         } else {
             let name = self.alloc_temp();
@@ -547,7 +547,7 @@ impl<'a> JsCx<'a> {
     ) -> Res<Vec<Stmt>> {
         let mut stmts = Vec::new();
         let b = self.bind_temp_if_needed(buf, &mut stmts);
-        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        let o = if matches!(off, Expr::Ident(_) | Expr::Num(_)) {
             off
         } else {
             let (bind, id) = self.temp(off);
@@ -1624,7 +1624,7 @@ impl<'a> JsCx<'a> {
         stmts: &mut Vec<Stmt>,
     ) -> Expr {
         match &expr {
-            Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) => return expr,
+            Expr::Num(_) | Expr::Bool(_) => return expr,
             Expr::Ident(name) => {
                 if self.is_immutable_formal_ident(name) {
                     return expr;

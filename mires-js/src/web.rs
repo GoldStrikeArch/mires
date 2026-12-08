@@ -1,8 +1,8 @@
-//! Typed byte and compression operations provided by the JavaScript host.
+//! Typed byte operations provided by the JavaScript host.
 
 use alloc::vec::Vec;
 
-use crate::{js_bindings, HostHandle, HostValue, JsString, JsValue};
+use crate::{js_bindings, HostHandle, HostValue, JsValue};
 
 /// A native JavaScript `Uint8Array`.
 ///
@@ -137,15 +137,6 @@ impl JsUint8Array {
         uint8_array_set(*self, source, offset)
     }
 
-    /// Encodes this view as unpadded Base64URL.
-    ///
-    /// Browsers with `Uint8Array.prototype.toBase64` use it directly. Other targets use the
-    /// compiler runtime's byte-equivalent chunked `btoa` fallback.
-    #[must_use]
-    pub fn to_base64_url(&self) -> JsString {
-        crate::host::host_base64_url(*self)
-    }
-
     /// Erases the typed view to an opaque host value.
     #[must_use]
     pub fn as_value(self) -> JsValue {
@@ -179,207 +170,6 @@ impl TryFrom<JsValue> for JsUint8Array {
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
     }
-}
-
-/// Proof that the current realm provides native typed-array Base64.
-///
-/// Obtain this zero-sized token through [`typed_array_base64_capability`]. Requiring it at the
-/// direct operation keeps a fallback-free package explicit instead of silently raising the
-/// target contract.
-#[derive(Clone, Copy, Debug)]
-pub struct TypedArrayBase64 {
-    #[expect(
-        dead_code,
-        reason = "private zero-sized field prevents external struct construction"
-    )]
-    private: (),
-}
-
-impl TypedArrayBase64 {
-    /// Encodes `bytes` as unpadded Base64URL through the native capability.
-    #[must_use]
-    pub fn encode_url(self, bytes: JsUint8Array) -> JsString {
-        let _ = self;
-        crate::host::host_base64_url_native(bytes)
-    }
-}
-
-/// Returns the native typed-array Base64 capability when the current realm provides it.
-#[must_use]
-pub fn typed_array_base64_capability() -> Option<TypedArrayBase64> {
-    typed_array_base64_supported().then_some(TypedArrayBase64 { private: () })
-}
-
-/// Whether the current realm provides native typed-array Base64.
-#[must_use]
-pub fn typed_array_base64_supported() -> bool {
-    crate::host::host_base64_url_supported()
-}
-
-/// A format accepted by `CompressionStream` and `DecompressionStream`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CompressionFormat {
-    Deflate,
-    DeflateRaw,
-    Gzip,
-}
-
-impl CompressionFormat {
-    fn host_name(self) -> JsString {
-        JsString::new(match self {
-            Self::Deflate => "deflate",
-            Self::DeflateRaw => "deflate-raw",
-            Self::Gzip => "gzip",
-        })
-    }
-}
-
-macro_rules! compression_stream_type {
-    (
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            js_name: $js_name:literal,
-            new_doc: $new_doc:literal,
-            ctor: $ctor:ident,
-            new: $new_fn:ident,
-            readable: $readable_fn:ident,
-            writable: $writable_fn:ident,
-        }
-    ) => {
-        $(#[$meta])*
-        #[repr(transparent)]
-        #[derive(Clone, Copy)]
-        pub struct $name {
-            handle: HostHandle,
-        }
-
-        impl crate::host::sealed::Sealed for $name {}
-        impl HostValue for $name {
-            fn accepts(value: JsValue) -> bool {
-                value.is_object()
-                    && reflect_has(global_this(), JsString::new($js_name))
-                    && value_constructor(value).strictly_equals($ctor())
-            }
-        }
-
-        impl $name {
-            #[doc = $new_doc]
-            ///
-            /// Unsupported browsers and unsupported formats return their original JavaScript
-            /// exception.
-            pub fn new(format: CompressionFormat) -> Result<Self, JsValue> {
-                $new_fn(format.host_name())
-            }
-
-            /// The readable side of the transform.
-            #[must_use]
-            pub fn readable(&self) -> JsValue {
-                $readable_fn(*self)
-            }
-
-            /// The writable side of the transform.
-            #[must_use]
-            pub fn writable(&self) -> JsValue {
-                $writable_fn(*self)
-            }
-
-            /// Erases the transform to an opaque host value.
-            #[must_use]
-            pub fn as_value(self) -> JsValue {
-                JsValue::erase(self)
-            }
-        }
-
-        impl From<$name> for JsValue {
-            fn from(value: $name) -> Self {
-                value.as_value()
-            }
-        }
-
-        impl TryFrom<JsValue> for $name {
-            type Error = JsValue;
-
-            fn try_from(value: JsValue) -> Result<Self, Self::Error> {
-                value.try_read()
-            }
-        }
-    };
-}
-
-compression_stream_type! {
-    /// A native browser `CompressionStream` transform.
-    pub struct JsCompressionStream {
-        js_name: "CompressionStream",
-        new_doc: "Constructs the requested native compression transform.",
-        ctor: compression_stream_constructor,
-        new: compression_stream_new,
-        readable: compression_stream_readable,
-        writable: compression_stream_writable,
-    }
-}
-
-compression_stream_type! {
-    /// A native browser `DecompressionStream` transform.
-    pub struct JsDecompressionStream {
-        js_name: "DecompressionStream",
-        new_doc: "Constructs the requested native decompression transform.",
-        ctor: decompression_stream_constructor,
-        new: decompression_stream_new,
-        readable: decompression_stream_readable,
-        writable: decompression_stream_writable,
-    }
-}
-
-/// Proof that the current realm provides `CompressionStream` and `DecompressionStream`.
-///
-/// Obtain this zero-sized token through [`compression_stream_capability`]. Requiring it at
-/// construction keeps browser-capability checks explicit instead of failing lazily with a missing
-/// constructor exception.
-///
-/// ```compile_fail
-/// // Capability tokens cannot be constructed directly without querying runtime support.
-/// let _forged = mires_js::web::CompressionStreams { private: () };
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct CompressionStreams {
-    #[expect(
-        dead_code,
-        reason = "private zero-sized field prevents external struct construction"
-    )]
-    private: (),
-}
-
-impl CompressionStreams {
-    /// Constructs a native `CompressionStream` transform for `format`.
-    ///
-    /// Unsupported formats still return their original JavaScript exception.
-    pub fn compress(self, format: CompressionFormat) -> Result<JsCompressionStream, JsValue> {
-        let _ = self;
-        JsCompressionStream::new(format)
-    }
-
-    /// Constructs a native `DecompressionStream` transform for `format`.
-    ///
-    /// Unsupported formats still return their original JavaScript exception.
-    pub fn decompress(self, format: CompressionFormat) -> Result<JsDecompressionStream, JsValue> {
-        let _ = self;
-        JsDecompressionStream::new(format)
-    }
-}
-
-/// Returns the native compression-stream capability when the current realm provides both
-/// `CompressionStream` and `DecompressionStream`.
-#[must_use]
-pub fn compression_stream_capability() -> Option<CompressionStreams> {
-    compression_stream_supported().then_some(CompressionStreams { private: () })
-}
-
-/// Whether the current realm provides both compression transform constructors.
-#[must_use]
-pub fn compression_stream_supported() -> bool {
-    let global = global_this();
-    reflect_has(global, JsString::new("CompressionStream"))
-        && reflect_has(global, JsString::new("DecompressionStream"))
 }
 
 js_bindings! {
@@ -434,38 +224,4 @@ js_bindings! {
         source: JsUint8Array,
         offset: usize,
     ) -> Result<(), JsValue>;
-
-    #[js(global, get = "globalThis")]
-    fn global_this() -> JsValue;
-
-    #[js(call = "Reflect.has")]
-    fn reflect_has(target: JsValue, property: JsString) -> bool;
-
-    #[js(global, get = "CompressionStream")]
-    fn compression_stream_constructor() -> JsValue;
-
-    #[js(global, get = "DecompressionStream")]
-    fn decompression_stream_constructor() -> JsValue;
-
-    #[js(new = "CompressionStream", fallible)]
-    fn compression_stream_new(
-        format: JsString,
-    ) -> Result<JsCompressionStream, JsValue>;
-
-    #[js(get = "readable")]
-    fn compression_stream_readable(value: JsCompressionStream) -> JsValue;
-
-    #[js(get = "writable")]
-    fn compression_stream_writable(value: JsCompressionStream) -> JsValue;
-
-    #[js(new = "DecompressionStream", fallible)]
-    fn decompression_stream_new(
-        format: JsString,
-    ) -> Result<JsDecompressionStream, JsValue>;
-
-    #[js(get = "readable")]
-    fn decompression_stream_readable(value: JsDecompressionStream) -> JsValue;
-
-    #[js(get = "writable")]
-    fn decompression_stream_writable(value: JsDecompressionStream) -> JsValue;
 }

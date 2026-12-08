@@ -134,15 +134,14 @@ impl<'a> JsCx<'a> {
         if from == to {
             if table.crosses_transparent_union(from_pointee)
                 && !table.crosses_transparent_union(to_pointee)
+                && self.pod_flat_layout(to).is_none()
             {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
-                    super::super::pod_codec::classify_pod_byte_dag(table, self.interns, to)
+                    self.classify_pod_byte_dag(to)
                 {
                     return Ok(shim_call(ShimHelper::PodInitSlot, vec![value, dag]));
                 }
-                if let Some((_, _, dag)) =
-                    super::super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, to)
-                {
+                if let Some((_, _, dag)) = self.classify_pod_elem_dag_auto(to) {
                     return Ok(shim_call(ShimHelper::PodInitSlot, vec![value, dag]));
                 }
             }
@@ -171,12 +170,11 @@ impl<'a> JsCx<'a> {
                 match unwrap_rt_box(unwrap_offset_cond(value)) {
                     Ok((prefix, inner)) => sequenced_vec(prefix, inner),
                     Err(raw) => {
-                        if let Some(TypeKind::Array { element, length }) = value::kind(table, from)
-                        {
+                        if let Some((element, length)) = self.flat_array_shape(from) {
                             let mut args = vec![
                                 raw,
-                                jsast::num(*length as f64),
-                                jsast::num(size_of(table, *element).unwrap_or(0) as f64),
+                                jsast::num(length as f64),
+                                jsast::num(size_of(table, element).unwrap_or(0) as f64),
                             ];
                             if let Some(total) = size_of(table, from).filter(|&s| s > 1) {
                                 args.push(jsast::num(total as f64));
@@ -394,7 +392,7 @@ impl<'a> JsCx<'a> {
         let (Some(from_size), Some(to_size)) = (size_of(table, from), size_of(table, to)) else {
             return unsupported(self);
         };
-        if same_array_repr(table, from, to, 0) {
+        if same_array_repr(table, self.pod_flat, from, to, 0) {
             return Ok(value);
         }
         if let Some(reshaped) =
@@ -421,7 +419,7 @@ impl<'a> JsCx<'a> {
         ) {
             return Ok(windowed);
         }
-        if let Some(TypeKind::Array { element, length }) = value::kind(table, from) {
+        if let Some((element, length)) = self.flat_array_shape(from) {
             if let Some(expr) = self.cast_array_pointer(
                 &PointerCast {
                     from_pointee,
@@ -431,8 +429,8 @@ impl<'a> JsCx<'a> {
                     value: value.clone(),
                     depth,
                 },
-                *element,
-                *length,
+                element,
+                length,
                 is_vec_alloc_hook,
             )? {
                 return Ok(expr);
@@ -471,10 +469,10 @@ impl<'a> JsCx<'a> {
         }
         if from_size == to_size
             && table.is_indirect(from) == table.is_indirect(to)
-            && !is_struct_vs_array_pair(table, from, to)
+            && !is_struct_vs_array_pair(table, self.pod_flat, from, to)
             && equal_size_tagged_enum_payload_key(table, from, to).is_none()
-            && !is_distinct_homogeneous_bytes_pair(table, self.interns, from, to)
-            && !is_distinct_homogeneous_elems_pair(table, self.interns, from, to)
+            && !is_distinct_homogeneous_bytes_pair(table, self.interns, self.pod_flat, from, to)
+            && !is_distinct_homogeneous_elems_pair(table, self.interns, self.pod_flat, from, to)
         {
             return Ok(value);
         }
@@ -539,12 +537,12 @@ impl<'a> JsCx<'a> {
                 && to_size == 1
                 && !table.is_indirect(to)
                 && !matches!(
-                    super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from),
+                    self.classify_pod_byte_dag(from),
                     Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
                 )
                 && !(!self.byte_views.elide_scale_scalar()
                     && matches!(
-                        super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from),
+                        self.classify_pod_byte_dag(from),
                         Some((super::super::pod_codec::PodByteKind::PodScalars, _, _))
                     ))
                 && self.reproject_to_field(from, to, &value, depth).is_none()
@@ -604,8 +602,8 @@ impl<'a> JsCx<'a> {
         if !rev_fields.is_empty() {
             if !(is_vec_alloc_hook && !table.crosses_transparent_union(cast.from_pointee)) {
                 let mut leaf = table.peeled(element);
-                while let Some(TypeKind::Array { element: inner, .. }) = value::kind(table, leaf) {
-                    leaf = table.peeled(*inner);
+                while let Some((inner, _)) = self.flat_array_shape(leaf) {
+                    leaf = table.peeled(inner);
                 }
                 if size_of(table, leaf) == Some(1) && !table.is_indirect(leaf) {
                     let unwindowed = WindowSlotExpr::from_expr(jsast::id("$p"))
@@ -634,8 +632,8 @@ impl<'a> JsCx<'a> {
             )));
         }
         if !(is_vec_alloc_hook && !table.crosses_transparent_union(cast.from_pointee)) {
-            let unwindowed = WindowSlotExpr::from_expr(cast.value.clone())
-                .unwindow(length)
+            let unwindowed = self
+                .lower_unwindow_cx(WindowSlotExpr::from_expr(cast.value.clone()), length)
                 .into_expr();
             return self
                 .cast_pointer_at(element, cast.to, unwindowed, cast.depth + 1)
@@ -825,8 +823,8 @@ impl<'a> JsCx<'a> {
         // trivial 1-element window handled by `cast_pointer_to_array` (`PodWindowSlot`), avoiding
         // a `PodUnelemView` Proxy (`JSON.stringify` + `Object.defineProperty`).
         if to_dims.first() == Some(&1) && to_dims[1..] == from_dims[..] {
-            if let Some(TypeKind::Array { element, .. }) = value::kind(table, to) {
-                if same_array_repr(table, table.peeled(*element), from, 0) {
+            if let Some((element, _)) = self.flat_array_shape(to) {
+                if same_array_repr(table, self.pod_flat, table.peeled(element), from, 0) {
                     return None;
                 }
             }
@@ -863,14 +861,10 @@ impl<'a> JsCx<'a> {
         is_vec_alloc_hook: bool,
     ) -> Option<Expr> {
         let table = self.table;
-        let TypeKind::Array { element, length } = value::kind(table, to)? else {
-            return None;
-        };
-        let to_element = *element;
+        let (to_element, width) = self.flat_array_shape(to)?;
         let element = table.peeled(to_element);
-        let width = *length;
         let element_size = size_of(table, element);
-        let same_elem = same_array_repr(table, element, from, 0);
+        let same_elem = same_array_repr(table, self.pod_flat, element, from, 0);
         let keyed: SlotExpr = if same_elem {
             Some(SlotExpr::from_expr(value.clone()))
         } else if from_size == 1
@@ -953,12 +947,15 @@ impl<'a> JsCx<'a> {
     /// `*const [GenericArray<u8, U64>] -> *const [[u8; 64]]` in `sha1::compress` or
     /// `*const [GenericArray<i32, U4>] -> *const [[i32; 4]]`).
     fn cast_equal_size_slice(&self, from_el: TypeId, to_el: TypeId, value: &Expr) -> Option<Expr> {
-        if from_el == to_el {
+        let table = self.table;
+        if from_el == to_el || same_array_repr(table, self.pod_flat, from_el, to_el, 0) {
             return None;
         }
-        let table = self.table;
-        if let Some(TypeKind::Array { element, length }) = value::kind(table, to_el) {
-            let elem_ty = table.peeled(*element);
+        if self.pod_flat_layout(from_el).is_some() {
+            return None;
+        }
+        if let Some((element, length)) = self.flat_array_shape(to_el) {
+            let elem_ty = table.peeled(element);
             if !self.byte_views.elide_scale_scalar() {
                 if let Some(TypeKind::Integer {
                     signed,
@@ -969,8 +966,7 @@ impl<'a> JsCx<'a> {
                         super::super::pod_codec::PodByteKind::HomogeneousBytes,
                         size,
                         dag,
-                    )) =
-                        super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from_el)
+                    )) = self.classify_pod_byte_dag(from_el)
                     {
                         let mut args = vec![value.clone(), jsast::num(size as f64), dag];
                         if *signed {
@@ -980,14 +976,8 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
-            if let Some((count, dag)) = super::super::pod_codec::classify_pod_elem_dag(
-                table,
-                self.interns,
-                from_el,
-                elem_ty,
-                false,
-            ) {
-                if count == *length {
+            if let Some((count, dag)) = self.classify_pod_elem_dag(from_el, elem_ty, false) {
+                if count == length {
                     return Some(shim_call(
                         ShimHelper::PodElemArraySlice,
                         vec![value.clone(), jsast::num(count as f64), dag],
@@ -1006,43 +996,37 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let from_inner = table.peeled(value::pointee_of(table, from)?);
         let to_inner = table.peeled(value::pointee_of(table, to)?);
-        if from_inner == to_inner || size_of(table, from_inner) != size_of(table, to_inner) {
+        if from_inner == to_inner
+            || size_of(table, from_inner) != size_of(table, to_inner)
+            || same_array_repr(table, self.pod_flat, from_inner, to_inner, 0)
+        {
             return None;
         }
-        let is_byte_array = |ty: TypeId| -> Option<bool> {
-            let TypeKind::Array { element, .. } = value::kind(table, ty)? else {
-                return None;
-            };
-            let TypeKind::Integer {
-                signed,
-                width: IntWidth::W8,
-            } = value::kind(table, table.peeled(*element))?
-            else {
-                return None;
-            };
-            Some(*signed)
-        };
+        let is_byte_array =
+            |ty: TypeId| -> Option<bool> { self.flat_byte_shape(ty).map(|(signed, _)| signed) };
         if let Some(signed) = is_byte_array(to_inner) {
-            if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
-                super::super::pod_codec::classify_pod_byte_dag(table, self.interns, from_inner)
-            {
-                let mut args = vec![jsast::id("$v"), jsast::num(size as f64), dag];
-                if signed {
-                    args.push(Expr::Bool(true));
+            if self.pod_flat_layout(from_inner).is_none() {
+                if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
+                    self.classify_pod_byte_dag(from_inner)
+                {
+                    let mut args = vec![jsast::id("$v"), jsast::num(size as f64), dag];
+                    if signed {
+                        args.push(Expr::Bool(true));
+                    }
+                    let read = jsast::arrow(
+                        vec!["$v".to_owned()],
+                        shim_call(ShimHelper::PodByteArrayRef, args),
+                    );
+                    return Some(shim_call(
+                        ShimHelper::PodView,
+                        vec![value.clone(), read, jsast::null()],
+                    ));
                 }
-                let read = jsast::arrow(
-                    vec!["$v".to_owned()],
-                    shim_call(ShimHelper::PodByteArrayRef, args),
-                );
-                return Some(shim_call(
-                    ShimHelper::PodView,
-                    vec![value.clone(), read, jsast::null()],
-                ));
             }
         }
-        if is_byte_array(from_inner).is_some() {
+        if is_byte_array(from_inner).is_some() && self.pod_flat_layout(to_inner).is_none() {
             if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
-                super::super::pod_codec::classify_pod_byte_dag(table, self.interns, to_inner)
+                self.classify_pod_byte_dag(to_inner)
             {
                 let read = jsast::arrow(
                     vec!["$v".to_owned()],
@@ -1057,51 +1041,43 @@ impl<'a> JsCx<'a> {
                 ));
             }
         }
-        if let Some(TypeKind::Array { element, length }) = value::kind(table, to_inner) {
-            let elem_ty = table.peeled(*element);
-            if let Some((count, dag)) = super::super::pod_codec::classify_pod_elem_dag(
-                table,
-                self.interns,
-                from_inner,
-                elem_ty,
-                false,
-            ) {
-                if count == *length {
-                    let read = jsast::arrow(
-                        vec!["$v".to_owned()],
-                        shim_call(
-                            ShimHelper::PodElemArrayRef,
-                            vec![jsast::id("$v"), jsast::num(count as f64), dag],
-                        ),
-                    );
-                    return Some(shim_call(
-                        ShimHelper::PodView,
-                        vec![value.clone(), read, jsast::null()],
-                    ));
+        if self.pod_flat_layout(from_inner).is_none() {
+            if let Some((element, length)) = self.flat_array_shape(to_inner) {
+                let elem_ty = table.peeled(element);
+                if let Some((count, dag)) = self.classify_pod_elem_dag(from_inner, elem_ty, false) {
+                    if count == length {
+                        let read = jsast::arrow(
+                            vec!["$v".to_owned()],
+                            shim_call(
+                                ShimHelper::PodElemArrayRef,
+                                vec![jsast::id("$v"), jsast::num(count as f64), dag],
+                            ),
+                        );
+                        return Some(shim_call(
+                            ShimHelper::PodView,
+                            vec![value.clone(), read, jsast::null()],
+                        ));
+                    }
                 }
             }
         }
-        if let Some(TypeKind::Array { element, length }) = value::kind(table, from_inner) {
-            let elem_ty = table.peeled(*element);
-            if let Some((count, dag)) = super::super::pod_codec::classify_pod_elem_dag(
-                table,
-                self.interns,
-                to_inner,
-                elem_ty,
-                false,
-            ) {
-                if count == *length {
-                    let read = jsast::arrow(
-                        vec!["$v".to_owned()],
-                        shim_call(
-                            ShimHelper::PodUnelemRef,
-                            vec![jsast::id("$v"), jsast::num(count as f64), dag],
-                        ),
-                    );
-                    return Some(shim_call(
-                        ShimHelper::PodView,
-                        vec![value.clone(), read, jsast::null()],
-                    ));
+        if self.pod_flat_layout(to_inner).is_none() {
+            if let Some((element, length)) = self.flat_array_shape(from_inner) {
+                let elem_ty = table.peeled(element);
+                if let Some((count, dag)) = self.classify_pod_elem_dag(to_inner, elem_ty, false) {
+                    if count == length {
+                        let read = jsast::arrow(
+                            vec!["$v".to_owned()],
+                            shim_call(
+                                ShimHelper::PodUnelemRef,
+                                vec![jsast::id("$v"), jsast::num(count as f64), dag],
+                            ),
+                        );
+                        return Some(shim_call(
+                            ShimHelper::PodView,
+                            vec![value.clone(), read, jsast::null()],
+                        ));
+                    }
                 }
             }
         }
@@ -1142,10 +1118,9 @@ impl<'a> JsCx<'a> {
         let fp = (!self.byte_views.elide_scale_scalar()).then(|| type_fp(table, to));
         if !table.crosses_transparent_union(from_pointee)
             && self.scalar_view_kind(to_pointee).is_none()
+            && self.pod_flat_layout(to).is_none()
         {
-            if let Some((kind, size, dag)) =
-                super::super::pod_codec::classify_pod_byte_dag(table, self.interns, to)
-            {
+            if let Some((kind, size, dag)) = self.classify_pod_byte_dag(to) {
                 if kind == super::super::pod_codec::PodByteKind::HomogeneousBytes
                     || (kind == super::super::pod_codec::PodByteKind::PodScalars
                         && !skip_zero_factory
@@ -1157,9 +1132,7 @@ impl<'a> JsCx<'a> {
                     ));
                 }
             }
-            if let Some((leaf_ty, count, dag)) =
-                super::super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, to)
-            {
+            if let Some((leaf_ty, count, dag)) = self.classify_pod_elem_dag_auto(to) {
                 if count == 1 && value::size_of(table, leaf_ty) == Some(to_size) {
                     if let Some(kind) = self.scalar_view_kind(leaf_ty) {
                         return value.unscale_pod_scalar(to_size, 1, kind, dag, fp);
@@ -1189,13 +1162,7 @@ impl<'a> JsCx<'a> {
         if self.table.needs_clone(pointee) {
             let arrow = jsast::arrow(
                 vec![CLONE_PARAM.to_string()],
-                value::clone_expr_with(
-                    self.table,
-                    self.interns,
-                    pointee,
-                    jsast::id(CLONE_PARAM),
-                    self.nested_clone,
-                ),
+                self.clone_value(pointee, jsast::id(CLONE_PARAM)),
             );
             Some(self.hoist_ptr_const("$cl", arrow))
         } else if self.table.is_indirect(pointee) {
@@ -1208,9 +1175,7 @@ impl<'a> JsCx<'a> {
     /// A zero factory for a type whose zero is not the byte zero
     /// (`alloc_support.rs::non_byte_zero_factory`).
     fn non_byte_zero_factory(&self, ty: TypeId) -> Option<Expr> {
-        let value = value::zero_value_for_heap(
-            self.table,
-            self.interns,
+        let value = self.zero_value_for_heap(
             ty,
             self.heap().native_string_enabled,
             self.heap().native_vec_enabled,
@@ -1237,23 +1202,32 @@ impl<'a> JsCx<'a> {
     }
 }
 
-/// Whether one side is an ADT (JS object) and the other is an Array/Tuple (JS array), so equal
-/// byte size and `is_indirect` do NOT imply an identical JS container representation.
-fn is_struct_vs_array_pair(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
+/// Whether one side is an ADT (JS object) and the other is an Array/Tuple/`PodFlat` (JS array /
+/// TypedArray), so equal byte size and `is_indirect` do NOT imply an identical JS container
+/// representation.
+fn is_struct_vs_array_pair(
+    table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    a: TypeId,
+    b: TypeId,
+) -> bool {
+    let is_flat = |ty: TypeId| pod_flat.is_some_and(|pf| pf.contains(table, ty));
     let is_obj = |ty: TypeId| {
-        matches!(
-            value::kind(table, ty),
-            Some(TypeKind::Adt {
-                kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
-                ..
-            })
-        )
+        !is_flat(ty)
+            && matches!(
+                value::kind(table, ty),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                    ..
+                })
+            )
     };
     let is_arr = |ty: TypeId| {
-        matches!(
-            value::kind(table, ty),
-            Some(TypeKind::Array { .. } | TypeKind::Tuple(_))
-        )
+        is_flat(ty)
+            || matches!(
+                value::kind(table, ty),
+                Some(TypeKind::Array { .. } | TypeKind::Tuple(_))
+            )
     };
     (is_obj(a) && is_arr(b)) || (is_arr(a) && is_obj(b))
 }
@@ -1305,8 +1279,14 @@ fn byte_signedness(table: &TypeTable, ty: TypeId) -> Option<bool> {
 }
 
 /// Whether `a` and `b` have identical JS array representation after peeling transparent wrappers
-/// (e.g. `[[MaybeUninit<f64>; 3]; 3]` vs `[[f64; 3]; 3]` in `nalgebra::DefaultAllocator::assume_init`).
-fn same_array_repr(table: &TypeTable, a: TypeId, b: TypeId, depth: usize) -> bool {
+/// (e.g. `[[MaybeUninit<f64>; 3]; 3]` vs `[[f64; 3]; 3]`, or `PodFlat(u8, N)` vs `[u8; N]`).
+fn same_array_repr(
+    table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    a: TypeId,
+    b: TypeId,
+    depth: usize,
+) -> bool {
     if depth > 8 {
         return false;
     }
@@ -1315,17 +1295,13 @@ fn same_array_repr(table: &TypeTable, a: TypeId, b: TypeId, depth: usize) -> boo
     if a == b {
         return true;
     }
-    match (value::kind(table, a), value::kind(table, b)) {
-        (
-            Some(TypeKind::Array {
-                element: ea,
-                length: la,
-            }),
-            Some(TypeKind::Array {
-                element: eb,
-                length: lb,
-            }),
-        ) if la == lb => same_array_repr(table, *ea, *eb, depth + 1),
+    match (
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, a),
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, b),
+    ) {
+        (Some((ea, la)), Some((eb, lb))) if la == lb => {
+            same_array_repr(table, pod_flat, ea, eb, depth + 1)
+        }
         _ => false,
     }
 }

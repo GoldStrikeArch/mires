@@ -244,10 +244,10 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     let profile = ProfileSelection::resolve_optional(opts.profile);
     let release_default = profile.is_some_and(Profile::is_release);
     let opt = opts.opt.unwrap_or(release_default);
-    let minify = opts.minify.unwrap_or(if release_default {
-        MinifyMode::All
-    } else {
-        MinifyMode::Off
+    let minify = opts.minify.unwrap_or(match profile {
+        Some(Profile::ReleaseSpeed | Profile::ReleaseSize) => MinifyMode::All,
+        Some(Profile::ReleaseFast) => MinifyMode::Locals,
+        Some(Profile::Dev) | None => MinifyMode::Off,
     });
     let dts = opts.dts.unwrap_or(false);
     let source_map = opts.source_map.unwrap_or(false);
@@ -428,6 +428,19 @@ mod tests {
         assert_eq!(rel_cfg.profile, Some(Profile::ReleaseSpeed));
         assert!(rel_cfg.opt);
         assert_eq!(rel_cfg.minify, MinifyMode::All);
+
+        // `--profile release-fast` enables opt and locals-only minification by default.
+        let fast = LinkCliOptions {
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseFast,
+                cargo_release: true,
+            }),
+            ..base.clone()
+        };
+        let fast_cfg = resolve_link_config(&fast).unwrap();
+        assert_eq!(fast_cfg.profile, Some(Profile::ReleaseFast));
+        assert!(fast_cfg.opt);
+        assert_eq!(fast_cfg.minify, MinifyMode::Locals);
 
         // Explicit `--opt off` and `--minify locals` override `--profile release-size`.
         let overridden = LinkCliOptions {

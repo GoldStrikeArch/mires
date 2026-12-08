@@ -4,7 +4,7 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use mires_js::{callback0, invoke, js_bindings, js_export, JsValue};
+use mires_js::{callback, invoke, js_bindings, js_export, JsValue};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -27,12 +27,13 @@ impl Drop for Capture {
 #[js_export]
 pub fn rust_entry() {
     let capture = Capture;
-    let callback = callback0(move || {
+    let cb = callback(move || {
         let _ = &capture;
         log("callback-run", JsValue::erase(true));
         JsValue::erase("done")
-    });
-    let result = invoke(callback, JsValue::undefined(), &[]);
+    })
+    .as_value();
+    let result = invoke(cb, JsValue::undefined(), &[]);
     log(
         "callback-return",
         JsValue::erase(result.strictly_equals(JsValue::erase("done"))),

@@ -62,13 +62,13 @@ pub(crate) fn evaluate_groups_local(
     screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
     let groups = candidate.economic_groups();
-    let mut large: Vec<(usize, AbiPlan, usize)> = Vec::new();
+    let mut large: Vec<(usize, AbiPlan)> = Vec::new();
     let mut small: Vec<(usize, AbiPlan, usize)> = Vec::new();
     for (idx, group) in groups.iter().enumerate() {
         let plan = candidate.subset(group);
         let est_trials = estimated_trial_funcs_len(&plan);
         if est_trials >= LARGE_GROUP_TRIAL_THRESHOLD {
-            large.push((idx, plan, est_trials));
+            large.push((idx, plan));
         } else {
             small.push((idx, plan, est_trials));
         }
@@ -82,8 +82,8 @@ pub(crate) fn evaluate_groups_local(
     let mut verdicts: Vec<Option<GroupVerdict>> = (0..groups.len()).map(|_| None).collect();
     // Large groups invoke inner `par::map` inside `screen_local`; evaluate them sequentially at
     // the outer level to avoid nested `N × N` thread oversubscription.
-    for (idx, plan, _) in &large {
-        verdicts[*idx] = Some(eval_one_group(plan, &screen));
+    for (idx, plan) in large {
+        verdicts[idx] = Some(eval_one_group(&plan, &screen));
     }
     let small_results = crate::par::map(&small, |(idx, plan, _)| {
         (*idx, eval_one_group(plan, &screen))
@@ -108,6 +108,19 @@ pub(crate) fn evaluate_groups_local(
     candidate.with_economic_selection(&selected, &reasons)
 }
 
+/// Phase-C-only tagged and recursive-parameter ABI shapes leave JIR-R unchanged during
+/// `AbiPlan::rewrite_subset_verified`, so analytical JIR-R screening observes zero allocation
+/// delta until Phase C expands their lanes.
+fn has_phase_c_tagged_or_recursive_param(plan: &AbiPlan) -> bool {
+    plan.flat_map().values().any(|sig| {
+        sig.params
+            .iter()
+            .flatten()
+            .any(|p| p.tagged().is_some() || p.recursive().is_some())
+            || sig.result.as_ref().is_some_and(|r| r.tagged().is_some())
+    })
+}
+
 fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> GroupVerdict {
     let speed_exempt = plan.has_slice_param()
         || plan.has_off_zero_slice()
@@ -116,7 +129,8 @@ fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> GroupVerdict {
         || plan.has_sentinel_result()
         || plan.has_niche_product_result()
         || plan.has_slice_result()
-        || plan.has_recursive_result();
+        || plan.has_recursive_result()
+        || has_phase_c_tagged_or_recursive_param(plan);
     let alloc_win = delta.delta_loop_alloc < 0 || delta.delta_alloc < 0;
     let size_win = delta.delta_min < 0 && delta.delta_alloc <= 0 && delta.delta_loop_alloc <= 0;
     let exempt_ok = speed_exempt
@@ -494,6 +508,77 @@ mod tests {
         );
         assert_eq!(
             decision_reason(&selected, "small_drop"),
+            Some("cost.hotness-evidence-missing")
+        );
+    }
+
+    #[test]
+    fn accepts_phase_c_tagged_and_recursive_param_shapes_without_alloc_regression() {
+        use crate::plan::abi_flat::{ProductNode, RecursiveShape, TaggedShape};
+
+        let tagged_shape = TaggedShape {
+            ty: TypeId(6),
+            lanes: Vec::new(),
+            payload_lanes: 1,
+            fields: vec![(0, 0)],
+        };
+        let recursive_shape = RecursiveShape {
+            ty: TypeId(7),
+            root: ProductNode::Product {
+                ty: TypeId(7),
+                fields: Vec::new(),
+            },
+            fields: vec![0],
+        };
+        let tagged_param_sig = FlatSig {
+            params: vec![Some(FlatParam::tagged_param(
+                TypeId(6),
+                tagged_shape.clone(),
+            ))],
+            ..FlatSig::default()
+        };
+        let tagged_result_sig = FlatSig {
+            result: Some(FlatResult::tagged_result(TypeId(6), tagged_shape)),
+            ..FlatSig::default()
+        };
+        let recursive_param_sig = FlatSig {
+            params: vec![Some(FlatParam::recursive_param(TypeId(7), recursive_shape))],
+            ..FlatSig::default()
+        };
+
+        let candidate = plan_with(vec![
+            (1, "tagged_param_ok", tagged_param_sig),
+            (2, "tagged_result_ok", tagged_result_sig.clone()),
+            (3, "tagged_result_regresses_alloc", tagged_result_sig),
+            (4, "recursive_param_ok", recursive_param_sig),
+        ]);
+
+        let selected = evaluate_groups_local(&candidate, |sub| {
+            let (&id, _) = sub.flat_map().iter().next()?;
+            Some(match id.definition.local_hash {
+                3 => LocalDelta {
+                    before_min: 1_000,
+                    delta_min: 16,
+                    delta_alloc: 1,
+                    ..LocalDelta::default()
+                },
+                _ => LocalDelta {
+                    before_min: 1_000,
+                    delta_min: 16,
+                    ..LocalDelta::default()
+                },
+            })
+        });
+
+        for n in [1, 2, 4] {
+            assert!(
+                selected.flat_map().contains_key(&item(n)),
+                "Phase-C-only group {n} should be accepted with zero allocation delta"
+            );
+        }
+        assert!(!selected.flat_map().contains_key(&item(3)));
+        assert_eq!(
+            decision_reason(&selected, "tagged_result_regresses_alloc"),
             Some("cost.hotness-evidence-missing")
         );
     }

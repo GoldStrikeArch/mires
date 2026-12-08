@@ -354,14 +354,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         value::ClonePolicy::Speed
                     };
-                value::clone_expr_with_policy(
-                    self.table,
-                    self.interns,
-                    ty,
-                    value,
-                    self.nested_clone,
-                    policy,
-                )
+                self.clone_value_with_policy(ty, value, policy)
             } else {
                 value
             }),
@@ -706,12 +699,9 @@ impl<'a> JsCx<'a> {
                 }
             });
         }
-        let Some(container) = value::fresh_container_for(
-            self.table,
-            self.interns,
-            self.cell_ty(cell)?,
-            self.opts.is_optimized(),
-        ) else {
+        let Some(container) =
+            self.fresh_container_value(self.cell_ty(cell)?, self.opts.is_optimized())
+        else {
             return Ok(Vec::new());
         };
         Ok(vec![jsast::assign_stmt(self.cell_target(cell)?, container)])

@@ -47,14 +47,17 @@ use crate::opts::Opts;
 mod chunks;
 mod classes;
 mod dedup_items;
+mod dev_esm;
 mod emit;
 mod facades;
 // `pub(crate)`: the native-type planner (`plan/native_types.rs`) fills the sidecar's
 // `ReprBlock`, which is defined beside the sidecar it is rendered into.
 mod hoist_consts;
 pub(crate) mod lane;
+pub(crate) mod partition;
 /// The initialization order of module level bindings, and the two-step form of a cycle of statics.
 mod statics;
+pub(crate) mod thin_lto;
 
 #[expect(
     unused_imports,
@@ -67,10 +70,15 @@ pub(crate) use facades::{collect_panic_location_context, item_caller_location_de
 
 use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
 use classes::ExportWireName;
+#[cfg(test)]
 use dedup_items::dedup;
+use dedup_items::dedup_with_rlib_start;
+#[cfg(test)]
+use emit::print_units_with_opts;
 use emit::{
     build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks,
-    print_units_with_opts, shim_import, stub_missing_checked, PrintedUnit, Unit,
+    print_units_with_box_sym_mode, select_box_sym_mode, shim_import, stub_missing_checked,
+    PrintedUnit, Unit,
 };
 use facades::{
     byte_string_facades, js_export_facades, refuse_hybrid_strings, track_caller_location_facades,
@@ -78,7 +86,7 @@ use facades::{
 use statics::{InitializedItem, Placed};
 
 /// The name the runtime shim is bound to. Emitted calls are `__rt.<symbol>(...)`, in either mode.
-const SHIM_NAMESPACE: &str = "__rt";
+pub(crate) const SHIM_NAMESPACE: &str = "__rt";
 
 /// Runs one link step. Returns the number of errors reported.
 ///
@@ -103,28 +111,16 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
         manifest.opts.link.source_map,
         manifest.sources.iter().cloned(),
     );
-    for path in &manifest.objects {
-        read_into(&dcx, path, &mut items);
-    }
-    // Everything this crate depends on, in the archives rustc built for them.
-    //
-    // A dependency's exports are *not* this program's roots. That is how a static archive behaves
-    // everywhere else — a member is pulled in when something needs it, not because it defines a
-    // public symbol — and here it is the difference between a hello-world and all of `core`:
-    // `compiler_builtins` marks a few hundred items `#[no_mangle]`, and rooting them would drag in
-    // `libm`, `fmt` and the whole panic machinery for a program that never calls any of it.
     let mut demoted_js_export_crates: BTreeSet<String> = BTreeSet::new();
-    for path in manifest.mode.rlibs() {
-        let first = items.items.len();
-        read_archive_into(&dcx, path, &mut items);
-        process_rlib_linkage(
-            path,
-            &mut items.items[first..],
-            opts,
-            test_main,
-            &mut demoted_js_export_crates,
-        );
-    }
+    read_all_inputs(
+        &dcx,
+        &manifest.objects,
+        manifest.mode.rlibs(),
+        opts,
+        test_main,
+        &mut items,
+        &mut demoted_js_export_crates,
+    );
     let has_any_export = items.items.iter().any(|item| item.linkage.is_exported());
     if opts.is_esm()
         && test_main.is_none()
@@ -154,6 +150,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
                 opts,
                 &sources,
                 items.items,
+                items.rlib_start,
                 Some(path.as_path()),
                 test_main,
             );
@@ -163,7 +160,15 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         Mode::Program { output: None, .. } => {
-            let program = emit(&dcx, opts, &sources, items.items, None, test_main);
+            let program = emit(
+                &dcx,
+                opts,
+                &sources,
+                items.items,
+                items.rlib_start,
+                None,
+                test_main,
+            );
             print!("{program}");
         }
         Mode::Prune { first, rest } => {
@@ -172,6 +177,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
                 opts,
                 &sources,
                 items.items,
+                items.rlib_start,
                 Some(first.as_path()),
                 test_main,
             );
@@ -193,10 +199,13 @@ fn emit(
     opts: &Opts,
     sources: &BTreeMap<String, String>,
     items: Vec<LinkItem>,
+    rlib_start: usize,
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
-    resolve(dcx, opts, sources, items, "program", path, test_main)
+    resolve_with_rlib_start(
+        dcx, opts, sources, items, rlib_start, "program", path, test_main,
+    )
 }
 
 /// Extracts a normalized Rust crate name (`-` → `_`) from an `.rlib` path.
@@ -295,10 +304,22 @@ impl SourceCollector {
     }
 
     fn extend(&mut self, dcx: &Sink, label: &str, read: &crate::item::ReadObject) {
+        if !matches!(self, Self::Enabled(_)) {
+            return;
+        }
+        self.extend_result(dcx, label, read.sources());
+    }
+
+    fn extend_result(
+        &mut self,
+        dcx: &Sink,
+        label: &str,
+        result: Result<BTreeMap<String, String>, String>,
+    ) {
         let Self::Enabled(sources) = self else {
             return;
         };
-        match read.sources() {
+        match result {
             Ok(read_sources) => {
                 for (name, text) in read_sources {
                     if name.starts_with('<') && name.ends_with('>') {
@@ -326,6 +347,10 @@ impl SourceCollector {
         }
     }
 
+    fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
+
     fn into_map(self) -> BTreeMap<String, String> {
         match self {
             Self::Disabled => BTreeMap::new(),
@@ -336,6 +361,8 @@ impl SourceCollector {
 
 struct Read {
     items: Vec<LinkItem>,
+    /// Index into `items` where `.rlib` items begin (items before this came from leaf `.o` files).
+    rlib_start: usize,
     sources: SourceCollector,
     /// The first header seen, and where it came from. Every later object is held to it.
     header: Option<(String, crate::item::Header)>,
@@ -345,6 +372,7 @@ impl Read {
     fn new(source_map: bool, initial_sources: impl IntoIterator<Item = (String, String)>) -> Self {
         Self {
             items: Vec::new(),
+            rlib_start: usize::MAX,
             sources: SourceCollector::new(source_map, initial_sources),
             header: None,
         }
@@ -352,11 +380,58 @@ impl Read {
 
     fn extend(&mut self, dcx: &Sink, label: &str, read: crate::item::ReadObject) {
         self.sources.extend(dcx, label, &read);
+        self.merge_header_and_items(dcx, label, read);
+    }
+
+    fn extend_preloaded(
+        &mut self,
+        dcx: &Sink,
+        label: &str,
+        read: crate::item::ReadObject,
+        preloaded_sources: Option<Result<BTreeMap<String, String>, String>>,
+    ) {
+        if let Some(sources) = preloaded_sources {
+            self.sources.extend_result(dcx, label, sources);
+        }
+        self.merge_header_and_items(dcx, label, read);
+    }
+
+    fn extend_cached(
+        &mut self,
+        dcx: &Sink,
+        label: &str,
+        cached: &crate::daemon::CachedObject,
+        collect_sources: bool,
+    ) {
+        if collect_sources {
+            self.sources
+                .extend_result(dcx, label, cached.sources().clone());
+        }
+        self.merge_header_and_slice(dcx, label, cached.header(), cached.items());
+    }
+
+    fn merge_header_and_items(&mut self, dcx: &Sink, label: &str, read: crate::item::ReadObject) {
+        self.check_header(dcx, label, &read.header);
+        self.items.extend(read.items);
+    }
+
+    fn merge_header_and_slice(
+        &mut self,
+        dcx: &Sink,
+        label: &str,
+        header: &crate::item::Header,
+        slice: &[LinkItem],
+    ) {
+        self.check_header(dcx, label, header);
+        self.items.extend(slice.iter().cloned());
+    }
+
+    fn check_header(&mut self, dcx: &Sink, label: &str, header: &crate::item::Header) {
         // Once per object, not once per item: the answer is a property of the object pair.
         match &self.header {
-            None => self.header = Some((label.to_owned(), read.header)),
+            None => self.header = Some((label.to_owned(), header.clone())),
             Some((first_label, first)) => {
-                if let Err(decline) = crate::jir::summary::merge_headers(first, &read.header) {
+                if let Err(decline) = crate::jir::summary::merge_headers(first, header) {
                     let mut diag = dcx.struct_err(format!(
                         "rustc_codegen_js: `{label}` cannot be linked with `{first_label}`: \
                          {decline}"
@@ -370,7 +445,287 @@ impl Read {
                 }
             }
         }
-        self.items.extend(read.items);
+    }
+}
+
+enum ParsedInput {
+    Error(String),
+    Object(usize),
+    Archive(std::ops::Range<usize>),
+}
+
+struct MemberJob<'a> {
+    data: &'a [u8],
+    label: String,
+    err_prefix: String,
+}
+
+enum DecodedMember {
+    Skipped,
+    Object {
+        read: crate::item::ReadObject,
+        sources: Option<Result<BTreeMap<String, String>, String>>,
+    },
+    Error(String),
+}
+
+/// Reads all object files and dependency `.rlib` archives, parallelizing file I/O and object
+/// decoding across worker threads while preserving exact input order for items, headers,
+/// source-conflict diagnostics, and dependency linkage demotion.
+///
+/// A dependency's exports are *not* this program's roots (matching static archive behavior):
+/// `compiler_builtins` marks hundreds of items `#[no_mangle]`, and rooting them would drag in
+/// `libm`, `fmt`, and panic machinery for programs that never call them.
+fn read_all_inputs(
+    dcx: &Sink,
+    objects: &[std::path::PathBuf],
+    rlibs: &[std::path::PathBuf],
+    opts: &Opts,
+    test_main: Option<&str>,
+    items: &mut Read,
+    demoted_js_export_crates: &mut BTreeSet<String>,
+) {
+    if let Some(caches) = crate::daemon::active_caches() {
+        read_all_inputs_cached(
+            dcx,
+            objects,
+            rlibs,
+            opts,
+            test_main,
+            items,
+            demoted_js_export_crates,
+            &caches.objects,
+        );
+        return;
+    }
+
+    if crate::par::num_threads() <= 1 {
+        for path in objects {
+            read_into(dcx, path, items);
+        }
+        items.rlib_start = items.items.len();
+        for path in rlibs {
+            let first = items.items.len();
+            read_archive_into(dcx, path, items);
+            process_rlib_linkage(
+                path,
+                &mut items.items[first..],
+                opts,
+                test_main,
+                demoted_js_export_crates,
+            );
+        }
+        return;
+    }
+
+    let all_paths: Vec<&Path> = objects
+        .iter()
+        .chain(rlibs.iter())
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    if all_paths.is_empty() {
+        return;
+    }
+    let loaded_files: Vec<Result<Vec<u8>, std::io::Error>> =
+        crate::par::map(&all_paths, |path| fs::read(path));
+
+    let mut parsed_inputs: Vec<ParsedInput> = Vec::with_capacity(all_paths.len());
+    let mut jobs: Vec<MemberJob<'_>> = Vec::new();
+
+    for (idx, path) in objects.iter().enumerate() {
+        match &loaded_files[idx] {
+            Ok(bytes) => {
+                let job_idx = jobs.len();
+                jobs.push(MemberJob {
+                    data: bytes.as_slice(),
+                    label: path.display().to_string(),
+                    err_prefix: format!("`{}`", path.display()),
+                });
+                parsed_inputs.push(ParsedInput::Object(job_idx));
+            }
+            Err(err) => {
+                parsed_inputs.push(ParsedInput::Error(format!(
+                    "error reading `{}`: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    let rlib_offset = objects.len();
+    for (idx, path) in rlibs.iter().enumerate() {
+        let bytes = match &loaded_files[rlib_offset + idx] {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                parsed_inputs.push(ParsedInput::Error(format!(
+                    "error reading `{}`: {err}",
+                    path.display()
+                )));
+                continue;
+            }
+        };
+        let archive = match object::read::archive::ArchiveFile::parse(bytes.as_slice()) {
+            Ok(archive) => archive,
+            Err(err) => {
+                parsed_inputs.push(ParsedInput::Error(format!(
+                    "`{}` is not a readable archive: {err}",
+                    path.display()
+                )));
+                continue;
+            }
+        };
+        let start = jobs.len();
+        for member in archive.members() {
+            let Ok(member) = member else { continue };
+            let Ok(data) = member.data(bytes.as_slice()) else {
+                continue;
+            };
+            let member_name = String::from_utf8_lossy(member.name());
+            jobs.push(MemberJob {
+                data,
+                label: format!("{}({member_name})", path.display()),
+                err_prefix: format!("`{}`, member `{member_name}`", path.display()),
+            });
+        }
+        parsed_inputs.push(ParsedInput::Archive(start..jobs.len()));
+    }
+
+    let collect_sources = items.sources.is_enabled();
+    let mut work_order: Vec<usize> = (0..jobs.len()).collect();
+    work_order.sort_by(|&a, &b| {
+        jobs[b]
+            .data
+            .len()
+            .cmp(&jobs[a].data.len())
+            .then_with(|| a.cmp(&b))
+    });
+    let decoded_unordered = crate::par::map(&work_order, |&job_idx| {
+        let job = &jobs[job_idx];
+        match read_object(job.data) {
+            Ok(Some(read)) => {
+                let sources = collect_sources.then(|| read.sources());
+                (job_idx, DecodedMember::Object { read, sources })
+            }
+            Ok(None) => (job_idx, DecodedMember::Skipped),
+            Err(err) => (
+                job_idx,
+                DecodedMember::Error(format!("{}: {err}", job.err_prefix)),
+            ),
+        }
+    });
+    let mut decoded: Vec<Option<DecodedMember>> = (0..jobs.len()).map(|_| None).collect();
+    for (job_idx, entry) in decoded_unordered {
+        decoded[job_idx] = Some(entry);
+    }
+
+    let apply_member = |job_idx: usize,
+                        jobs: &[MemberJob<'_>],
+                        decoded: &mut [Option<DecodedMember>],
+                        items: &mut Read| {
+        match decoded[job_idx]
+            .take()
+            .expect("invariant: each member job produced one decoded entry")
+        {
+            DecodedMember::Skipped => {}
+            DecodedMember::Object { read, sources } => {
+                items.extend_preloaded(dcx, &jobs[job_idx].label, read, sources);
+            }
+            DecodedMember::Error(msg) => dcx.err(msg),
+        }
+    };
+
+    let mut parsed_iter = parsed_inputs.into_iter();
+    for parsed in parsed_iter.by_ref().take(rlib_offset) {
+        match parsed {
+            ParsedInput::Error(msg) => dcx.err(msg),
+            ParsedInput::Object(job_idx) => apply_member(job_idx, &jobs, &mut decoded, items),
+            ParsedInput::Archive(_) => unreachable!("object input cannot be archive"),
+        }
+    }
+    items.rlib_start = items.items.len();
+    for (idx, parsed) in parsed_iter.enumerate() {
+        let first = items.items.len();
+        match parsed {
+            ParsedInput::Error(msg) => dcx.err(msg),
+            ParsedInput::Archive(range) => {
+                for job_idx in range {
+                    apply_member(job_idx, &jobs, &mut decoded, items);
+                }
+            }
+            ParsedInput::Object(_) => unreachable!("rlib input cannot be plain object"),
+        }
+        process_rlib_linkage(
+            &rlibs[idx],
+            &mut items.items[first..],
+            opts,
+            test_main,
+            demoted_js_export_crates,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors read_all_inputs signature with daemon ObjectFileCache"
+)]
+fn read_all_inputs_cached(
+    dcx: &Sink,
+    objects: &[std::path::PathBuf],
+    rlibs: &[std::path::PathBuf],
+    opts: &Opts,
+    test_main: Option<&str>,
+    items: &mut Read,
+    demoted_js_export_crates: &mut BTreeSet<String>,
+    cache: &crate::daemon::ObjectFileCache,
+) {
+    let collect_sources = items.sources.is_enabled();
+    let loaded_objects = if objects.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(objects, |path| {
+            cache.get_or_load_object(path, collect_sources)
+        })
+    } else {
+        objects
+            .iter()
+            .map(|path| cache.get_or_load_object(path, collect_sources))
+            .collect()
+    };
+    let loaded_rlibs = if rlibs.len() > 1 && crate::par::num_threads() > 1 {
+        crate::par::map(rlibs, |path| cache.get_or_load_rlib(path, collect_sources))
+    } else {
+        rlibs
+            .iter()
+            .map(|path| cache.get_or_load_rlib(path, collect_sources))
+            .collect()
+    };
+
+    for (path, result) in objects.iter().zip(loaded_objects) {
+        match result {
+            Ok(Some(cached)) => {
+                let label = path.display().to_string();
+                items.extend_cached(dcx, &label, &cached, collect_sources);
+            }
+            Ok(None) => {}
+            Err(err) => dcx.err(err),
+        }
+    }
+    items.rlib_start = items.items.len();
+    for (path, result) in rlibs.iter().zip(loaded_rlibs) {
+        let first = items.items.len();
+        match result {
+            Ok(cached_rlib) => {
+                for member in &cached_rlib.members {
+                    items.extend_cached(dcx, &member.label, &member.object, collect_sources);
+                }
+            }
+            Err(err) => dcx.err(err),
+        }
+        process_rlib_linkage(
+            path,
+            &mut items.items[first..],
+            opts,
+            test_main,
+            demoted_js_export_crates,
+        );
     }
 }
 
@@ -506,6 +861,7 @@ impl<'a> DedupedTable<'a> {
         dcx: &Sink,
         opts: &Opts,
         mut items: Vec<LinkItem>,
+        rlib_start: usize,
         path: Option<&'a Path>,
         test_main: Option<&'a str>,
     ) -> Option<Self> {
@@ -514,7 +870,7 @@ impl<'a> DedupedTable<'a> {
         }
 
         let mut conflicts: Vec<ConflictRecord> = Vec::new();
-        let mut table = dedup(dcx, items, &mut conflicts);
+        let mut table = dedup_with_rlib_start(dcx, items, rlib_start, &mut conflicts);
         if let Some(main_sym) = test_main {
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
@@ -545,6 +901,75 @@ impl<'a> DedupedTable<'a> {
             true,
             &self.config.opts,
         );
+        DecodedProgram {
+            table: self.table,
+            conflicts: self.conflicts,
+            config: self.config,
+            test_main: self.test_main,
+            reachable,
+            parents,
+            initial_count,
+        }
+    }
+
+    /// Walks S2 reachability without eagerly decoding non-exported JIR bodies so partitioned
+    /// baseline and ThinLTO pipelines can splice cache-hit partitions straight from disk.
+    fn reach_for_partitioned(mut self, dcx: &Sink) -> DecodedProgram<'a> {
+        let (mut reachable, parents) = reach(dcx, &self.table, &self.config.opts);
+        let initial_count = reachable.len();
+        let mut prepared: BTreeSet<JsName> = reachable.iter().cloned().collect();
+        let shim_name = JsName::new(SHIM_NAMESPACE.to_owned());
+        if self.table.contains_key(&shim_name)
+            && reachable
+                .iter()
+                .any(|name| self.table.get(name).is_some_and(|it| it.jir.has_body()))
+            && prepared.insert(shim_name.clone())
+        {
+            reachable.push(shim_name);
+        }
+        // Decode only the handful of exported items so `#[js_export(default = "...")]` link
+        // dependencies enter `reachable` and `link/facades.rs` has their decoded bodies/interns.
+        let str_repr = self.config.opts.link.str_repr;
+        let load_origins = partition::needs_origins(&self.config.opts);
+        let mut cursor = 0usize;
+        while cursor < reachable.len() {
+            let name = reachable[cursor].clone();
+            cursor += 1;
+            let should_decode = self
+                .table
+                .get(&name)
+                .is_some_and(|item| item.jir.has_body() && item.linkage.is_exported());
+            if !should_decode {
+                continue;
+            }
+            let Some(item) = self.table.get_mut(&name) else {
+                continue;
+            };
+            if let Err(err) = item.jir.decode_for_with_origins(str_repr, load_origins) {
+                dcx.err(format!(
+                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                     (`scripts/build_sysroot.sh --clean`)"
+                ));
+                continue;
+            }
+            let mut s2_queue: VecDeque<JsName> = VecDeque::new();
+            for dep in collect_jir_link_dependencies(&item.jir) {
+                if self.table.contains_key(&dep) && prepared.insert(dep.clone()) {
+                    reachable.push(dep.clone());
+                    s2_queue.push_back(dep);
+                }
+            }
+            while let Some(dep) = s2_queue.pop_front() {
+                if let Some(dep_item) = self.table.get(&dep) {
+                    for next in &dep_item.refs {
+                        if self.table.contains_key(next) && prepared.insert(next.clone()) {
+                            reachable.push(next.clone());
+                            s2_queue.push_back(next.clone());
+                        }
+                    }
+                }
+            }
+        }
         DecodedProgram {
             table: self.table,
             conflicts: self.conflicts,
@@ -718,8 +1143,22 @@ impl<'a> LoweredProgram<'a> {
     }
 }
 
+fn strip_item_jir_bodies(item: &mut LinkItem) {
+    match std::mem::take(&mut item.jir) {
+        crate::item::LinkJir::Decoded { summary, .. }
+        | crate::item::LinkJir::Encoded { summary, .. }
+        | crate::item::LinkJir::SummaryOnly { summary, .. } => {
+            item.jir = crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns: None,
+            };
+        }
+        crate::item::LinkJir::Synthesized => {}
+    }
+}
+
 impl FinalizedProgram<'_> {
-    fn emit(self, dcx: &Sink, sources: &BTreeMap<String, String>, label: &str) -> String {
+    fn ordered_items(&self) -> Vec<&LinkItem> {
         let mut ordered: Vec<&LinkItem> = Vec::with_capacity(self.layout.len() + self.stubs.len());
         for step in &self.layout {
             match step {
@@ -732,27 +1171,87 @@ impl FinalizedProgram<'_> {
             }
         }
         ordered.extend(self.stubs.iter());
+        ordered
+    }
 
+    fn emit(mut self, dcx: &Sink, sources: &BTreeMap<String, String>, label: &str) -> String {
         let unit_test_main = match &self.config.target {
             LinkTarget::Single { .. } => self.test_main.filter(|sym| self.table.contains_key(*sym)),
             LinkTarget::Split { .. } => None,
         };
+        if self.config.opts.use_dev_modules()
+            && !self.config.is_split()
+            && self.config.opts.link.optimization_report.is_none()
+        {
+            if let Some(out_path) = self.config.output() {
+                let out = crate::profile::time("link.dev_esm", || {
+                    dev_esm::emit_dev_esm(
+                        dcx,
+                        &self.config.opts,
+                        sources,
+                        &self.table,
+                        &self.reachable,
+                        &self.stubs,
+                        &self.layout,
+                        out_path,
+                        unit_test_main,
+                    )
+                });
+                write_reports_and_sidecars(dcx, label, &self, None);
+                return out.entry_js;
+            }
+        }
+        let precomputed_box_sym =
+            if !self.config.is_split() && self.config.opts.link.optimization_report.is_none() {
+                let mode = if self.config.opts.use_thin_lto() {
+                    crate::runtime_emit::BoxSymMode::NonEnumerable
+                } else {
+                    let unit = Unit {
+                        label: label.to_owned(),
+                        dest: self.config.target.unit_dest(),
+                        items: self.ordered_items(),
+                        exports: BTreeSet::new(),
+                        entry: None,
+                        test_main: unit_test_main,
+                    };
+                    select_box_sym_mode(&self.config.opts, 1, &unit)
+                };
+                // Free decoded JIR bodies, origin tables, backing `Object`s, and `Interns` before
+                // unit printing allocates the renamed corpus and final JS text, retaining only
+                // each item's `ItemSummary` for `.d.ts`/class/manifest/lane-report metadata.
+                for item in self.table.values_mut() {
+                    strip_item_jir_bodies(item);
+                }
+                for step in &mut self.layout {
+                    if let FinalizedStep::Cycle(items) = step {
+                        for item in items {
+                            strip_item_jir_bodies(item);
+                        }
+                    }
+                }
+                Some(mode)
+            } else if !self.config.is_split() && self.config.opts.use_thin_lto() {
+                Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
+            } else {
+                None
+            };
         let unit = Unit {
             label: label.to_owned(),
             dest: self.config.target.unit_dest(),
-            items: ordered,
+            items: self.ordered_items(),
             exports: BTreeSet::new(),
             entry: None,
             test_main: unit_test_main,
         };
         let wide_byte_views = self.lane_run.wide_byte_views();
         let mut printed = crate::profile::time("link.print", || {
-            print_units_with_opts(
+            print_units_with_box_sym_mode(
                 dcx,
                 &self.config.opts,
                 sources,
                 std::slice::from_ref(&unit),
                 wide_byte_views,
+                precomputed_box_sym,
             )
         });
         let mut deployment = build_deployment_manifest(
@@ -795,6 +1294,7 @@ impl FinalizedProgram<'_> {
 /// and what the `sourceMappingURL` comment points at. Writing the `.map` happens here rather than
 /// at the call site because this is the only place that holds both the program text and the line
 /// each item landed on.
+#[cfg(test)]
 fn resolve(
     dcx: &Sink,
     opts: &Opts,
@@ -804,11 +1304,44 @@ fn resolve(
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
-    let Some(deduped) = DedupedTable::from_items(dcx, opts, items, path, test_main) else {
+    resolve_with_rlib_start(
+        dcx,
+        opts,
+        sources,
+        items,
+        usize::MAX,
+        label,
+        path,
+        test_main,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal link resolver threads rlib boundary into dedup"
+)]
+fn resolve_with_rlib_start(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    items: Vec<LinkItem>,
+    rlib_start: usize,
+    label: &str,
+    path: Option<&Path>,
+    test_main: Option<&str>,
+) -> String {
+    let Some(deduped) = DedupedTable::from_items(dcx, opts, items, rlib_start, path, test_main)
+    else {
         return String::new();
     };
-    deduped
-        .reach_and_decode(dcx)
+    let decoded = if deduped.config.opts.use_thin_lto()
+        || partition::active_cache_dir(&deduped.config.opts).is_some()
+    {
+        deduped.reach_for_partitioned(dcx)
+    } else {
+        deduped.reach_and_decode(dcx)
+    };
+    decoded
         .run_lane(dcx)
         .finalize(dcx)
         .emit(dcx, sources, label)
@@ -863,6 +1396,54 @@ fn write_reports_and_sidecars(
     }
 }
 
+pub(super) fn collect_jir_link_dependencies(jir: &crate::item::LinkJir) -> Vec<JsName> {
+    let mut deps = Vec::new();
+    if let (Some(body), Some(interns)) = (jir.body(), jir.interns()) {
+        // Lowering can introduce runtime operations absent from baseline text, such as
+        // the abort classifier on a cleanup edge. Prepare the namespace when defined;
+        // final emitted references still decide whether its import survives.
+        deps.push(JsName::new(SHIM_NAMESPACE.to_owned()));
+        deps.extend(
+            body.link_dependencies()
+                .into_iter()
+                .filter_map(|name| interns.str(name).map(|name| JsName::new(name.to_owned()))),
+        );
+        if let Some(fn_body) = body.as_fn() {
+            if matches!(
+                fn_body.semantic,
+                crate::jir::semantic::BodySemantic::JsExport
+                    | crate::jir::semantic::BodySemantic::JsExportOut
+                    | crate::jir::semantic::BodySemantic::JsMarshalToJs
+                    | crate::jir::semantic::BodySemantic::JsMarshalFromJs
+                    | crate::jir::semantic::BodySemantic::JsCodecToJs
+                    | crate::jir::semantic::BodySemantic::JsCodecFromJs
+            ) {
+                deps.extend(
+                    interns
+                        .reachable_export_default_fns(
+                            fn_body
+                                .signature
+                                .arguments
+                                .iter()
+                                .copied()
+                                .chain([fn_body.signature.result]),
+                        )
+                        .into_iter()
+                        .filter_map(|name| {
+                            interns.str(name).map(|name| JsName::new(name.to_owned()))
+                        }),
+                );
+            }
+        }
+    }
+    deps
+}
+
+struct DecodedWaveEntry {
+    res: Result<bool, String>,
+    jir_deps: Option<Vec<JsName>>,
+}
+
 /// Decodes the baseline graph and, for JIR lanes, its potential semantic dependencies.
 ///
 /// Each verified body can reveal items absent from its baseline declaration, including cleanup
@@ -881,68 +1462,89 @@ fn decode_reachable_bodies(
     let mut with_body = 0usize;
     let mut prepared: BTreeSet<_> = reachable.iter().cloned().collect();
     let mut cursor = 0;
+    let str_repr = opts.link.str_repr;
+    let load_origins = partition::needs_origins(opts);
+    let parallel = crate::par::num_threads() > 1;
     while cursor < reachable.len() {
-        let name = reachable[cursor].clone();
-        cursor += 1;
-        let Some(item) = table.get_mut(&name) else {
-            continue;
-        };
-        if item.jir.has_body() {
-            with_body += 1;
-        }
-        match item.jir.decode_for(opts.link.str_repr) {
-            Ok(true) => decoded += 1,
-            Ok(false) => {}
-            Err(err) => {
-                dcx.err(format!(
-                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
-                ));
-            }
-        }
-        if semantic {
-            let mut dependencies = item.refs.clone();
-            if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
-                // Lowering can introduce runtime operations absent from baseline text, such as
-                // the abort classifier on a cleanup edge. Prepare the namespace when defined;
-                // final emitted references still decide whether its import survives.
-                dependencies.insert(JsName::new(SHIM_NAMESPACE.to_owned()));
-                dependencies.extend(
-                    body.link_dependencies().into_iter().filter_map(|name| {
-                        interns.str(name).map(|name| JsName::new(name.to_owned()))
-                    }),
-                );
-                if let Some(fn_body) = body.as_fn() {
-                    if matches!(
-                        fn_body.semantic,
-                        crate::jir::semantic::BodySemantic::JsExport
-                            | crate::jir::semantic::BodySemantic::JsExportOut
-                            | crate::jir::semantic::BodySemantic::JsMarshalToJs
-                            | crate::jir::semantic::BodySemantic::JsMarshalFromJs
-                            | crate::jir::semantic::BodySemantic::JsCodecToJs
-                            | crate::jir::semantic::BodySemantic::JsCodecFromJs
-                    ) {
-                        dependencies.extend(
-                            interns
-                                .reachable_export_default_fns(
-                                    fn_body
-                                        .signature
-                                        .arguments
-                                        .iter()
-                                        .copied()
-                                        .chain([fn_body.signature.result]),
-                                )
-                                .into_iter()
-                                .filter_map(|name| {
-                                    interns.str(name).map(|name| JsName::new(name.to_owned()))
-                                }),
-                        );
-                    }
+        let wave_end = reachable.len();
+        let mut wave_results: BTreeMap<JsName, DecodedWaveEntry> = BTreeMap::new();
+        if parallel && wave_end - cursor > 1 {
+            let mut to_decode_names: Vec<JsName> = Vec::new();
+            let mut seen_wave: BTreeSet<JsName> = BTreeSet::new();
+            for name in &reachable[cursor..wave_end] {
+                let Some(item) = table.get(name) else {
+                    continue;
+                };
+                let needs_decode = match &item.jir {
+                    crate::item::LinkJir::Encoded { summary, .. } => summary.has_body(),
+                    crate::item::LinkJir::Decoded {
+                        str_repr: prev,
+                        origins,
+                        ..
+                    } => *prev != str_repr || (load_origins && origins.is_none()),
+                    crate::item::LinkJir::Synthesized
+                    | crate::item::LinkJir::SummaryOnly { .. } => false,
+                };
+                if needs_decode && seen_wave.insert(name.clone()) {
+                    to_decode_names.push(name.clone());
                 }
             }
-            for dependency in dependencies {
-                if table.contains_key(&dependency) && prepared.insert(dependency.clone()) {
-                    reachable.push(dependency);
+            if to_decode_names.len() > 1 {
+                let to_decode: Vec<(JsName, crate::item::LinkJir)> = to_decode_names
+                    .into_iter()
+                    .filter_map(|name| {
+                        let item = table.get_mut(&name)?;
+                        Some((name, std::mem::take(&mut item.jir)))
+                    })
+                    .collect();
+                let decoded_wave = crate::par::map_owned(to_decode, |(name, mut jir)| {
+                    let res = jir.decode_for_with_origins(str_repr, load_origins);
+                    let jir_deps = semantic.then(|| collect_jir_link_dependencies(&jir));
+                    (name, jir, DecodedWaveEntry { res, jir_deps })
+                });
+                for (name, jir, entry) in decoded_wave {
+                    if let Some(item) = table.get_mut(&name) {
+                        item.jir = jir;
+                    }
+                    wave_results.insert(name, entry);
+                }
+            }
+        }
+        while cursor < wave_end {
+            let name = reachable[cursor].clone();
+            cursor += 1;
+            let Some(item) = table.get_mut(&name) else {
+                continue;
+            };
+            if item.jir.has_body() {
+                with_body += 1;
+            }
+            let (decode_res, cached_jir_deps) = match wave_results.remove(&name) {
+                Some(entry) => (entry.res, entry.jir_deps),
+                None => (
+                    item.jir.decode_for_with_origins(str_repr, load_origins),
+                    None,
+                ),
+            };
+            match decode_res {
+                Ok(true) => decoded += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    dcx.err(format!(
+                        "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                         (`scripts/build_sysroot.sh --clean`)"
+                    ));
+                }
+            }
+            if semantic {
+                let mut dependencies = item.refs.clone();
+                let jir_deps =
+                    cached_jir_deps.unwrap_or_else(|| collect_jir_link_dependencies(&item.jir));
+                dependencies.extend(jir_deps);
+                for dependency in dependencies {
+                    if table.contains_key(&dependency) && prepared.insert(dependency.clone()) {
+                        reachable.push(dependency);
+                    }
                 }
             }
         }
@@ -3513,5 +4115,115 @@ assert.strictEqual(get_drops(), 2);
             !text.contains("function __wbindgen_throw("),
             "must not emit silent runtime stub for wasm-bindgen symbol:\n{text}"
         );
+    }
+
+    #[test]
+    fn read_all_inputs_preserves_exact_order_across_objects_rlibs_and_errors() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsc-link-par-read-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("clean stale dir");
+        }
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let make_obj_bytes = |crate_name: &str, sym: &str, exported: bool| {
+            let linkage = if exported {
+                Linkage::exported(JsName::new(sym.to_owned()))
+            } else {
+                Linkage::internal()
+            };
+            let item = crate::jsast::js_item_from_stmt(
+                JsName::new(sym.to_owned()),
+                ItemKind::Fn,
+                &crate::jsast::function(
+                    sym,
+                    Vec::new(),
+                    vec![crate::jsast::ret(crate::jsast::num(1.0))],
+                ),
+                Vec::new(),
+                linkage,
+                format!("{crate_name}::{sym}"),
+            );
+            crate::item::write_object(
+                "",
+                &[item],
+                false,
+                crate_name,
+                &crate::item::ObjectIdentity::default(),
+                crate::jir::Interns::new(),
+                &BTreeMap::new(),
+            )
+        };
+
+        let obj1 = dir.join("a.o");
+        let obj2 = dir.join("b.o");
+        let missing_obj = dir.join("missing.o");
+        let rlib1 = dir.join("libdep_one.rlib");
+        let rlib2 = dir.join("libdep_two.rlib");
+        let bad_rlib = dir.join("libbad.rlib");
+
+        fs::write(&obj1, make_obj_bytes("app", "app_one", true)).expect("write obj1");
+        fs::write(&obj2, make_obj_bytes("app", "app_two", false)).expect("write obj2");
+        fs::write(
+            &rlib1,
+            make_ar_archive("dep_one.o", &make_obj_bytes("dep_one", "dep_fn_1", true)),
+        )
+        .expect("write rlib1");
+        fs::write(
+            &rlib2,
+            make_ar_archive("dep_two.o", &make_obj_bytes("dep_two", "dep_fn_2", true)),
+        )
+        .expect("write rlib2");
+        fs::write(&bad_rlib, b"not an ar archive").expect("write bad rlib");
+
+        let objects = vec![obj1, missing_obj, obj2];
+        let rlibs = vec![rlib1, bad_rlib, rlib2];
+        let opts = Opts::default();
+
+        let dcx = Sink::new();
+        let mut read = Read::new(false, std::iter::empty());
+        let mut demoted = BTreeSet::new();
+        read_all_inputs(&dcx, &objects, &rlibs, &opts, None, &mut read, &mut demoted);
+
+        // Compare against serial `read_into` + `read_archive_into` reference order.
+        let serial_dcx = Sink::new();
+        let mut serial_read = Read::new(false, std::iter::empty());
+        let mut serial_demoted = BTreeSet::new();
+        for path in &objects {
+            read_into(&serial_dcx, path, &mut serial_read);
+        }
+        for path in &rlibs {
+            let first = serial_read.items.len();
+            read_archive_into(&serial_dcx, path, &mut serial_read);
+            process_rlib_linkage(
+                path,
+                &mut serial_read.items[first..],
+                &opts,
+                None,
+                &mut serial_demoted,
+            );
+        }
+
+        let names: Vec<&str> = read.items.iter().map(|i| i.name.as_str()).collect();
+        let serial_names: Vec<&str> = serial_read.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["app_one", "app_two", "dep_fn_1", "dep_fn_2"]);
+        assert_eq!(names, serial_names);
+        assert_eq!(demoted, serial_demoted);
+        assert!(read.items[0].linkage.is_exported());
+        assert!(!read.items[1].linkage.is_exported());
+        // Rlib exports are demoted to Fixed (not exported).
+        assert!(!read.items[2].linkage.is_exported());
+        assert!(!read.items[3].linkage.is_exported());
+        // Exactly 2 errors: missing.o and libbad.rlib.
+        assert_eq!(dcx.errors(), 2);
+        assert_eq!(serial_dcx.errors(), 2);
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
     }
 }

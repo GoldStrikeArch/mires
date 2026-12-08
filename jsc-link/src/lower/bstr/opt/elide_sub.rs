@@ -579,7 +579,7 @@ fn extract_range_fields(
 }
 
 enum WalkMode<'a> {
-    Rewrite,
+    Rewrite(&'a mut bool),
     VerifyInv(&'a mut BTreeSet<(String, String)>),
 }
 
@@ -669,37 +669,37 @@ fn try_rewrite_bstr_sub_call(
     u32_locals: &BTreeSet<String>,
     known_ascii: &BTreeSet<String>,
     use_bstr_slice: bool,
-) {
+) -> bool {
     let Some((helper, raw_args)) = rt_shim_call(expr) else {
-        return;
+        return false;
     };
     let Some(args) = raw_args
         .iter()
         .map(jsast::ArgOrElem::as_value)
         .collect::<Option<Vec<&Expr>>>()
     else {
-        return;
+        return false;
     };
     let (tail_start, is_two_idx) = match (helper, args.len()) {
         (ShimHelper::BstrSub, 4 | 5) => (3, true),
         (ShimHelper::BstrSubFrom | ShimHelper::BstrSubTo, 3 | 4) => (2, false),
-        _ => return,
+        _ => return false,
     };
     if !args[tail_start..]
         .iter()
         .all(|arg| jsast::is_droppable(arg))
     {
-        return;
+        return false;
     }
     let Some(root_s) = env.resolve_str(args[0]) else {
-        return;
+        return false;
     };
     let replacement = if is_two_idx {
         let (Some(a), Some(b)) = (
             env.resolve_u32_atom(args[1], Some(&root_s), u32_locals),
             env.resolve_u32_atom(args[2], Some(&root_s), u32_locals),
         ) else {
-            return;
+            return false;
         };
         if a == IndexAtom::Const(0)
             && b == IndexAtom::Const(0)
@@ -729,7 +729,7 @@ fn try_rewrite_bstr_sub_call(
         }
     } else {
         let Some(idx) = env.resolve_u32_atom(args[1], Some(&root_s), u32_locals) else {
-            return;
+            return false;
         };
         if helper == ShimHelper::BstrSubFrom {
             if idx == IndexAtom::Const(0) && jsast::is_droppable(args[1]) {
@@ -764,6 +764,9 @@ fn try_rewrite_bstr_sub_call(
     };
     if let Some(new_expr) = replacement {
         *expr = new_expr;
+        true
+    } else {
+        false
     }
 }
 
@@ -868,8 +871,8 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
             Expr::Arrow(_, _) => return,
             _ => walk_expr_mut(self, expr),
         }
-        if matches!(self.mode, WalkMode::Rewrite) {
-            try_rewrite_bstr_sub_call(
+        if let WalkMode::Rewrite(changed) = self.mode {
+            **changed |= try_rewrite_bstr_sub_call(
                 expr,
                 self.env,
                 self.w.u32_locals,
@@ -1277,10 +1280,12 @@ fn fold_bstr_bytes_in_expr(
     expr: &mut Expr,
     env: &mut BstrBytesSliceEnv,
     captured: &BTreeSet<String>,
+    changed: &mut bool,
 ) {
     struct Folder<'a> {
         env: &'a mut BstrBytesSliceEnv,
         captured: &'a BTreeSet<String>,
+        changed: &'a mut bool,
     }
     impl VisitMut for Folder<'_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
@@ -1324,42 +1329,49 @@ fn fold_bstr_bytes_in_expr(
                 };
                 if let Some(view) = view {
                     *expr = view;
+                    *self.changed = true;
                 }
             }
         }
     }
-    Folder { env, captured }.visit_expr_mut(expr);
+    Folder {
+        env,
+        captured,
+        changed,
+    }
+    .visit_expr_mut(expr);
 }
 
 fn fold_bstr_bytes_in_stmts(
     stmts: &mut [Stmt],
     env: &mut BstrBytesSliceEnv,
     captured: &BTreeSet<String>,
+    changed: &mut bool,
 ) {
     for stmt in stmts {
         match stmt {
             Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => {
-                fold_bstr_bytes_in_expr(init, env, captured);
+                fold_bstr_bytes_in_expr(init, env, captured, changed);
                 update_bstr_bytes_env_for_assign(env, n, init, captured);
             }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
                     if let Some(init) = init {
-                        fold_bstr_bytes_in_expr(init, env, captured);
+                        fold_bstr_bytes_in_expr(init, env, captured, changed);
                         update_bstr_bytes_env_for_assign(env, n, init, captured);
                     }
                 }
             }
             Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-                fold_bstr_bytes_in_expr(e, env, captured);
+                fold_bstr_bytes_in_expr(e, env, captured, changed);
             }
             Stmt::If(test, then_b, else_b) => {
-                fold_bstr_bytes_in_expr(test, env, captured);
+                fold_bstr_bytes_in_expr(test, env, captured, changed);
                 let mut then_env = env.clone();
-                fold_bstr_bytes_in_stmts(then_b, &mut then_env, captured);
+                fold_bstr_bytes_in_stmts(then_b, &mut then_env, captured, changed);
                 let mut else_env = env.clone();
                 let else_exits = else_b.as_deref_mut().is_some_and(|eb| {
-                    fold_bstr_bytes_in_stmts(eb, &mut else_env, captured);
+                    fold_bstr_bytes_in_stmts(eb, &mut else_env, captured, changed);
                     stmts_definitely_exit(eb)
                 });
                 let then_exits = stmts_definitely_exit(then_b);
@@ -1370,30 +1382,30 @@ fn fold_bstr_bytes_in_stmts(
                 };
             }
             Stmt::Switch(disc, cases) => {
-                fold_bstr_bytes_in_expr(disc, env, captured);
+                fold_bstr_bytes_in_expr(disc, env, captured, changed);
                 let mut modified = BTreeSet::new();
                 for c in cases.iter() {
                     collect_assigned_vars_stmts(c.body(), &mut modified);
                 }
                 for c in cases {
                     for t in c.tests_mut() {
-                        fold_bstr_bytes_in_expr(t, env, captured);
+                        fold_bstr_bytes_in_expr(t, env, captured, changed);
                     }
                     let mut case_env = env.clone();
-                    fold_bstr_bytes_in_stmts(c.body_mut(), &mut case_env, captured);
+                    fold_bstr_bytes_in_stmts(c.body_mut(), &mut case_env, captured, changed);
                 }
                 for v in &modified {
                     env.kill_var(v);
                 }
             }
-            Stmt::Block(b) => fold_bstr_bytes_in_stmts(b, env, captured),
+            Stmt::Block(b) => fold_bstr_bytes_in_stmts(b, env, captured, changed),
             Stmt::Labeled(_, inner) => {
                 let mut modified = BTreeSet::new();
                 collect_assigned_vars_stmts(std::slice::from_ref(&*inner), &mut modified);
                 for v in &modified {
                     env.kill_var(v);
                 }
-                fold_bstr_bytes_in_stmts(std::slice::from_mut(inner), env, captured);
+                fold_bstr_bytes_in_stmts(std::slice::from_mut(inner), env, captured, changed);
             }
             Stmt::LoopForever(loop_body) => {
                 let mut modified = BTreeSet::new();
@@ -1402,7 +1414,7 @@ fn fold_bstr_bytes_in_stmts(
                     env.kill_var(v);
                 }
                 let mut body_env = env.clone();
-                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured);
+                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured, changed);
             }
             Stmt::While(test, loop_body) => {
                 let mut modified = BTreeSet::new();
@@ -1410,9 +1422,9 @@ fn fold_bstr_bytes_in_stmts(
                 for v in &modified {
                     env.kill_var(v);
                 }
-                fold_bstr_bytes_in_expr(test, env, captured);
+                fold_bstr_bytes_in_expr(test, env, captured, changed);
                 let mut body_env = env.clone();
-                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured);
+                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured, changed);
             }
             Stmt::TryCatch {
                 body: try_body,
@@ -1423,12 +1435,12 @@ fn fold_bstr_bytes_in_stmts(
                 collect_assigned_vars_stmts(try_body, &mut modified);
                 modified.insert(binding.clone());
                 let mut try_env = env.clone();
-                fold_bstr_bytes_in_stmts(try_body, &mut try_env, captured);
+                fold_bstr_bytes_in_stmts(try_body, &mut try_env, captured, changed);
                 let mut handler_env = env.clone();
                 for v in &modified {
                     handler_env.kill_var(v);
                 }
-                fold_bstr_bytes_in_stmts(handler, &mut handler_env, captured);
+                fold_bstr_bytes_in_stmts(handler, &mut handler_env, captured, changed);
                 *env = if stmts_definitely_exit(handler) {
                     try_env
                 } else {
@@ -1451,12 +1463,13 @@ pub(super) fn elide_proven_bstr_sub_in(
     body: &mut [Stmt],
     scope: &FnScope,
     known_ascii: &BTreeSet<String>,
-) {
+) -> bool {
     let has_bstr_bytes = body_contains_bstr_bytes(body);
     let u32_locals = collect_u32_locals(body, scope);
     let mut env = SubEnv::default();
     let empty_inv = BTreeSet::new();
-    let mut mode = WalkMode::Rewrite;
+    let mut changed = false;
+    let mut mode = WalkMode::Rewrite(&mut changed);
     SubWalker {
         u32_locals: &u32_locals,
         known_ascii,
@@ -1466,8 +1479,9 @@ pub(super) fn elide_proven_bstr_sub_in(
     .walk_stmts(body, &mut env, &empty_inv, &mut mode);
     if has_bstr_bytes {
         let mut bv_env = BstrBytesSliceEnv::default();
-        fold_bstr_bytes_in_stmts(body, &mut bv_env, &scope.captured);
+        fold_bstr_bytes_in_stmts(body, &mut bv_env, &scope.captured, &mut changed);
     }
+    changed
 }
 
 #[cfg(test)]
@@ -1476,7 +1490,7 @@ pub(in crate::lower::bstr) fn elide_proven_bstr_sub(
     known_ascii: &BTreeSet<String>,
 ) {
     let scope = FnScope::scan(&[], body);
-    elide_proven_bstr_sub_in(body, &scope, known_ascii);
+    let _ = elide_proven_bstr_sub_in(body, &scope, known_ascii);
 }
 
 #[cfg(test)]

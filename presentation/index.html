@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-mode="full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mires Architecture &amp; Technical Deep Dive — Prepared for Indices</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="index.css" />
+  <!-- Optional Chart.js via unpkg; index.js automatically falls back to native SVG charts if offline -->
+  <script defer src="https://unpkg.com/chart.js@4.4.7/dist/chart.umd.js"></script>
+  <script defer src="index.js"></script>
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="reading-progress" id="readingProgress" aria-hidden="true"></div>
+
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="9" height="9" rx="2" stroke="currentColor" stroke-width="2" />
+            <rect x="13" y="13" width="9" height="9" rx="2" fill="currentColor" opacity="0.25" stroke="currentColor" stroke-width="2" />
+            <path d="M11 6.5h4.5A2 2 0 0 1 17.5 8.5V13" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" />
+            <path d="M15 10.5l2.5 2.5 2.5-2.5" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+        <span class="brand-text">mires</span>
+        <span class="brand-tag">MIR → ES</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#how-it-works">How It Works</a>
+        <a href="#code-walkthrough">Code Flow</a>
+        <a href="#special-moments">Special Moments</a>
+        <a href="#memory-model">Memory Model</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#verification">Verification</a>
+        <a href="#interview-qa" class="nav-highlight">Interview Q&amp;A</a>
+      </nav>
+
+      <div class="topbar-controls">
+        <div class="mode-toggle" role="group" aria-label="Reading density">
+          <button type="button" class="mode-btn active" data-set-mode="full" title="Full architecture & deep dive">Deep Dive</button>
+          <button type="button" class="mode-btn" data-set-mode="tldr" title="Compact executive TL;DR for live screen-sharing (shortcut: T)">TL;DR</button>
+        </div>
+        <button type="button" class="icon-btn" id="themeToggle" title="Toggle light/dark theme (shortcut: L)" aria-label="Toggle theme">
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="hero-eyebrow">
+        <span class="pill pill-rust">rustc Codegen Backend</span>
+        <span class="pill pill-cyan">Whole-Program SSA Linker</span>
+        <span class="pill pill-emerald">unsafe_code = "deny"</span>
+        <span class="pill pill-violet">Prepared for Mandeep &amp; Lorian @ Indices</span>
+      </div>
+
+      <h1 class="hero-title">
+        Compiling real Rust MIR directly into<br />
+        <span class="gradient-text">zero-Wasm, proof-checked JavaScript</span>
+      </h1>
+
+      <p class="hero-subtitle">
+        <strong>mires</strong> pairs a thin <code>rustc</code> codegen backend (<code>rustc_codegen_mires</code>) with an independent whole-program SSA linker &amp; optimizer (<code>jsc-link</code>). It compiles unmodified <code>core</code>, <code>alloc</code>, <code>std</code>, and 64 real <code>crates.io</code> libraries directly to ES modules — <strong>no WebAssembly runtime, no linear memory heap, and fail-closed verification on every pass</strong>.
+      </p>
+
+      <!-- 60-Second Elevator Pitch Card -->
+      <div class="tldr-banner">
+        <div class="tldr-badge">60-SEC TL;DR</div>
+        <div class="tldr-body">
+          <p>
+            <strong>The thesis:</strong> Instead of shipping a Wasm linear heap + UTF-8/UTF-16 trampoline at every JS boundary, map Rust's ownership &amp; type information from monomorphized MIR onto native JS objects, TypedArrays, and direct values — then use whole-program escape, alias, and provenance analyses in a <code>rustc</code>-free linker to specialize layouts (SoA columns, null niches, flat ABIs, <code>ByteStr</code>) and independently <em>prove</em> each transform before emitting JS.
+          </p>
+        </div>
+      </div>
+
+      <!-- KPI Metrics Grid -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-val">383k <span class="kpi-unit">LOC</span></div>
+          <div class="kpi-label">Safe Rust across 18 crates</div>
+          <div class="kpi-sub">Only <strong>11.9k LOC (3.1%)</strong> touches <code>rustc_private</code></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">23,708</div>
+          <div class="kpi-label">Differential parity tests</div>
+          <div class="kpi-sub">64 unmodified crates · <strong>0 release skips</strong> · witness-checked</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">292 <span class="kpi-unit">B</span></div>
+          <div class="kpi-label">Gzip-9 runtime floor</div>
+          <div class="kpi-sub">241 B Brotli · <strong>73×</strong> smaller than <code>js_of_ocaml</code></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">1.36–1.97×</div>
+          <div class="kpi-label">Brotli-11 vs LLVM <code>wasm32</code></div>
+          <div class="kpi-sub">Self-contained ESM · zero Wasm/bindgen glue</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">6.7–19.5×</div>
+          <div class="kpi-label">Median speed vs <code>wasm32</code></div>
+          <div class="kpi-sub">Bit-exact across Node (V8), Bun (JSC) &amp; Deno</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-val">31× <span class="kpi-unit">faster</span></div>
+          <div class="kpi-label">Zero-mint <code>ptr_align_mask</code></div>
+          <div class="kpi-sub">Lazy <code>_live_addrs</code> kills V8 FR OOM (0 MB delta)</div>
+        </div>
+      </div>
+
+      <!-- Indices Alignment Strip (Collapsible for live screen-share) -->
+      <details class="indices-strip" open>
+        <summary>
+          <span class="strip-title">
+            <span class="dot dot-violet"></span>
+            Presenter Note: Why This Maps Directly to Indices (Mandeep + Lorian)
+          </span>
+          <span class="strip-hint">click to hide during screen share</span>
+        </summary>
+        <div class="indices-grid">
+          <div class="indices-cell">
+            <div class="indices-k">Mandeep · PL &amp; Compilers</div>
+            <p>Dual-IR (<code>JIR-S</code> → <code>JIR-R</code> SSA), operational semantics interpreter (<code>rcgjs-interp</code>), proof-carrying witness replay, economic ABI planning, and <code>js_of_ocaml</code> relooper port.</p>
+          </div>
+          <div class="indices-cell">
+            <div class="indices-k">Lorian · Security &amp; Soundness</div>
+            <p>Fail-closed link diagnostics, <code>unsafe_code = "deny"</code>, cross-realm <code>WeakSet</code> abort isolation, poisoned <code>dealloc</code> UAF traps, <code>__proto__</code> hardening, and zero <code>eval</code>/<code>Function</code>.</p>
+          </div>
+          <div class="indices-cell">
+            <div class="indices-k">Web &amp; Browser Internals</div>
+            <p>Deep V8 (Node/Deno) &amp; JSC (Bun) runtime mechanics: hidden-class stability, Smi-safe <code>u32</code> fields, <code>FinalizationRegistry</code> GC cliffs, <code>TypedArray</code> views, and zero-copy FFI.</p>
+          </div>
+          <div class="indices-cell">
+            <div class="indices-k">CLI, DX &amp; AI-Assisted Craft</div>
+            <p><code>cargo-mires</code> isolates nightly behind <code>stable</code> Rust via <code>RUSTC_WRAPPER</code> + JSON output for agents; mechanical verification oracles keep human invariants ironclad.</p>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- SECTION 1: HOW IT WORKS (INTERACTIVE PIPELINE) -->
+    <section id="how-it-works" class="section">
+      <div class="section-head">
+        <span class="section-num">01</span>
+        <div>
+          <h2>TL;DR — This Is How It Works</h2>
+          <p class="section-desc">
+            Compilation splits cleanly across two executables so <code>rustc</code> handles parsing, borrow-checking, and monomorphization, while <code>jsc-link</code> sees the entire program at once with zero <code>rustc_private</code> dependency. <strong>Click any stage below to inspect its internals.</strong>
+          </p>
+        </div>
+      </div>
+
+      <!-- Interactive SVG Pipeline Diagram -->
+      <div class="diagram-shell">
+        <div class="diagram-toolbar">
+          <span class="diagram-hint">Interactive Architecture Blueprint — click any block</span>
+          <div class="diagram-legend">
+            <span><i class="swatch swatch-rust"></i>rustc_private (3.1%)</span>
+            <span><i class="swatch swatch-ir"></i>Binary IR &amp; Schema</span>
+            <span><i class="swatch swatch-cyan"></i>jsc-link Whole-Program (63.7%)</span>
+            <span><i class="swatch swatch-emerald"></i>Verification Gate</span>
+          </div>
+        </div>
+
+        <div class="svg-scroll">
+          <svg id="pipelineSvg" class="pipeline-svg" viewBox="0 0 1180 468" role="img" aria-label="Mires compilation pipeline diagram">
+            <defs>
+              <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8" />
+              </marker>
+              <marker id="arrowRust" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#FB923C" />
+              </marker>
+              <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399" />
+              </marker>
+              <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#A78BFA" />
+              </marker>
+              <linearGradient id="gradRust" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#F97316" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#F97316" stop-opacity="0.06" />
+              </linearGradient>
+              <linearGradient id="gradCyan" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.20" />
+                <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.05" />
+              </linearGradient>
+              <linearGradient id="gradEmerald" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#34D399" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#34D399" stop-opacity="0.06" />
+              </linearGradient>
+              <linearGradient id="gradViolet" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.20" />
+                <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.05" />
+              </linearGradient>
+            </defs>
+
+            <!-- Process Boundary Frames -->
+            <rect x="14" y="16" width="268" height="278" rx="14" class="zone-box zone-rust" />
+            <text x="28" y="38" class="zone-label zone-label-rust">PROCESS 1 · rustc dylib (11.9k)</text>
+
+            <rect x="306" y="16" width="634" height="436" rx="14" class="zone-box zone-cyan" />
+            <text x="322" y="38" class="zone-label zone-label-cyan">PROCESS 2 · jsc-link (244k LOC · zero rustc_private)</text>
+
+            <rect x="962" y="16" width="204" height="278" rx="14" class="zone-box zone-emerald" />
+            <text x="976" y="38" class="zone-label zone-label-emerald">EMITTED ARTIFACTS</text>
+
+            <!-- Node 1: Cargo / Rust Source -->
+            <g class="pipe-node" data-stage="frontend" tabindex="0" role="button" aria-label="Frontend rustc stage">
+              <rect x="28" y="56" width="240" height="94" rx="10" fill="url(#gradRust)" stroke="#FB923C" stroke-width="1.5" />
+              <text x="42" y="79" class="node-kicker fill-rust">1. FRONTEND &amp; SYSROOT</text>
+              <text x="42" y="100" class="node-title">rustc + mires-std</text>
+              <text x="42" y="120" class="node-sub">mires32-unwind · panic=unwind</text>
+              <text x="42" y="137" class="node-sub">22 core/alloc patches · Borrowck</text>
+            </g>
+
+            <!-- Node 2: Backend Encoder -->
+            <g class="pipe-node" data-stage="backend" tabindex="0" role="button" aria-label="Backend JIR-S encoder">
+              <rect x="28" y="176" width="240" height="100" rx="10" fill="url(#gradRust)" stroke="#FB923C" stroke-width="1.5" />
+              <text x="42" y="199" class="node-kicker fill-rust">2. CODEGEN BACKEND</text>
+              <text x="42" y="220" class="node-title">rustc_codegen_mires</text>
+              <text x="42" y="240" class="node-sub">MIR + TyCtxt → JIR-S (v29)</text>
+              <text x="42" y="257" class="node-sub">BoundaryKind · .d.mts · Manifest</text>
+            </g>
+
+            <!-- Artifact pill between Process 1 and 2 -->
+            <g class="pipe-node" data-stage="object" tabindex="0" role="button" aria-label="rcgjs-object binary format">
+              <rect x="28" y="316" width="240" height="114" rx="10" fill="url(#gradViolet)" stroke="#A78BFA" stroke-width="1.5" />
+              <text x="42" y="340" class="node-kicker fill-violet">SHARED CORE · 34.7k LOC</text>
+              <text x="42" y="362" class="node-title">rcgjs-object (.o / .rlib)</text>
+              <text x="42" y="383" class="node-sub">RCGJS\0 Format v31 · Postcard</text>
+              <text x="42" y="400" class="node-sub">S2 SipHash-128 + S3 Deflate</text>
+            </g>
+
+            <!-- Node 3: Phase A -->
+            <g class="pipe-node active" data-stage="phase-a" tabindex="0" role="button" aria-label="Phase A Load, DCE, SSA">
+              <rect x="324" y="56" width="286" height="106" rx="10" fill="url(#gradCyan)" stroke="#38BDF8" stroke-width="1.8" />
+              <text x="338" y="79" class="node-kicker fill-cyan">3. PHASE A · LOAD, DCE &amp; SSA</text>
+              <text x="338" y="100" class="node-title">Dedup → Reachability → JIR-R</text>
+              <text x="338" y="120" class="node-sub">NormalizedBody min-hash · Braun SSA</text>
+              <text x="338" y="136" class="node-sub">ValueDef vs CellDef · str_provenance</text>
+              <text x="338" y="151" class="node-sub">effects · heap · arena · byte_views</text>
+            </g>
+
+            <!-- Node 4: Phase B -->
+            <g class="pipe-node" data-stage="phase-b" tabindex="0" role="button" aria-label="Phase B Interprocedural Planning">
+              <rect x="638" y="56" width="284" height="106" rx="10" fill="url(#gradCyan)" stroke="#38BDF8" stroke-width="1.5" />
+              <text x="652" y="79" class="node-kicker fill-cyan">4. PHASE B · WHOLE-PROGRAM PLAN</text>
+              <text x="652" y="100" class="node-title">Repr, ABI &amp; Economic Plan</text>
+              <text x="652" y="120" class="node-sub">Wavefront inline · devirt · prune</text>
+              <text x="652" y="136" class="node-sub">SoA Vec · Null-Niche · NativeMap</text>
+              <text x="652" y="151" class="node-sub">PhysicalEvaluator flat ABI + slices</text>
+            </g>
+
+            <!-- Node 5: Phase C Opt + Witness -->
+            <g class="pipe-node" data-stage="phase-c" tabindex="0" role="button" aria-label="Phase C Per-function optimization and witnesses">
+              <rect x="638" y="210" width="284" height="106" rx="10" fill="url(#gradEmerald)" stroke="#34D399" stroke-width="1.5" />
+              <text x="652" y="233" class="node-kicker fill-emerald">5. PHASE C · OPT &amp; PROOF GATE</text>
+              <text x="652" y="254" class="node-title">PEA, Range BCE &amp; Witnesses</text>
+              <text x="652" y="274" class="node-sub">DCE ↔ PEA · slice_iter · range BCE</text>
+              <text x="652" y="290" class="node-sub">Func::verify + RCGJS_WITNESS_CHECK</text>
+              <text x="652" y="305" class="node-sub">Transactional ABI retry on decline</text>
+            </g>
+
+            <!-- Node 6: Structurizer + JS AST -->
+            <g class="pipe-node" data-stage="lowering" tabindex="0" role="button" aria-label="Structurizer and JS AST emission">
+              <rect x="324" y="210" width="286" height="106" rx="10" fill="url(#gradCyan)" stroke="#38BDF8" stroke-width="1.5" />
+              <text x="338" y="233" class="node-kicker fill-cyan">6. STRUCTURIZE &amp; LOWER TO JS</text>
+              <text x="338" y="254" class="node-title">structurizer → JS AST → Print</text>
+              <text x="338" y="274" class="node-sub">Relooper + dtree + Dispatch fallback</text>
+              <text x="338" y="290" class="node-sub">i64_pair · ByteStr · MarshalPool FFI</text>
+              <text x="338" y="305" class="node-sub">loop_opt · post_opt · link_dedup</text>
+            </g>
+
+            <!-- Node 7: Runtime Tree Shaker & Interp -->
+            <g class="pipe-node" data-stage="runtime" tabindex="0" role="button" aria-label="Tree-shaken runtime shim and interpreter oracle">
+              <rect x="324" y="344" width="598" height="90" rx="10" fill="url(#gradViolet)" stroke="#A78BFA" stroke-width="1.5" />
+              <text x="338" y="368" class="node-kicker fill-violet">COMPANION INFRASTRUCTURE</text>
+              <text x="338" y="390" class="node-title">Tree-Shaken runtime/shim.js (292 B floor) &amp; rcgjs-interp</text>
+              <text x="338" y="411" class="node-sub">ShimIndex jslex closure · Dual JIR-S/JIR-R oracle (run_body == run_func)</text>
+            </g>
+
+            <!-- Node 8: Artifacts -->
+            <g class="pipe-node" data-stage="artifacts" tabindex="0" role="button" aria-label="Output ESM artifacts">
+              <rect x="976" y="56" width="176" height="222" rx="10" fill="url(#gradEmerald)" stroke="#34D399" stroke-width="1.5" />
+              <text x="990" y="80" class="node-kicker fill-emerald">7. OUTPUT BUNDLE</text>
+              <text x="990" y="102" class="node-title">ES Modules</text>
+              <text x="990" y="128" class="node-sub">• app.mjs (ES2018+)</text>
+              <text x="990" y="148" class="node-sub">• inline/split __rt</text>
+              <text x="990" y="168" class="node-sub">• app.d.mts (strict TS)</text>
+              <text x="990" y="188" class="node-sub">• app.mjs.map (VLQ)</text>
+              <text x="990" y="208" class="node-sub">• js-chunk islands</text>
+              <text x="990" y="228" class="node-sub">• package.json (--npm)</text>
+              <text x="990" y="248" class="node-sub">• SHA-256 receipts</text>
+            </g>
+
+            <!-- Connectors -->
+            <line x1="148" y1="150" x2="148" y2="174" stroke="#FB923C" stroke-width="2" marker-end="url(#arrowRust)" />
+            <line x1="148" y1="276" x2="148" y2="314" stroke="#A78BFA" stroke-width="2" marker-end="url(#arrowViolet)" />
+            <!-- Object -> Phase A -->
+            <path d="M 268 372 L 294 372 L 294 109 L 322 109" fill="none" stroke="#38BDF8" stroke-width="2" class="flow-line" marker-end="url(#arrowCyan)" />
+            <!-- Phase A -> Phase B -->
+            <line x1="610" y1="109" x2="636" y2="109" stroke="#38BDF8" stroke-width="2" class="flow-line" marker-end="url(#arrowCyan)" />
+            <!-- Phase B -> Phase C -->
+            <line x1="780" y1="162" x2="780" y2="208" stroke="#34D399" stroke-width="2" class="flow-line" marker-end="url(#arrowEmerald)" />
+            <!-- Phase C -> Lowering -->
+            <line x1="638" y1="263" x2="612" y2="263" stroke="#38BDF8" stroke-width="2" class="flow-line" marker-end="url(#arrowCyan)" />
+            <!-- Transactional Retry Arc Phase C -> Phase A (dedicated middle corridor y=186) -->
+            <path d="M 684 210 L 684 186 L 467 186 L 467 164" fill="none" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowRust)" />
+            <rect x="488" y="175" width="182" height="20" rx="5" class="retry-pill" />
+            <text x="579" y="189" text-anchor="middle" class="retry-label">ABI decline → 1× retry</text>
+            <!-- Lowering -> Artifacts -->
+            <path d="M 467 316 L 467 332 L 950 332 L 950 167 L 974 167" fill="none" stroke="#34D399" stroke-width="2" class="flow-line" marker-end="url(#arrowEmerald)" />
+          </svg>
+        </div>
+
+        <!-- Live Inspector Panel for Selected Pipeline Stage -->
+        <div class="inspector-card" id="stageInspector" aria-live="polite">
+          <!-- Populated dynamically by index.js -->
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: INTERACTIVE CODE TRANSFORMATION WALKTHROUGH -->
+    <section id="code-walkthrough" class="section">
+      <div class="section-head">
+        <span class="section-num">02</span>
+        <div>
+          <h2>Walk Real Rust Through the Compiler</h2>
+          <p class="section-desc">
+            Step through how <strong>mires</strong> lowers concrete Rust idioms across JIR-S, JIR-R SSA, whole-program planners, and final JavaScript. Switch scenarios to see the optimizer earn its keep.
+          </p>
+        </div>
+      </div>
+
+      <div class="walkthrough-shell">
+        <div class="scenario-tabs" role="tablist" aria-label="Code walkthrough scenarios">
+          <button type="button" class="tab-btn active" data-scenario="soa" role="tab">1. Vec&lt;Point&gt; Loop → SoA + BCE</button>
+          <button type="button" class="tab-btn" data-scenario="ffi" role="tab">2. #[js_export] + Option&lt;&amp;T&gt; Niche</button>
+          <button type="button" class="tab-btn" data-scenario="provenance" role="tab">3. &amp;str Provenance + Bit-Tagged Ptr</button>
+        </div>
+
+        <div class="stepper-bar" id="stepperBar">
+          <!-- Populated by index.js -->
+        </div>
+
+        <div class="walkthrough-grid">
+          <div class="code-pane">
+            <div class="code-pane-head">
+              <span id="walkFileLabel" class="mono">input.rs</span>
+              <span id="walkStageBadge" class="badge badge-rust">Rust Source</span>
+            </div>
+            <pre class="code-block"><code id="walkCode"></code></pre>
+          </div>
+
+          <div class="explain-pane">
+            <h3 id="walkExplainTitle"></h3>
+            <p id="walkExplainBody"></p>
+            <ul id="walkBullets" class="check-list"></ul>
+            <div class="walk-nav">
+              <button type="button" class="btn-secondary" id="walkPrev">← Prev Stage</button>
+              <button type="button" class="btn-primary" id="walkNext">Next Stage →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: SPECIAL MOMENTS -->
+    <section id="special-moments" class="section">
+      <div class="section-head">
+        <span class="section-num">03</span>
+        <div>
+          <h2>TL;DR — The 8 "Special" Architectural Moments</h2>
+          <p class="section-desc">
+            The hardest PL, memory-model, runtime, and verification problems solved in <code>mires</code> — each framed as <strong>Problem → Naive Trap → Mires Architecture → Measured Result</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="filter-row" id="momentFilters">
+        <button type="button" class="chip active" data-filter="all">All (8)</button>
+        <button type="button" class="chip" data-filter="pl">PL &amp; IR</button>
+        <button type="button" class="chip" data-filter="memory">Memory Model</button>
+        <button type="button" class="chip" data-filter="verify">Verification</button>
+        <button type="button" class="chip" data-filter="perf">V8 / JSC Perf</button>
+        <button type="button" class="chip" data-filter="dx">FFI &amp; DX</button>
+      </div>
+
+      <div class="moments-grid" id="momentsGrid">
+        <!-- Populated by index.js -->
+      </div>
+    </section>
+
+    <!-- SECTION 4: MEMORY MODEL & REPRESENTATION EXPLORER -->
+    <section id="memory-model" class="section">
+      <div class="section-head">
+        <span class="section-num">04</span>
+        <div>
+          <h2>Rust → JS Memory &amp; Carrier Representation Explorer</h2>
+          <p class="section-desc">
+            No Wasm linear memory means every Rust type has a canonical <strong>Baseline</strong> JS carrier (used at exports &amp; pinned boundaries) and an <strong>Optimized</strong> carrier chosen when whole-program escape/alias proofs hold.
+          </p>
+        </div>
+      </div>
+
+      <div class="repr-explorer">
+        <div class="repr-sidebar" id="reprList" role="tablist" aria-label="Rust type categories">
+          <!-- Populated by index.js -->
+        </div>
+        <div class="repr-detail" id="reprDetail">
+          <!-- Populated by index.js with dynamic SVG memory diagram + baseline vs optimized comparison -->
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: BENCHMARKS & METRICS -->
+    <section id="benchmarks" class="section">
+      <div class="section-head">
+        <span class="section-num">05</span>
+        <div>
+          <h2>Real-Crate Benchmarks, Runtime Floor &amp; Codebase Anatomy</h2>
+          <p class="section-desc">
+            Authoritative numbers from <code>oracle/BENCHMARKS.md</code> (Apple M5, Node v26.8 / Bun 1.4.5 / Deno 2.9.8, 100% FNV-1a bit-exact checksum parity vs Native &amp; LLVM <code>wasm32</code>, <code>RCGJS_WITNESS_CHECK=1</code>) and <code>experiments/library-matrix/MATRIX.md</code>.
+          </p>
+        </div>
+      </div>
+
+      <div class="bench-tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-chart="bundle">Bundle Size vs wasm32</button>
+        <button type="button" class="tab-btn" data-chart="speed">Execution Speed &amp; Gains</button>
+        <button type="button" class="tab-btn" data-chart="floor">Runtime Floor (9 Compilers)</button>
+        <button type="button" class="tab-btn" data-chart="loc">383k LOC Crate Anatomy</button>
+      </div>
+
+      <div class="bench-stage">
+        <div class="chart-wrap">
+          <div class="chart-header">
+            <div>
+              <h3 id="chartTitle">Brotli-11 Bundle Size: Mires vs LLVM wasm32</h3>
+              <p id="chartSubtitle" class="chart-sub"></p>
+            </div>
+            <div id="chartBadges" class="chart-badges"></div>
+          </div>
+          <div class="canvas-box" id="chartContainer">
+            <canvas id="benchCanvas"></canvas>
+            <div id="chartFallback" class="chart-fallback hidden"></div>
+          </div>
+        </div>
+
+        <aside class="bench-insights" id="benchInsights">
+          <!-- Populated by index.js -->
+        </aside>
+      </div>
+
+      <!-- Compact GC Pressure Highlight -->
+      <div class="gc-callout">
+        <div class="gc-callout-head">
+          <span class="pill pill-emerald">V8 / JSC Case Study</span>
+          <h4>Solving the <code>_addr</code> <code>FinalizationRegistry</code> OOM Cliff</h4>
+        </div>
+        <div class="gc-stats">
+          <div class="gc-stat">
+            <div class="gc-metric">10M × <code>ptr_align_mask</code></div>
+            <div class="gc-before">Before: ~3.6 s · ~820 MB FR cells · 160 MB addr space</div>
+            <div class="gc-after">After: <strong>115 ms</strong> · <strong>0 MB</strong> heap growth · <strong>0 B</strong> addr space (<strong>31× faster</strong>)</div>
+          </div>
+          <div class="gc-stat">
+            <div class="gc-metric">5M × sync <code>rt.addr()</code></div>
+            <div class="gc-before">Before: ~1,822 ms · ~412 MB heap (V8 OOM at ~20M)</div>
+            <div class="gc-after">After: <strong>414 ms</strong> · <strong>6.8 MB</strong> delta · <code>_live_addrs === null</code> (<strong>60× less heap</strong>)</div>
+          </div>
+          <div class="gc-stat">
+            <div class="gc-metric">10M × Rust <code>align_offset</code> + <code>from_utf8</code></div>
+            <div class="gc-before">Before: 20M–30M addr mints → V8 fatal OOM</div>
+            <div class="gc-after">After: <strong>0 <code>__rt.addr(</code> calls</strong> · <code>_addrNext === 4096</code> (zero mints)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: VERIFICATION PYRAMID & HONEST BOUNDARIES -->
+    <section id="verification" class="section">
+      <div class="section-head">
+        <span class="section-num">06</span>
+        <div>
+          <h2>5-Layer Verification Architecture &amp; Honest Boundaries</h2>
+          <p class="section-desc">
+            A compiler that silently miscompiles is useless. <code>mires</code> enforces soundness through layered mechanical oracles and fails closed whenever a Rust construct leaves its semantic boundary.
+          </p>
+        </div>
+      </div>
+
+      <div class="verify-grid">
+        <div class="pyramid-card">
+          <h3>Correctness &amp; Soundness Stack</h3>
+          <div class="pyramid-layers" id="pyramidLayers">
+            <div class="pyr-layer pyr-5">
+              <div class="pyr-tag">Layer 5 · Real-World Oracle</div>
+              <div class="pyr-title">23,708 Continuous Differential Tests</div>
+              <p><strong>8,247</strong> 3-profile <code>coretests</code>/<code>alloctests</code>/<code>rustc-ui</code>/59-crate tests + <strong>15,254</strong> unmodified upstream crate tests across <strong>64 crates</strong> (0 release skips) + <strong>207</strong> Node/Bun/Deno FFI + strict <code>tsc</code> runs.</p>
+            </div>
+            <div class="pyr-layer pyr-4">
+              <div class="pyr-tag">Layer 4 · Differential Fuzzer</div>
+              <div class="pyr-title">9 Seed Families (a–i) vs LLVM wasm32</div>
+              <p>Generates defined-behavior <code>#![no_std]</code>/<code>alloc</code> Rust programs across all 12 int widths, unwind drops, niches, SoA, POD views, bit-tagged ptrs, and <code>fat_str</code>; runs 5 profiles vs LLVM + auto line-drop shrinker.</p>
+            </div>
+            <div class="pyr-layer pyr-3">
+              <div class="pyr-tag">Layer 3 · Proof-Carrying Opts</div>
+              <div class="pyr-title">RCGJS_WITNESS_CHECK=1 + Transactional Retry</div>
+              <p>Independent replay checkers verify constant folds, branch folds, arena/IV range bounds proofs, and invoke pruning. Failed proofs discard the rewrite; Phase C ABI declines trigger clean 1× empty-plan retry.</p>
+            </div>
+            <div class="pyr-layer pyr-2">
+              <div class="pyr-tag">Layer 2 · Operational Semantics</div>
+              <div class="pyr-title">rcgjs-interp (run_body == run_func)</div>
+              <p>Dual JIR-S &amp; JIR-R interpreters share one abstract heap, trap model, and event trace. <code>Canon</code> erases run-local <code>HeapId</code>s while preserving alias partitions and mut-pointee snapshots.</p>
+            </div>
+            <div class="pyr-layer pyr-1">
+              <div class="pyr-tag">Layer 1 · Structural &amp; Type Invariants</div>
+              <div class="pyr-title">unsafe_code = "deny" + Schema 29 Verifiers</div>
+              <p><code>Body::verify</code>, <code>TypeTable::verify</code>, <code>Func::verify</code> (including use-after-move checks on SSA <code>Move</code> ops), strict header/schema rejection (Format v31, Manifest v8), deterministic <code>BTreeMap</code> serialization.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="boundaries-card">
+          <h3>Documented Boundaries (Fail-Closed by Design)</h3>
+          <p class="boundaries-intro">
+            Rather than emitting broken JS on unsupported Rust patterns, any construct surviving whole-program DCE fails the link with the exact <strong>reachability chain from the entry point</strong>.
+          </p>
+          <ul class="boundary-list">
+            <li>
+              <strong>Flat C-style struct-prefix casts &amp; field byte offsets</strong>
+              <span>JS objects lack linear field addresses (blocks <code>unsafe-libyaml</code> / <code>serde_yaml_ng</code>; pure-Rust <code>yaml-rust2</code> passes 165/165 tests).</span>
+            </li>
+            <li>
+              <strong>Mixed-width heap-block packing (<code>ThinBox</code>) &amp; &gt;16 B align</strong>
+              <span>Heap blocks specialize to one element type on first cast; retyping a 4B header + mismatched-size tail in one allocation is refused.</span>
+            </li>
+            <li>
+              <strong><code>Rc::&lt;str&gt;::from_raw</code> &amp; custom non-slice/str/dyn tails</strong>
+              <span>Bare <code>*const str</code> carries no enclosing <code>RcInner</code> block reference (sized <code>Rc/Arc::from_raw</code> works via <code>__rt.field_ptr</code>).</span>
+            </li>
+            <li>
+              <strong>Misaligned raw pointer byte offsets (<code>__rt.thin</code>)</strong>
+              <span>Intentionally aborts loudly on misaligned raw byte offsets; integer <code>usize</code> low-bit tagging (<code>KIND_VEC = 1</code>) works cleanly via lazy <code>_live_addrs</code>.</span>
+            </li>
+            <li>
+              <strong>32-bit target (<code>mires32-unwind</code>), no OS/threads/SIMD</strong>
+              <span>Atomics lower to single-threaded ops; <code>f16</code>/<code>f128</code>, <code>simd_*</code>, <code>std::fs</code>/<code>std::net</code>/threads are outside JS host semantics.</span>
+            </li>
+          </ul>
+          <div class="honesty-note">
+            <strong>Why mention this upfront to Mandeep &amp; Lorian?</strong> Every PL &amp; security engineer immediately probes where the abstraction leaks. Showing an explicit, mechanically enforced boundary + zero silent miscompiles builds instant technical trust.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 7: INTERVIEW Q&A WAR ROOM -->
+    <section id="interview-qa" class="section">
+      <div class="section-head">
+        <span class="section-num">07</span>
+        <div>
+          <h2>Founder Interview War Room — Mandeep &amp; Lorian Q&amp;A</h2>
+          <p class="section-desc">
+            14 high-signal technical questions anticipated from <strong>Mandeep Cheema</strong> (PL, databases/distributed systems, Rust, performance) and <strong>Lorian Richmond</strong> (security, soundness, web/runtime isolation). Toggle <strong>Rehearsal Mode</strong> to hide answers and test yourself out loud.
+          </p>
+        </div>
+      </div>
+
+      <div class="qa-toolbar">
+        <div class="qa-filters" id="qaFilters">
+          <button type="button" class="chip active" data-qa-cat="all">All (14)</button>
+          <button type="button" class="chip" data-qa-cat="pl">Mandeep · PL &amp; Compilers</button>
+          <button type="button" class="chip" data-qa-cat="perf">Mandeep · Systems &amp; Perf</button>
+          <button type="button" class="chip" data-qa-cat="security">Lorian · Security &amp; Web</button>
+          <button type="button" class="chip" data-qa-cat="dx">DX, AI &amp; Indices Fit</button>
+        </div>
+
+        <div class="qa-actions">
+          <div class="search-wrap">
+            <input type="search" id="qaSearch" placeholder="Search questions (shortcut: /)" aria-label="Search questions" />
+          </div>
+          <label class="switch-label" title="Hide answers until clicked so you can rehearse aloud">
+            <input type="checkbox" id="rehearsalToggle" />
+            <span>Rehearsal Mode</span>
+          </label>
+          <button type="button" class="btn-secondary btn-sm" id="expandAllQa">Expand All</button>
+          <span class="mastery-pill" id="masteryCounter">0 / 14 rehearsed</span>
+        </div>
+      </div>
+
+      <div class="qa-list" id="qaList">
+        <!-- Populated dynamically by index.js -->
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>mires</strong> architecture dossier · verified directly from repository source (<code>JIR_SCHEMA = 29</code>, <code>FORMAT_VERSION = 31</code>, <code>MANIFEST_VERSION = 8</code>)
+      </div>
+      <div class="shortcuts-hint">
+        Shortcuts: <kbd>T</kbd> TL;DR · <kbd>L</kbd> Theme · <kbd>/</kbd> Search Q&amp;A
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

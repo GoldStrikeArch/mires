@@ -1,15 +1,12 @@
 //! Representation-neutral physical-call facts extracted from JIR-S bodies before decoding.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use serde::{Deserialize, Serialize};
 
 use super::normalize::reverse_postorder;
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::{
-    AssertMessage, BinaryOp, BlockId, Body, BodySemantic, Call, Callee, CastKind, FnBody, ItemId,
-    Local, LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
-    Terminator, TypeId,
+    AssertMessage, BinaryOp, Body, BodySemantic, Call, Callee, CastKind, FnBody, ItemId, LocalRole,
+    Operand, OperandKind, Place, Rvalue, Statement, StatementKind, Terminator, TypeId,
 };
 use crate::jir::types::{TypeKind, TypeTable};
 
@@ -41,20 +38,15 @@ impl PhysicalSummary {
             return None;
         };
 
-        let arguments: Vec<(LocalId, &Local)> = func
-            .locals
-            .iter_enumerated()
-            .filter(|(_, local)| local.role == LocalRole::Argument)
-            .collect();
-        let by_local: BTreeMap<LocalId, usize> = arguments
-            .iter()
-            .enumerate()
-            .map(|(index, (id, _))| (*id, index))
-            .collect();
-        let parameters = arguments
-            .iter()
-            .map(|(_, local)| PhysicalValueFacts::of_type(local.ty, types))
-            .collect();
+        let mut by_local = vec![None; func.locals.len()];
+        let mut parameters = Vec::new();
+        for (id, local) in func.locals.iter_enumerated() {
+            if local.role == LocalRole::Argument {
+                let index = parameters.len();
+                by_local[id.0 as usize] = Some(index);
+                parameters.push(PhysicalValueFacts::of_type(local.ty, types));
+            }
+        }
         let result = PhysicalValueFacts::of_type(func.signature.result, types);
         let mut scan = PhysicalScan {
             by_local,
@@ -82,12 +74,12 @@ impl PhysicalSummary {
         })
     }
 
-    /// Checks the summary schema, identity, body hash, and every derived fact, returning an
-    /// unforgeable [`ValidatedPhysicalSummary`] proof token on success.
-    pub fn validate(
+    /// Checks format, item identity, and `semantic_hash` against a checksummed object summary
+    /// without recomputing full body facts (O(1) proof for production linking; use [`Self::validate`]
+    /// under witness verification or untrusted inputs).
+    pub fn validate_header(
         &self,
         body: &Body,
-        types: &TypeTable,
         semantic_hash: Hash128,
     ) -> Result<ValidatedPhysicalSummary<'_>, PhysicalSummaryValidation> {
         if self.format != PHYSICAL_SUMMARY_FORMAT {
@@ -99,6 +91,21 @@ impl PhysicalSummary {
         if self.semantic_hash != semantic_hash {
             return Err(PhysicalSummaryValidation::Body);
         }
+        if !matches!(body, Body::Function(_)) {
+            return Err(PhysicalSummaryValidation::Facts);
+        }
+        Ok(ValidatedPhysicalSummary(self))
+    }
+
+    /// Checks the summary schema, identity, body hash, and every derived fact, returning an
+    /// unforgeable [`ValidatedPhysicalSummary`] proof token on success.
+    pub fn validate(
+        &self,
+        body: &Body,
+        types: &TypeTable,
+        semantic_hash: Hash128,
+    ) -> Result<ValidatedPhysicalSummary<'_>, PhysicalSummaryValidation> {
+        let _ = self.validate_header(body, semantic_hash)?;
         if Some(self) != PhysicalSummary::of(body, types, semantic_hash).as_ref() {
             return Err(PhysicalSummaryValidation::Facts);
         }
@@ -107,8 +114,8 @@ impl PhysicalSummary {
 }
 
 /// Unforgeable proof token witnessing that a [`PhysicalSummary`] passed
-/// [`PhysicalSummary::validate`] against a decoded [`Body`], [`TypeTable`], and normalized
-/// semantic hash.
+/// [`PhysicalSummary::validate`] or [`PhysicalSummary::validate_header`] against a decoded
+/// [`Body`] and normalized semantic hash.
 ///
 /// The inner reference is private, so ABI planners that take `ValidatedPhysicalSummary<'_>`
 /// cannot accidentally consume an unvalidated or stale summary:
@@ -337,7 +344,7 @@ enum PhysicalUse {
 }
 
 struct PhysicalScan<'a> {
-    by_local: BTreeMap<LocalId, usize>,
+    by_local: Vec<Option<usize>>,
     parameters: Vec<PhysicalValueFacts>,
     calls: Vec<PhysicalCallFacts>,
     boundary: PhysicalBoundaryFacts,
@@ -346,9 +353,14 @@ struct PhysicalScan<'a> {
 
 impl PhysicalScan<'_> {
     fn body(&mut self, body: &Body, func: &FnBody) {
-        let reachable: BTreeSet<BlockId> = reverse_postorder(body).into_iter().collect();
+        let mut reachable = vec![false; func.blocks.len()];
+        for block_id in reverse_postorder(body) {
+            if let Some(slot) = reachable.get_mut(block_id.0 as usize) {
+                *slot = true;
+            }
+        }
         for (block_id, block) in func.blocks.iter_enumerated() {
-            if !reachable.contains(&block_id) {
+            if !reachable[block_id.0 as usize] {
                 continue;
             }
             for statement in &block.statements {
@@ -548,7 +560,7 @@ impl PhysicalScan<'_> {
     }
 
     fn place(&mut self, place: &Place, use_: PhysicalUse) {
-        let Some(index) = self.by_local.get(&place.local).copied() else {
+        let Some(index) = self.by_local.get(place.local.0 as usize).copied().flatten() else {
             return;
         };
         let facts = &mut self.parameters[index];
@@ -581,7 +593,104 @@ impl PhysicalScan<'_> {
             _ => return None,
         };
         self.by_local
-            .get(&place.local)
-            .and_then(|index| u16::try_from(*index).ok())
+            .get(place.local.0 as usize)
+            .copied()
+            .flatten()
+            .and_then(|index| u16::try_from(index).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index_vec::IndexVec;
+    use crate::jir::interns::Interns;
+    use crate::jir::semantic::{
+        AbiSignature, BasicBlock, DefinitionId, Local, Signature, StaticBody, Terminator,
+    };
+    use crate::jir::summary::semantic_hash;
+
+    fn sample_item(n: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: u128::from(n),
+        }
+    }
+
+    fn sample_fn_body(id: ItemId) -> Body {
+        let i32_ty = TypeId(3);
+        Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: i32_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: i32_ty,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        })
+    }
+
+    #[test]
+    fn validate_header_checks_format_item_hash_and_function_body() {
+        let interns = Interns::new();
+        let body = sample_fn_body(sample_item(1));
+        let hash = semantic_hash(&body, &interns);
+        let summary = PhysicalSummary::of(&body, &interns.types, hash).expect("fn physical");
+
+        let validated = summary
+            .validate_header(&body, hash)
+            .expect("valid header passes O(1) validation");
+        assert_eq!(validated.summary(), &summary);
+
+        let mut bad_format = summary.clone();
+        bad_format.format += 1;
+        assert_eq!(
+            bad_format.validate_header(&body, hash),
+            Err(PhysicalSummaryValidation::Format)
+        );
+
+        let mut bad_item = summary.clone();
+        bad_item.item = sample_item(2);
+        assert_eq!(
+            bad_item.validate_header(&body, hash),
+            Err(PhysicalSummaryValidation::Item)
+        );
+
+        assert_eq!(
+            summary.validate_header(&body, Hash128::of(b"different body")),
+            Err(PhysicalSummaryValidation::Body)
+        );
+
+        let static_body = Body::Static(StaticBody {
+            item: sample_item(1),
+            ty: TypeId(3),
+            init: crate::jir::semantic::ConstTree::Unit,
+            mutable: false,
+        });
+        assert_eq!(
+            summary.validate_header(&static_body, hash),
+            Err(PhysicalSummaryValidation::Facts)
+        );
     }
 }

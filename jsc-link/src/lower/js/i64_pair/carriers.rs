@@ -312,7 +312,7 @@ pub fn const_i32(expr: &Expr) -> Option<i32> {
 pub fn is_trivial(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Undefined
+        Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Undefined
     )
 }
 

@@ -8,6 +8,7 @@ use crate::analysis::effects::{Purity, Summaries};
 use crate::analysis::param_use::{self, ParamKind, ParamUse, WrittenFields};
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs::{self, RefScan};
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
 use crate::jir::repr::{
@@ -431,15 +432,15 @@ impl PlannedAbi {
             return;
         };
         let producer = table.get(name).map(|item| item.crate_name.as_str());
-        let caller_crates: BTreeSet<String> = callers
+        let caller_crates: BTreeSet<&str> = callers
             .iter()
             .filter_map(|caller| table.get(caller))
-            .map(|item| item.crate_name.clone())
+            .map(|item| item.crate_name.as_str())
             .collect();
         record.cross_crate.caller_count = callers.len().min(u32::MAX as usize) as u32;
         record.cross_crate.crosses_crate =
-            producer.is_some_and(|producer| caller_crates.iter().any(|caller| caller != producer));
-        record.cross_crate.caller_crates = caller_crates.into_iter().collect();
+            producer.is_some_and(|producer| caller_crates.iter().any(|caller| *caller != producer));
+        record.cross_crate.caller_crates = caller_crates.into_iter().map(str::to_owned).collect();
     }
 
     fn summary_validated(&self, name: &JsName) -> bool {
@@ -693,7 +694,6 @@ impl AbiPlan {
     }
 
     /// Read-only access to the flat signature map.
-    #[cfg(test)]
     pub(crate) fn flat_map(&self) -> &BTreeMap<ItemId, FlatSig> {
         &self.flat
     }
@@ -1179,7 +1179,7 @@ impl AbiPlan {
     fn rewrite_entries<'a>(
         &self,
         funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-        lookup_types: impl Fn(&JsName) -> Option<&'a TypeTable>,
+        lookup_types: impl Fn(&JsName) -> Option<&'a TypeTable> + Sync,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> {
         if self.flat.is_empty() {
             return funcs
@@ -1187,70 +1187,97 @@ impl AbiPlan {
                 .map(|(name, entry)| (name, entry.map(VerifiedFunc::into_abi_rewritten_unchanged)))
                 .collect();
         }
-        funcs
-            .into_iter()
-            .map(|(name, entry)| {
-                let vf = match entry {
-                    Ok(vf) => vf,
-                    Err(decline) => return (name, Err(decline)),
-                };
-                let sites = self.site_retargets.get(&name);
-                let callee_sig = (self.names.get(&vf.item) == Some(&name))
-                    .then(|| self.flat.get(&vf.item))
-                    .flatten();
-                let is_touched = self.touched.contains(&name);
-                if sites.is_none() && callee_sig.is_none() && !is_touched {
-                    return (name, Ok(vf.into_abi_rewritten_unchanged()));
+        let mut out: BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>> =
+            BTreeMap::new();
+        let mut to_rewrite: Vec<(JsName, VerifiedFunc<PreAbi>)> = Vec::new();
+        for (name, entry) in funcs {
+            let vf = match entry {
+                Ok(vf) => vf,
+                Err(decline) => {
+                    out.insert(name, Err(decline));
+                    continue;
                 }
-                let Some(types) = lookup_types(&name) else {
-                    return (
-                        name,
-                        Err(Decline::Lower(LowerDecline::Other {
-                            op: OpClass::Region,
-                            detail: "plan/abi_flat: missing type table for rewritten function"
-                                .to_owned(),
-                        })),
-                    );
-                };
-                let carriers = vf.carrier_policy();
-                let verified = vf
-                    .try_rewrite_to_abi(types, carriers, |func| {
-                        // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
-                        // `rewrite_callee_with` prepends entry ops into block 0, so
-                        // `(block_id, op_idx)` indices match `plan_excluding` 1-to-1.
-                        if let Some(sites) = sites {
-                            for (block_id, block) in func.blocks.iter_enumerated_mut() {
-                                for (op_idx, mut op) in block.all_ops_mut().enumerate() {
-                                    if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
-                                        if let Some(ThrowingOpMut::Call {
-                                            callee: RCallee::Direct { item, .. },
-                                            ..
-                                        }) = op.as_throwing_mut()
-                                        {
-                                            *item = target_item;
-                                        }
+            };
+            let needs_rewrite = self.site_retargets.contains_key(&name)
+                || (self.names.get(&vf.item) == Some(&name) && self.flat.contains_key(&vf.item))
+                || self.touched.contains(&name);
+            if needs_rewrite {
+                to_rewrite.push((name, vf));
+            } else {
+                out.insert(name, Ok(vf.into_abi_rewritten_unchanged()));
+            }
+        }
+        let rewrite_one = |(name, vf): (JsName, VerifiedFunc<PreAbi>)| {
+            let sites = self.site_retargets.get(&name);
+            let callee_sig = (self.names.get(&vf.item) == Some(&name))
+                .then(|| self.flat.get(&vf.item))
+                .flatten();
+            let is_touched = self.touched.contains(&name);
+            let Some(types) = lookup_types(&name) else {
+                return (
+                    name,
+                    Err(Decline::Lower(LowerDecline::Other {
+                        op: OpClass::Region,
+                        detail: "plan/abi_flat: missing type table for rewritten function"
+                            .to_owned(),
+                    })),
+                );
+            };
+            let carriers = vf.carrier_policy();
+            let verified = vf
+                .try_rewrite_to_abi(types, carriers, |func| {
+                    // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
+                    // `rewrite_callee_with` prepends entry ops into block 0, so
+                    // `(block_id, op_idx)` indices match `plan_excluding` 1-to-1.
+                    if let Some(sites) = sites {
+                        for (block_id, block) in func.blocks.iter_enumerated_mut() {
+                            for (op_idx, mut op) in block.all_ops_mut().enumerate() {
+                                if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
+                                    if let Some(ThrowingOpMut::Call {
+                                        callee: RCallee::Direct { item, .. },
+                                        ..
+                                    }) = op.as_throwing_mut()
+                                    {
+                                        *item = target_item;
                                     }
                                 }
                             }
                         }
-                        if let Some(sig) = callee_sig {
-                            rewrite_callee_with(func, sig, Some(types));
-                        }
-                        if is_touched {
-                            rewrite_calls(func, self, Some(types));
-                            unbox_scalar_ref_cells(func, types);
-                        }
+                    }
+                    if let Some(sig) = callee_sig {
+                        rewrite_callee_with(func, sig, Some(types));
+                    }
+                    if is_touched {
+                        rewrite_calls(func, self, Some(types));
+                        unbox_scalar_ref_cells(func, types);
+                    }
+                })
+                .map(|(verified, ())| verified)
+                .map_err(|err| {
+                    Decline::Lower(LowerDecline::Other {
+                        op: OpClass::Region,
+                        detail: format!("plan/abi_flat: {err}"),
                     })
-                    .map(|(verified, ())| verified)
-                    .map_err(|err| {
-                        Decline::Lower(LowerDecline::Other {
-                            op: OpClass::Region,
-                            detail: format!("plan/abi_flat: {err}"),
-                        })
-                    });
-                (name, verified)
-            })
-            .collect()
+                });
+            (name, verified)
+        };
+        if to_rewrite.len() >= 64 && crate::par::num_threads() > 1 {
+            to_rewrite.sort_by(|(na, fa), (nb, fb)| {
+                fb.blocks
+                    .len()
+                    .cmp(&fa.blocks.len())
+                    .then_with(|| na.cmp(nb))
+            });
+            for (name, verified) in crate::par::map_owned(to_rewrite, rewrite_one) {
+                out.insert(name, verified);
+            }
+        } else {
+            for entry in to_rewrite {
+                let (name, verified) = rewrite_one(entry);
+                out.insert(name, verified);
+            }
+        }
+        out
     }
 
     /// Rewrites every flat callee and caller present in `funcs`, resolving type tables from
@@ -1294,14 +1321,18 @@ pub(super) fn type_table<'a>(
 }
 
 /// Validates the eager physical summary against the decoded body before a planner may consume it.
-fn physical_evidence<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    name: &JsName,
+///
+/// Under witness verification (`full_verify == true`), recomputes the normalized semantic hash and
+/// full physical summary facts. In production linking over checksummed objects, validates the
+/// header (`format`, `item`, `semantic_hash`, and function-body kind) in O(1).
+fn physical_evidence_for_item<'a>(
+    item: Option<&'a LinkItem>,
+    full_verify: bool,
 ) -> (
     CrossCrateEvidence,
     Result<summary::ValidatedPhysicalSummary<'a>, AbiReason>,
 ) {
-    let Some(item) = table.get(name) else {
+    let Some(item) = item else {
         return (CrossCrateEvidence::default(), Err(AbiReason::SummaryItem));
     };
     let mut evidence = CrossCrateEvidence {
@@ -1322,8 +1353,16 @@ fn physical_evidence<'a>(
     let Some(interns) = item.jir.interns() else {
         return (evidence, Err(AbiReason::SummaryInternsUnavailable));
     };
-    let semantic_hash = summary::semantic_hash(body, interns);
-    match physical.validate(body, &interns.types, semantic_hash) {
+    let validation = if full_verify {
+        let semantic_hash = summary::semantic_hash(body, interns);
+        physical.validate(body, &interns.types, semantic_hash)
+    } else {
+        let Some(summary_hash) = index.semantic_hash() else {
+            return (evidence, Err(AbiReason::SummaryMissing));
+        };
+        physical.validate_header(body, summary_hash)
+    };
+    match validation {
         Ok(validated) => {
             evidence.mark_validated(validated);
             (evidence, Ok(validated))
@@ -1395,18 +1434,23 @@ impl AbiPlan {
         let chunked = crate::link::is_chunked(opts, table);
         let allow_sentinel = optimized && !chunked;
 
-        record_physical_summaries(
-            table,
-            funcs,
-            allow_sentinel,
-            op_policy,
-            opaque_types,
-            &mut plan,
-        );
+        crate::profile::time("abi_flat.physical_summaries", || {
+            record_physical_summaries(
+                table,
+                funcs,
+                allow_sentinel,
+                op_policy,
+                opaque_types,
+                &mut plan,
+            );
+        });
         let mut effective_excluded = excluded.clone();
-        let call_scan =
-            scan_program_refs_and_callers(table, funcs, &mut effective_excluded, &mut plan);
-        let potential_params = build_potential_params(table, funcs, opaque_types);
+        let call_scan = crate::profile::time("abi_flat.scan_refs", || {
+            scan_program_refs_and_callers(table, funcs, &mut effective_excluded, &mut plan)
+        });
+        let potential_params = crate::profile::time("abi_flat.potential_params", || {
+            build_potential_params(table, funcs, opaque_types)
+        });
         let owned_effects;
         let effects = match precomputed_effects {
             Some(summaries) => summaries,
@@ -1416,74 +1460,85 @@ impl AbiPlan {
             }
         };
 
-        let mut candidates = build_candidates(
-            &CandidateBuildCx {
-                table,
-                funcs,
-                opts,
-                excluded: &effective_excluded,
-                allow_sentinel,
-                op_policy,
-                opaque_types,
-                call_scan: &call_scan,
-                potential_params: &potential_params,
-                effects,
-            },
-            &mut plan,
-        );
-        prune_isolated_tagged(&mut candidates, optimized);
+        let mut candidates = crate::profile::time("abi_flat.candidates", || {
+            build_candidates(
+                &CandidateBuildCx {
+                    table,
+                    funcs,
+                    opts,
+                    excluded: &effective_excluded,
+                    allow_sentinel,
+                    op_policy,
+                    opaque_types,
+                    call_scan: &call_scan,
+                    potential_params: &potential_params,
+                    effects,
+                },
+                &mut plan,
+            )
+        });
+        let mut pool = crate::profile::time("abi_flat.solve", || {
+            prune_isolated_tagged(&mut candidates, optimized);
 
-        let flat = solve_params_and_written_masks(
-            table,
-            &call_scan.callers,
-            opaque_types,
-            &mut candidates,
-        );
-        let mut pool = NamePool::from_table(table);
-        materialize_flat_candidates(
-            candidates,
-            &flat,
-            &call_scan.callers,
-            &call_scan.result_used,
-            &mut pool,
-            &mut plan,
-        );
+            let flat = solve_params_and_written_masks(
+                table,
+                &call_scan.callers,
+                opaque_types,
+                &mut candidates,
+            );
+            let mut pool = NamePool::from_table(table);
+            materialize_flat_candidates(
+                candidates,
+                &flat,
+                &call_scan.callers,
+                &call_scan.result_used,
+                &mut pool,
+                &mut plan,
+            );
+            pool
+        });
 
         // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
         // `OptimizerMode::On` + `js-str=bytes`. Runs before `finalize_generated_names` so ByteStr
         // clones inherit any regular `abi_flat` direct-call retargets automatically.
-        bstr_abi::augment_plan(
-            BstrAugmentCx {
-                table,
-                funcs,
-                opts,
-                excluded: &effective_excluded,
-                ineligible: &call_scan.ineligible,
-                pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                fat_str: op_policy.fat_str,
-            },
-            &mut pool,
-            &mut plan,
-        );
+        crate::profile::time("abi_flat.bstr_abi", || {
+            bstr_abi::augment_plan(
+                BstrAugmentCx {
+                    table,
+                    funcs,
+                    opts,
+                    excluded: &effective_excluded,
+                    ineligible: &call_scan.ineligible,
+                    pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+                    fat_str: op_policy.fat_str,
+                },
+                &mut pool,
+                &mut plan,
+            );
+        });
 
         // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
         if optimized {
-            specialize_zero_offset_slices(
-                ZeroOffsetContext {
-                    table,
-                    funcs,
-                    excluded: &effective_excluded,
-                    non_call_named: &call_scan.scan.named,
-                    ineligible: &call_scan.ineligible,
-                    pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                    chunked,
-                    native_vec_enabled: op_policy.native_vec,
-                },
-                &mut plan,
-            );
+            crate::profile::time("abi_flat.zero_offset", || {
+                specialize_zero_offset_slices(
+                    ZeroOffsetContext {
+                        table,
+                        funcs,
+                        excluded: &effective_excluded,
+                        non_call_named: &call_scan.scan.named,
+                        ineligible: &call_scan.ineligible,
+                        pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+                        chunked,
+                        native_vec_enabled: op_policy.native_vec,
+                    },
+                    &mut plan,
+                );
+            });
         }
 
-        plan.finalize_generated_names(&mut pool)
+        crate::profile::time("abi_flat.finalize", || {
+            plan.finalize_generated_names(&mut pool)
+        })
     }
 }
 
@@ -1495,49 +1550,162 @@ fn record_physical_summaries<F: Borrow<Func>>(
     opaque_types: Option<&BTreeSet<TypeId>>,
     plan: &mut PlannedAbi,
 ) {
-    for (name, func) in funcs {
-        let aggregate_body = table
-            .get(name)
+    let full_verify = crate::opt::witness::enabled();
+    let entries: Vec<(&JsName, Result<&Func, &Decline>)> = funcs
+        .iter()
+        .map(|(name, res)| (name, res.as_ref().map(Borrow::borrow)))
+        .collect();
+    let eval_one = |&(name, func): &(&JsName, Result<&Func, &Decline>)| {
+        let item = table.get(name);
+        let aggregate_body = item
             .and_then(|item| item.jir.summary())
             .is_some_and(|summary| summary.class().contains(ItemClass::AGGREGATE));
-        let item_intercepted_standard = matches!(
-            table
-                .get(name)
-                .and_then(|item| item.jir.body())
-                .and_then(|body| body.semantic()),
-            Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
-        );
-        let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
-            let func: &Func = func.borrow();
-            type_table(table, name).is_some_and(|types| {
-                func.params().iter().any(|param| {
+        let aggregate = aggregate_body
+            || func.ok().is_some_and(|func| {
+                let Some(types) = item
+                    .and_then(|item| item.jir.interns())
+                    .map(|interns| &interns.types)
+                else {
+                    return false;
+                };
+                if func.params().iter().any(|param| {
                     let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty).is_some()
                         || flat_param_with_opaque(Some(func), types, ty, true, opaque_types)
                             .is_some()
-                }) || flat_result_with_opaque(
+                }) {
+                    return true;
+                }
+                let item_intercepted_standard = matches!(
+                    item.and_then(|item| item.jir.body())
+                        .and_then(|body| body.semantic()),
+                    Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
+                );
+                flat_result_with_opaque(
                     types,
                     func.sig.result,
                     allow_sentinel && !item_intercepted_standard,
                     opaque_types,
                 )
                 .is_some()
-            })
-        });
-        if !aggregate_body && !aggregate_signature {
+            });
+        if !aggregate {
+            return None;
+        }
+        let (evidence, validation) = physical_evidence_for_item(item, full_verify);
+        let reason = match func {
+            Ok(_) => validation.err(),
+            Err(decline) => Some(AbiReason::from_code(decline.code())),
+        };
+        Some((evidence, reason))
+    };
+    let evaluated = if entries.len() > 32 && crate::par::num_threads() > 1 {
+        crate::par::map(&entries, eval_one)
+    } else {
+        entries.iter().map(eval_one).collect()
+    };
+    for ((name, _), result) in entries.into_iter().zip(evaluated) {
+        let Some((evidence, reason)) = result else {
             continue;
-        }
-        let (evidence, validation) = physical_evidence(table, name);
+        };
         plan.record_evidence(name, evidence);
-        match func {
-            Ok(_) => match validation {
-                Ok(_validated) => {
-                    plan.consider_mut(name, AbiReason::NoPhysicalShape);
-                }
-                Err(reason) => plan.record_reason(name, reason),
-            },
-            Err(decline) => plan.record_reason(name, AbiReason::from_code(decline.code())),
+        match reason {
+            None => {
+                plan.consider_mut(name, AbiReason::NoPhysicalShape);
+            }
+            Some(reason) => plan.record_reason(name, reason),
         }
+    }
+}
+
+struct FuncScanResult {
+    scan: RefScan,
+    callees: Vec<ItemId>,
+    excluded: Vec<ItemId>,
+    result_used: Vec<ItemId>,
+    invoke_call_sites: Vec<ItemId>,
+    unmodeled_refs: Vec<ItemId>,
+    caller_location: bool,
+}
+
+fn scan_one_func(
+    name: &JsName,
+    func: &Func,
+    table: &BTreeMap<JsName, LinkItem>,
+    by_name: &BTreeMap<&str, ItemId>,
+) -> FuncScanResult {
+    let link_item = table.get(name);
+    let types = link_item
+        .and_then(|item| item.jir.interns())
+        .map(|interns| &interns.types);
+    let mut scan = RefScan::default();
+    let mut callees = Vec::new();
+    let mut excluded = Vec::new();
+    let mut result_used = Vec::new();
+    let mut invoke_call_sites = Vec::new();
+
+    for block in &func.blocks {
+        for (op_index, op) in block.all_ops().enumerate() {
+            refs::scan_op(func, op, types, &mut scan);
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                args,
+                semantic,
+                ..
+            } = &op.kind
+            {
+                if semantic.is_host() {
+                    continue;
+                }
+                let is_fmt_site = matches!(
+                    semantic,
+                    CallSemantic::Standard(op)
+                        if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(*op)
+                );
+                let has_non_baseline_arg = args.iter().any(|&arg| {
+                    func.values
+                        .get(arg)
+                        .is_some_and(|def| def.carrier != Carrier::Baseline)
+                });
+                if is_fmt_site || has_non_baseline_arg {
+                    excluded.push(*item);
+                }
+                callees.push(*item);
+                if op.result.is_some() {
+                    result_used.push(*item);
+                }
+                if block.is_invoke_op(op_index) {
+                    invoke_call_sites.push(*item);
+                }
+            }
+        }
+    }
+
+    callees.sort_unstable();
+    callees.dedup();
+
+    // A lowered item whose baseline text names a candidate without a modeled JIR direct call
+    // keeps that candidate ineligible so the two lowerings cannot disagree.
+    let mut unmodeled_refs = Vec::new();
+    if let Some(item) = link_item {
+        for referenced in &item.refs {
+            let Some(id) = by_name.get(referenced.as_str()) else {
+                continue;
+            };
+            if callees.binary_search(id).is_err() {
+                unmodeled_refs.push(*id);
+            }
+        }
+    }
+
+    FuncScanResult {
+        scan,
+        callees,
+        excluded,
+        result_used,
+        invoke_call_sites,
+        unmodeled_refs,
+        caller_location: func.sig.abi.caller_location,
     }
 }
 
@@ -1547,9 +1715,13 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     excluded: &mut BTreeSet<ItemId>,
     plan: &mut PlannedAbi,
 ) -> ProgramCallScan {
-    let lowered: BTreeMap<ItemId, &JsName> = funcs
+    let entries: Vec<(&JsName, &Func)> = funcs
         .iter()
-        .filter_map(|(name, func)| Some((func.as_ref().ok()?.borrow().item, name)))
+        .filter_map(|(name, func)| Some((name, func.as_ref().ok()?.borrow())))
+        .collect();
+    let lowered: BTreeMap<ItemId, &JsName> = entries
+        .iter()
+        .map(|&(name, func)| (func.item, name))
         .collect();
     let by_name: BTreeMap<&str, ItemId> = lowered
         .iter()
@@ -1559,54 +1731,43 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     let mut scan = RefScan::default();
     scan.named
         .extend(refs::named_by_unlowered(table, funcs, &by_name));
+
+    let per_func = if entries.len() > 32 && crate::par::num_threads() > 1 {
+        crate::par::map(&entries, |&(name, func)| {
+            scan_one_func(name, func, table, &by_name)
+        })
+    } else {
+        entries
+            .iter()
+            .map(|&(name, func)| scan_one_func(name, func, table, &by_name))
+            .collect()
+    };
+
     let mut callers: BTreeMap<ItemId, BTreeSet<JsName>> = BTreeMap::new();
     let mut result_used: BTreeSet<ItemId> = BTreeSet::new();
     let mut pinned_by_tracked_caller: BTreeSet<ItemId> = BTreeSet::new();
     let mut invoke_call_sites: BTreeSet<ItemId> = BTreeSet::new();
+    let mut unmodeled_refs: BTreeSet<ItemId> = BTreeSet::new();
 
-    for (name, func) in funcs {
-        let Ok(func) = func else { continue };
-        let func: &Func = func.borrow();
-        let types = type_table(table, name);
-        for block in &func.blocks {
-            for (op_index, op) in block.all_ops().enumerate() {
-                refs::scan_op(func, op, types, &mut scan);
-                if let OpKind::Call {
-                    callee: RCallee::Direct { item, .. },
-                    args,
-                    semantic,
-                    ..
-                } = &op.kind
-                {
-                    if semantic.is_host() {
-                        continue;
-                    }
-                    let is_fmt_site = matches!(
-                        semantic,
-                        CallSemantic::Standard(op)
-                            if crate::lower::semantic_ops::fmt_kernel::is_format_machinery(*op)
-                    );
-                    let has_non_baseline_arg = args.iter().any(|&arg| {
-                        func.values
-                            .get(arg)
-                            .is_some_and(|def| def.carrier != Carrier::Baseline)
-                    });
-                    if is_fmt_site || has_non_baseline_arg {
-                        excluded.insert(*item);
-                    }
-                    callers.entry(*item).or_default().insert(name.clone());
-                    if op.result.is_some() {
-                        result_used.insert(*item);
-                    }
-                    if func.sig.abi.caller_location {
-                        pinned_by_tracked_caller.insert(*item);
-                    }
-                    if block.is_invoke_op(op_index) {
-                        invoke_call_sites.insert(*item);
-                    }
-                }
-            }
+    for ((name, _), res) in entries.into_iter().zip(per_func) {
+        scan.named.extend(res.scan.named);
+        scan.dropped.extend(res.scan.dropped);
+        for (ty, targets) in res.scan.fn_pointer_targets {
+            scan.fn_pointer_targets
+                .entry(ty)
+                .or_default()
+                .extend(targets);
         }
+        excluded.extend(res.excluded);
+        for callee in &res.callees {
+            callers.entry(*callee).or_default().insert(name.clone());
+        }
+        if res.caller_location {
+            pinned_by_tracked_caller.extend(res.callees);
+        }
+        result_used.extend(res.result_used);
+        invoke_call_sites.extend(res.invoke_call_sites);
+        unmodeled_refs.extend(res.unmodeled_refs);
     }
 
     for (item, item_callers) in &callers {
@@ -1617,22 +1778,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
 
     let mut ineligible = scan.ineligible();
     ineligible.extend(excluded.iter().copied());
-
-    // A lowered item whose baseline text names a candidate without a modeled JIR direct call
-    // keeps that candidate ineligible so the two lowerings cannot disagree.
-    for (name, item) in table {
-        if !funcs.get(name).is_some_and(Result::is_ok) {
-            continue;
-        }
-        for referenced in &item.refs {
-            let Some(id) = by_name.get(referenced.as_str()) else {
-                continue;
-            };
-            if !callers.get(id).is_some_and(|set| set.contains(name)) {
-                ineligible.insert(*id);
-            }
-        }
-    }
+    ineligible.extend(unmodeled_refs);
 
     ProgramCallScan {
         scan,
@@ -1649,27 +1795,37 @@ fn build_potential_params<F: Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> BTreeMap<ItemId, Vec<Option<FlatParam>>> {
-    funcs
+    let entries: Vec<(&JsName, &Func)> = funcs
         .iter()
-        .filter_map(|(name, func)| {
-            let func: &Func = func.as_ref().ok()?.borrow();
-            let types = type_table(table, name)?;
-            let shapes = func
-                .params()
-                .iter()
-                .map(|param| {
-                    if func.values[*param].carrier != Carrier::Baseline {
-                        return None;
-                    }
-                    let ty = func.values[*param].ty;
-                    slice_param(func, types, *param, ty).or_else(|| {
-                        flat_param_with_opaque(Some(func), types, ty, true, opaque_types)
-                    })
-                })
-                .collect();
-            Some((func.item, shapes))
-        })
-        .collect()
+        .filter_map(|(name, func)| Some((name, func.as_ref().ok()?.borrow())))
+        .collect();
+    let build_one = |&(name, func): &(&JsName, &Func)| {
+        let types = type_table(table, name)?;
+        let mut any_some = false;
+        let shapes: Vec<Option<FlatParam>> = func
+            .params()
+            .iter()
+            .map(|param| {
+                if func.values[*param].carrier != Carrier::Baseline {
+                    return None;
+                }
+                let ty = func.values[*param].ty;
+                let shape = slice_param(func, types, *param, ty)
+                    .or_else(|| flat_param_with_opaque(Some(func), types, ty, true, opaque_types));
+                any_some |= shape.is_some();
+                shape
+            })
+            .collect();
+        any_some.then_some((func.item, shapes))
+    };
+    if entries.len() > 32 && crate::par::num_threads() > 1 {
+        crate::par::map(&entries, build_one)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        entries.iter().filter_map(build_one).collect()
+    }
 }
 
 fn compute_program_effects<F: Borrow<Func> + Sync>(
@@ -1807,16 +1963,34 @@ fn param_kinds_for_shapes(shapes: &[Option<FlatParam>]) -> Vec<Option<ParamKind>
         .collect()
 }
 
-/// Applies copy-back/invoke/mutability filters to `shapes` and `eval_res` using precomputed `uses`,
-/// and seeds per-field write masks on surviving `&mut` aggregate shapes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResultKindFlag {
+    None,
+    Aggregate,
+    Other,
+}
+
+impl ResultKindFlag {
+    fn of(result: Option<&FlatResult>) -> Self {
+        match result {
+            None => Self::None,
+            Some(result) if result.is_aggregate() => Self::Aggregate,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
+/// Applies copy-back/invoke/mutability filters to `shapes` and `result_flag` using precomputed
+/// `uses`, and seeds per-field write masks on surviving `&mut` aggregate shapes. Returns whether
+/// an aggregate result was cleared due to an invoke call site.
 fn filter_param_shapes<F: Borrow<Func>>(
     cx: &CandidateBuildCx<'_, F>,
     name: &JsName,
     func: &Func,
     shapes: &mut [Option<FlatParam>],
-    eval_res: &mut EvaluatedResult,
+    mut result_flag: ResultKindFlag,
     uses: &[ParamUse],
-) -> Result<(), BoundaryDecline> {
+) -> Result<bool, BoundaryDecline> {
     let read_only_callee = cx
         .effects
         .usable(name)
@@ -1866,12 +2040,13 @@ fn filter_param_shapes<F: Borrow<Func>>(
         }
         if dropped_written_mut_ref
             && shapes.iter().all(Option::is_none)
-            && eval_res.result.is_none()
+            && result_flag == ResultKindFlag::None
         {
             return Err(BoundaryDecline::ExceptionalCopyBack);
         }
     }
 
+    let mut clear_result = false;
     if cx.call_scan.invoke_call_sites.contains(&func.item) {
         let mut dropped_for_invoke = false;
         for shape in shapes.iter_mut() {
@@ -1880,16 +2055,15 @@ fn filter_param_shapes<F: Borrow<Func>>(
                 dropped_for_invoke = true;
             }
         }
-        if eval_res
-            .result
-            .as_ref()
-            .is_some_and(FlatResult::is_aggregate)
-        {
-            eval_res.result = None;
-            eval_res.forwards.clear();
+        if result_flag == ResultKindFlag::Aggregate {
+            result_flag = ResultKindFlag::None;
+            clear_result = true;
             dropped_for_invoke = true;
         }
-        if dropped_for_invoke && shapes.iter().all(Option::is_none) && eval_res.result.is_none() {
+        if dropped_for_invoke
+            && shapes.iter().all(Option::is_none)
+            && result_flag == ResultKindFlag::None
+        {
             return Err(BoundaryDecline::NonCallReference);
         }
     }
@@ -1934,210 +2108,328 @@ fn filter_param_shapes<F: Borrow<Func>>(
             }
         }
     }
-    Ok(())
+    Ok(clear_result)
 }
 
 struct PendingCandidate<'a> {
     name: &'a JsName,
+    item: Option<&'a LinkItem>,
     func: &'a Func,
     types: &'a TypeTable,
     shapes: Vec<Option<FlatParam>>,
     eval_res: EvaluatedResult,
-    uses: Vec<ParamUse>,
     canonical: bool,
+}
+
+enum InitialCandidate<'a> {
+    Skip,
+    RejectReason(AbiReason),
+    Decline(BoundaryDecline),
+    Pending(Box<PendingCandidate<'a>>),
+}
+
+enum FinalizedPending {
+    Decline(BoundaryDecline),
+    Ready {
+        shapes: Vec<Option<FlatParam>>,
+        uses: Vec<ParamUse>,
+        clear_result: bool,
+        tagged_leaf_consumer: bool,
+    },
+}
+
+fn evaluate_initial_candidate<'a, F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'a, F>,
+    name: &'a JsName,
+    func: &'a Func,
+    chunked: bool,
+) -> InitialCandidate<'a> {
+    let item = cx.table.get(name);
+    let Some(types) = item
+        .and_then(|item| item.jir.interns())
+        .map(|interns| &interns.types)
+    else {
+        return InitialCandidate::Skip;
+    };
+    let semantic = item
+        .and_then(|item| item.jir.body())
+        .and_then(|body| body.semantic());
+    let item_intercepted_standard = matches!(
+        semantic,
+        Some(BodySemantic::Standard(op)) if cx.op_policy.is_intercepted_call_site(op)
+    );
+
+    let eval_res = evaluate_result_candidate(
+        cx,
+        func,
+        types,
+        cx.allow_sentinel && !item_intercepted_standard,
+    );
+    let potential = cx.potential_params.get(&func.item);
+    if potential.is_none() && eval_res.result.is_none() {
+        return match eval_res.reason {
+            Some(reason) => InitialCandidate::RejectReason(reason),
+            None => InitialCandidate::Skip,
+        };
+    }
+
+    let refusal = refuses(
+        item.map(|item| &item.linkage),
+        semantic,
+        func,
+        chunked,
+        &cx.call_scan.ineligible,
+    )
+    .or_else(|| {
+        cx.call_scan
+            .pinned_by_tracked_caller
+            .contains(&func.item)
+            .then_some(BoundaryDecline::TrackedCaller)
+    });
+    let canonical = refusal.is_some_and(|reason| {
+        matches!(
+            reason,
+            BoundaryDecline::Exported | BoundaryDecline::NonCallReference
+        ) && canonical_clone_allowed(
+            semantic,
+            func,
+            chunked,
+            cx.excluded.contains(&func.item),
+            cx.call_scan.pinned_by_tracked_caller.contains(&func.item),
+        ) && cx
+            .call_scan
+            .callers
+            .get(&func.item)
+            .is_some_and(|callers| !callers.is_empty())
+    });
+    if let Some(reason) = refusal.filter(|_| !canonical) {
+        return InitialCandidate::Decline(reason);
+    }
+
+    let shapes = potential
+        .cloned()
+        .unwrap_or_else(|| vec![None; func.params().len()]);
+    InitialCandidate::Pending(Box::new(PendingCandidate {
+        name,
+        item,
+        func,
+        types,
+        shapes,
+        eval_res,
+        canonical,
+    }))
+}
+
+fn finalize_pending_candidate<F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'_, F>,
+    entry: &PendingCandidate<'_>,
+    optimized: bool,
+) -> FinalizedPending {
+    let kinds = param_kinds_for_shapes(&entry.shapes);
+    let mut uses = param_use::summarize(entry.func, entry.types, &kinds);
+    if optimized {
+        if let Some((interns, escaping_slices)) =
+            escaping_slice_probe_targets(entry.func, entry.item, &kinds, &uses)
+        {
+            let updates = probe_slice_params(
+                entry.func,
+                entry.types,
+                interns,
+                cx.opts,
+                uses.len(),
+                &escaping_slices,
+            );
+            for (pos, param_use) in updates {
+                uses[pos] = param_use;
+            }
+        }
+    }
+
+    let mut shapes = entry.shapes.clone();
+    let result_flag = ResultKindFlag::of(entry.eval_res.result.as_ref());
+    let clear_result =
+        match filter_param_shapes(cx, entry.name, entry.func, &mut shapes, result_flag, &uses) {
+            Ok(clear_result) => clear_result,
+            Err(decline) => return FinalizedPending::Decline(decline),
+        };
+
+    let has_tagged_param = shapes
+        .iter()
+        .flatten()
+        .any(|shape| shape.tagged().is_some());
+    let tagged_leaf_consumer = has_tagged_param
+        && scalar_leaf_result(entry.types, entry.func.sig.result)
+        && entry.func.blocks.iter().all(|block| {
+            block
+                .all_ops()
+                .all(|op| scalar_leaf_op(entry.types, entry.func, op))
+        });
+
+    if !all_callers_agree_initial(
+        cx.table,
+        cx.call_scan.callers.get(&entry.func.item),
+        &shapes,
+        &uses,
+        cx.opaque_types,
+    ) {
+        return FinalizedPending::Decline(BoundaryDecline::NonCallReference);
+    }
+
+    FinalizedPending::Ready {
+        shapes,
+        uses,
+        clear_result,
+        tagged_leaf_consumer,
+    }
 }
 
 fn build_candidates<F: Borrow<Func> + Sync>(
     cx: &CandidateBuildCx<'_, F>,
     plan: &mut PlannedAbi,
 ) -> BTreeMap<ItemId, Candidate> {
-    let CandidateBuildCx {
-        table,
-        funcs,
-        opts,
-        excluded,
-        allow_sentinel,
-        op_policy,
-        opaque_types,
-        call_scan,
-        potential_params,
-        ..
-    } = *cx;
-    let chunked = crate::link::is_chunked(opts, table);
-    let optimized = opts.is_optimized();
-    let mut pending: Vec<PendingCandidate<'_>> = Vec::new();
-    let mut probe_work: Vec<(usize, &crate::jir::interns::Interns, Vec<usize>)> = Vec::new();
+    let chunked = crate::link::is_chunked(cx.opts, cx.table);
+    let optimized = cx.opts.is_optimized();
 
-    for (name, func) in funcs {
-        let Ok(func) = func else { continue };
-        let func: &Func = func.borrow();
-        if !plan.summary_validated(name) {
-            continue;
-        }
-        let Some(types) = type_table(table, name) else {
-            continue;
+    let validated: Vec<(&JsName, &Func)> = cx
+        .funcs
+        .iter()
+        .filter_map(|(name, func)| {
+            let func = func.as_ref().ok()?.borrow();
+            plan.summary_validated(name).then_some((name, func))
+        })
+        .collect();
+
+    let initial_evals: Vec<InitialCandidate<'_>> =
+        if validated.len() > 32 && crate::par::num_threads() > 1 {
+            // Evaluate highest-caller-count items first so result-use scans across popular
+            // callees do not create tail stragglers while merging in canonical `BTreeMap` order.
+            let mut order: Vec<usize> = (0..validated.len()).collect();
+            order.sort_by(|&a, &b| {
+                let ca = cx
+                    .call_scan
+                    .callers
+                    .get(&validated[a].1.item)
+                    .map_or(0, BTreeSet::len);
+                let cb = cx
+                    .call_scan
+                    .callers
+                    .get(&validated[b].1.item)
+                    .map_or(0, BTreeSet::len);
+                cb.cmp(&ca).then_with(|| a.cmp(&b))
+            });
+            let mapped = crate::par::map(&order, |&idx| {
+                let (name, func) = validated[idx];
+                (idx, evaluate_initial_candidate(cx, name, func, chunked))
+            });
+            let mut slots: Vec<Option<InitialCandidate<'_>>> =
+                (0..validated.len()).map(|_| None).collect();
+            for (idx, eval) in mapped {
+                slots[idx] = Some(eval);
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("invariant: every validated index evaluated"))
+                .collect()
+        } else {
+            validated
+                .iter()
+                .map(|&(name, func)| evaluate_initial_candidate(cx, name, func, chunked))
+                .collect()
         };
-        let shapes = potential_params
-            .get(&func.item)
-            .cloned()
-            .unwrap_or_else(|| vec![None; func.params().len()]);
-        let item = table.get(name);
-        let semantic = item
-            .and_then(|item| item.jir.body())
-            .and_then(|body| body.semantic());
-        let item_intercepted_standard = matches!(
-            semantic,
-            Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
-        );
 
-        let eval_res = evaluate_result_candidate(
-            cx,
-            func,
-            types,
-            allow_sentinel && !item_intercepted_standard,
-        );
-        if shapes.iter().all(Option::is_none) && eval_res.result.is_none() {
-            if let Some(reason) = eval_res.reason {
-                plan.record_reason(name, reason);
+    let mut pending: Vec<PendingCandidate<'_>> = Vec::new();
+    for ((name, _), eval) in validated.into_iter().zip(initial_evals) {
+        match eval {
+            InitialCandidate::Skip => {}
+            InitialCandidate::RejectReason(reason) => plan.record_reason(name, reason),
+            InitialCandidate::Decline(reason) => {
+                plan.decline(name.clone(), Decline::Boundary(reason));
             }
-            continue;
+            InitialCandidate::Pending(cand) => pending.push(*cand),
         }
-
-        let refusal = refuses(
-            item.map(|item| &item.linkage),
-            semantic,
-            func,
-            chunked,
-            &call_scan.ineligible,
-        )
-        .or_else(|| {
-            call_scan
-                .pinned_by_tracked_caller
-                .contains(&func.item)
-                .then_some(BoundaryDecline::TrackedCaller)
-        });
-        let canonical = refusal.is_some_and(|reason| {
-            matches!(
-                reason,
-                BoundaryDecline::Exported | BoundaryDecline::NonCallReference
-            ) && canonical_clone_allowed(
-                semantic,
-                func,
-                chunked,
-                excluded.contains(&func.item),
-                call_scan.pinned_by_tracked_caller.contains(&func.item),
-            ) && call_scan
-                .callers
-                .get(&func.item)
-                .is_some_and(|callers| !callers.is_empty())
-        });
-        if let Some(reason) = refusal.filter(|_| !canonical) {
-            plan.decline(name.clone(), Decline::Boundary(reason));
-            continue;
-        }
-
-        let kinds = param_kinds_for_shapes(&shapes);
-        let uses = param_use::summarize(func, types, &kinds);
-        let pending_idx = pending.len();
-        if optimized {
-            if let Some((interns, escaping_slices)) =
-                escaping_slice_probe_targets(func, item, &kinds, &uses)
-            {
-                probe_work.push((pending_idx, interns, escaping_slices));
-            }
-        }
-        pending.push(PendingCandidate {
-            name,
-            func,
-            types,
-            shapes,
-            eval_res,
-            uses,
-            canonical,
-        });
     }
 
-    if !probe_work.is_empty() {
-        // Probe heaviest functions first so dynamic work-stealing avoids tail-straggler stalls.
-        probe_work.sort_by(|a, b| {
-            pending[b.0]
+    if pending.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let finalized: Vec<FinalizedPending> = if (pending.len() > 32
+        || (optimized && pending.len() > 1))
+        && crate::par::num_threads() > 1
+    {
+        // Summarize, probe, and filter heaviest functions first so dynamic work-stealing
+        // avoids tail-straggler stalls while merging in exact canonical `pending` order.
+        let mut order: Vec<usize> = (0..pending.len()).collect();
+        order.sort_by(|&a, &b| {
+            pending[b]
                 .func
                 .blocks
                 .len()
-                .cmp(&pending[a.0].func.blocks.len())
-                .then_with(|| a.0.cmp(&b.0))
+                .cmp(&pending[a].func.blocks.len())
+                .then_with(|| a.cmp(&b))
         });
-        let probed = crate::par::map(&probe_work, |(idx, interns, escaping_slices)| {
-            let entry = &pending[*idx];
-            let updates = probe_slice_params(
-                entry.func,
-                entry.types,
-                interns,
-                opts,
-                entry.uses.len(),
-                escaping_slices,
-            );
-            (*idx, updates)
+        let mapped = crate::par::map(&order, |&idx| {
+            (
+                idx,
+                finalize_pending_candidate(cx, &pending[idx], optimized),
+            )
         });
-        for (idx, updates) in probed {
-            for (pos, param_use) in updates {
-                pending[idx].uses[pos] = param_use;
-            }
+        let mut slots: Vec<Option<FinalizedPending>> = (0..pending.len()).map(|_| None).collect();
+        for (idx, res) in mapped {
+            slots[idx] = Some(res);
         }
-    }
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("invariant: every pending index finalized"))
+            .collect()
+    } else {
+        pending
+            .iter()
+            .map(|entry| finalize_pending_candidate(cx, entry, optimized))
+            .collect()
+    };
 
     let mut candidates: BTreeMap<ItemId, Candidate> = BTreeMap::new();
-    for entry in pending {
+    for (entry, result) in pending.into_iter().zip(finalized) {
         let PendingCandidate {
             name,
             func,
             types,
-            mut shapes,
             mut eval_res,
-            uses,
             canonical,
+            ..
         } = entry;
-        if let Err(decline) = filter_param_shapes(cx, name, func, &mut shapes, &mut eval_res, &uses)
-        {
-            plan.decline(name.clone(), Decline::Boundary(decline));
-            continue;
-        }
-
-        let tagged_leaf_consumer = scalar_leaf_result(types, func.sig.result)
-            && func
-                .blocks
-                .iter()
-                .all(|block| block.all_ops().all(|op| scalar_leaf_op(types, func, op)));
-
-        if !call_scan
-            .callers
-            .get(&func.item)
-            .into_iter()
-            .flatten()
-            .all(|caller| caller_agrees_initial(table, caller, &shapes, &uses, opaque_types))
-        {
-            plan.decline(
-                name.clone(),
-                Decline::Boundary(BoundaryDecline::NonCallReference),
-            );
-            continue;
-        }
-
-        candidates.insert(
-            func.item,
-            Candidate {
-                name: name.clone(),
-                returns_zst: types.is_zst(func.sig.result),
-                uses,
+        match result {
+            FinalizedPending::Decline(decline) => {
+                plan.decline(name.clone(), Decline::Boundary(decline));
+            }
+            FinalizedPending::Ready {
                 shapes,
-                result: eval_res.result,
-                result_forwards: eval_res.forwards,
-                result_forward_sites: eval_res.forward_sites,
-                result_hot_forward: eval_res.hot_forward,
+                uses,
+                clear_result,
                 tagged_leaf_consumer,
-                canonical,
-            },
-        );
+            } => {
+                if clear_result {
+                    eval_res.result = None;
+                    eval_res.forwards.clear();
+                }
+                candidates.insert(
+                    func.item,
+                    Candidate {
+                        name: name.clone(),
+                        returns_zst: types.is_zst(func.sig.result),
+                        uses,
+                        shapes,
+                        result: eval_res.result,
+                        result_forwards: eval_res.forwards,
+                        result_forward_sites: eval_res.forward_sites,
+                        result_hot_forward: eval_res.hot_forward,
+                        tagged_leaf_consumer,
+                        canonical,
+                    },
+                );
+            }
+        }
     }
     candidates
 }
@@ -2535,19 +2827,15 @@ fn probe_slice_params(
     updates
 }
 
-/// Whether `caller`'s own type table agrees on initial candidate shapes (deferring `store_view_ty`
-/// checks for `&mut Struct` params that still have `whole_forwards` until interprocedural
-/// `written_mask` propagation narrows them).
-fn caller_agrees_initial(
-    table: &BTreeMap<JsName, LinkItem>,
-    caller: &JsName,
+/// Whether `types` agrees on initial candidate shapes (deferring `store_view_ty` checks for
+/// `&mut Struct` params that still have `whole_forwards` until interprocedural `written_mask`
+/// propagation narrows them).
+fn caller_types_agree_initial(
+    types: &TypeTable,
     shapes: &[Option<FlatParam>],
     uses: &[ParamUse],
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> bool {
-    let Some(types) = type_table(table, caller) else {
-        return false;
-    };
     shapes.iter().zip(uses).all(|(shape, use_)| {
         let Some(shape) = shape else { return true };
         let has_whole_forwards = matches!(
@@ -2562,6 +2850,30 @@ fn caller_agrees_initial(
             }
         ) && has_whole_forwards;
         shape_agrees_with_opaque(types, shape, !defer_copy_back, opaque_types)
+    })
+}
+
+/// Checks every caller's type table against `shapes`, deduplicating identical borrowed
+/// `TypeTable` instances across callers from the same crate/CGU.
+fn all_callers_agree_initial(
+    table: &BTreeMap<JsName, LinkItem>,
+    callers: Option<&BTreeSet<JsName>>,
+    shapes: &[Option<FlatParam>],
+    uses: &[ParamUse],
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> bool {
+    let Some(callers) = callers else {
+        return true;
+    };
+    let mut seen_tables: BTreeSet<TypeTableKey> = BTreeSet::new();
+    callers.iter().all(|caller| {
+        let Some(types) = type_table(table, caller) else {
+            return false;
+        };
+        if !seen_tables.insert(TypeTableKey::of(types)) {
+            return true;
+        }
+        caller_types_agree_initial(types, shapes, uses, opaque_types)
     })
 }
 
@@ -2598,10 +2910,15 @@ fn solve_params_and_written_masks(
                 ) {
                     continue;
                 }
+                let mut seen_tables: BTreeSet<TypeTableKey> = BTreeSet::new();
                 let ok = item_callers.iter().all(|caller| {
-                    type_table(table, caller).is_some_and(|types| {
-                        shape_agrees_with_opaque(types, shape, true, opaque_types)
-                    })
+                    let Some(types) = type_table(table, caller) else {
+                        return false;
+                    };
+                    if !seen_tables.insert(TypeTableKey::of(types)) {
+                        return true;
+                    }
+                    shape_agrees_with_opaque(types, shape, true, opaque_types)
                 });
                 if !ok {
                     dropped.push((item, pos));
@@ -2919,7 +3236,7 @@ fn caller_accepts_result<F: Borrow<Func>>(
         }
     }
 
-    let loop_depths = crate::analysis::alloc_sites::loop_depths(func);
+    let mut loop_depths = None;
     let mut use_ = ResultUse::default();
     let mut escaped = false;
     for (block_id, block) in func.blocks.iter_enumerated() {
@@ -2954,7 +3271,11 @@ fn caller_accepts_result<F: Borrow<Func>>(
             use_.read |= observed.read;
             if !observed.forwards.is_empty() {
                 use_.forward_sites += 1;
-                use_.hot_forward |= loop_depths.get(block_id).is_some_and(|depth| *depth > 0);
+                if !use_.hot_forward {
+                    let depths = loop_depths
+                        .get_or_insert_with(|| crate::analysis::alloc_sites::loop_depths(func));
+                    use_.hot_forward = depths.get(block_id).is_some_and(|depth| *depth > 0);
+                }
             }
             use_.forwards.extend(observed.forwards);
         }
@@ -2964,6 +3285,91 @@ fn caller_accepts_result<F: Borrow<Func>>(
     } else {
         CallerResultStatus::Unboxed(use_)
     }
+}
+
+/// Compact deterministic `ValueId` set that avoids heap allocations for the common `<= 4`
+/// alias chain case and spills to a [`BTreeSet`] for larger sets.
+enum AliasSet {
+    Inline { items: [ValueId; 4], len: u8 },
+    Spilled(BTreeSet<ValueId>),
+}
+
+impl AliasSet {
+    #[inline]
+    fn singleton(value: ValueId) -> Self {
+        Self::Inline {
+            items: [value, value, value, value],
+            len: 1,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Spilled(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, value: &ValueId) -> bool {
+        match self {
+            Self::Inline { items, len } => items[..*len as usize].contains(value),
+            Self::Spilled(set) => set.contains(value),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, value: ValueId) -> bool {
+        match self {
+            Self::Inline { items, len } => {
+                let n = *len as usize;
+                if items[..n].contains(&value) {
+                    return false;
+                }
+                if n < items.len() {
+                    items[n] = value;
+                    *len += 1;
+                    return true;
+                }
+                let mut set: BTreeSet<ValueId> = items.iter().copied().collect();
+                let inserted = set.insert(value);
+                *self = Self::Spilled(set);
+                inserted
+            }
+            Self::Spilled(set) => set.insert(value),
+        }
+    }
+
+    #[inline]
+    fn any(&self, mut pred: impl FnMut(ValueId) -> bool) -> bool {
+        match self {
+            Self::Inline { items, len } => items[..*len as usize].iter().copied().any(pred),
+            Self::Spilled(set) => set.iter().copied().any(&mut pred),
+        }
+    }
+}
+
+#[inline]
+fn op_uses_any(op: &crate::jir::repr::Op, aliases: &AliasSet) -> bool {
+    let mut found = false;
+    op.kind.for_each_use(|used| {
+        if !found && aliases.contains(&used) {
+            found = true;
+        }
+    });
+    found
+}
+
+#[inline]
+fn term_uses_any(term: &RTerm, aliases: &AliasSet) -> bool {
+    let mut found = false;
+    term.for_each_use(|used| {
+        if !found && aliases.contains(&used) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Field-sensitive uses of one prospective result-lane value.
@@ -2989,7 +3395,7 @@ fn sentinel_result_site_unboxed(
         || sentinel
             .err_field
             .is_some_and(|(_, ty)| types.needs_clone(ty));
-    let mut aliases = BTreeSet::from([value]);
+    let mut aliases = AliasSet::singleton(value);
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -3025,9 +3431,9 @@ fn sentinel_result_site_unboxed(
             break;
         }
     }
-    if aliases.iter().any(|alias| {
+    if aliases.any(|alias| {
         func.values
-            .get(*alias)
+            .get(alias)
             .is_none_or(|d| d.ty != sentinel.ty || d.carrier != Carrier::Baseline)
     }) {
         return false;
@@ -3035,7 +3441,7 @@ fn sentinel_result_site_unboxed(
     let mut saw_use = false;
     for block in &func.blocks {
         for op in block.all_ops() {
-            if !op.kind.uses().iter().any(|u| aliases.contains(u)) {
+            if !op_uses_any(op, &aliases) {
                 continue;
             }
             match &op.kind {
@@ -3119,7 +3525,7 @@ pub(super) fn field_only_value(
     result: &FlatResult,
     potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
 ) -> Option<ResultUse> {
-    let mut aliases = BTreeSet::from([value]);
+    let mut aliases = AliasSet::singleton(value);
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -3137,9 +3543,9 @@ pub(super) fn field_only_value(
             break;
         }
     }
-    if aliases.iter().any(|alias| {
+    if aliases.any(|alias| {
         func.values
-            .get(*alias)
+            .get(alias)
             .is_none_or(|definition| definition.carrier != Carrier::Baseline)
     }) {
         return None;
@@ -3148,12 +3554,7 @@ pub(super) fn field_only_value(
     let mut use_ = ResultUse::default();
     for block in &func.blocks {
         for op in block.all_ops() {
-            let used_alias = op
-                .kind
-                .uses()
-                .into_iter()
-                .any(|used| aliases.contains(&used));
-            if !used_alias {
+            if !op_uses_any(op, &aliases) {
                 continue;
             }
             match &op.kind {
@@ -3195,12 +3596,7 @@ pub(super) fn field_only_value(
                 _ => return None,
             }
         }
-        if block
-            .term
-            .uses()
-            .into_iter()
-            .any(|used| aliases.contains(&used))
-        {
+        if term_uses_any(&block.term, &aliases) {
             return None;
         }
     }
@@ -3233,7 +3629,7 @@ fn niche_product_result_site_unboxed(
     caller_returns_same_niche: bool,
 ) -> bool {
     let payload_needs_clone = niche_payload_needs_clone(types, &niche.payload);
-    let mut aliases = BTreeSet::from([value]);
+    let mut aliases = AliasSet::singleton(value);
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -3269,9 +3665,9 @@ fn niche_product_result_site_unboxed(
             break;
         }
     }
-    if aliases.iter().any(|alias| {
+    if aliases.any(|alias| {
         func.values
-            .get(*alias)
+            .get(alias)
             .is_none_or(|d| d.ty != niche.ty || d.carrier != Carrier::Baseline)
     }) {
         return false;
@@ -3279,7 +3675,7 @@ fn niche_product_result_site_unboxed(
     let mut saw_use = false;
     for block in &func.blocks {
         for op in block.all_ops() {
-            if !op.kind.uses().iter().any(|u| aliases.contains(u)) {
+            if !op_uses_any(op, &aliases) {
                 continue;
             }
             match &op.kind {
@@ -3363,7 +3759,7 @@ fn slice_only_value(
     result: &FlatResult,
     potential_params: &BTreeMap<ItemId, Vec<Option<FlatParam>>>,
 ) -> Option<ResultUse> {
-    let mut aliases = BTreeSet::from([value]);
+    let mut aliases = AliasSet::singleton(value);
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -3404,9 +3800,9 @@ fn slice_only_value(
             break;
         }
     }
-    if aliases.iter().any(|alias| {
+    if aliases.any(|alias| {
         func.values
-            .get(*alias)
+            .get(alias)
             .is_none_or(|d| d.carrier != Carrier::Baseline)
     }) {
         return None;
@@ -3415,7 +3811,7 @@ fn slice_only_value(
     let mut use_ = ResultUse::default();
     for block in &func.blocks {
         for op in block.all_ops() {
-            if !op.kind.uses().into_iter().any(|u| aliases.contains(&u)) {
+            if !op_uses_any(op, &aliases) {
                 continue;
             }
             match &op.kind {
@@ -3483,12 +3879,7 @@ fn slice_only_value(
                 _ => return None,
             }
         }
-        if block
-            .term
-            .uses()
-            .into_iter()
-            .any(|used| aliases.contains(&used))
-        {
+        if term_uses_any(&block.term, &aliases) {
             return None;
         }
     }
@@ -3565,5 +3956,171 @@ pub(super) fn close_over_forwards(
         if !changed {
             return flat;
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::sync::Arc;
+
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemKind, ItemMap, LinkJir};
+    use rcgjs_object::jir::hash::Hash128;
+    use rcgjs_object::jir::interns::{Interns, StrId};
+    use rcgjs_object::jir::origin::OriginTable;
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, Local, LocalRole,
+        Signature, Terminator,
+    };
+    use rcgjs_object::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
+    use rcgjs_object::opts::StrRepr;
+
+    use super::*;
+
+    fn sample_item(id: ItemId) -> LinkItem {
+        let interns = Interns::new();
+        let i32_ty = TypeId(3);
+        let body = Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: i32_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: i32_ty,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        });
+        let hash = summary::semantic_hash(&body, &interns);
+        let physical = PhysicalSummary::of(&body, &interns.types, hash);
+        let sum = ItemSummary::synthetic_available(JsName::from("f"), Some(id))
+            .with_hashes(hash, hash)
+            .with_physical(physical)
+            .with_class(ItemClass::AGGREGATE);
+        LinkItem {
+            name: JsName::from("f"),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: String::new(),
+            crate_name: "test_crate".to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                sum,
+                body,
+                OriginTable::empty(StrId(0)),
+                Arc::new(interns),
+                StrRepr::Bytes,
+            ),
+        }
+    }
+
+    #[test]
+    fn physical_evidence_fast_header_and_full_witness_modes_fail_closed() {
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 7,
+            },
+            instantiation: 7,
+        };
+        let valid = sample_item(id);
+        for full_verify in [false, true] {
+            let (ev, res) = physical_evidence_for_item(Some(&valid), full_verify);
+            assert!(res.is_ok(), "valid item must pass (full={full_verify})");
+            assert!(ev.is_summary_validated());
+            assert!(ev.summary_available);
+            assert!(ev.body_decoded);
+        }
+
+        let mut bad_format = valid.clone();
+        bad_format
+            .jir
+            .summary_mut()
+            .and_then(ItemSummary::physical_mut)
+            .expect("physical")
+            .format += 1;
+        for full_verify in [false, true] {
+            let (ev, res) = physical_evidence_for_item(Some(&bad_format), full_verify);
+            assert_eq!(
+                res.expect_err("format mismatch must fail").as_str(),
+                "validation.summary-format"
+            );
+            assert!(!ev.is_summary_validated());
+        }
+
+        let mut bad_hash = valid.clone();
+        bad_hash
+            .jir
+            .summary_mut()
+            .and_then(ItemSummary::physical_mut)
+            .expect("physical")
+            .semantic_hash = Hash128::of(b"corrupted");
+        for full_verify in [false, true] {
+            let (ev, res) = physical_evidence_for_item(Some(&bad_hash), full_verify);
+            assert_eq!(
+                res.expect_err("hash mismatch must fail").as_str(),
+                "validation.summary-body"
+            );
+            assert!(!ev.is_summary_validated());
+        }
+
+        let mut overclaim = valid;
+        overclaim
+            .jir
+            .summary_mut()
+            .and_then(ItemSummary::physical_mut)
+            .expect("physical")
+            .parameters[0]
+            .field_reads += 1;
+        let (ev_full, res_full) = physical_evidence_for_item(Some(&overclaim), true);
+        assert_eq!(
+            res_full
+                .expect_err("witness mode must catch fact mismatch")
+                .as_str(),
+            "validation.summary-facts"
+        );
+        assert!(!ev_full.is_summary_validated());
+    }
+
+    #[test]
+    fn alias_set_matches_semantics_across_inline_and_spilled_states() {
+        let mut set = AliasSet::singleton(ValueId(1));
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&ValueId(1)));
+        assert!(!set.insert(ValueId(1)));
+        for id in 2..=6 {
+            assert!(set.insert(ValueId(id)));
+        }
+        assert_eq!(set.len(), 6);
+        assert!(!set.insert(ValueId(4)));
+        for id in 1..=6 {
+            assert!(set.contains(&ValueId(id)));
+        }
+        assert!(!set.contains(&ValueId(99)));
+        assert!(set.any(|v| v == ValueId(6)));
+        assert!(!set.any(|v| v == ValueId(7)));
     }
 }

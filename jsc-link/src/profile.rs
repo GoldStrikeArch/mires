@@ -2,8 +2,10 @@
 //!
 //! Observation only. Nothing here is read by a decision, so the emitted program is the same with
 //! the variable set or unset, and when it is unset every hook is one cached `bool` test.
-//! Counters use relaxed atomics and phase totals use a mutex (only when profiling is enabled) so
-//! parallel `jsc-link` worker threads aggregate into the same profile safely.
+//! Counters use relaxed atomics and phase totals accumulate into per-thread buckets registered
+//! once per thread in a global registry (uncontended during execution and aggregated
+//! deterministically at [`json`]/[`dump`] time, including persistent worker threads that never
+//! exit).
 //!
 //! At the end of a link, [`dump`] writes one `rcgjs-cost-profile: key=value` line per figure to
 //! stderr. The lane sidecar carries the same keys as a flat `cost_profile` object ([`json`]),
@@ -16,9 +18,10 @@
 //! * `rss_peak_kb` (Linux, `VmHWM`) or `rss_end_kb` (elsewhere, `ps` at the time of the call):
 //!   resident memory. A true peak elsewhere needs `getrusage`, which is `unsafe`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Whether `RCGJS_COST_PROFILE=1` is set. Read once per process.
@@ -53,8 +56,66 @@ counters! {
 }
 
 static COUNTS: [AtomicU64; KEYS.len()] = [const { AtomicU64::new(0) }; KEYS.len()];
-/// `(name, nanoseconds, entries)`, in the order each phase first finished.
-static PHASES: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+type PhaseEntries = Vec<(&'static str, u64, u64)>;
+
+/// Cache-line-padded per-thread phase accumulator so concurrent workers never false-share locks.
+#[repr(align(64))]
+struct ThreadPhaseSlot(Mutex<PhaseEntries>);
+
+static THREAD_PHASES: Mutex<Vec<Arc<ThreadPhaseSlot>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LOCAL_PHASES: Arc<ThreadPhaseSlot> = {
+        let slot = Arc::new(ThreadPhaseSlot(Mutex::new(Vec::new())));
+        if let Ok(mut registry) = THREAD_PHASES.lock() {
+            registry.push(Arc::clone(&slot));
+        }
+        slot
+    };
+}
+
+fn record_phase_into(slot: &ThreadPhaseSlot, name: &'static str, nanos: u64) {
+    if let Ok(mut phases) = slot.0.lock() {
+        match phases.iter_mut().find(|(phase, _, _)| *phase == name) {
+            Some((_, total, entries)) => {
+                *total = total.saturating_add(nanos);
+                *entries = entries.saturating_add(1);
+            }
+            None => phases.push((name, nanos, 1)),
+        }
+    }
+}
+
+fn record_phase(name: &'static str, nanos: u64) {
+    if let Err(_tls_destroyed) = LOCAL_PHASES.try_with(|slot| record_phase_into(slot, name, nanos))
+    {
+        // Ignore scopes dropped during TLS teardown on thread exit.
+    }
+}
+
+fn aggregate_slots(slots: &[Arc<ThreadPhaseSlot>]) -> BTreeMap<&'static str, (u64, u64)> {
+    let mut merged: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    for slot in slots {
+        if let Ok(phases) = slot.0.lock() {
+            for &(name, nanos, entries) in phases.iter() {
+                let total = merged.entry(name).or_insert((0, 0));
+                total.0 = total.0.saturating_add(nanos);
+                total.1 = total.1.saturating_add(entries);
+            }
+        }
+    }
+    merged
+}
+
+fn aggregate_phases() -> BTreeMap<&'static str, (u64, u64)> {
+    // Snapshot the registry first so `THREAD_PHASES` and per-thread locks are never nested.
+    let slots = THREAD_PHASES
+        .lock()
+        .map(|registry| registry.clone())
+        .unwrap_or_default();
+    aggregate_slots(&slots)
+}
 
 /// Adds one to `counter`.
 pub(crate) fn bump(counter: Counter) {
@@ -88,29 +149,19 @@ impl Drop for Scope {
             return;
         };
         let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Ok(mut phases) = PHASES.lock() {
-            match phases.iter_mut().find(|(phase, _, _)| *phase == name) {
-                Some((_, total, entries)) => {
-                    *total = total.saturating_add(nanos);
-                    *entries += 1;
-                }
-                None => phases.push((name, nanos, 1)),
-            }
-        }
+        record_phase(name, nanos);
     }
 }
 
 /// Every figure as `(key, value)`, the value already a JSON number.
 fn figures() -> Vec<(String, String)> {
     let mut figures = Vec::new();
-    if let Ok(phases) = PHASES.lock() {
-        for (name, nanos, entries) in phases.iter() {
-            figures.push((
-                format!("phase.{name}.ms"),
-                format!("{:.3}", *nanos as f64 / 1e6),
-            ));
-            figures.push((format!("phase.{name}.calls"), entries.to_string()));
-        }
+    for (name, (nanos, entries)) in aggregate_phases() {
+        figures.push((
+            format!("phase.{name}.ms"),
+            format!("{:.3}", nanos as f64 / 1e6),
+        ));
+        figures.push((format!("phase.{name}.calls"), entries.to_string()));
     }
     for (key, count) in KEYS.iter().zip(&COUNTS) {
         figures.push(((*key).to_owned(), count.load(Ordering::Relaxed).to_string()));
@@ -168,4 +219,143 @@ pub(crate) fn dump() {
         let _ = writeln!(out, "rcgjs-cost-profile: {key}={value}");
     }
     eprint!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn active_scope(name: &'static str) -> Scope {
+        Scope(Some((name, Instant::now())))
+    }
+
+    fn time_active<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+        let _scope = active_scope(name);
+        f()
+    }
+
+    #[test]
+    fn aggregate_slots_sums_nanos_and_calls_deterministically() {
+        let slot_a = Arc::new(ThreadPhaseSlot(Mutex::new(Vec::new())));
+        let slot_b = Arc::new(ThreadPhaseSlot(Mutex::new(Vec::new())));
+
+        record_phase_into(&slot_a, "zeta", 1_500_000);
+        record_phase_into(&slot_a, "alpha", 250_000);
+        record_phase_into(&slot_a, "zeta", 500_000);
+
+        record_phase_into(&slot_b, "beta", 3_000_000);
+        record_phase_into(&slot_b, "alpha", 750_000);
+        record_phase_into(&slot_b, "zeta", 1_000_000);
+
+        // Order of slots in registry must not change aggregated values or key ordering.
+        let forward = aggregate_slots(&[Arc::clone(&slot_a), Arc::clone(&slot_b)]);
+        let reverse = aggregate_slots(&[slot_b, slot_a]);
+        assert_eq!(forward, reverse);
+
+        let entries: Vec<_> = forward.into_iter().collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("alpha", (1_000_000, 2)),
+                ("beta", (3_000_000, 1)),
+                ("zeta", (3_000_000, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn multithreaded_exiting_threads_aggregate_exact_counts_and_totals() {
+        const PHASE_A: &str = "profile_test.mt_exiting.a";
+        const PHASE_B: &str = "profile_test.mt_exiting.b";
+        const THREADS: usize = 6;
+        const ITERS: usize = 200;
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS {
+                        let _s = active_scope(PHASE_A);
+                    }
+                    let out = time_active(PHASE_B, || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        7_usize
+                    });
+                    assert_eq!(out, 7);
+                });
+            }
+        });
+
+        let aggregated = aggregate_phases();
+        let (_, calls_a) = aggregated
+            .get(PHASE_A)
+            .copied()
+            .expect("exiting threads' phase A must remain aggregated");
+        let (nanos_b, calls_b) = aggregated
+            .get(PHASE_B)
+            .copied()
+            .expect("exiting threads' phase B must remain aggregated");
+        assert_eq!(calls_a, (THREADS * ITERS) as u64);
+        assert_eq!(calls_b, THREADS as u64);
+        assert!(
+            nanos_b >= (THREADS as u64) * 1_000_000,
+            "expected cumulative thread-time >= {} ms, got {nanos_b} ns",
+            THREADS
+        );
+
+        let rendered = json();
+        assert!(
+            rendered.contains(&format!("\"phase.{PHASE_A}.calls\":{}", THREADS * ITERS)),
+            "json output missing phase A call count: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("\"phase.{PHASE_B}.calls\":{THREADS}")),
+            "json output missing phase B call count: {rendered}"
+        );
+        let pos_a = rendered
+            .find(&format!("\"phase.{PHASE_A}.ms\":"))
+            .expect("phase A ms key present");
+        let pos_b = rendered
+            .find(&format!("\"phase.{PHASE_B}.ms\":"))
+            .expect("phase B ms key present");
+        assert!(pos_a < pos_b, "phase keys must be deterministically sorted");
+    }
+
+    #[test]
+    fn persistent_pool_workers_aggregate_without_exiting() {
+        const PHASE: &str = "profile_test.persistent_pool.item";
+        let inputs: Vec<usize> = (0..128).collect();
+        let outputs = crate::par::map(&inputs, |&x| {
+            time_active(PHASE, || {
+                if x < 4 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                x * 2
+            })
+        });
+        assert_eq!(outputs.len(), inputs.len());
+
+        let aggregated = aggregate_phases();
+        let (nanos, calls) = aggregated
+            .get(PHASE)
+            .copied()
+            .expect("persistent worker scopes must be visible before workers exit");
+        assert_eq!(calls, inputs.len() as u64);
+        assert!(nanos > 0);
+    }
+
+    #[test]
+    fn disabled_scope_and_time_are_noops() {
+        if enabled() {
+            return;
+        }
+        const PHASE: &str = "profile_test.disabled.noop";
+        {
+            let _scope = scope(PHASE);
+        }
+        let value = time(PHASE, || 123);
+        assert_eq!(value, 123);
+        assert!(!aggregate_phases().contains_key(PHASE));
+    }
 }

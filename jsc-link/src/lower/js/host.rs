@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, RCallee, ValueId};
-use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
+use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
@@ -425,34 +425,6 @@ fn host_marker(
             RtHelper::HostIsError.js_name(),
             vec![one()?],
         )),
-        HostIntrinsic::Base64Url => Ok(jsast::rt_call(
-            RtHelper::HostBase64Url.js_name(),
-            vec![one()?],
-        )),
-        HostIntrinsic::Base64UrlNative => Ok(jsast::method_call(
-            one()?,
-            "toBase64",
-            vec![jsast::object(vec![
-                ("alphabet".to_owned(), jsast::string("base64url")),
-                ("omitPadding".to_owned(), jsast::boolean(true)),
-            ])],
-        )),
-        HostIntrinsic::Base64UrlSupported => {
-            if !values.is_empty() {
-                return wrong("takes no arguments");
-            }
-            Ok(jsast::binary(
-                BinOp::StrictEq,
-                jsast::unary(
-                    UnOp::TypeOf,
-                    jsast::member(
-                        jsast::member(jsast::id("Uint8Array"), "prototype"),
-                        "toBase64",
-                    ),
-                ),
-                jsast::string("function"),
-            ))
-        }
         HostIntrinsic::BadRead => {
             if !values.is_empty() {
                 return wrong("takes no arguments");
@@ -1026,11 +998,7 @@ fn future_driver(
     intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    let promise = matches!(
-        intrinsic,
-        HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise
-    );
-    let native = intrinsic == HostIntrinsic::FutureNativePromise;
+    let promise = intrinsic == HostIntrinsic::FuturePromise;
     let (future, scoped_args) = match intrinsic {
         HostIntrinsic::SpawnScoped => {
             let [future, defer, owner, run, cleanup] = args else {
@@ -1094,13 +1062,8 @@ fn future_driver(
     };
     let future = cx.expr_of(future)?;
     if promise {
-        let rt_helper = if native {
-            RtHelper::HostFutureAsync
-        } else {
-            RtHelper::HostFuturePromise
-        };
         return Ok(jsast::rt_call(
-            rt_helper.js_name(),
+            RtHelper::HostFuturePromise.js_name(),
             vec![future, poll, drop],
         ));
     }
@@ -1638,12 +1601,7 @@ const fn map_arity(intrinsic: MapIntrinsic) -> usize {
     match intrinsic {
         MapIntrinsic::New => 0,
         MapIntrinsic::Len | MapIntrinsic::Clear | MapIntrinsic::Keys | MapIntrinsic::Values => 1,
-        MapIntrinsic::Has
-        | MapIntrinsic::Get
-        | MapIntrinsic::GetMut
-        | MapIntrinsic::TryGet
-        | MapIntrinsic::TryGetMut
-        | MapIntrinsic::Del => 2,
+        MapIntrinsic::Has | MapIntrinsic::TryGet | MapIntrinsic::TryGetMut | MapIntrinsic::Del => 2,
         MapIntrinsic::Set => 3,
     }
 }
@@ -1653,8 +1611,6 @@ const fn map_key_argument(intrinsic: MapIntrinsic) -> Option<usize> {
     match intrinsic {
         MapIntrinsic::Has
         | MapIntrinsic::Set
-        | MapIntrinsic::Get
-        | MapIntrinsic::GetMut
         | MapIntrinsic::TryGet
         | MapIntrinsic::TryGetMut
         | MapIntrinsic::Del => Some(1),
@@ -1717,10 +1673,6 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
         MapIntrinsic::Has => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "has"), vec![k])
-        }
-        MapIntrinsic::Get | MapIntrinsic::GetMut => {
-            let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
-            jsast::call(jsast::member(map, "get"), vec![k])
         }
         MapIntrinsic::Set => {
             let [map, k, v] = lowered.try_into().map_err(|_| wrong_arity())?;

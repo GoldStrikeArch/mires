@@ -396,7 +396,7 @@ pub(super) fn simplify_clean_bstr_slice_ops(stmts: &mut [Stmt], local_names: &Ha
 
 pub(super) fn is_cheap_slice_field_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Ident(_) | Expr::Num(_) => true,
         Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
             matches!(l.as_ref(), Expr::Ident(_) | Expr::Num(_))
                 && matches!(r.as_ref(), Expr::Ident(_) | Expr::Num(_))
@@ -672,7 +672,6 @@ pub(super) fn is_sinkable_pure_rhs(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_)
         | Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::Bool(_)
         | Expr::Str(_)
         | Expr::Null

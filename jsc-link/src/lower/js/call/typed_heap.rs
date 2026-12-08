@@ -23,13 +23,7 @@ impl JsCx<'_> {
         if self.table.needs_clone(pointee) {
             Some(jsast::arrow(
                 vec!["$v".to_owned()],
-                value::clone_expr_with(
-                    self.table,
-                    self.interns,
-                    pointee,
-                    jsast::id("$v"),
-                    self.nested_clone,
-                ),
+                self.clone_value(pointee, jsast::id("$v")),
             ))
         } else if self.table.is_indirect(pointee) {
             Some(Expr::Bool(true))
@@ -294,7 +288,8 @@ impl JsCx<'_> {
                 ))));
             }
             if self.const_scalar_u128(*cap_v) == Some(1) {
-                let shell_expr = uninit_shell(table, self.interns, elem, 0, heap, self.soa);
+                let shell_expr =
+                    uninit_shell(table, self.interns, elem, 0, heap, self.soa, self.pod_flat);
                 if let Some(shell) = shell_expr {
                     let slot = if tracked {
                         let mut call_args = vec![shell, jsast::num(size as f64)];
@@ -357,7 +352,8 @@ impl JsCx<'_> {
                 let buf = jsast::new(jsast::id("Array"), vec![cap]);
                 return Ok(Some(Lowered::value(ptr::slot(buf, jsast::num(0)))));
             }
-            let shell_expr = uninit_shell(table, self.interns, elem, 0, heap, self.soa);
+            let shell_expr =
+                uninit_shell(table, self.interns, elem, 0, heap, self.soa, self.pod_flat);
             if self.const_scalar_u128(*cap_v) == Some(1) {
                 if let Some(shell) = shell_expr {
                     let slot = if tracked {
@@ -384,7 +380,7 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::value(ptr::slot(buf, jsast::num(0)))));
         }
         let zeroed = self.expr_of(*zeroed_v)?;
-        let mk = match value::zero_value_for_heap_plan(table, self.interns, elem, heap) {
+        let mk = match self.zero_value_for_heap_plan(elem, heap) {
             Some(v) => jsast::arrow(Vec::new(), v),
             None => jsast::null(),
         };
@@ -596,6 +592,7 @@ fn uninit_shell(
     depth: u32,
     heap: &HeapPlan,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<Expr> {
     if depth > 4 {
         return None;
@@ -623,6 +620,12 @@ fn uninit_shell(
             return Some(empty);
         }
     }
+    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+        return Some(jsast::new(
+            jsast::id(layout.elem.ta_ctor()),
+            vec![jsast::num(layout.len as f64)],
+        ));
+    }
     match &desc.kind {
         TypeKind::Array { element, length } => {
             if depth == 0 {
@@ -649,7 +652,9 @@ fn uninit_shell(
                 Some(jsast::array(
                     elems
                         .iter()
-                        .map(|e| uninit_field_shell(table, interns, *e, depth + 1, heap, soa))
+                        .map(|e| {
+                            uninit_field_shell(table, interns, *e, depth + 1, heap, soa, pod_flat)
+                        })
                         .collect(),
                 ))
             } else {
@@ -668,7 +673,7 @@ fn uninit_shell(
                 let key = value::key_name(interns, field.key)?;
                 entries.push((
                     key,
-                    uninit_field_shell(table, interns, field.ty, depth + 1, heap, soa),
+                    uninit_field_shell(table, interns, field.ty, depth + 1, heap, soa, pod_flat),
                 ));
             }
             Some(jsast::object(entries))
@@ -688,6 +693,7 @@ fn uninit_field_shell(
     depth: u32,
     heap: &HeapPlan,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Expr {
     let peeled = table.peeled(ty);
     match table.get(peeled).map(|d| &d.kind) {
@@ -698,9 +704,8 @@ fn uninit_field_shell(
                 kind: AdtKind::Struct { .. },
                 ..
             },
-        ) => {
-            uninit_shell(table, interns, peeled, depth, heap, soa).unwrap_or_else(jsast::undefined)
-        }
+        ) => uninit_shell(table, interns, peeled, depth, heap, soa, pod_flat)
+            .unwrap_or_else(jsast::undefined),
         _ => jsast::undefined(),
     }
 }

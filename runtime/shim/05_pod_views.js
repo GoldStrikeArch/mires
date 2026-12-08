@@ -3002,7 +3002,11 @@ globalThis.__rt.unwindow = (p, width) => {
       if (ev !== undefined) return { $b: ev.buf, $o: ev.off };
     }
     if (off === 0 && buf.length === 1 && held !== undefined) {
-      if ((ArrayBuffer.isView(held) || width === undefined) && globalThis.__rt._blk_get(buf) === undefined) {
+      if (
+        (ArrayBuffer.isView(held) || width === undefined ||
+          (Array.isArray(held) && held.length === width && (!_has_views || buf[globalThis.__rt._view_sym] === undefined))) &&
+        globalThis.__rt._blk_get(buf) === undefined
+      ) {
         return { $b: held, $o: 0 };
       }
     }

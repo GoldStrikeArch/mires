@@ -426,8 +426,6 @@ impl From<Expr> for ArgOrElem {
 pub enum Expr {
     /// A number literal, formatted with the shortest representation that round trips.
     Num(f64),
-    /// A number literal emitted verbatim, for values that need an exact spelling.
-    RawNum(String),
     /// A `BigInt` literal: the decimal digits, printed with the trailing `n`. Holds text rather
     /// than an integer because 128 bit literals have to survive unrounded.
     BigInt(String),
@@ -484,7 +482,7 @@ impl Expr {
                 }
             }
             // A negative literal parses as a unary expression, so it binds like one.
-            Expr::RawNum(s) | Expr::BigInt(s) => {
+            Expr::BigInt(s) => {
                 if s.starts_with('-') || s.starts_with('+') {
                     PREC_UNARY
                 } else {
@@ -696,8 +694,6 @@ pub enum Stmt {
     Block(Vec<Stmt>),
     /// A `//` line comment. Newlines in the text are replaced with spaces.
     Comment(String),
-    /// Verbatim JavaScript lines, re-indented to the current level.
-    Raw(String),
     /// A source location marker. Prints **nothing**: it says where the statements that follow it
     /// came from, until the next marker.
     ///

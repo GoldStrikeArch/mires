@@ -15,6 +15,7 @@
 mod merge;
 mod normalize;
 mod physical;
+mod thin;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ pub use physical::{
     PhysicalSummary, PhysicalSummaryValidation, PhysicalValueFacts, SequenceShape,
     ValidatedPhysicalSummary, PHYSICAL_SUMMARY_FORMAT,
 };
+pub use thin::{ThinCallEdge, ThinFlags, ThinSummary, ThinVtableFact, THIN_SUMMARY_FORMAT};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,9 +54,13 @@ pub struct SemanticKey {
 
 /// The JIR body payload metadata carried inside an [`ItemSummary`].
 ///
-/// Grouping all body-dependent facts (`body_hash`, `semantic_hash`, `abi`, `physical`, `body`,
-/// `origin`, `class`) inside [`SummaryPayload::Available`] makes half-populated summaries
+/// Grouping all body-dependent facts (`body_hash`, `semantic_hash`, `abi`, `physical`, `thin`,
+/// `body`, `origin`, `class`) inside [`SummaryPayload::Available`] makes half-populated summaries
 /// unrepresentable at compile time.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every S2 ItemSummary is Available and LinkJir already boxes ItemSummary"
+)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SummaryPayload {
     /// The item carries a JIR-S body in S3 and an origin table in S5.
@@ -74,6 +80,9 @@ pub enum SummaryPayload {
         /// Representation-neutral physical-call facts produced beside the body and validated by the
         /// final linker before an ABI decision may use them.
         physical: Option<PhysicalSummary>,
+        /// Compact single-pass whole-program summary produced once during codegen and read eagerly
+        /// from S2 without decoding S3 bodies.
+        thin: Option<ThinSummary>,
         /// The deflated body blob in S3.
         body: BlobRef,
         /// The deflated origin table blob in S5.
@@ -133,6 +142,7 @@ impl ItemSummary {
                 semantic_hash: Hash128::default(),
                 abi: None,
                 physical: None,
+                thin: None,
                 body: BlobRef::default(),
                 origin: BlobRef::default(),
                 class: ItemClass::empty(),
@@ -227,6 +237,29 @@ impl ItemSummary {
         }
     }
 
+    /// The eager thin summary, when available.
+    pub const fn thin(&self) -> Option<&ThinSummary> {
+        match &self.payload {
+            SummaryPayload::Available { thin, .. } => thin.as_ref(),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Mutably borrows the eager thin summary, when available.
+    pub fn thin_mut(&mut self) -> Option<&mut ThinSummary> {
+        match &mut self.payload {
+            SummaryPayload::Available { thin, .. } => thin.as_mut(),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Replaces the eager thin summary when this item has a body.
+    pub fn set_thin(&mut self, value: Option<ThinSummary>) {
+        if let SummaryPayload::Available { thin, .. } = &mut self.payload {
+            *thin = value;
+        }
+    }
+
     /// The deflated body blob location in S3, if available.
     pub const fn body_blob(&self) -> Option<BlobRef> {
         match &self.payload {
@@ -283,6 +316,11 @@ impl ItemSummary {
 
     pub fn with_physical(mut self, physical: Option<PhysicalSummary>) -> Self {
         self.set_physical(physical);
+        self
+    }
+
+    pub fn with_thin(mut self, thin: Option<ThinSummary>) -> Self {
+        self.set_thin(thin);
         self
     }
 

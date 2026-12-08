@@ -517,12 +517,7 @@ impl JsCx<'_> {
                 }
                 // Non-zero numeric JS representation for all-zero bytes (e.g. a fieldless `IntTag`
                 // enum whose zero-byte variant has index != 0): allocate TypedArray and `.fill(zero)`.
-                let Some(zero) = value::zero_value_for_heap_plan(
-                    self.table,
-                    self.interns,
-                    info.elem_ty,
-                    self.heap(),
-                ) else {
+                let Some(zero) = self.zero_value_for_heap_plan(info.elem_ty, self.heap()) else {
                     return Ok(None);
                 };
                 if let Some(c) = self.const_scalar_u128(*n_v) {
@@ -570,12 +565,7 @@ impl JsCx<'_> {
             NativeVecStorage::JsArray {
                 packed, tracked, ..
             } => {
-                let Some(zero) = value::zero_value_for_heap_plan(
-                    self.table,
-                    self.interns,
-                    info.elem_ty,
-                    self.heap(),
-                ) else {
+                let Some(zero) = self.zero_value_for_heap_plan(info.elem_ty, self.heap()) else {
                     return Ok(None);
                 };
                 let n = self.expr_of(*n_v)?;
@@ -702,7 +692,7 @@ impl JsCx<'_> {
                 let mut owned_arr = if fresh_owned {
                     arr_expr
                 } else {
-                    value::clone_expr_with(table, self.interns, arr_ty, arr_expr, self.nested_clone)
+                    self.clone_value(arr_ty, arr_expr)
                 };
                 if tracked {
                     owned_arr = call_rt(ShimHelper::NvBoxTrackArr, vec![owned_arr]);

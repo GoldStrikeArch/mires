@@ -347,23 +347,31 @@ impl<'a> JsCx<'a> {
         let target_arr = self.table.peeled(arr_ty);
         let env = &self.env;
         let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
-        let seeds = idx.raw_array_refs.get(&target_arr)?;
-        let matched: Vec<ValueId> = seeds
-            .iter()
-            .copied()
-            .filter(|&seed| {
-                env.def_of(seed).is_some_and(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::BorrowView {
-                            root: r,
-                            path: p,
-                            mutable: m,
-                        } if r == root && p.as_slice() == path && *m == mutable
-                    )
-                })
-            })
-            .collect();
+        let mut matched = Vec::new();
+        for seeds in [
+            idx.raw_array_refs.get(&target_arr),
+            idx.flat_sub_borrows.get(&target_arr),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for &seed in seeds {
+                if !matched.contains(&seed)
+                    && env.def_of(seed).is_some_and(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::BorrowView {
+                                root: r,
+                                path: p,
+                                mutable: m,
+                            } if r == root && p.as_slice() == path && *m == mutable
+                        )
+                    })
+                {
+                    matched.push(seed);
+                }
+            }
+        }
         (!matched.is_empty()).then_some(matched)
     }
 
@@ -1048,7 +1056,13 @@ impl<'a> LowerEnv<'a> {
                     path,
                     ..
                 } if *v == p
-                    && is_chunk_elem_deref_index_path(table, func.values[p].ty, p, path) =>
+                    && is_chunk_elem_deref_index_path(
+                        table,
+                        self.pod_flat,
+                        func.values[p].ty,
+                        p,
+                        path,
+                    ) =>
                 {
                     true
                 }
@@ -1152,7 +1166,7 @@ impl<'a> LowerEnv<'a> {
                         OpKind::Discriminant(_) => {}
                         OpKind::Deref(p) if *p == v => {
                             if let Some(r) = op.result {
-                                if !is_pure_value_ty(table, func.values[r].ty) {
+                                if !is_pure_value_ty(table, self.pod_flat, func.values[r].ty) {
                                     queue.push(r);
                                 }
                             }
@@ -1221,7 +1235,9 @@ impl<'a> LowerEnv<'a> {
                         } if self.interns.str(*name) == Some("copy_nonoverlapping")
                             && args.len() == 3
                             && args[2] != v
-                            && types.first().is_some_and(|t| is_pure_value_ty(table, *t)) => {}
+                            && types
+                                .first()
+                                .is_some_and(|t| is_pure_value_ty(table, self.pod_flat, *t)) => {}
                         OpKind::Cast {
                             kind:
                                 CastKind::PointerCoercion
@@ -1231,7 +1247,7 @@ impl<'a> LowerEnv<'a> {
                             from,
                             to,
                             ..
-                        } if same_scalar_ptr_family(table, *from, *to) => {
+                        } if same_scalar_ptr_family(table, self.pod_flat, *from, *to) => {
                             let Some(r) = op.result else { return false };
                             queue.push(r);
                         }
@@ -1492,36 +1508,60 @@ fn is_core_zip_new_link_name(name: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_pure_value_ty(table: &TypeTable, ty: TypeId) -> bool {
+fn is_pure_value_ty(
+    table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ty: TypeId,
+) -> bool {
     let peeled = table.peeled(ty);
     if table.is_zst(peeled) {
         return true;
     }
-    match value::kind(table, peeled) {
-        Some(
-            TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char,
-        ) => true,
-        Some(TypeKind::Array { element, .. }) => is_pure_value_ty(table, *element),
-        _ => false,
+    if let Some((element, _)) =
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, peeled)
+    {
+        return is_pure_value_ty(table, pod_flat, element);
     }
+    matches!(
+        value::kind(table, peeled),
+        Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char)
+    )
 }
 
-fn ptr_elem_family(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+fn ptr_elem_family(
+    table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ty: TypeId,
+) -> Option<TypeId> {
     let peeled = table.peeled(ty);
     let pointee = value::pointee_of(table, peeled)?;
     let p = table.peeled(pointee);
+    if let Some((element, _)) =
+        crate::plan::pod_flat::PodFlatPlan::flat_array_shape(table, pod_flat, p)
+    {
+        let e = table.peeled(element);
+        return is_pure_value_ty(table, pod_flat, e).then_some(e);
+    }
     match value::kind(table, p) {
-        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+        Some(TypeKind::Slice(element)) => {
             let e = table.peeled(*element);
-            is_pure_value_ty(table, e).then_some(e)
+            is_pure_value_ty(table, pod_flat, e).then_some(e)
         }
-        _ => is_pure_value_ty(table, p).then_some(p),
+        _ => is_pure_value_ty(table, pod_flat, p).then_some(p),
     }
 }
 
-fn same_scalar_ptr_family(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+fn same_scalar_ptr_family(
+    table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
     matches!(
-        (ptr_elem_family(table, from), ptr_elem_family(table, to)),
+        (
+            ptr_elem_family(table, pod_flat, from),
+            ptr_elem_family(table, pod_flat, to),
+        ),
         (Some(a), Some(b)) if a == b
     )
 }
@@ -1535,10 +1575,12 @@ fn is_same_chunk_slice(table: &TypeTable, pointee: TypeId, target_arr: TypeId) -
     )
 }
 
-/// True iff `path` on a `*const/mut [E; N]` window slot `p` is `[Deref, (transparent non-ZST Field)*,
-/// Index(idx) | ConstantIndex]`, which `place.rs` lowers through `$w`-aware `unwindow_element`.
+/// True iff `path` on a `*const/mut [E; N]` (or `*const/mut PodFlat`) window slot `p` is
+/// `[Deref, (transparent | PodFlat non-ZST Field)*, Index(idx) | ConstantIndex]` (or ends at a
+/// `PodFlat` field), which `place.rs` lowers through `$w`-aware `unwindow_element` / `FlatSub`.
 fn is_chunk_elem_deref_index_path(
     table: &TypeTable,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
     ptr_ty: TypeId,
     p: ValueId,
     path: &[Proj],
@@ -1549,31 +1591,35 @@ fn is_chunk_elem_deref_index_path(
     let Some(mut cur_ty) = value::pointee_of(table, table.peeled(ptr_ty)) else {
         return false;
     };
-    let Some((last, mid)) = rest.split_last() else {
-        return false;
-    };
-    let last_is_index = match last {
-        Proj::Index(idx) => *idx != p,
-        Proj::ConstantIndex { .. } => true,
-        _ => false,
-    };
-    if !last_is_index {
+    if rest.is_empty() {
         return false;
     }
-    for proj in mid {
-        let Proj::Field { field, ty } = *proj else {
-            return false;
-        };
-        if !table
-            .field(cur_ty, None, field)
-            .is_some_and(|f| f.key == FieldKey::Transparent)
-            || table.is_zst(ty)
-        {
-            return false;
+    let mut saw_pod_flat = false;
+    for (i, proj) in rest.iter().enumerate() {
+        let is_last = i + 1 == rest.len();
+        match proj {
+            Proj::Field { field, ty } => {
+                if table.is_zst(*ty) {
+                    return false;
+                }
+                if table
+                    .field(cur_ty, None, *field)
+                    .is_some_and(|f| f.key == FieldKey::Transparent)
+                {
+                    cur_ty = *ty;
+                } else if pod_flat.is_some_and(|pf| pf.get(table, cur_ty).is_some()) {
+                    saw_pod_flat = true;
+                    cur_ty = *ty;
+                } else {
+                    return false;
+                }
+            }
+            Proj::Index(idx) if is_last && *idx != p => return true,
+            Proj::ConstantIndex { .. } if is_last => return true,
+            _ => return false,
         }
-        cur_ty = ty;
     }
-    true
+    saw_pod_flat
 }
 
 #[cfg(test)]

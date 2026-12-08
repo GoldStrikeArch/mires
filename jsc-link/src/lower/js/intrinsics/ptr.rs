@@ -169,13 +169,7 @@ impl Intrinsic<'_, '_> {
             .map(|(index, element)| {
                 let read = jsast::index(pack.clone(), jsast::num(index as f64));
                 if table.needs_clone(*element) {
-                    value::clone_expr_with(
-                        table,
-                        self.cx.interns,
-                        *element,
-                        read,
-                        self.cx.nested_clone,
-                    )
+                    self.cx.clone_value(*element, read)
                 } else {
                     read
                 }
@@ -691,7 +685,7 @@ pub(super) fn try_lower_unscale_scalar_access(
         return Ok(Some(Lowered::Done(stmts)));
     }
     let val_expr = cx.expr_of(val_arg)?;
-    let v = if matches!(val_expr, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+    let v = if matches!(val_expr, Expr::Ident(_) | Expr::Num(_)) {
         val_expr
     } else {
         let (bv, id_v) = cx.temp(val_expr);

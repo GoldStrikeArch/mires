@@ -12,7 +12,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
-| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 32`, `JIR_SCHEMA = 31`, `MANIFEST_VERSION = 9`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `SerZombie` |
+| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 34`, `JIR_SCHEMA = 31`, `MANIFEST_VERSION = 12`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `SerZombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
 | Linker phase pipeline & proofs | `jsc-link/src/link/lane/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/bstr/mod.rs`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
@@ -54,14 +54,17 @@ js-ecma-target=2018|latest   emitted JS syntax ceiling (default latest)
 js-hoist-consts=on|off       share repeated constants (default on)
 js-modules=esm|script        ES module or plain script (default script)
 js-shim-module=SPEC          module specifier for __rt in ESM mode (default ./shim.js)
-js-str=utf16|bytes           Rust str representation (link-only; release profiles default to bytes)
-js-opt=off|report|on         JIR optimizer mode (default off)
+js-str=utf16|bytes           Rust str representation (link-only; defaults to bytes)
+js-opt=off|on                JIR optimizer mode (default off)
+js-thin-lto=auto|on|off      partitioned ThinLTO linking (link-only; default auto: on for release-fast)
+js-fast-dev=on|off           fast dev lowering path (link-only; default on when unoptimized)
+js-dev-modules=on|off        unbundled per-partition ESM dev output (link-only; default off)
 js-opt-report=PATH           write the v6 JSON optimization report
-js-profile=NAME              dev, report, release-size, release-balanced, or release-speed
+js-profile=NAME              dev, release, release-fast (alias fast-release), release-speed, or release-size
 ```
 
-- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. Release profiles enable `js-ecma-target=2018`, `js-opt=on`, and `js-str=bytes`; `release-size` and `release-balanced` enable `js-minify=on`, while `release-speed` keeps readable item names or profile-tuned inlining/coalescing. `dev` and `report` keep `js-ecma-target=latest` and `js-str=utf16`.
-- **Emit-affecting vs. link-only:** Options that change per-crate JIR or object metadata (`js-names`, `js-minify`, `js-hoist-consts`, `js-ecma-target`, etc.) must match across all crates and the sysroot (`scripts/sysroot-cache.sh` keys sysroots automatically; `jsc-link` rejects mismatches). Link-only options (`js-comments`, `js-emit-skip`, `js-modules`, `js-shim-module`, `js-source-map`, `js-str`, `js-opt-report`, chunk flags) never require a sysroot rebuild.
+- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. Release profiles enable `js-opt=on` and `js-str=bytes`: `release-size` sets `js-ecma-target=2018`, `js-minify=on`, and all passes; `release-speed` (alias `release`, legacy `release-balanced`) sets `js-ecma-target=latest`, `js-minify=on`, and skips `link-dedup`; `release-fast` (alias `fast-release`) sets `js-ecma-target=2018`, `js-minify=locals`, `js-comments=off`, skips `link-dedup`, and activates partitioned ThinLTO (`js-thin-lto=auto`). `dev` disables optimization and minification (`js-ecma-target=latest`, `js-str=bytes`).
+- **Emit-affecting vs. link-only:** Only `js-names` is emit-affecting and must match across all crates and the sysroot (`scripts/sysroot-cache.sh` keys sysroots automatically; `jsc-link` rejects mismatches). Link-only options (`js-profile`, `js-opt`, `js-thin-lto`, `js-fast-dev`, `js-dev-modules`, `js-minify`, `js-ecma-target`, `js-comments`, `js-emit-skip`, `js-modules`, `js-shim-module`, `js-source-map`, `js-str`, `js-opt-report`, chunk flags) never require a sysroot rebuild.
 - **ES2018 syntax ceiling:** `js-ecma-target=2018` prints BigInt constants via `BigInt("...")` (hoisted/deduped), avoids post-ES2018 syntax, and leaves host API capability requirements (`BigInt`, `globalThis`, `queueMicrotask`, `TextEncoder`, etc.) to the artifact manifest (`mires-jsast/src/artifact.rs`). Verified by pinned Acorn parse checks.
 
 ### Core Verification Scripts
@@ -70,7 +73,7 @@ js-profile=NAME              dev, report, release-size, release-balanced, or rel
 - `scripts/build-shim.mjs` — deterministically assembles `runtime/shim.js` from `runtime/shim/manifest.json` (`--check` verifies byte-for-byte sync).
 - `scripts/build_sysroot.sh`, `scripts/compile.sh`, `scripts/compile_core.sh` — sysroot & crate compilation drivers.
 - `scripts/test.sh` — runs `#![no_core]` (`examples/tests/`) and `#![no_std]` (`examples/core-tests/`) suites against `.expected` / `.absent` / `.expect_fail` / `.expect_abort` / `.no_bigint` / `.late_bigint` companions.
-- `scripts/emit-test.sh`, `scripts/module-test.sh`, `scripts/chunk-test.sh`, `scripts/check-sourcemap.js`, `scripts/extern-test.sh`, `contract/harness/check-js-extern.mjs`, `scripts/check.sh` — golden, ESM-equivalence, chunking, source-map, FFI/trace-vector, and umbrella checks.
+- `scripts/chunk-test.sh`, `scripts/check-sourcemap.js`, `scripts/check.sh` — chunking, source-map, and umbrella checks.
 
 ---
 
@@ -210,7 +213,7 @@ In default `js-str=utf16` mode, shared `&str` is a JS string and byte views are 
 
 ### Byte strings (`js-str=bytes`)
 
-Selected by default in all release profiles (`release-size`, `release-balanced`, `release-speed`) on the JIR lane (link-only; no sysroot rebuild). A `str` is a JS string whose UTF-16 code units store raw UTF-8 bytes (`0..=255`, one code unit per byte):
+Selected by default across `dev` and all release profiles (`release-fast`, `release-size`, `release-speed`) on the JIR lane (link-only; no sysroot rebuild). A `str` is a JS string whose UTF-16 code units store raw UTF-8 bytes (`0..=255`, one code unit per byte):
 
 - `str::len` is `.length`, byte reads are `.charCodeAt(...)`, and `is_char_boundary`, slicing, `strip_*`, `trim*`, `is_ascii`, `PartialOrd`, and closed read-only `as_bytes`/`as_ptr` clusters operate directly on the byte string without array encoding. Escaping views materialize via `__rt.bstr_bytes` / `__rt.bstr_of` (memoized via `_bstr_memo`/`_bstr_src`).
 - Interprocedural `KnownAscii` provenance elides `__rt.bstr_out` at proven-ASCII host crossings. All other `str`-reaching host/export crossings convert via deduplicated `$bstr$out`/`$bstr$in` helpers (normalizing host lone surrogates to `U+FFFD` via `__rt.bstr_in`); reference/container crossings use schema-keyed `WeakMap`-cached `Proxy` views (`__rt.bstr_ref` / `__rt.bstr_ref_in`) preserving identity, cycles, live mutations, and Proxy invariants.
@@ -256,7 +259,7 @@ The runtime shim is authored as ordered plain-JS modules under `runtime/shim/` (
 
 `js-modules=esm` is strictly link-only: every item's own JS is byte-for-byte identical to script mode, wrapped by:
 1. Synthesized `import * as __rt from "<js-shim-module>";` (omitted when `__rt` is unreachable) plus deduplicated `ItemKind::Import` bindings sorted by `(module, binding)` (never renamed by minification; `_$` is reserved for imported bindings).
-2. A single trailing `export { ... };` clause naming the root crate's `#[no_mangle]`/`#[export_name]` items, placed after minification and before `//# sourceMappingURL`. (`scripts/module-test.sh` enforces script/ESM body identity.)
+2. A single trailing `export { ... };` clause naming the root crate's `#[no_mangle]`/`#[export_name]` items, placed after minification and before `//# sourceMappingURL`.
 
 ### Chunks (`js-chunk=<name>:<entry>`)
 

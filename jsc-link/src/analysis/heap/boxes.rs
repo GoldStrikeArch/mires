@@ -19,6 +19,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::type_escape::TrackedSet;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
+use crate::plan::pod_flat::PodFlatPlan;
 
 use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, RawAllocReach, ZstKey};
 
@@ -45,7 +46,7 @@ impl BoxedSet {
         self.all_adts_boxed |= other.all_adts_boxed;
     }
 
-    fn record(&mut self, table: &TypeTable, ty: TypeId) {
+    fn record(&mut self, table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) {
         let peeled = table.peeled(ty);
         if !table.is_indirect(peeled)
             || !value::is_slot_pointee(table, peeled)
@@ -53,6 +54,7 @@ impl BoxedSet {
                 table.get(peeled).map(|d| &d.kind),
                 Some(TypeKind::Array { .. })
             )
+            || pod_flat.is_some_and(|pf| pf.contains(table, peeled))
         {
             return;
         }
@@ -89,14 +91,16 @@ impl BoxedSet {
 /// Returns the set of `OpKind::Cast`/`OpKind::RawView` result `ValueId`s (from `&T`/`&mut T` to
 /// `*const T`/`*mut T` with the exact same non-union indirect non-array non-DST pointee `T`) whose
 /// every use in `func` only reads/writes the object in place (`copy`/`copy_nonoverlapping` with
-/// count 1 as `src`, `typed_swap_nonoverlapping`, `read_via_copy`, `Deref`, or `StoreThrough`).
+/// count 1 as `src`, `typed_swap_nonoverlapping`, `read_via_copy`, `Deref`, or `StoreThrough`),
+/// respecting selected [`PodFlatPlan`] flat byte structs/tuples.
 ///
 /// Under Tier A without non-RC raw allocs, those pointers can stay as the bare reference without
 /// calling `__rt.box(o)` (avoiding `_boxes` WeakMap tracking for `T` across the entire program).
-pub fn direct_ref_copy_one_casts(
+pub fn direct_ref_copy_one_casts_with_pod_flat(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
+    pod_flat: Option<&PodFlatPlan>,
 ) -> BTreeSet<ValueId> {
     let has_candidate = func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
@@ -263,6 +267,7 @@ pub fn direct_ref_copy_one_casts(
                         }
                 )
             )
+            || pod_flat.is_some_and(|pf| pf.contains(table, peeled))
         {
             continue;
         }
@@ -543,6 +548,7 @@ fn zst_field_boxed_container(
 fn mark_raw_view_containers(
     func: &Func,
     table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
     root: &Root,
     path: &[Proj],
     boxed: &mut BoxedSet,
@@ -581,14 +587,14 @@ fn mark_raw_view_containers(
                 let transparent =
                     matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent);
                 if !transparent && table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
-                    boxed.record(table, ty);
+                    boxed.record(table, pod_flat, ty);
                 }
                 ty = *field_ty;
                 variant = None;
             }
             Proj::Index(_) | Proj::ConstantIndex { .. } => {
                 if table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
-                    boxed.record(table, ty);
+                    boxed.record(table, pod_flat, ty);
                 }
                 let element = match value::kind(table, ty) {
                     Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
@@ -918,13 +924,14 @@ fn field_slot_containers_of(
 
 fn insert_field_slot_containers(
     table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
     key: FieldSlotKey,
     containers: Vec<TypeId>,
     out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
 ) {
     let entry = out.entry(key).or_default();
     for c in containers {
-        entry.record(table, c);
+        entry.record(table, pod_flat, c);
     }
 }
 
@@ -933,12 +940,13 @@ fn insert_field_slot_containers(
 fn record_field_slot_containers(
     func: &Func,
     table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
     root: &Root,
     path: &[Proj],
     out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
 ) -> Option<FieldSlotKey> {
     let (key, containers) = field_slot_containers_of(func, table, root, path)?;
-    insert_field_slot_containers(table, key, containers, out);
+    insert_field_slot_containers(table, pod_flat, key, containers, out);
     Some(key)
 }
 
@@ -1955,12 +1963,13 @@ pub(super) fn scan_func_for_boxes(
     is_drop_glue: bool,
     acc: &mut BoxScanAcc,
 ) {
-    scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, None, acc);
+    scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, None, None, acc);
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass scan tracking boxed sets, ZST erasures, and WeakMap observers"
+    clippy::too_many_arguments,
+    reason = "single-pass scan tracking boxed sets, ZST erasures, WeakMap observers, and PodFlat exclusions"
 )]
 pub(super) fn scan_func_for_boxes_with_tails(
     func: &Func,
@@ -1969,9 +1978,10 @@ pub(super) fn scan_func_for_boxes_with_tails(
     is_drop_glue: bool,
     tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
     safe_field_ref_params: Option<&SafeFieldRefParams>,
+    pod_flat: Option<&PodFlatPlan>,
     acc: &mut BoxScanAcc,
 ) {
-    let direct_copy_casts = direct_ref_copy_one_casts(func, table, interns);
+    let direct_copy_casts = direct_ref_copy_one_casts_with_pod_flat(func, table, interns, pod_flat);
     let zst_erasure = direct_ref_zst_erasure_casts(func, table);
     let mut ref_uses: Option<FnRefUses<'_>> = None;
     let mut val_defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
@@ -1992,7 +2002,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
     };
     macro_rules! mark {
         ($ty:expr) => {{
-            acc.boxed.record(table, $ty);
+            acc.boxed.record(table, pod_flat, $ty);
             mark_if_non_plain_struct(table, $ty, &mut acc.needs_weakmap_box);
         }};
     }
@@ -2004,7 +2014,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
         if !tail_map.is_empty() {
             for v in &func.values {
                 if let Some(&pt) = tail_map.get(&v.ty) {
-                    acc.tail_adts.record(table, pt);
+                    acc.tail_adts.record(table, pod_flat, pt);
                     mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
                 }
             }
@@ -2013,7 +2023,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
         for v in &func.values {
             if let Some(pt) = value::pointee_of(table, v.ty) {
                 if table.unsized_tail(pt).is_some() {
-                    acc.tail_adts.record(table, pt);
+                    acc.tail_adts.record(table, pod_flat, pt);
                     mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
                 }
             }
@@ -2039,7 +2049,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some
                             // reachable site invokes `__rt.unref` on a `dyn` fat pointer.
                             if let Some(src_pt) = peel_unsize_pointee(table, *from) {
-                                acc.dyn_unsized.record(table, src_pt);
+                                acc.dyn_unsized.record(table, pod_flat, src_pt);
                                 if table.is_zst(src_pt) {
                                     acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
                                 }
@@ -2085,7 +2095,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 acc.zst_erased_refs
                                     .entry(zkey)
                                     .or_default()
-                                    .record(table, from_pt);
+                                    .record(table, pod_flat, from_pt);
                             } else {
                                 if from_is_ref
                                     && !to_is_ref
@@ -2094,7 +2104,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                         || table.unsized_tail(from_pt).is_some())
                                 {
                                     if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
-                                        acc.copy_one_boxed.record(table, from_pt);
+                                        acc.copy_one_boxed.record(table, pod_flat, from_pt);
                                     } else {
                                         mark!(from_pt);
                                     }
@@ -2202,7 +2212,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 acc.zst_erased_refs
                                     .entry(zkey)
                                     .or_default()
-                                    .record(table, from_pt);
+                                    .record(table, pod_flat, from_pt);
                             } else {
                                 if from_is_ref
                                     && !to_is_ref
@@ -2211,7 +2221,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                         || table.unsized_tail(from_pt).is_some())
                                 {
                                     if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
-                                        acc.copy_one_boxed.record(table, from_pt);
+                                        acc.copy_one_boxed.record(table, pod_flat, from_pt);
                                     } else {
                                         mark!(from_pt);
                                     }
@@ -2388,7 +2398,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             acc.zst_field_containers
                                 .entry(zkey)
                                 .or_default()
-                                .record(table, parent_ty);
+                                .record(table, pod_flat, parent_ty);
                         }
                         if let Some(res) = op.result {
                             if let Some((fkey, containers)) =
@@ -2405,6 +2415,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 ) {
                                     insert_field_slot_containers(
                                         table,
+                                        pod_flat,
                                         fkey,
                                         containers,
                                         &mut acc.field_slot_containers,
@@ -2433,7 +2444,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             acc.zst_field_containers
                                 .entry(zkey)
                                 .or_default()
-                                .record(table, parent_ty);
+                                .record(table, pod_flat, parent_ty);
                             acc.ref_to_raw_zst_ptrs.insert(zkey);
                         }
                         if let Some(res_pt) = op
@@ -2465,6 +2476,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                         mark_raw_view_containers(
                             func,
                             table,
+                            pod_flat,
                             root,
                             path,
                             &mut acc.raw_field_projected,
@@ -2473,6 +2485,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             if let Some(fkey) = record_field_slot_containers(
                                 func,
                                 table,
+                                pod_flat,
                                 root,
                                 path,
                                 &mut acc.field_slot_containers,
@@ -2492,9 +2505,9 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                     acc.zst_erased_refs
                                         .entry(zkey)
                                         .or_default()
-                                        .record(table, pt);
+                                        .record(table, pod_flat, pt);
                                 } else if direct_copy_casts.contains(&res) {
-                                    acc.copy_one_boxed.record(table, pt);
+                                    acc.copy_one_boxed.record(table, pod_flat, pt);
                                 } else {
                                     mark!(pt);
                                 }

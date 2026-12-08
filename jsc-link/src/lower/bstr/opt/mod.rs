@@ -77,29 +77,34 @@ pub fn leftover_helper(js: &str) -> Option<&'static str> {
 /// Rewrites one installed declaration from the hybrid helpers to the byte-string ones.
 pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) {
     let empty = BTreeSet::new();
-    rewrite_with_ascii_statics(stmt, opts, &empty);
+    let _ = rewrite_with_ascii_statics(stmt, opts, &empty);
 }
 
 /// Like [`rewrite`], also propagating the set of module-level hoisted static identifiers known to
 /// hold all-ASCII string constants (either bare `"ASCII"` or single-element `["ASCII"]` arrays
 /// indexed at `[0]`) so `elide_ascii` and inline ASCII comparisons elide `__rt.bstr_in`.
+///
+/// Returns `true` iff any AST node in `stmt` was rewritten.
 pub fn rewrite_with_ascii_statics(
     stmt: &mut Stmt,
     opts: &crate::opts::Opts,
     ascii_statics: &BTreeSet<String>,
-) {
-    Rewriter {
+) -> bool {
+    let mut rewriter = Rewriter {
         is_optimized: opts.is_optimized(),
         ascii_statics,
         shadowed: BTreeSet::new(),
-    }
-    .visit_stmt_mut(stmt);
+        changed: false,
+    };
+    rewriter.visit_stmt_mut(stmt);
+    rewriter.changed
 }
 
 struct Rewriter<'a> {
     is_optimized: bool,
     ascii_statics: &'a BTreeSet<String>,
     shadowed: BTreeSet<String>,
+    changed: bool,
 }
 
 impl VisitMut for Rewriter<'_> {
@@ -110,9 +115,11 @@ impl VisitMut for Rewriter<'_> {
             self.visit_stmts_mut(body);
             scope.shadowed = std::mem::replace(&mut self.shadowed, prev_shadowed);
             if self.is_optimized {
-                elide_bytes::elide_readonly_bstr_bytes_in(body, &scope.locals);
-                let known_ascii = elide_ascii::elide_ascii_passes(body, &scope, self.ascii_statics);
-                elide_sub::elide_proven_bstr_sub_in(body, &scope, &known_ascii);
+                self.changed |= elide_bytes::elide_readonly_bstr_bytes_in(body, &scope.locals);
+                let (known_ascii, ascii_changed) =
+                    elide_ascii::elide_ascii_passes(body, &scope, self.ascii_statics);
+                self.changed |= ascii_changed;
+                self.changed |= elide_sub::elide_proven_bstr_sub_in(body, &scope, &known_ascii);
             }
             return;
         }
@@ -122,28 +129,31 @@ impl VisitMut for Rewriter<'_> {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         // Children first, so a helper's argument is already a byte-string expression.
         walk_expr_mut(self, expr);
-        if rewrite_hybrid_rt_call(expr) {
+        if rewrite_hybrid_rt_call(expr, &mut self.changed) {
             return;
         }
         if let Some(folded) = fold_slice::try_fold_bstr_slice_roundtrip(expr) {
             *expr = fold_slice::try_fold_bstr_const_expr(&folded).unwrap_or(folded);
+            self.changed = true;
             return;
         }
         if let Some(folded) = fold_slice::try_fold_bstr_const_expr(expr) {
             *expr = folded;
+            self.changed = true;
             return;
         }
         if self.is_optimized {
             if let Some(folded) = fat_str::try_fold_positive_len_sfp(expr) {
                 *expr = folded;
+                self.changed = true;
                 return;
             }
         }
-        unwrap_inline_bstr_in(expr, self.ascii_statics, &self.shadowed);
+        self.changed |= unwrap_inline_bstr_in(expr, self.ascii_statics, &self.shadowed);
     }
 }
 
-fn rewrite_hybrid_rt_call(expr: &mut Expr) -> bool {
+fn rewrite_hybrid_rt_call(expr: &mut Expr, changed: &mut bool) -> bool {
     let Expr::Call(callee, args) = expr else {
         return false;
     };
@@ -161,6 +171,7 @@ fn rewrite_hybrid_rt_call(expr: &mut Expr) -> bool {
             Expr::Str(text) => jsast::num(text.chars().count() as f64),
             string => jsast::member(string, "length"),
         };
+        *changed = true;
         return true;
     }
     if member == "native_str_wf" && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)]) {
@@ -168,6 +179,7 @@ fn rewrite_hybrid_rt_call(expr: &mut Expr) -> bool {
             .pop()
             .and_then(jsast::ArgOrElem::into_value)
             .expect("one value argument");
+        *changed = true;
         return true;
     }
     if let Some(twin_name) = twin(member) {
@@ -175,6 +187,7 @@ fn rewrite_hybrid_rt_call(expr: &mut Expr) -> bool {
             Some(helper) => rt_member_expr(helper),
             None => jsast::member(jsast::id("__rt"), twin_name),
         };
+        *changed = true;
     }
     false
 }
@@ -188,7 +201,7 @@ fn unwrap_inline_bstr_in(
     expr: &mut Expr,
     ascii_statics: &BTreeSet<String>,
     shadowed: &BTreeSet<String>,
-) {
+) -> bool {
     let unwrap_slot = |slot: &mut Expr| -> bool {
         if let Some(arg) = unwrap_rt_unary(slot, ShimHelper::BstrIn).cloned() {
             *slot = arg;
@@ -202,10 +215,10 @@ fn unwrap_inline_bstr_in(
         Expr::Binary(op, l, r) => {
             if matches!(op, BinOp::StrictEq | BinOp::StrictNe) {
                 if is_const_ascii_expr(r, ascii_statics, shadowed) && unwrap_slot(l) {
-                    return;
+                    return true;
                 }
                 if is_const_ascii_expr(l, ascii_statics, shadowed) && unwrap_slot(r) {
-                    return;
+                    return true;
                 }
             }
             if let Some(target_is_lhs) = ascii_charcode0_or_emptiness_side(*op, l, r) {
@@ -217,24 +230,27 @@ fn unwrap_inline_bstr_in(
                 match side {
                     Expr::Call(callee, _) => {
                         if let Expr::Member(obj, _) = callee.as_mut() {
-                            unwrap_slot(obj);
+                            return unwrap_slot(obj);
                         }
                     }
                     Expr::Member(obj, _) => {
-                        unwrap_slot(obj);
+                        return unwrap_slot(obj);
                     }
                     _ => {}
                 }
             }
+            false
         }
-        Expr::Call(callee, args) if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if is_const_ascii_expr(arg, ascii_statics, shadowed)) => {
+        Expr::Call(callee, args) if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if is_const_ascii_expr(arg, ascii_statics, shadowed)) =>
+        {
             if let Expr::Member(obj, method) = callee.as_mut() {
                 if matches!(method.as_str(), "startsWith" | "endsWith" | "includes") {
-                    unwrap_slot(obj);
+                    return unwrap_slot(obj);
                 }
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 

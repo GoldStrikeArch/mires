@@ -1,76 +1,4 @@
 // ---------------------------------------------------------------------------
-// The string sink
-// ---------------------------------------------------------------------------
-//
-// Building a `String` a character at a time through the heap works, but it
-// spends an array element per byte and a UTF-8 encode per push. A sink is the
-// direct route: a host-side string builder a `fmt::Write` implementation can
-// push into, and one string at the end.
-//
-// The handle is an index rather than the builder itself, so the whole surface
-// is `usize`-shaped and an `extern "C"` declaration can name it.
-globalThis.__rt._sinks = [];
-globalThis.__rt._sinks_free = [];
-
-// sb_new() -> handle
-globalThis.__rt.sb_new = () => {
-  const sinks = globalThis.__rt._sinks;
-  const free = globalThis.__rt._sinks_free;
-  while (free.length > 0) {
-    const h = free.pop();
-    if (h < sinks.length && sinks[h] === undefined) {
-      sinks[h] = "";
-      return h;
-    }
-  }
-  sinks.push("");
-  return sinks.length - 1;
-};
-
-// sb_push(h, s): appends a `&str`, which is already a JavaScript string.
-// Also handles reuse of a handle after `sb_take(h)` cleared its slot.
-globalThis.__rt.sb_push = (h, s) => {
-  const sinks = globalThis.__rt._sinks;
-  const cur = sinks[h];
-  sinks[h] = cur === undefined ? s : cur + s;
-};
-
-// sb_push_char(h, c): appends a `char`, which is a code point number.
-globalThis.__rt.sb_push_char = (h, c) => {
-  const sinks = globalThis.__rt._sinks;
-  const cur = sinks[h];
-  const ch = String.fromCodePoint(c);
-  sinks[h] = cur === undefined ? ch : cur + ch;
-};
-
-// sb_take(h) -> string: the finished string, and the handle is spent.
-globalThis.__rt.sb_take = (h) => {
-  const sinks = globalThis.__rt._sinks;
-  const text = sinks[h];
-  if (text === undefined) return "";
-  sinks[h] = undefined;
-  const free = globalThis.__rt._sinks_free;
-  if (h === sinks.length - 1) {
-    sinks.pop();
-    while (sinks.length > 0 && sinks[sinks.length - 1] === undefined) {
-      sinks.pop();
-    }
-    if (sinks.length === 0) {
-      free.length = 0;
-    } else if (free.length > sinks.length) {
-      let w = 0;
-      for (let i = 0; i < free.length; i++) {
-        if (free[i] < sinks.length) free[w++] = free[i];
-      }
-      free.length = w;
-    }
-  } else {
-    free.push(h);
-  }
-  return text;
-};
-
-// ---------------------------------------------------------------------------
 // Host collections
 // ---------------------------------------------------------------------------
 //
@@ -180,20 +108,6 @@ globalThis.__rt.host_add = (left, right) => {
 };
 
 globalThis.__rt.host_is_error = (value) => value instanceof Error;
-
-// A typed Uint8Array operation with complete capability and fallback accounting. The native path
-// emits unpadded Base64URL directly. The compatibility path chunks the variadic conversion to
-// avoid argument limits, then normalizes ordinary Base64 to the same result.
-globalThis.__rt.host_base64url = (bytes) => {
-  if (typeof bytes.toBase64 === "function") {
-    return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
-  }
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 32768) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
 
 globalThis.__rt.host_local_waker = (f) => ({
   data: f,
@@ -315,73 +229,6 @@ globalThis.__rt.host_future_promise = (future, poll, drop) =>
     };
     step();
   });
-
-// A proven nonsuspending generated coroutine cannot observe this waker. Keep the original poll
-// and drop callbacks, including exception priority and Promise adoption, without scheduler state.
-globalThis.__rt.host_future_ready = (future, poll, drop) =>
-  new Promise((resolve, reject) => {
-    const state = { future };
-    let result;
-    try {
-      result = poll(state, globalThis.__rt.host_local_waker(() => {}))._0;
-    } finally {
-      try {
-        if (drop !== undefined) drop(state);
-      } finally {
-        state.future = undefined;
-      }
-    }
-    (result.TAG === "Ok" ? resolve : reject)(result._0);
-  });
-
-// Opt-in continuation trial: keep the concrete Rust state machine and exact poll/drop callbacks,
-// but let one native async function own suspension and resumption. Synchronous and repeated wakes
-// are coalesced exactly like host_future_promise; a late wake after completion is ignored.
-globalThis.__rt.host_future_async = async (future, poll, drop) => {
-  const state = { future, done: false, notified: false, resume: undefined };
-  const finish = () => {
-    if (state.done) return;
-    state.done = true;
-    state.resume = undefined;
-    try {
-      if (drop !== undefined) drop(state);
-    } finally {
-      state.future = undefined;
-    }
-  };
-  const schedule = () => {
-    if (state.done || state.notified) return;
-    state.notified = true;
-    const resume = state.resume;
-    state.resume = undefined;
-    if (resume !== undefined) resume();
-  };
-  const waker = globalThis.__rt.host_local_waker(schedule);
-  try {
-    while (true) {
-      state.notified = false;
-      const settled = poll(state, waker);
-      if (settled.TAG === "Ready") {
-        const result = settled._0;
-        if (result.TAG === "Ok") return result._0;
-        throw result._0;
-      }
-      if (state.notified) {
-        await undefined;
-      } else {
-        await new Promise((resume) => {
-          state.resume = resume;
-          if (state.notified) {
-            state.resume = undefined;
-            resume();
-          }
-        });
-      }
-    }
-  } finally {
-    finish();
-  }
-};
 
 globalThis.__rt.host_task = (f) => {
   const channel = new MessageChannel();
@@ -892,13 +739,6 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
     for (let i = 0; i < len; i++) buf[off + i] = a[i];
   }
 };
-
-// slice_sort(buf, off, len, isLess, cmpFn, isIndirect): backward-compatible
-// dispatcher over `slice_sort_val` / `slice_sort_ind`.
-globalThis.__rt.slice_sort = (buf, off, len, isLess, cmpFn, isIndirect) =>
-  isIndirect
-    ? globalThis.__rt.slice_sort_ind(buf, off, len, isLess, cmpFn)
-    : globalThis.__rt.slice_sort_val(buf, off, len, isLess, cmpFn);
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and

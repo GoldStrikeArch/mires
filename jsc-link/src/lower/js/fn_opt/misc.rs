@@ -96,7 +96,6 @@ fn expr_pure_until(expr: &Expr, target: &str, rem: &mut usize) -> bool {
     }
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -487,7 +486,6 @@ const MAX_DROPPABLE_ARRAY_LEN: u32 = 65536;
 fn is_strictly_pure_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)

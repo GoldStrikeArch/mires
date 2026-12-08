@@ -12,31 +12,8 @@ use crate::jsast::{
 };
 use rcgjs_object::opts::OptimizerMode;
 
-pub struct Analysis {
-    pub decl: Stmt,
-    pub changed: bool,
-    pub misses: Vec<(&'static str, &'static str)>,
-}
-
-struct SimplifyCtx<'a> {
+struct SimplifyCtx {
     changed: bool,
-    misses: Option<&'a mut BTreeSet<(&'static str, &'static str)>>,
-}
-
-impl SimplifyCtx<'_> {
-    fn record_miss(&mut self, pass: &'static str, reason: &'static str) {
-        if let Some(misses) = self.misses.as_deref_mut() {
-            misses.insert((pass, reason));
-        }
-    }
-}
-
-/// Simplifies `decl` in place until fixpoint when optimization is enabled.
-///
-/// Every rewrite rule strictly reduces `(ast_nodes, lets_bindings)`, so fixpoint iteration
-/// terminates without cloning the AST or counting nodes between rounds.
-pub fn optimize(decl: Stmt, mode: OptimizerMode) -> Stmt {
-    optimize_tracked(decl, mode).0
 }
 
 /// Simplifies `decl` when optimization is enabled and reports whether any rule fired, without
@@ -49,10 +26,7 @@ pub fn optimize_tracked(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     let mut optimized = decl;
     let mut any_changed = false;
     loop {
-        let mut ctx = SimplifyCtx {
-            changed: false,
-            misses: None,
-        };
+        let mut ctx = SimplifyCtx { changed: false };
         optimized =
             simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
         if !ctx.changed {
@@ -62,39 +36,7 @@ pub fn optimize_tracked(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     }
 }
 
-/// Simplifies `decl` when optimization is enabled and reports whether the optimized form differs.
-pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
-    if mode == OptimizerMode::Off {
-        return Analysis {
-            decl,
-            changed: false,
-            misses: Vec::new(),
-        };
-    }
-
-    let mut optimized = decl;
-    let mut changed = false;
-    let misses = loop {
-        let mut pass_misses = BTreeSet::new();
-        let mut ctx = SimplifyCtx {
-            changed: false,
-            misses: Some(&mut pass_misses),
-        };
-        optimized =
-            simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
-        if !ctx.changed {
-            break pass_misses.into_iter().collect();
-        }
-        changed = true;
-    };
-    Analysis {
-        decl: optimized,
-        changed,
-        misses,
-    }
-}
-
-fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
+fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
     // Declarations after a terminal statement can still be observed. Functions are hoisted, and
     // `let`/`const` establish a temporal dead zone for earlier reads. Keep walking such a tail;
     // unused-declaration cleanup may remove a binding only after seeing every use in the scope.
@@ -198,14 +140,13 @@ fn contains_scope_binding(stmt: &Stmt) -> bool {
                     | Stmt::Lets(..)
                     | Stmt::Const(..)
                     | Stmt::FunctionDecl { .. }
-                    | Stmt::Raw(_)
             )
         },
         false,
     )
 }
 
-fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<Stmt> {
+fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx) -> Option<Stmt> {
     let one = match stmt {
         Stmt::ExprStmt(expr) => {
             let expr = simplify_expr(expr, ctx);
@@ -274,13 +215,7 @@ fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<
                     ctx.changed = true;
                     return Some(body);
                 }
-                None => {
-                    ctx.record_miss(
-                        "ast-switch",
-                        "switch selection requires a literal discriminant and literal case tests",
-                    );
-                    Stmt::Switch(disc, cases)
-                }
+                None => Stmt::Switch(disc, cases),
             }
         }
         Stmt::Labeled(label, inner) => {
@@ -324,7 +259,6 @@ fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<
         | Stmt::Break(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Raw(_)
         | Stmt::Loc(_) => stmt,
     };
     Some(one)
@@ -332,16 +266,12 @@ fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<
 
 /// Whether removing this syntax could remove a classic-script Annex-B binding.
 fn contains_annex_b_binding(stmt: &Stmt) -> bool {
-    any_stmt_shallow(
-        stmt,
-        |s| matches!(s, Stmt::FunctionDecl { .. } | Stmt::Raw(_)),
-        true,
-    )
+    any_stmt_shallow(stmt, |s| matches!(s, Stmt::FunctionDecl { .. }), true)
 }
 
-fn simplify_expr(mut expr: Expr, ctx: &mut SimplifyCtx<'_>) -> Expr {
-    struct ExprSimplifier<'a, 'b>(&'a mut SimplifyCtx<'b>);
-    impl VisitMut for ExprSimplifier<'_, '_> {
+fn simplify_expr(mut expr: Expr, ctx: &mut SimplifyCtx) -> Expr {
+    struct ExprSimplifier<'a>(&'a mut SimplifyCtx);
+    impl VisitMut for ExprSimplifier<'_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if let Expr::Arrow(_, ArrowBody::Block(body)) = expr {
                 let taken = std::mem::take(body);
@@ -587,7 +517,7 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
 }
 
 /// Removes unused declarations from one lexical block when evaluating the initializer is inert.
-fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
+fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
     let unused: BTreeSet<String> = {
         let mut candidates: BTreeSet<&str> = BTreeSet::new();
         for stmt in &stmts {
@@ -622,7 +552,7 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt>
             type Break = ();
 
             fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
-                if matches!(stmt, Stmt::Raw(_) | Stmt::TryCatch { .. }) {
+                if matches!(stmt, Stmt::TryCatch { .. }) {
                     return ControlFlow::Break(());
                 }
                 try_walk_stmt(self, stmt)
@@ -707,7 +637,6 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt>
 fn strictly_droppable(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -758,6 +687,20 @@ mod tests {
 
     fn function(body: Vec<Stmt>) -> Stmt {
         jsast::function("entry", Vec::new(), body)
+    }
+
+    struct Analysis {
+        decl: Stmt,
+        changed: bool,
+    }
+
+    fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
+        let (decl, changed) = optimize_tracked(decl, mode);
+        Analysis { decl, changed }
+    }
+
+    fn optimize(decl: Stmt, mode: OptimizerMode) -> Stmt {
+        optimize_tracked(decl, mode).0
     }
 
     #[test]

@@ -1739,7 +1739,7 @@ fn require_non_empty(span: Span, value: &str, attr_name: &str) -> syn::Result<()
 #[cfg(test)]
 mod tests {
     use mires_marker_abi::descriptor::{
-        CarrierFact, Descriptor, ObservationFact, ReturnKind, Root, Shape, Slot,
+        Descriptor, ObservationFact, ReturnKind, Root, Shape, Slot,
     };
 
     use super::*;
@@ -2387,12 +2387,12 @@ mod tests {
 
             impl Sink {
                 #[js(constructor, fallible)]
-                pub fn open(#[js(reads, accepts(host_string))] path: &str) -> Result<Self, JsValue>;
+                pub fn open(#[js(throws)] path: &str) -> Result<Self, JsValue>;
 
                 pub fn write(
                     &self,
-                    #[js(reads, accepts(host_string, scalar))] text: &str,
-                    #[js(retains, mutates)] buf: &mut [u8],
+                    #[js(throws)] text: &str,
+                    buf: &mut [u8],
                 );
 
                 #[js(has)]
@@ -2433,11 +2433,10 @@ mod tests {
         assert_eq!(descriptors[1].1.module(), Some("my-lib"));
         assert_eq!(descriptors[1].1.name, "Sink");
         let slot0 = descriptors[1].1.slot(Slot::Parameter(0)).unwrap();
-        assert!(slot0.has_observation(ObservationFact::Reads));
-        assert!(slot0.has_carrier(CarrierFact::HostString));
+        assert!(slot0.has_observation(ObservationFact::Throws));
 
-        // 2: Sink::write (slot 1 and slot 2 because slot 0 is `__mires_this`)
-        assert_eq!(descriptors[2].0, "rcgjs.ext.3.s-.1hcr,2mt.0,5.write");
+        // 2: Sink::write (slot 1 because slot 0 is `__mires_this`)
+        assert_eq!(descriptors[2].0, "rcgjs.ext.3.s-.1x.0,5.write");
 
         // 3: Sink::contains (`has`)
         assert_eq!(descriptors[3].1.shape(), Shape::Has);

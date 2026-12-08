@@ -124,7 +124,6 @@ const READ_ALLOC_THROW: EffectMask = READ.union(ALLOC).union(THROW);
 const READ_WRITE_THROW: EffectMask = READ.union(WRITE).union(THROW);
 const WRITE_ALLOC_THROW: EffectMask = WRITE.union(ALLOC).union(THROW);
 const READ_WRITE_ALLOC_THROW: EffectMask = READ.union(WRITE).union(ALLOC).union(THROW);
-const THROW_DIVERGE: EffectMask = THROW.union(DIVERGE);
 
 /// Helper macro for declaring callable `ShimHelper` arity ranges concisely.
 macro_rules! arity {
@@ -779,10 +778,6 @@ define_runtime_registry! {
         BstrTrimEnd => ("bstr_trim_end", READ_ALLOC, true, arity!(1)),
         BstrToLowercase => ("bstr_to_lowercase", READ_ALLOC, true, arity!(1)),
         BstrToUppercase => ("bstr_to_uppercase", READ_ALLOC, true, arity!(1)),
-        SbNew => ("sb_new", ALLOC, true, arity!(0)),
-        SbPush => ("sb_push", READ_WRITE, true, arity!(2)),
-        SbPushChar => ("sb_push_char", WRITE, true, arity!(2)),
-        SbTake => ("sb_take", READ_WRITE_ALLOC, true, arity!(1)),
         HostStrToLowercase => ("host_str_to_lowercase", ALLOC, false, arity!(1)),
         HostStrToUppercase => ("host_str_to_uppercase", ALLOC, false, arity!(1)),
         NativeF64ToString => ("native_f64_to_string", ALLOC, true, arity!(1)),
@@ -793,7 +788,6 @@ define_runtime_registry! {
         RcgjsFmtFloatParts => ("rcgjs_fmt_float_parts", READ_WRITE_ALLOC, true, arity!(7)),
         ParseF64 => ("parse_f64", READ, true, arity!(1)),
         ParseF32 => ("parse_f32", READ_WRITE, true, arity!(1)),
-        SliceSort => ("slice_sort", READ_WRITE_ALLOC_THROW, true, arity!(5..=6)),
         SliceSortVal => ("slice_sort_val", READ_WRITE_ALLOC_THROW, true, arity!(5)),
         SliceSortInd => ("slice_sort_ind", READ_WRITE_ALLOC_THROW, true, arity!(5)),
         SliceSortStr => ("slice_sort_str", READ_WRITE_ALLOC, true, arity!(4)),
@@ -900,7 +894,6 @@ define_runtime_registry! {
         // Catchable-throwing, callback-invoking, Proxy-constructing, and host/HostBox helpers
         // -----------------------------------------------------------------------------------------
         JsPanicError => ("js_panic_error", WRITE_ALLOC_THROW, false, arity!(1)),
-        JsThrowError => ("js_throw_error", THROW_DIVERGE, false, arity!(1)),
         JsCatchUnwind => ("js_catch_unwind", READ_WRITE_THROW, false, arity!(2)),
         BstrUtf8Bytes => ("bstr_utf8_bytes", READ_ALLOC_THROW, false, arity!(1)),
         BstrStrIn => ("bstr_str_in", ALLOC_THROW, false, arity!(1)),
@@ -916,10 +909,7 @@ define_runtime_registry! {
         HostSpawn => ("host_spawn", READ_WRITE_ALLOC_THROW, false, arity!(5..=7)),
         HostTry => ("host_try", READ_WRITE_ALLOC_THROW, false, arity!(1..=2)),
         HostFuturePromise => ("host_future_promise", READ_WRITE_ALLOC_THROW, false, arity!(2..=3)),
-        HostFutureReady => ("host_future_ready", READ_WRITE_ALLOC_THROW, false, arity!(2..=3)),
-        HostFutureAsync => ("host_future_async", READ_WRITE_ALLOC_THROW, false, arity!(2..=3)),
         HostIsError => ("host_is_error", READ_THROW, false, arity!(1)),
-        HostBase64Url => ("host_base64url", READ_ALLOC_THROW, false, arity!(1)),
         HostLocalWaker => ("host_local_waker", ALLOC_THROW, false, arity!(1)),
         HostTask => ("host_task", ALLOC_THROW, false, arity!(1)),
         Microtask => ("microtask", WRITE_ALLOC_THROW, false, arity!(1)),
@@ -930,8 +920,6 @@ define_runtime_registry! {
         CbScoped => ("cb_scoped", READ_WRITE_ALLOC_THROW, false, arity!(2)),
         CbScopedMut => ("cb_scoped_mut", READ_WRITE_ALLOC_THROW, false, arity!(2)),
         CbScopedOnce => ("cb_scoped_once", READ_WRITE_ALLOC_THROW, false, arity!(2)),
-        ClsReg => ("cls_reg", WRITE_ALLOC_THROW, false, arity!(3)),
-        ClsUnreg => ("cls_unreg", WRITE_THROW, false, arity!(1)),
         BoxNew => ("box_new", WRITE_ALLOC_THROW, true, arity!(1..=2)),
         BoxRef => ("box_ref", READ_WRITE_THROW, false, arity!(2)),
         BoxMut => ("box_mut", READ_WRITE_THROW, false, arity!(2)),
@@ -980,7 +968,6 @@ define_runtime_registry! {
         Memcmp => ("memcmp", READ_DIVERGE, true),
         Bcmp => ("bcmp", READ_DIVERGE, true),
         Strlen => ("strlen", READ_DIVERGE, true),
-        PutPlain => ("_put_plain", WRITE, true),
         BstrCmp => ("bstr_cmp", READ, true),
         Clone => ("clone", READ_ALLOC, false),
         Fmod => ("fmod", PURE, true),
@@ -992,31 +979,16 @@ define_runtime_registry! {
         MapClear => ("map_clear", WRITE, false),
         MapHas => ("map_has", READ, false),
         MapSet => ("map_set", WRITE, false),
-        MapGet => ("map_get", READ, false),
         MapDel => ("map_del", WRITE, false),
 
         // Compiler-intercepted typed heap & NativeVec symbols
         NativeVecNew => ("native_vec_new", ALLOC, true),
-        TypedVecPush => ("typed_vec_push", WRITE_ALLOC, true),
-        NativeVecSetCapacity => ("native_vec_set_capacity", WRITE_ALLOC, true),
-        NativeVecSetLen => ("native_vec_set_len", WRITE, true),
-        NvResizeZeroTa => ("nv_resize_zero_ta", READ_WRITE_ALLOC_DIVERGE, true),
         RcAllocSlice => ("rc_alloc_slice", WRITE_ALLOC_DIVERGE, true),
         ArcAllocSlice => ("arc_alloc_slice", WRITE_ALLOC_DIVERGE, true),
         TypedAlloc => ("typed_alloc", WRITE_ALLOC_DIVERGE, true),
-        TypedAllocArr => ("typed_alloc_arr", WRITE_ALLOC_DIVERGE, true),
         TypedRealloc => ("typed_realloc", READ_WRITE_ALLOC_DIVERGE, true),
         TypedDealloc => ("typed_dealloc", READ_WRITE_DIVERGE, true),
         TypedDeallocRaw => ("typed_dealloc_raw", READ_WRITE_DIVERGE, true),
-        NvPushArr => ("nv_push_arr", READ_WRITE_ALLOC_DIVERGE, true),
-        NvPushTa => ("nv_push_ta", READ_WRITE_ALLOC_DIVERGE, true),
-        NvPopArr => ("nv_pop_arr", READ_WRITE, true),
-        NvPopTa => ("nv_pop_ta", READ_WRITE, true),
-        NvWithCapTa => ("nv_with_cap_ta", ALLOC_DIVERGE, true),
-        NvZeroedTa => ("nv_zeroed_ta", ALLOC_DIVERGE, true),
-        NvReserveTa => ("nv_reserve_ta", READ_WRITE_ALLOC_DIVERGE, true),
-        NvGrowOneTa => ("nv_grow_one_ta", READ_WRITE_ALLOC_DIVERGE, true),
-        NvIdx => ("nv_idx", READ, true),
     }
 
     math {
@@ -1174,16 +1146,11 @@ mod tests {
         "bstr_trim",
         "bstr_trim_start",
         "bstr_trim_end",
-        "sb_new",
-        "sb_push",
-        "sb_push_char",
-        "sb_take",
         "map_new",
         "map_len",
         "map_clear",
         "map_has",
         "map_set",
-        "map_get",
         "map_del",
         "map_keys",
         "map_values",
@@ -1205,13 +1172,9 @@ mod tests {
         "parse_f64",
         "parse_f32",
         "native_vec_new",
-        "typed_vec_push",
-        "native_vec_set_capacity",
-        "native_vec_set_len",
         "ptr_is_null",
         "host_str_to_lowercase",
         "host_str_to_uppercase",
-        "_put_plain",
         "_put_tracked",
         "t_box_new_tracked",
         "t_alloc_arr",
@@ -1256,7 +1219,6 @@ mod tests {
         "nv_zeroed_arr_p",
         "nv_zeroed_arr_fn_p",
         "nv_zeroed_arr_fn_tracked_p",
-        "nv_resize_zero_ta",
         "nv_with_cap_arr",
         "nv_zeroed_arr",
         "nv_box_track_arr",
@@ -1527,9 +1489,9 @@ mod tests {
             .chain(MATH_HELPERS.iter())
             .copied()
             .collect();
-        assert_eq!(LEGACY_NON_THROWING_SYSROOT_MEMBERS.len(), 195);
+        assert_eq!(LEGACY_NON_THROWING_SYSROOT_MEMBERS.len(), 185);
         assert_eq!(MATH_HELPERS.len(), 15);
-        assert_eq!(legacy.len(), 210);
+        assert_eq!(legacy.len(), 200);
 
         for &name in &legacy {
             assert!(
@@ -1547,19 +1509,14 @@ mod tests {
             "bstr_sub_from",
             "bstr_sub_to",
             "js_panic_error",
-            "js_throw_error",
             "js_catch_unwind",
             "u8array_length",
             "u8array_into_bytes",
             "host_add",
             "host_spawn",
-            "host_future_ready",
             "arr_repeat_fn",
-            "slice_sort",
             "slice_sort_val",
             "slice_sort_ind",
-            "cls_reg",
-            "cls_unreg",
             "_boxes",
             "_blocks",
             "unknown_member",
@@ -1586,11 +1543,9 @@ mod tests {
             "t_alloc_ta_blk",
             "t_alloc_arr_blk",
             "_put",
-            "_put_plain",
             "_put_tracked",
             "rc_alloc_slice",
             "arc_alloc_slice",
-            "typed_alloc_arr",
             "nstr_into_vec",
             "nstr_ascii_lower",
             "bstr_in",
@@ -1608,12 +1563,10 @@ mod tests {
             "bstr_copy_to",
             "addr_diff",
             "ptr_align_mask",
-            "slice_sort",
             "slice_sort_val",
             "slice_sort_ind",
             "slice_sort_str",
             "nv_grow_u32",
-            "nv_resize_zero_ta",
             "__mires_math_tan",
         ] {
             assert!(
@@ -1625,7 +1578,6 @@ mod tests {
             "host_try",
             "host_spawn",
             "host_future_promise",
-            "host_future_ready",
             "host_str_to_lowercase",
             "host_str_to_uppercase",
             "bstr_boundary",
@@ -1635,7 +1587,6 @@ mod tests {
             "fstr_str_in",
             "bstr_utf8_bytes",
             "map_new",
-            "map_get",
             "map_set",
             "map_keys",
             "map_values",

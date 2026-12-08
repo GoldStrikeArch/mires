@@ -200,6 +200,7 @@ impl<'a> JsCx<'a> {
             table.is_indirect(ty)
                 && value::size_of(table, ty) == Some(1)
                 && !matches!(value::kind(table, ty), Some(TypeKind::Array { .. }))
+                && self.pod_flat_layout(ty).is_none()
         };
         if is_byte_int(to) && is_one_byte_indirect(elem_from) {
             let read_arrow =
@@ -777,7 +778,16 @@ impl<'a> JsCx<'a> {
             (IntRepr::Number, IntRepr::BigInt) => {
                 jsast::bigint_mask(signed, bits, jsast::to_bigint(value))
             }
-            (IntRepr::BigInt, IntRepr::BigInt) => jsast::bigint_mask(signed, bits, value),
+            (IntRepr::BigInt, IntRepr::BigInt) => {
+                if let Some((from_signed, from_bits)) = table.int_info(from_ty) {
+                    let lossless = (from_signed == signed && from_bits <= bits)
+                        || (!from_signed && signed && from_bits < bits);
+                    if lossless {
+                        return Ok(value);
+                    }
+                }
+                jsast::bigint_mask(signed, bits, value)
+            }
             (IntRepr::BigInt, IntRepr::Number) => {
                 jsast::to_number(jsast::bigint_mask(signed, bits, value))
             }
@@ -804,13 +814,12 @@ impl<'a> JsCx<'a> {
                     (0.0, 2f64.powi(bits as i32) - 1.0)
                 };
                 if self.opts.is_optimized() {
-                    let (setup, x) =
-                        if matches!(value, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
-                            (Vec::new(), value)
-                        } else {
-                            let (bind, tmp) = self.temp(value);
-                            (vec![bind], tmp)
-                        };
+                    let (setup, x) = if matches!(value, Expr::Ident(_) | Expr::Num(_)) {
+                        (Vec::new(), value)
+                    } else {
+                        let (bind, tmp) = self.temp(value);
+                        (vec![bind], tmp)
+                    };
                     let inline = if signed {
                         jsast::cond(
                             jsast::binary(JsBinOp::Le, x.clone(), jsast::num(min)),
@@ -863,8 +872,13 @@ impl<'a> JsCx<'a> {
         let to_signed = super::super::i64_pair::i64_signedness(table, to_ty).unwrap_or(false);
         match kind {
             CastKind::IntToInt => {
-                if self.is_i64_ty(from_ty) {
+                if self.is_i64_pair_value(operand) {
                     return self.pair_of(operand);
+                }
+                if self.is_i64_ty(from_ty) {
+                    let src = self.expr_of(operand)?;
+                    let src = super::super::i64_pair::materialize(self, stmts, src);
+                    return Ok(super::super::i64_pair::unpack_bigint_exprs(src));
                 }
                 let src = self.expr_of(operand)?;
                 let is_bool = value::is_bool(table, from_ty);
@@ -886,6 +900,11 @@ impl<'a> JsCx<'a> {
                 ))
             }
             CastKind::Transmute => {
+                if self.is_bigint_native(operand) {
+                    let src = self.expr_of(operand)?;
+                    let src = super::super::i64_pair::materialize(self, stmts, src);
+                    return Ok(super::super::i64_pair::unpack_bigint_exprs(src));
+                }
                 if let Some(pair) =
                     self.try_fold_byte_splat_to_i64_pair(stmts, from_ty, to_ty, operand)?
                 {
@@ -899,7 +918,15 @@ impl<'a> JsCx<'a> {
                 let expr = super::super::i64_pair::materialize(self, stmts, expr);
                 Ok(super::super::i64_pair::unpack_bigint_exprs(expr))
             }
-            CastKind::Subtype => self.pair_of(operand),
+            CastKind::Subtype => {
+                if self.is_i64_pair_value(operand) {
+                    self.pair_of(operand)
+                } else {
+                    let src = self.expr_of(operand)?;
+                    let src = super::super::i64_pair::materialize(self, stmts, src);
+                    Ok(super::super::i64_pair::unpack_bigint_exprs(src))
+                }
+            }
             _ => Err(decline(
                 OpClass::Cast,
                 format!("unsupported cast `{kind:?}` into `i64`/`u64`"),
@@ -908,7 +935,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Lowers a `Cast` whose source is a 64-bit integer `(lo, hi)` pair and whose destination is
-    /// NOT a 64-bit integer.
+    /// NOT a 64-bit integer `(lo, hi)` pair.
     pub(in super::super) fn i64_cast_expr_stmts(
         &mut self,
         stmts: &mut Vec<Stmt>,
@@ -930,6 +957,10 @@ impl<'a> JsCx<'a> {
                 };
                 if table.int_repr(to_ty) == IntRepr::Number {
                     Ok(mask(IntRepr::Number, signed, bits, lo))
+                } else if bits == 64 {
+                    Ok(super::super::i64_pair::pack_bigint(signed, lo, hi))
+                } else if !from_signed || signed {
+                    Ok(super::super::i64_pair::pack_bigint(from_signed, lo, hi))
                 } else {
                     Ok(jsast::bigint_mask(
                         signed,
@@ -947,7 +978,13 @@ impl<'a> JsCx<'a> {
                     (lo, hi),
                 ))
             }
-            CastKind::Transmute => self.transmute_from_i64_pair(stmts, from_ty, to_ty, operand),
+            CastKind::Transmute => {
+                if let Some(to_signed) = super::super::i64_pair::i64_signedness(table, to_ty) {
+                    let (lo, hi) = self.pair_of(operand)?;
+                    return Ok(super::super::i64_pair::pack_bigint(to_signed, lo, hi));
+                }
+                self.transmute_from_i64_pair(stmts, from_ty, to_ty, operand)
+            }
             CastKind::PointerWithExposedProvenance | CastKind::Subtype => {
                 let operand_expr = self.expr_of(operand)?;
                 self.cast(kind, from_ty, to_ty, operand_expr)

@@ -34,7 +34,7 @@ fn consume(_guard: Guard) {
 }
 
 #[js_export]
-pub fn start(case: u32, token: JsValue, native: bool) -> JsValue {
+pub fn start(case: u32, token: JsValue) -> JsValue {
     let future = async move {
         let _outer = Guard(80);
         match case {
@@ -66,11 +66,7 @@ pub fn start(case: u32, token: JsValue, native: bool) -> JsValue {
         }
         Ok(token)
     };
-    if native {
-        mires_js::future_to_native_promise(future)
-    } else {
-        mires_js::future_to_promise(future)
-    }
+    mires_js::future_to_promise(future)
 }
 
 #[panic_handler]

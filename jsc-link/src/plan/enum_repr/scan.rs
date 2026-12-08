@@ -56,6 +56,7 @@ pub(super) struct EnumBoundaryScanner<'a> {
     drop_glue_by_ty: BTreeMap<TypeId, &'a str>,
     global_types: &'a BTreeMap<TypeId, TypeDescriptor>,
     opts: &'a Opts,
+    seen_interns: BTreeSet<InternsKey>,
     pub(super) audit: TypeEscapeAudit,
     pub(super) cast_pairs: Vec<(TypeId, TypeId)>,
 }
@@ -138,6 +139,7 @@ impl<'a> EnumBoundaryScanner<'a> {
             drop_glue_by_ty,
             global_types,
             opts,
+            seen_interns: BTreeSet::new(),
             audit,
             cast_pairs: Vec::new(),
         }
@@ -320,43 +322,45 @@ impl<'a> EnumBoundaryScanner<'a> {
         // `is_host_boundary`). Also protect standard range/container helper structs whose field
         // keys (`start`/`end`/`inner`/`value`) are matched by name in lowering, and mark
         // `UnsafeCell` descriptors mutated for deep-immutability analysis.
-        for desc in local.descriptors() {
-            let dflags = descriptor_escape_flags(desc, interns);
-            if dflags.contains(TypeEscapeFlags::REPR_C) {
-                self.audit.mark_direct(
-                    desc.id,
-                    TypeEscapeFlags::REPR_C | TypeEscapeFlags::NEWTYPE_PINNED,
-                );
-            }
-            if dflags.contains(TypeEscapeFlags::HOST_BOUNDARY) {
-                self.audit
-                    .mark_direct(desc.id, TypeEscapeFlags::HOST_BOUNDARY);
-            }
-            if dflags.contains(TypeEscapeFlags::UNSAFE_CELL) {
-                self.audit.mark_direct(
-                    desc.id,
-                    TypeEscapeFlags::UNSAFE_CELL | TypeEscapeFlags::NEWTYPE_PINNED,
-                );
-                self.walk_mutated(desc.id, interns);
-            }
-            if let TypeKind::Adt {
-                kind: AdtKind::Struct { name, .. },
-                ..
-            } = &desc.kind
-            {
-                if matches!(
-                    interns.str(*name),
-                    Some(
-                        "RangeFrom"
-                            | "RangeTo"
-                            | "RangeToInclusive"
-                            | "MapEntry"
-                            | "RawVec"
-                            | "RawVecInner"
-                    )
-                ) {
+        if self.seen_interns.insert(InternsKey::of(interns)) {
+            for desc in local.descriptors() {
+                let dflags = descriptor_escape_flags(desc, interns);
+                if dflags.contains(TypeEscapeFlags::REPR_C) {
+                    self.audit.mark_direct(
+                        desc.id,
+                        TypeEscapeFlags::REPR_C | TypeEscapeFlags::NEWTYPE_PINNED,
+                    );
+                }
+                if dflags.contains(TypeEscapeFlags::HOST_BOUNDARY) {
                     self.audit
-                        .mark_direct(desc.id, TypeEscapeFlags::NEWTYPE_PINNED);
+                        .mark_direct(desc.id, TypeEscapeFlags::HOST_BOUNDARY);
+                }
+                if dflags.contains(TypeEscapeFlags::UNSAFE_CELL) {
+                    self.audit.mark_direct(
+                        desc.id,
+                        TypeEscapeFlags::UNSAFE_CELL | TypeEscapeFlags::NEWTYPE_PINNED,
+                    );
+                    self.walk_mutated(desc.id, interns);
+                }
+                if let TypeKind::Adt {
+                    kind: AdtKind::Struct { name, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if matches!(
+                        interns.str(*name),
+                        Some(
+                            "RangeFrom"
+                                | "RangeTo"
+                                | "RangeToInclusive"
+                                | "MapEntry"
+                                | "RawVec"
+                                | "RawVecInner"
+                        )
+                    ) {
+                        self.audit
+                            .mark_direct(desc.id, TypeEscapeFlags::NEWTYPE_PINNED);
+                    }
                 }
             }
         }
@@ -622,8 +626,6 @@ impl<'a> EnumBoundaryScanner<'a> {
                 | MapIntrinsic::Has
                 | MapIntrinsic::Set
                 | MapIntrinsic::Del
-                | MapIntrinsic::Get
-                | MapIntrinsic::GetMut
                 | MapIntrinsic::Keys => None,
             };
             if let Some(stored_ty) = stored_ty {
@@ -881,7 +883,7 @@ impl<'a> EnumBoundaryScanner<'a> {
 
         // 2. Async-driver markers: JS stores `state.future` opaquely.
         let (is_promise, expected_args) = match intrinsic {
-            HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise => (true, 1usize),
+            HostIntrinsic::FuturePromise => (true, 1usize),
             HostIntrinsic::Spawn => (false, 1usize),
             HostIntrinsic::SpawnScoped => (false, 5usize),
             _ => return false,

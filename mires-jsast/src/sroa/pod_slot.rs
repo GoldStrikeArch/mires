@@ -26,7 +26,6 @@ fn is_single_slot_array_init(expr: &Expr) -> bool {
 fn is_pure_literal_dag(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)
-        | Expr::RawNum(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::Bool(_)
@@ -144,7 +143,6 @@ fn is_definitely_defined(expr: &Expr) -> bool {
         Expr::Object(_)
             | Expr::Array(_)
             | Expr::Num(_)
-            | Expr::RawNum(_)
             | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::Bool(_)
@@ -629,9 +627,6 @@ impl PodSlotScan<'_> {
 impl Visit for PodSlotScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Raw(_) => {
-                self.saw_raw = true;
-            }
             Stmt::Let(n, init) => {
                 if !self.scope.is_top_level() {
                     self.mark_bad(n);
