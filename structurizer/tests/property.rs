@@ -5,7 +5,7 @@
 //! drops or duplicates a block, or that resolves a label wrongly, shows up
 //! here as a diverging trace.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use structurizer::{
     structure, Block, BlockId, CaseId, Cfg, DispatchStats, Label, Options, Payload, Region, Scrut,
@@ -230,8 +230,8 @@ enum Flow {
 struct Interp<'a> {
     oracle: Oracle<'a>,
     trace: Vec<u32>,
-    tmps: HashMap<TmpId, u128>,
-    sels: HashMap<SelId, CaseId>,
+    tmps: BTreeMap<TmpId, u128>,
+    sels: BTreeMap<SelId, CaseId>,
     steps: u32,
 }
 
@@ -396,8 +396,8 @@ fn walk_region(spec: &Spec, region: &Region<Stmts, Cond>, script: &[u64]) -> (Ve
     let mut interp = Interp {
         oracle: Oracle::new(spec, script),
         trace: Vec::new(),
-        tmps: HashMap::new(),
-        sels: HashMap::new(),
+        tmps: BTreeMap::new(),
+        sels: BTreeMap::new(),
         steps: 0,
     };
     let outcome = match interp.exec(region) {

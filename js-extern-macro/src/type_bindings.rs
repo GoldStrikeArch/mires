@@ -9,7 +9,7 @@
 //!   instance methods, getters, setters, indexers, and static methods/getters/setters (expanded
 //!   through [`crate::inline_marker`] with zero duplicated descriptor logic).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_marker_abi::descriptor::{ModuleSpecifier, Shape};
 use mires_marker_abi::export::RenameRule;
@@ -738,7 +738,7 @@ fn parse_method_attrs(attrs: &[Attribute]) -> syn::Result<(MethodAttr, Vec<&Attr
 pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
     // Pass 1: parse all `type` attributes first so `impl Foo` blocks can inherit `Foo`'s
     // `module` / `js_name` regardless of declaration order inside the block.
-    let mut type_registry = HashMap::<String, DeclaredTypeInfo>::new();
+    let mut type_registry = BTreeMap::<String, DeclaredTypeInfo>::new();
     let mut parsed_types = Vec::new();
     for item in &bindings.items {
         if let BindingItem::Type(binding_type) = item {
@@ -967,7 +967,7 @@ struct ImplContext<'a> {
 fn expand_binding_impl(
     binding_impl: &BindingImpl,
     block_module: Option<&ModuleSpecifier>,
-    type_registry: &HashMap<String, DeclaredTypeInfo>,
+    type_registry: &BTreeMap<String, DeclaredTypeInfo>,
 ) -> syn::Result<TokenStream> {
     let (impl_attr, kept_attrs) = parse_impl_attrs(&binding_impl.attrs)?;
     // Touch `crate_path` intentionally: accepted and validated on `impl` for API symmetry.

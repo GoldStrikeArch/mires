@@ -1,0 +1,11 @@
+# Inherits root thresholds and bans non-deterministic hash collections/hashers
+# in the CFG structurizer so region trees and dispatch ordering stay canonical.
+too-many-lines-threshold = 250
+too-many-arguments-threshold = 7
+max-fn-params-bools = 3
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap for deterministic CFG structurizing and dispatch order" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet for deterministic CFG structurizing and dispatch order" },
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use fixed-key hashing so digests are stable across builds and platforms" },
+]

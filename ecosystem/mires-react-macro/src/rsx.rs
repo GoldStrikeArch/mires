@@ -1,6 +1,6 @@
 //! Implementation of the `rsx!` procedural macro for `mires-react`.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
@@ -454,7 +454,7 @@ fn classify_html_attr(
 
 fn parse_component_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxNode> {
     let mut props = Vec::new();
-    let mut seen_props = HashSet::new();
+    let mut seen_props = BTreeSet::new();
     let mut key: Option<KeyValue> = None;
     let mut has_children_prop: Option<Span> = None;
     let open_span = head.span();
