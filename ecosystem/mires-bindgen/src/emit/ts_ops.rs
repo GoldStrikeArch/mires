@@ -1,7 +1,7 @@
 //! TypeScript type algebra: utility predicates, instantiation, substitution, and declaration merging.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     TsClass, TsClassMember, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive,
@@ -47,7 +47,7 @@ pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<(Vec<String>, 
     flatten_union(members, &mut flat);
 
     let mut has_nullish = false;
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let mut literals = Vec::new();
     for m in flat {
         match m {
@@ -70,7 +70,7 @@ pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<(Vec<String>, 
 }
 
 /// Converts an arbitrary TS string literal into a unique, valid PascalCase Rust enum variant ident.
-pub(super) fn string_literal_to_variant_ident(lit: &str, used: &mut HashSet<String>) -> String {
+pub(super) fn string_literal_to_variant_ident(lit: &str, used: &mut BTreeSet<String>) -> String {
     let base = if lit.is_empty() {
         "Empty".to_owned()
     } else {
@@ -145,11 +145,11 @@ pub(super) fn strip_undefined(ty: &TsType) -> TsType {
 pub(super) fn build_type_param_subst(
     type_params: &[TsTypeParam],
     type_args: &[TsType],
-) -> Option<HashMap<String, TsType>> {
+) -> Option<BTreeMap<String, TsType>> {
     if type_params.is_empty() {
-        return Some(HashMap::new());
+        return Some(BTreeMap::new());
     }
-    let mut subst = HashMap::new();
+    let mut subst = BTreeMap::new();
     for (idx, tp) in type_params.iter().enumerate() {
         if let Some(arg) = type_args.get(idx) {
             subst.insert(tp.name.clone(), arg.clone());
@@ -179,9 +179,9 @@ pub(super) fn type_param_ref(name: String) -> TsType {
 }
 
 pub(super) fn shadow_subst<'a>(
-    subst: &'a HashMap<String, TsType>,
+    subst: &'a BTreeMap<String, TsType>,
     type_params: &[TsTypeParam],
-) -> Option<Cow<'a, HashMap<String, TsType>>> {
+) -> Option<Cow<'a, BTreeMap<String, TsType>>> {
     if subst.is_empty() {
         return None;
     }
@@ -195,7 +195,7 @@ pub(super) fn shadow_subst<'a>(
     (!local.is_empty()).then_some(Cow::Owned(local))
 }
 
-pub(super) fn substitute_param(p: &TsParam, subst: &HashMap<String, TsType>) -> TsParam {
+pub(super) fn substitute_param(p: &TsParam, subst: &BTreeMap<String, TsType>) -> TsParam {
     TsParam {
         name: p.name.clone(),
         ty: substitute_type(&p.ty, subst),
@@ -203,7 +203,7 @@ pub(super) fn substitute_param(p: &TsParam, subst: &HashMap<String, TsType>) -> 
     }
 }
 
-pub(super) fn substitute_type(ty: &TsType, subst: &HashMap<String, TsType>) -> TsType {
+pub(super) fn substitute_type(ty: &TsType, subst: &BTreeMap<String, TsType>) -> TsType {
     match ty {
         TsType::Reference(r) if r.path.len() == 1 && r.type_args.is_empty() => {
             if let Some(replacement) = subst.get(&r.path[0]) {
@@ -276,7 +276,7 @@ pub(super) fn substitute_type(ty: &TsType, subst: &HashMap<String, TsType>) -> T
     }
 }
 
-pub(super) fn substitute_type_ref(r: &TsTypeRef, subst: &HashMap<String, TsType>) -> TsTypeRef {
+pub(super) fn substitute_type_ref(r: &TsTypeRef, subst: &BTreeMap<String, TsType>) -> TsTypeRef {
     TsTypeRef {
         path: r.path.clone(),
         type_args: r
@@ -289,7 +289,7 @@ pub(super) fn substitute_type_ref(r: &TsTypeRef, subst: &HashMap<String, TsType>
 
 pub(super) fn substitute_iface_member(
     member: &TsInterfaceMember,
-    subst: &HashMap<String, TsType>,
+    subst: &BTreeMap<String, TsType>,
 ) -> TsInterfaceMember {
     match member {
         TsInterfaceMember::Property {
@@ -349,7 +349,7 @@ pub(super) fn substitute_iface_member(
 
 pub(super) fn substitute_class_member(
     member: &TsClassMember,
-    subst: &HashMap<String, TsType>,
+    subst: &BTreeMap<String, TsType>,
 ) -> TsClassMember {
     match member {
         TsClassMember::Constructor { doc, params } => TsClassMember::Constructor {
@@ -436,7 +436,7 @@ pub(super) fn substitute_class_member(
 
 pub(super) fn insert_or_override_member(
     combined: &mut Vec<TsInterfaceMember>,
-    seen_idx: &mut HashMap<String, usize>,
+    seen_idx: &mut BTreeMap<String, usize>,
     member: TsInterfaceMember,
 ) {
     let key = match &member {

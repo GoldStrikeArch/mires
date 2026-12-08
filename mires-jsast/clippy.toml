@@ -1,0 +1,11 @@
+# Inherits root thresholds and bans non-deterministic hash collections/hashers
+# in the JS AST/minifier/source-map pipeline so emitted JS stays canonical.
+too-many-lines-threshold = 250
+too-many-arguments-threshold = 7
+max-fn-params-bools = 3
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap for deterministic JS AST transforms, minification, and source maps" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet for deterministic JS AST transforms, minification, and source maps" },
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use fixed-key hashing so digests are stable across builds and platforms" },
+]

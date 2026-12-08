@@ -3,7 +3,7 @@
 //!
 //! Zero external dependencies, `#![forbid(unsafe_code)]`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::ast::{
@@ -527,7 +527,7 @@ fn read_and_parse_dts(path: &Path) -> Result<DtsFile, BindgenError> {
 /// Applies local export directives (`export default Foo`, `export = Foo`, `export { Foo as default }`,
 /// `export { foo as bar }`) to a single parsed [`DtsFile`].
 fn apply_single_file_export_directives(file: &mut DtsFile) {
-    let mut default_targets: HashSet<String> = HashSet::new();
+    let mut default_targets: BTreeSet<String> = BTreeSet::new();
     let mut renamed_exports: Vec<(String, String)> = Vec::new();
 
     for exp in &file.exports {
@@ -578,8 +578,8 @@ fn apply_single_file_export_directives(file: &mut DtsFile) {
 
 #[derive(Default)]
 struct GraphLoader {
-    files: HashMap<PathBuf, DtsFile>,
-    visited: HashSet<PathBuf>,
+    files: BTreeMap<PathBuf, DtsFile>,
+    visited: BTreeSet<PathBuf>,
     warnings: Vec<String>,
 }
 
@@ -653,12 +653,12 @@ impl GraphLoader {
 }
 
 struct GraphMerger<'a> {
-    files: &'a HashMap<PathBuf, DtsFile>,
+    files: &'a BTreeMap<PathBuf, DtsFile>,
 }
 
 impl<'a> GraphMerger<'a> {
     fn merge(&self, entry_canon: &Path) -> DtsFile {
-        let mut active_stack = HashSet::new();
+        let mut active_stack = BTreeSet::new();
         let public_items = self.collect_module_exports(entry_canon, &mut active_stack);
 
         // Gather all warnings across loaded files in deterministic order.
@@ -676,7 +676,7 @@ impl<'a> GraphMerger<'a> {
         let supporting_pool = self.build_supporting_type_pool(entry_canon);
 
         // Track type names already emitted in `public_items`.
-        let mut defined_public_types: HashSet<String> = HashSet::new();
+        let mut defined_public_types: BTreeSet<String> = BTreeSet::new();
         for item in &public_items {
             if is_type_declaration(item) {
                 if let Some(name) = item.name() {
@@ -687,7 +687,7 @@ impl<'a> GraphMerger<'a> {
 
         // Transitive dependency closure over referenced types starting from `public_items`.
         let mut queue: VecDeque<String> = VecDeque::new();
-        let mut visited_names: HashSet<String> = HashSet::new();
+        let mut visited_names: BTreeSet<String> = BTreeSet::new();
         for item in &public_items {
             let mut refs = Vec::new();
             collect_item_type_refs(item, &mut refs);
@@ -699,7 +699,7 @@ impl<'a> GraphMerger<'a> {
         }
 
         let mut needed_supporting: Vec<DtsItem> = Vec::new();
-        let mut emitted_supporting_names: HashSet<String> = HashSet::new();
+        let mut emitted_supporting_names: BTreeSet<String> = BTreeSet::new();
         while let Some(name) = queue.pop_front() {
             if defined_public_types.contains(&name)
                 || !emitted_supporting_names.insert(name.clone())
@@ -742,7 +742,7 @@ impl<'a> GraphMerger<'a> {
     fn collect_module_exports(
         &self,
         file_canon: &Path,
-        active_stack: &mut HashSet<PathBuf>,
+        active_stack: &mut BTreeSet<PathBuf>,
     ) -> Vec<DtsItem> {
         if !active_stack.insert(file_canon.to_path_buf()) {
             return Vec::new();
@@ -756,7 +756,7 @@ impl<'a> GraphMerger<'a> {
             || !file.exports.is_empty()
             || file.items.iter().any(DtsItem::is_exported);
 
-        let mut local_by_name: HashMap<String, Vec<DtsItem>> = HashMap::new();
+        let mut local_by_name: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
         for item in &file.items {
             if let Some(name) = item.name() {
                 local_by_name
@@ -767,7 +767,7 @@ impl<'a> GraphMerger<'a> {
         }
 
         let mut out: Vec<DtsItem> = Vec::new();
-        let mut directly_exported: HashSet<String> = HashSet::new();
+        let mut directly_exported: BTreeSet<String> = BTreeSet::new();
 
         // 1. Direct exports (or all items if ambient script file).
         for item in &file.items {
@@ -819,10 +819,10 @@ impl<'a> GraphMerger<'a> {
         file_canon: &Path,
         file: &DtsFile,
         exp: &TsExportDirective,
-        local_by_name: &HashMap<String, Vec<DtsItem>>,
-        directly_exported: &mut HashSet<String>,
+        local_by_name: &BTreeMap<String, Vec<DtsItem>>,
+        directly_exported: &mut BTreeSet<String>,
         out: &mut Vec<DtsItem>,
-        active_stack: &mut HashSet<PathBuf>,
+        active_stack: &mut BTreeSet<PathBuf>,
     ) {
         match exp {
             TsExportDirective::LocalNamed { bindings, .. } => {
@@ -954,8 +954,8 @@ impl<'a> GraphMerger<'a> {
         file_canon: &Path,
         file: &DtsFile,
         local_name: &str,
-        local_by_name: &HashMap<String, Vec<DtsItem>>,
-        active_stack: &mut HashSet<PathBuf>,
+        local_by_name: &BTreeMap<String, Vec<DtsItem>>,
+        active_stack: &mut BTreeSet<PathBuf>,
     ) -> Vec<DtsItem> {
         if let Some(items) = local_by_name.get(local_name) {
             return items.clone();
@@ -1012,12 +1012,11 @@ impl<'a> GraphMerger<'a> {
         Vec::new()
     }
 
-    fn build_supporting_type_pool(&self, entry_canon: &Path) -> HashMap<String, Vec<DtsItem>> {
-        let mut pool: HashMap<String, Vec<DtsItem>> = HashMap::new();
+    fn build_supporting_type_pool(&self, entry_canon: &Path) -> BTreeMap<String, Vec<DtsItem>> {
+        let mut pool: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
 
         // Process entry file first so entry-local helper types take priority over sub-files.
         let mut ordered_paths: Vec<&PathBuf> = self.files.keys().collect();
-        ordered_paths.sort();
         ordered_paths.sort_by_key(|p| i32::from(p.as_path() != entry_canon));
 
         for file_path in &ordered_paths {

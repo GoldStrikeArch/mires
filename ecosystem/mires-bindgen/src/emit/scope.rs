@@ -1,6 +1,6 @@
 //! Scope partitioning, declaration merging, symbol tables, and `--include` filtering.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     DtsFile, DtsItem, ExportKind, TsClass, TsConst, TsEnum, TsFunction, TsInterface,
@@ -234,13 +234,13 @@ pub(super) fn merge_items(
     items: &[DtsItem],
 ) -> MergedScope {
     let mut raw: Vec<RawDecl> = Vec::with_capacity(items.len());
-    let mut class_idx: HashMap<String, usize> = HashMap::new();
-    let mut iface_idx: HashMap<String, usize> = HashMap::new();
-    let mut alias_seen: HashSet<String> = HashSet::new();
-    let mut const_seen: HashSet<String> = HashSet::new();
+    let mut class_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut iface_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut alias_seen: BTreeSet<String> = BTreeSet::new();
+    let mut const_seen: BTreeSet<String> = BTreeSet::new();
     let mut const_indices: Vec<usize> = Vec::new();
-    let mut enum_idx: HashMap<String, usize> = HashMap::new();
-    let mut ns_idx: HashMap<String, usize> = HashMap::new();
+    let mut enum_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ns_idx: BTreeMap<String, usize> = BTreeMap::new();
 
     for item in items {
         match item {
@@ -384,7 +384,7 @@ pub(super) fn merge_items(
         promotions.push((i_idx, c_idx, c.name.clone(), promoted));
     }
 
-    let mut consumed_consts: HashSet<usize> = HashSet::new();
+    let mut consumed_consts: BTreeSet<usize> = BTreeSet::new();
     for (i_idx, c_idx, name, promoted) in promotions {
         raw[i_idx] = RawDecl::Class(promoted);
         class_idx.insert(name, i_idx);
@@ -439,7 +439,7 @@ pub(super) fn merge_items(
 
 pub(super) fn filter_scope(
     mut scope: MergedScope,
-    retained: Option<&HashSet<String>>,
+    retained: Option<&BTreeSet<String>>,
 ) -> MergedScope {
     let Some(keep) = retained else {
         return scope;

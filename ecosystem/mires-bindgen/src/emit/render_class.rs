@@ -1,6 +1,6 @@
 //! Class, constructor, getter, setter, method, and index-signature emission.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{ParamKind, TsClass, TsClassMember, TsParam, TsPrimitive, TsType};
@@ -37,7 +37,7 @@ impl<'a> EmitContext<'a> {
         let js_target = cls.export.js_name(&cls.name);
         let full_js_name = qualify_js_name(js_prefix, js_target);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&cls.type_params);
-        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
         let internal_only = cls.export.is_internal_only();
 
@@ -84,8 +84,8 @@ impl<'a> EmitContext<'a> {
         };
 
         // Pre-scan explicit getters and setters to avoid duplicating properties.
-        let mut explicit_getters: HashSet<(bool, String)> = HashSet::new();
-        let mut explicit_setters: HashSet<(bool, String)> = HashSet::new();
+        let mut explicit_getters: BTreeSet<(bool, String)> = BTreeSet::new();
+        let mut explicit_setters: BTreeSet<(bool, String)> = BTreeSet::new();
         for member in &renamed_members {
             match member {
                 TsClassMember::Getter {
@@ -102,11 +102,11 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        let mut used_methods: HashSet<String> = ["as_value", "from_value_unchecked"]
+        let mut used_methods: BTreeSet<String> = ["as_value", "from_value_unchecked"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut seen_props: HashSet<(bool, String)> = HashSet::new();
+        let mut seen_props: BTreeSet<(bool, String)> = BTreeSet::new();
         let mut impl_body = String::new();
         let member_indent = indent + 4;
 
@@ -292,10 +292,10 @@ impl<'a> EmitContext<'a> {
         doc: Option<&str>,
         params: &[TsParam],
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: &str,
         indent: usize,
-        used_methods: &mut HashSet<String>,
+        used_methods: &mut BTreeSet<String>,
     ) {
         let pad = " ".repeat(indent);
         let (params_str, is_variadic) =
@@ -324,10 +324,10 @@ impl<'a> EmitContext<'a> {
         optional: bool,
         is_static: bool,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: &str,
         indent: usize,
-        used_methods: &mut HashSet<String>,
+        used_methods: &mut BTreeSet<String>,
     ) {
         if !is_js_ident(js_name) {
             self.sink.warnings.push(format!(
@@ -389,10 +389,10 @@ impl<'a> EmitContext<'a> {
         optional: bool,
         is_static: bool,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: &str,
         indent: usize,
-        used_methods: &mut HashSet<String>,
+        used_methods: &mut BTreeSet<String>,
     ) {
         if !is_js_ident(js_name) {
             return;
@@ -434,7 +434,7 @@ impl<'a> EmitContext<'a> {
         &mut self,
         out: &mut String,
         spec: &MethodEmitSpec<'_>,
-        used_methods: &mut HashSet<String>,
+        used_methods: &mut BTreeSet<String>,
     ) {
         if !is_js_ident(spec.js_name) {
             self.sink.warnings.push(format!(
@@ -446,9 +446,9 @@ impl<'a> EmitContext<'a> {
 
         // Rename any method-level type parameter that shadows an enclosing `impl` type parameter
         // or a Rust/mires prelude type name so `js_bindings!` stays 100% compile-clean.
-        let mut owner_set: HashSet<String> = spec.owner_type_params.iter().cloned().collect();
+        let mut owner_set: BTreeSet<String> = spec.owner_type_params.iter().cloned().collect();
         let mut method_generics = Vec::new();
-        let mut renames: HashMap<String, TsType> = HashMap::new();
+        let mut renames: BTreeMap<String, TsType> = BTreeMap::new();
         for tp in spec.method_type_params {
             let mut candidate = sanitize_generic_param_ident(&tp.name);
             let orig = candidate.clone();
@@ -555,10 +555,10 @@ impl<'a> EmitContext<'a> {
         value_type: &TsType,
         readonly: bool,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: &str,
         indent: usize,
-        used_methods: &mut HashSet<String>,
+        used_methods: &mut BTreeSet<String>,
     ) {
         let pad = " ".repeat(indent);
         let key_ident = sanitize_param_ident(key_name, 0);
@@ -622,11 +622,11 @@ impl<'a> EmitContext<'a> {
         &mut self,
         params: &[TsParam],
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
     ) -> (String, bool) {
         let mut out = Vec::with_capacity(params.len());
-        let mut used_names = HashSet::new();
+        let mut used_names = BTreeSet::new();
         let mut is_variadic = false;
 
         for (idx, param) in params.iter().enumerate() {
@@ -675,7 +675,7 @@ impl<'a> EmitContext<'a> {
         &mut self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
     ) -> RustType {
         let inner = match unwrap_parens(ty) {
@@ -706,7 +706,7 @@ impl<'a> EmitContext<'a> {
         &mut self,
         ret: Option<&TsType>,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
     ) -> Option<RustType> {
         let ret = ret?;

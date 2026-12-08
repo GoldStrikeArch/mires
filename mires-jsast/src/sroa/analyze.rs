@@ -714,14 +714,14 @@ pub(super) fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
 /// Replaces repeated `BTreeSet<String>::clone()` at every `if`/`else`/`switch`/`loop`/`try`
 /// branch (which was O(depth * locals) on deep `if / else if` chains in large parser functions).
 struct AfterSet<'a> {
-    set: std::collections::HashSet<&'a str>,
+    set: BTreeSet<&'a str>,
     trail: Vec<&'a str>,
 }
 
 impl<'a> AfterSet<'a> {
     fn new() -> Self {
         Self {
-            set: std::collections::HashSet::new(),
+            set: BTreeSet::new(),
             trail: Vec::new(),
         }
     }

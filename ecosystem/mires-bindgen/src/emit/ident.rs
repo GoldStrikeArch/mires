@@ -1,6 +1,6 @@
 //! Rust/JS identifier sanitization, escaping, doc-comment formatting, and literal parsing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{TsType, TsTypeParam};
@@ -62,10 +62,10 @@ pub(super) fn sanitize_generic_param_ident(raw: &str) -> String {
 
 pub(super) fn sanitize_type_params_with_renames(
     params: &[TsTypeParam],
-) -> (Vec<String>, HashMap<String, TsType>) {
+) -> (Vec<String>, BTreeMap<String, TsType>) {
     let mut out = Vec::with_capacity(params.len());
-    let mut seen = HashSet::new();
-    let mut renames = HashMap::new();
+    let mut seen = BTreeSet::new();
+    let mut renames = BTreeMap::new();
     for tp in params {
         let mut ident = sanitize_generic_param_ident(&tp.name);
         let base = ident.clone();
@@ -166,7 +166,7 @@ pub(super) fn strip_raw_prefix(ident: &str) -> &str {
 
 /// Allocates a unique free-function identifier inside `js_bindings!` without `r#` raw prefixes
 /// (because `js_bindings!` generates `mod __mires_binding_{ident}`, which rejects `r#` idents).
-pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+pub(super) fn allocate_unique_free_fn_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
     let first = sanitize_non_raw_snake_ident(js_name);
     if used.insert(first.clone()) {
         return first;
@@ -190,7 +190,7 @@ pub(super) fn sanitize_non_raw_snake_ident(raw: &str) -> String {
     }
 }
 
-pub(super) fn allocate_unique_fn_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+pub(super) fn allocate_unique_fn_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
     let first = sanitize_snake_ident(js_name);
     if used.insert(first.clone()) {
         return first;
@@ -206,7 +206,7 @@ pub(super) fn allocate_unique_fn_ident(js_name: &str, used: &mut HashSet<String>
     }
 }
 
-pub(super) fn allocate_unique_field_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+pub(super) fn allocate_unique_field_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
     let first = sanitize_snake_ident(js_name);
     if !used.contains(&first) {
         used.insert(first.clone());
@@ -227,7 +227,7 @@ pub(super) fn allocate_unique_field_ident(js_name: &str, used: &mut HashSet<Stri
     }
 }
 
-pub(super) fn allocate_unique_const_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+pub(super) fn allocate_unique_const_ident(js_name: &str, used: &mut BTreeSet<String>) -> String {
     let first = to_screaming_snake(js_name);
     if used.insert(first.clone()) {
         return first;

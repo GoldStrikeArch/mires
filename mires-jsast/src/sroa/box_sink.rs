@@ -1,6 +1,6 @@
 //! Cold-panic and branch-local boxed-cell (`let x = [];`) allocation sinking.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
     self, walk_assign_target, walk_expr, walk_stmt, AssignTarget, Expr, Stmt, Visit,
@@ -87,14 +87,14 @@ enum InitSink {
 /// Single `O(AST)` pre-order LCA scan that computes the deepest enclosing block path and first
 /// statement index for every surviving boxed-array candidate simultaneously.
 struct LcaScan<'a> {
-    cand_to_idx: &'a HashMap<&'a str, usize>,
+    cand_to_idx: &'a BTreeMap<&'a str, usize>,
     bad: &'a [bool],
     cur_path: Vec<BlockStep>,
     lcas: Vec<Option<BlockPos>>,
 }
 
 impl<'a> LcaScan<'a> {
-    fn new(cand_to_idx: &'a HashMap<&'a str, usize>, bad: &'a [bool]) -> Self {
+    fn new(cand_to_idx: &'a BTreeMap<&'a str, usize>, bad: &'a [bool]) -> Self {
         Self {
             cand_to_idx,
             bad,
@@ -458,13 +458,13 @@ pub(super) fn sink_boxed_array_inits_in_place(
         }
     }
 
-    let mut cand_to_idx: HashMap<&str, usize> = HashMap::with_capacity(candidates.len());
+    let mut cand_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, name) in candidates.iter().enumerate() {
         cand_to_idx.entry(name.as_str()).or_insert(idx);
     }
 
     struct SafetyScan<'a> {
-        cand_to_idx: &'a HashMap<&'a str, usize>,
+        cand_to_idx: &'a BTreeMap<&'a str, usize>,
         bad: Vec<bool>,
         scope: ScanScope,
         saw_raw: bool,

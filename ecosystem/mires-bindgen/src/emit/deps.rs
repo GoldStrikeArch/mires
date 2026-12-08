@@ -1,6 +1,6 @@
 //! Scope and declaration type-reference dependency collection for `--include` filtering.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     DtsItem, TsClassMember, TsInterfaceMember, TsType, TsTypeParam, TsTypeRef, TypePredicate,
@@ -10,8 +10,8 @@ use super::scope::{MergedScope, ScopedDecl};
 
 pub(super) fn collect_scope_dependencies(
     scope: &MergedScope,
-    defined: &mut HashSet<String>,
-    deps: &mut HashMap<String, Vec<String>>,
+    defined: &mut BTreeSet<String>,
+    deps: &mut BTreeMap<String, Vec<String>>,
 ) {
     for decl in &scope.decls {
         match decl {

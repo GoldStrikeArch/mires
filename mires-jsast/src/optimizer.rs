@@ -3,7 +3,7 @@
 //! This pass only uses facts visible in the backend's own AST. Raw JavaScript, calls, property
 //! reads, allocation, and mutation are opaque and effectful.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::jsast::{
@@ -588,8 +588,8 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
 
 /// Removes unused declarations from one lexical block when evaluating the initializer is inert.
 fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
-    let unused: HashSet<String> = {
-        let mut candidates: HashSet<&str> = HashSet::new();
+    let unused: BTreeSet<String> = {
+        let mut candidates: BTreeSet<&str> = BTreeSet::new();
         for stmt in &stmts {
             match stmt {
                 Stmt::Let(name, None) => {
@@ -616,7 +616,7 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt>
         // Single fused walk: abort immediately on either an opaque scope construct (`raw`,
         // `try`/`catch`, direct `eval`) or once every candidate binding has been observed as used.
         struct UnusedScan<'a> {
-            candidates: HashSet<&'a str>,
+            candidates: BTreeSet<&'a str>,
         }
         impl TryVisit for UnusedScan<'_> {
             type Break = ();

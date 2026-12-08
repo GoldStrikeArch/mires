@@ -1,8 +1,11 @@
 use super::super::witness::BoundsFact;
+use super::iv::bitand_transfer;
 use super::*;
 use crate::analysis::arena::ArenaFieldKind;
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, SwitchCase};
+use crate::jir::repr::{Proj, Root};
+use crate::jir::semantic::StandardOperation;
 use crate::jir::semantic::{
     AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
 };

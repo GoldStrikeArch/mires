@@ -1,0 +1,1467 @@
+use super::super::JsCx;
+use super::aggregate::is_typed_array_zero_elem;
+use super::*;
+use mires_jir_ssa::repr::{OpKind, ValueId};
+use mires_jsast::jsast::{self, Expr};
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::DefinitionId;
+use rcgjs_object::jir::semantic::{BinaryOp, CastKind};
+use rcgjs_object::jir::types::{
+    FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TransparentField, TypeDescriptor,
+};
+use rcgjs_object::jir::types::{FieldKey, IntWidth, TypeId, TypeKind, TypeTable};
+
+fn scalar_desc(id: u128, kind: TypeKind, size: u64, int: Option<(bool, u32)>) -> TypeDescriptor {
+    let tid = TypeId(id);
+    TypeDescriptor {
+        id: tid,
+        name: None,
+        kind,
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+        js: JsFacts {
+            int: int.map(|(signed, bits)| IntFacts {
+                signed,
+                width: IntWidth::from_bits(bits).unwrap(),
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            peeled: tid,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: matches!(int, Some((_, 8))),
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    }
+}
+
+fn maybe_uninit_desc(id: u128, inner: TypeId, size: u64, interns: &mut Interns) -> TypeDescriptor {
+    let name = interns.intern_str("MaybeUninit");
+    let tid = TypeId(id);
+    TypeDescriptor {
+        id: tid,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: id as u64,
+            },
+            args: vec![inner],
+            kind: rcgjs_object::jir::types::AdtKind::Union {
+                name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: inner,
+                    offset: 0,
+                }],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            peeled: inner,
+            transparent: Some(TransparentField {
+                field: 0,
+                ty: inner,
+            }),
+            crosses_transparent_union: true,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: size == 1,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn typed_array_ctor_unwraps_maybe_uninit_scalars_and_checks_size_and_zero_elem() {
+    let mut interns = Interns::default();
+    let t_u8 = TypeId(1);
+    let t_f64 = TypeId(2);
+    let t_bool = TypeId(3);
+    let t_mu_u8 = TypeId(4);
+    let t_mu_f64 = TypeId(5);
+    let t_mu_bool = TypeId(6);
+    let t_padded_u8 = TypeId(7);
+
+    let mut table = TypeTable::new();
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    table.insert(scalar_desc(
+        2,
+        TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+        8,
+        None,
+    ));
+    table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
+    table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
+    table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
+    table.insert(maybe_uninit_desc(6, t_bool, 1, &mut interns));
+    table.insert(maybe_uninit_desc(7, t_u8, 2, &mut interns));
+
+    assert_eq!(typed_array_ctor(&table, t_u8), Some(("Uint8Array", false)));
+    assert_eq!(
+        typed_array_ctor(&table, t_mu_u8),
+        Some(("Uint8Array", false))
+    );
+    assert_eq!(
+        typed_array_ctor(&table, t_mu_f64),
+        Some(("Float64Array", true))
+    );
+    assert_eq!(typed_array_ctor(&table, t_mu_bool), None);
+    assert_eq!(
+        typed_array_ctor(&table, t_padded_u8),
+        None,
+        "size mismatch between wrapper and peeled scalar must not use TypedArray"
+    );
+
+    assert!(is_typed_array_zero_elem(&Expr::Num(0.0), false, false));
+    assert!(is_typed_array_zero_elem(&Expr::Num(-0.0), false, false));
+    assert!(!is_typed_array_zero_elem(&Expr::Num(-0.0), true, false));
+    assert!(is_typed_array_zero_elem(&Expr::Num(0.0), true, false));
+    assert!(is_typed_array_zero_elem(&Expr::Undefined, false, true));
+    assert!(is_typed_array_zero_elem(&Expr::Undefined, true, true));
+    assert!(!is_typed_array_zero_elem(&Expr::Undefined, true, false));
+    assert!(is_typed_array_zero_elem(
+        &Expr::Unary(jsast::UnOp::Void, Box::new(Expr::Num(0.0))),
+        false,
+        true
+    ));
+    assert!(!is_typed_array_zero_elem(&Expr::Num(1.0), false, true));
+}
+
+#[test]
+fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
+    use crate::lower::js::ItemSummary;
+    use crate::lower::plan::Plan;
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+    let mut interns = Interns::default();
+    let t_u8 = TypeId(1);
+    let t_f64 = TypeId(2);
+    let t_bool = TypeId(3);
+    let t_mu_u8 = TypeId(4);
+    let t_mu_f64 = TypeId(5);
+    let t_arr_u8_8 = TypeId(6);
+    let t_arr_mu_u8_8 = TypeId(7);
+    let t_pair = TypeId(8);
+
+    let mut table = TypeTable::new();
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    table.insert(scalar_desc(
+        2,
+        TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+        8,
+        None,
+    ));
+    table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
+    table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
+    table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
+    table.insert(scalar_desc(
+        6,
+        TypeKind::Array {
+            element: t_u8,
+            length: 8,
+        },
+        8,
+        None,
+    ));
+    table.insert(scalar_desc(
+        7,
+        TypeKind::Array {
+            element: t_mu_u8,
+            length: 8,
+        },
+        8,
+        None,
+    ));
+    let mut pair_desc = scalar_desc(8, TypeKind::Tuple(vec![t_u8, t_u8]), 2, None);
+    pair_desc.js.is_indirect = true;
+    pair_desc.js.needs_clone = true;
+    table.insert(pair_desc);
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_u8,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = Plan::default();
+    let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+    // `[MaybeUninit::<u8>::uninit(); 40]` -> `new Uint8Array(40)` (zero Proxy allocs in itoa).
+    let mu_repeat = cx.repeat(t_mu_u8, Expr::Undefined, 40, true);
+    assert_eq!(jsast::expr_to_string(&mu_repeat), "new Uint8Array(40)");
+
+    // `[MaybeUninit::<f64>::uninit(); 8]` -> `new Float64Array(8)`.
+    let mu_f64_repeat = cx.repeat(t_mu_f64, Expr::Undefined, 8, true);
+    assert_eq!(jsast::expr_to_string(&mu_f64_repeat), "new Float64Array(8)");
+
+    // `[0u8; 8]` -> `new Uint8Array(8)` (omits `.fill(0)`).
+    let zero_repeat = cx.repeat(t_u8, Expr::Num(0.0), 8, true);
+    assert_eq!(jsast::expr_to_string(&zero_repeat), "new Uint8Array(8)");
+
+    // `[b; 8]` -> `new Uint8Array(8).fill(b)`.
+    let splat_repeat = cx.repeat(t_u8, jsast::id("b"), 8, false);
+    assert_eq!(
+        jsast::expr_to_string(&splat_repeat),
+        "new Uint8Array(8).fill(b)"
+    );
+
+    // `[-0.0f64; 8]` preserves sign bit with `.fill(-0)`.
+    let neg_zero_f64 = cx.repeat(t_f64, Expr::Num(-0.0), 8, true);
+    assert_eq!(
+        jsast::expr_to_string(&neg_zero_f64),
+        "new Float64Array(8).fill(-0)"
+    );
+
+    // `[false; 8]` stays plain JS Array and emits a packed literal (no `HOLEY_ELEMENTS`).
+    let bool_repeat = cx.repeat(t_bool, Expr::Bool(false), 8, true);
+    assert_eq!(
+        jsast::expr_to_string(&bool_repeat),
+        "[false, false, false, false, false, false, false, false]"
+    );
+
+    // `count == 0` emits `[]` (preserving non-droppable side effects).
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(true), 0, true)),
+        "[]"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_bool, jsast::call(jsast::id("mk"), vec![]), 0, false)),
+        "mk(), []"
+    );
+
+    // Non-atomic `count <= 16` binds once to a temp then emits a packed literal.
+    let non_atomic = cx.repeat(t_bool, jsast::call(jsast::id("mk"), vec![]), 3, false);
+    assert_eq!(
+        jsast::expr_to_string(&non_atomic),
+        "$t0 = mk(), [$t0, $t0, $t0]"
+    );
+
+    // Non-TA `16 < count <= 256` uses `__rt.arr_repeat`; `count > 256` falls back to `new Array`.
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(false), 32, true)),
+        "__rt.arr_repeat(32, false)"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_bool, Expr::Bool(false), 300, true)),
+        "new Array(300).fill(false)"
+    );
+
+    // `bool as u8` under optimized mode emits ternary `cond ? 1 : 0` (no oddball `| 0`).
+    let bool_cast = cx
+        .int_to_int(t_bool, t_u8, jsast::id("flag"), false, false)
+        .unwrap();
+    assert_eq!(jsast::expr_to_string(&bool_cast), "flag ? 1 : 0");
+
+    // `needs_clone` repeat: `count == 0` -> `[]`, `count <= 4` -> inline literal, `count > 4` -> `__rt.arr_repeat_fn`.
+    let pair_lit = jsast::array(vec![jsast::num(1), jsast::num(2)]);
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_pair, pair_lit.clone(), 0, true)),
+        "[]"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_pair, pair_lit.clone(), 3, true)),
+        "[[1, 2], [1, 2], [1, 2]]"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&cx.repeat(t_pair, pair_lit, 6, true)),
+        "__rt.arr_repeat_fn(6, () => [1, 2])"
+    );
+    let non_const_clone_small =
+        jsast::expr_to_string(&cx.repeat(t_pair, jsast::call(jsast::id("mk"), vec![]), 3, false));
+    assert!(
+        non_const_clone_small.contains("mk()")
+            && !non_const_clone_small.contains("Array.from")
+            && !non_const_clone_small.contains("=>"),
+        "small needs_clone repeat must unroll without closure/Array.from: {non_const_clone_small}"
+    );
+    let non_const_clone_big =
+        jsast::expr_to_string(&cx.repeat(t_pair, jsast::call(jsast::id("mk"), vec![]), 6, false));
+    assert!(
+        non_const_clone_big.contains("mk()")
+            && non_const_clone_big.contains("__rt.arr_repeat_fn(6, () =>"),
+        "large needs_clone repeat must use __rt.arr_repeat_fn: {non_const_clone_big}"
+    );
+
+    // Aggregate `[b, b, b, b, b, b, b, b]` -> `new Uint8Array(8).fill(b)`.
+    let agg_splat = cx
+        .aggregate(t_arr_u8_8, 0, None, vec![jsast::id("b"); 8], None)
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&agg_splat),
+        "new Uint8Array(8).fill(b)"
+    );
+
+    // Aggregate `[MaybeUninit::uninit(); 8]` -> `new Uint8Array(8)`.
+    let agg_mu_uninit = cx
+        .aggregate(t_arr_mu_u8_8, 0, None, vec![Expr::Undefined; 8], None)
+        .unwrap();
+    assert_eq!(jsast::expr_to_string(&agg_mu_uninit), "new Uint8Array(8)");
+
+    // Heterogeneous aggregate stays plain array literal (no double allocation).
+    let agg_het = cx
+        .aggregate(
+            t_arr_u8_8,
+            0,
+            None,
+            (0..8).map(|i| Expr::Num(f64::from(i))).collect(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(jsast::expr_to_string(&agg_het), "[0, 1, 2, 3, 4, 5, 6, 7]");
+}
+
+#[test]
+fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize, ItemSummary};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, FnBody, ItemId, Signature,
+    };
+
+    let mut interns = Interns::default();
+    let t_u8 = TypeId(1);
+    let t_u16 = TypeId(2);
+    let t_u32 = TypeId(3);
+    let t_u64 = TypeId(4);
+    let t_arr2 = TypeId(5);
+    let t_arr4 = TypeId(6);
+    let t_arr8 = TypeId(7);
+
+    interns.types.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    interns.types.insert(scalar_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W16,
+        },
+        2,
+        Some((false, 16)),
+    ));
+    interns.types.insert(scalar_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        4,
+        Some((false, 32)),
+    ));
+    let mut u64_d = scalar_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W64,
+        },
+        8,
+        Some((false, 64)),
+    );
+    u64_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W64,
+    });
+    interns.types.insert(u64_d);
+    for (id, len) in [(5, 2u64), (6, 4u64), (7, 8u64)] {
+        let mut d = scalar_desc(
+            id,
+            TypeKind::Array {
+                element: t_u8,
+                length: len,
+            },
+            len,
+            None,
+        );
+        d.js.is_indirect = true;
+        interns.types.insert(d);
+    }
+
+    let lower_fn = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+    let mk_splat_fn = |hash: u64, arr_ty: TypeId, len: u64, out_ty: TypeId| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: out_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_u8), vdef(arr_ty), vdef(out_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Repeat {
+                        v: ValueId(0),
+                        count: len,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(1),
+                        from: arr_ty,
+                        to: out_ty,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let js_u64 = lower_fn("splat_u64", &mk_splat_fn(101, t_arr8, 8, t_u64));
+    let js_u32 = lower_fn("splat_u32", &mk_splat_fn(102, t_arr4, 4, t_u32));
+    let js_u16 = lower_fn("splat_u16", &mk_splat_fn(103, t_arr2, 2, t_u16));
+    assert!(
+        js_u64.contains("Math.imul") && !js_u64.contains("Uint8Array"),
+        "u64 splat must fold to Math.imul without Uint8Array: {js_u64}"
+    );
+    assert!(
+        js_u32.contains("Math.imul") && !js_u32.contains("Uint8Array"),
+        "u32 splat must fold to Math.imul without Uint8Array: {js_u32}"
+    );
+    assert!(
+        js_u16.contains("Math.imul") && !js_u16.contains("Uint8Array"),
+        "u16 splat must fold to Math.imul without Uint8Array: {js_u16}"
+    );
+
+    // Fail-closed: if the `[u8; 8]` repeat escapes (returned directly), Uint8Array is kept!
+    let f_escape = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 104,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: t_arr8,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_u8), vdef(t_arr8)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(1),
+                OpKind::Repeat {
+                    v: ValueId(0),
+                    count: 8,
+                },
+            )],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+    let js_escape = lower_fn("splat_escape", &f_escape);
+    assert!(
+        js_escape.contains("new Uint8Array(8).fill("),
+        "escaping repeat must keep Uint8Array allocation: {js_escape}"
+    );
+
+    let script = format!(
+        "{js_u64}\n{js_u32}\n{js_u16}\n\
+         for (const x of [0, 1, 0x7f, 0x80, 0xab, 0xff]) {{\n\
+           const bx = BigInt(x);\n\
+           const exp64 = bx * 0x0101010101010101n;\n\
+           if (splat_u64(x) !== exp64) throw new Error('u64 ' + x + ': ' + splat_u64(x));\n\
+           const exp32 = (Math.imul(x, 0x01010101) >>> 0);\n\
+           if (splat_u32(x) !== exp32) throw new Error('u32 ' + x + ': ' + splat_u32(x));\n\
+           const exp16 = x * 0x0101;\n\
+           if (splat_u16(x) !== exp16) throw new Error('u16 ' + x + ': ' + splat_u16(x));\n\
+         }}\n\
+         console.log('OK');\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "MIR regression suite verifying mutated [0u8; 8]/[0u8; 4] repeats and aggregates never fold to constant 0"
+)]
+fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize, ItemSummary};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, Proj, RBlock, RTerm, Root, ValueDef};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
+    };
+
+    let mut interns = Interns::default();
+    let t_u8 = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_u64 = TypeId(3);
+    let t_arr4 = TypeId(4);
+    let t_arr8 = TypeId(5);
+    let t_mut_u8 = TypeId(6);
+
+    interns.types.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    interns.types.insert(scalar_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        4,
+        Some((false, 32)),
+    ));
+    let mut u64_d = scalar_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W64,
+        },
+        8,
+        Some((false, 64)),
+    );
+    u64_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W64,
+    });
+    interns.types.insert(u64_d);
+    for (id, len) in [(4, 4u64), (5, 8u64)] {
+        let mut d = scalar_desc(
+            id,
+            TypeKind::Array {
+                element: t_u8,
+                length: len,
+            },
+            len,
+            None,
+        );
+        d.js.is_indirect = true;
+        interns.types.insert(d);
+    }
+    let mut ref_u8 = scalar_desc(
+        6,
+        TypeKind::Reference {
+            pointee: t_u8,
+            mutable: true,
+        },
+        4,
+        None,
+    );
+    ref_u8.js.pointer_form = Some(rcgjs_object::jir::types::PointerForm::Slot);
+    interns.types.insert(ref_u8);
+
+    let lower_fn = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+
+    // 1. MIRES-ECO-001 / 029 / 030: `let mut buf = [0u8; 8]; buf[0] = x; u64::from_ne_bytes(buf)`.
+    let mk_mutated_repeat = |hash: u64, arr_ty: TypeId, len: u64, out_ty: TypeId| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: out_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_u8),     // 0: param x
+            vdef(t_u8),     // 1: const 0u8
+            vdef(arr_ty),   // 2: [0u8; N]
+            vdef(t_mut_u8), // 3: &mut buf[0]
+            vdef(arr_ty),   // 4: Move(buf)
+            vdef(out_ty),   // 5: transmute(buf)
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Repeat {
+                        v: ValueId(1),
+                        count: len,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(2)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: len,
+                            from_end: false,
+                        }],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(3),
+                        v: ValueId(0),
+                    },
+                ),
+                mk_op(Some(4), OpKind::Move(ValueId(2))),
+                mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(4),
+                        from: arr_ty,
+                        to: out_ty,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(5))),
+        }]),
+    };
+
+    // 2. Mutation through a `Move` alias: `m = Move(buf); m[0] = x; c = Copy(m); transmute(c)`.
+    let f_move_alias = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 203,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: t_u64,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_u8),     // 0: param x
+            vdef(t_u8),     // 1: const 0u8
+            vdef(t_arr8),   // 2: [0u8; 8]
+            vdef(t_arr8),   // 3: Move(2)
+            vdef(t_mut_u8), // 4: &mut v3[0]
+            vdef(t_arr8),   // 5: Copy(3)
+            vdef(t_u64),    // 6: transmute(5)
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Repeat {
+                        v: ValueId(1),
+                        count: 8,
+                    },
+                ),
+                mk_op(Some(3), OpKind::Move(ValueId(2))),
+                mk_op(
+                    Some(4),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(3)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 8,
+                            from_end: false,
+                        }],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(4),
+                        v: ValueId(0),
+                    },
+                ),
+                mk_op(Some(5), OpKind::Copy(ValueId(3))),
+                mk_op(
+                    Some(6),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(5),
+                        from: t_arr8,
+                        to: t_u64,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(6))),
+        }]),
+    };
+
+    // 3. Homogeneous `Aggregate([0; 8])` mutated before `Transmute` to `u64`.
+    let f_mutated_agg = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 204,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: t_u64,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(t_u8),     // 0: param x
+            vdef(t_u8),     // 1: const 0u8
+            vdef(t_arr8),   // 2: [0,0,0,0,0,0,0,0]
+            vdef(t_mut_u8), // 3: &mut v2[0]
+            vdef(t_u64),    // 4: transmute(2)
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Aggregate {
+                        ty: t_arr8,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(1); 8],
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(2)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 8,
+                            from_end: false,
+                        }],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(3),
+                        v: ValueId(0),
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(2),
+                        from: t_arr8,
+                        to: t_u64,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    let js_u64 = lower_fn("mut_u64", &mk_mutated_repeat(201, t_arr8, 8, t_u64));
+    let js_u32 = lower_fn("mut_u32", &mk_mutated_repeat(202, t_arr4, 4, t_u32));
+    let js_alias = lower_fn("mut_alias_u64", &f_move_alias);
+    let js_agg = lower_fn("mut_agg_u64", &f_mutated_agg);
+
+    let script = format!(
+        "{js_u64}\n{js_u32}\n{js_alias}\n{js_agg}\n\
+         for (const x of [0, 1, 42, 0x7f, 0x80, 0xff]) {{\n\
+           if (mut_u64(x) !== BigInt(x)) throw new Error('mut_u64(' + x + ')=' + mut_u64(x));\n\
+           if (mut_u32(x) !== x) throw new Error('mut_u32(' + x + ')=' + mut_u32(x));\n\
+           if (mut_alias_u64(x) !== BigInt(x)) throw new Error('mut_alias_u64(' + x + ')=' + mut_alias_u64(x));\n\
+           if (mut_agg_u64(x) !== BigInt(x)) throw new Error('mut_agg_u64(' + x + ')=' + mut_agg_u64(x));\n\
+         }}\n\
+         console.log('OK');\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "mutated byte splat regression failed:\n{}\n{}\nJS:\n{js_u64}\n{js_u32}\n{js_alias}\n{js_agg}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}
+
+#[test]
+fn u8_const_div_rem_uses_exact_multiply_shift() {
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize, ItemSummary};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
+    };
+
+    let mut interns = Interns::default();
+    let t_u8 = TypeId(1);
+    interns.types.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+
+    let lower_fn = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: None,
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        )
+    };
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+    let make_fn = |hash: u64, op: BinaryOp, divisor: u8| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![t_u8],
+            result: t_u8,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(t_u8), vdef(t_u8), vdef(t_u8)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(divisor),
+                        bytes: 1,
+                    }),
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Binary {
+                        op,
+                        l: ValueId(0),
+                        r: ValueId(1),
+                        ty: t_u8,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let js_div = lower_fn("div10", &make_fn(101, BinaryOp::Div, 10));
+    let js_rem = lower_fn("rem10", &make_fn(102, BinaryOp::Rem, 10));
+    assert!(
+        js_div.contains("6554") && js_div.contains(">>> 16") && !js_div.contains(" / "),
+        "expected u8 / 10 to lower via multiply-shift (x * 6554 >>> 16):\n{js_div}"
+    );
+    assert!(
+        js_rem.contains("6554") && js_rem.contains(">>> 16") && !js_rem.contains(" % "),
+        "expected u8 % 10 to lower via multiply-shift:\n{js_rem}"
+    );
+
+    // Exhaustive verification of the Granlund-Montgomery formula across all u8 x and c in 3..=255.
+    for c in 3u32..=255 {
+        let m = 65536u32.div_ceil(c);
+        for x in 0u32..=255 {
+            let q = (x * m) >> 16;
+            let r = x - q * c;
+            assert_eq!(q, x / c, "div mismatch for {x} / {c}");
+            assert_eq!(r, x % c, "rem mismatch for {x} % {c}");
+        }
+    }
+}
+
+#[test]
+fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
+    use crate::lower::js::{host, ItemSummary, Plan, ProgramPlans};
+    use crate::opts::{Opts, Profile};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+    let interns = Interns::default();
+    let t_u8 = TypeId(1);
+    let t_arr0 = TypeId(2);
+    let t_slice_u8 = TypeId(3);
+    let t_over = TypeId(4);
+    let t_arr0_over = TypeId(5);
+    let t_slice_over = TypeId(6);
+    let t_zst = TypeId(7);
+    let t_arr0_zst = TypeId(8);
+    let t_slice_zst = TypeId(9);
+
+    let mut table = TypeTable::new();
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    table.insert(scalar_desc(
+        2,
+        TypeKind::Array {
+            element: t_u8,
+            length: 0,
+        },
+        0,
+        None,
+    ));
+    table.insert(scalar_desc(3, TypeKind::Slice(t_u8), 0, None));
+    let mut over = scalar_desc(4, TypeKind::Tuple(Vec::new()), 0, None);
+    over.layout = LayoutFacts::sized(0, std::num::NonZeroU64::new(32).unwrap());
+    table.insert(over);
+    table.insert(scalar_desc(
+        5,
+        TypeKind::Array {
+            element: t_over,
+            length: 0,
+        },
+        0,
+        None,
+    ));
+    table.insert(scalar_desc(6, TypeKind::Slice(t_over), 0, None));
+    let mut zst = scalar_desc(7, TypeKind::Tuple(Vec::new()), 0, None);
+    zst.layout = LayoutFacts::zst();
+    table.insert(zst);
+    table.insert(scalar_desc(
+        8,
+        TypeKind::Array {
+            element: t_zst,
+            length: 0,
+        },
+        0,
+        None,
+    ));
+    table.insert(scalar_desc(9, TypeKind::Slice(t_zst), 0, None));
+
+    let item_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 201,
+        },
+        instantiation: 1,
+    };
+    let func = Func {
+        item: item_id,
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_u8,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = Plan::default();
+    let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+
+    // Non-linked mode: eliminates `[] || []` redundant fallback.
+    let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx.fatten(jsast::array(Vec::new()), t_arr0, t_slice_u8, false)
+                .unwrap()
+        ),
+        "{ $b: [], $o: 0, $l: 0 }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx.fatten(Expr::Undefined, t_arr0, t_slice_u8, false)
+                .unwrap()
+        ),
+        "{ $b: [], $o: 0, $l: 0 }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx.fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
+                .unwrap()
+        ),
+        "__rt.unwindow_slice(p, 0)"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx.fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
+                .unwrap()
+        ),
+        "{ $b: p || [], $o: 0, $l: 0 }"
+    );
+
+    // Linked optimized mode: hoists shared `$es_esl` / `$es_ebuf` when `align <= 16`.
+    let mut items = host::ItemIndex::new();
+    items.insert(
+        item_id,
+        host::ItemEntry {
+            name: "f".to_owned(),
+            params: Some(0),
+            result: Some(t_u8),
+            arguments: Vec::new(),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    let mut cx_linked = JsCx::with_plans(
+        &func,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        ProgramPlans {
+            items: &items,
+            ..ProgramPlans::default()
+        },
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx_linked
+                .fatten(jsast::array(Vec::new()), t_arr0, t_slice_u8, false)
+                .unwrap()
+        ),
+        "$es_esl"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx_linked
+                .fatten(jsast::id("p"), t_arr0, t_slice_u8, false)
+                .unwrap()
+        ),
+        "__rt.unwindow_slice(p, 0)"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx_linked
+                .fatten(jsast::id("p"), t_arr0_zst, t_slice_zst, false)
+                .unwrap()
+        ),
+        "{ $b: p || $es_ebuf, $o: 0, $l: 0 }"
+    );
+    assert!(cx_linked.state.hoisted_consts.contains_key("$es_esl"));
+    assert!(cx_linked.state.hoisted_consts.contains_key("$es_ebuf"));
+    // Overaligned empty slice (align = 32 > 16) must not share `$es_esl`.
+    assert_eq!(
+        jsast::expr_to_string(
+            &cx_linked
+                .fatten(jsast::array(Vec::new()), t_arr0_over, t_slice_over, false)
+                .unwrap()
+        ),
+        "{ $b: [], $o: 0, $l: 0 }"
+    );
+}
+
+#[test]
+fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
+    use crate::lower::js::{ItemSummary, Plan};
+    use crate::opts::{EcmaTarget, Opts, Profile};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+
+    let interns = Interns::default();
+    let t_u32 = TypeId(1);
+    let t_u128 = TypeId(2);
+    let t_i128 = TypeId(3);
+    let mut table = TypeTable::new();
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        4,
+        Some((false, 32)),
+    ));
+    for (id, signed) in [(2, false), (3, true)] {
+        let mut d = scalar_desc(
+            id,
+            TypeKind::Integer {
+                signed,
+                width: rcgjs_object::jir::types::IntWidth::W128,
+            },
+            16,
+            None,
+        );
+        d.js.int = Some(IntFacts {
+            signed,
+            width: rcgjs_object::jir::types::IntWidth::W128,
+        });
+        table.insert(d);
+    }
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 202,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: t_u32,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let plan = Plan::default();
+    let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+    let mk_shift = |op: BinaryOp, ty: TypeId, rhs: Expr| BinaryArgs {
+        op,
+        ty,
+        rhs_ty: t_u32,
+        result_ty: ty,
+        lhs: jsast::id("a"),
+        rhs,
+        norm: U32Norm::Unsigned,
+    };
+    let u128_shr_const = cx
+        .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))
+        .unwrap();
+    assert_eq!(jsast::expr_to_string(&u128_shr_const), "a >> 64n");
+    assert_eq!(
+        jsast::expr_to_string_styled_for_target(
+            &u128_shr_const,
+            jsast::Style::Readable,
+            EcmaTarget::Es2018
+        ),
+        "a >> BigInt(\"64\")"
+    );
+    let i128_shr_const = cx
+        .binary(mk_shift(BinaryOp::Shr, t_i128, jsast::num(64)))
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&i128_shr_const),
+        "BigInt.asIntN(128, a >> 64n)"
+    );
+    let u128_shl_const = cx
+        .binary(mk_shift(BinaryOp::Shl, t_u128, jsast::num(64)))
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&u128_shl_const),
+        "BigInt.asUintN(128, a << 64n)"
+    );
+    let u128_shr_dyn = cx
+        .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::id("s")))
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&u128_shr_dyn),
+        "a >> (BigInt(s) & 127n)"
+    );
+
+    let dev_opts = Opts::default();
+    let mut cx_dev = JsCx::new(&func, &plan, &table, &interns, &dev_opts, &summary, None);
+    let dev_u128_shr = cx_dev
+        .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))
+        .unwrap();
+    assert_eq!(
+        jsast::expr_to_string(&dev_u128_shr),
+        "BigInt.asUintN(128, a >> (BigInt(64) & 127n))"
+    );
+}

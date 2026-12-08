@@ -1,6 +1,6 @@
 //! Symbol indexing, alias cycle detection, and scope lookup for [`IndexedProgram`].
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ast::{DtsFile, TsInterface, TsTypeAlias};
 use crate::resolve::ResolvedDtsProgram;
@@ -28,26 +28,26 @@ pub struct IndexedProgram {
     pub(super) options: BindgenOptions,
     pub(super) scopes: Vec<MergedScope>,
     pub(super) warnings: Vec<String>,
-    pub(super) symbols: HashMap<String, SymbolEntry>,
+    pub(super) symbols: BTreeMap<String, SymbolEntry>,
     /// Namespace-qualified symbol table: `(ns_name, item_name) -> SymbolEntry`.
-    pub(super) ns_symbols: HashMap<(String, String), SymbolEntry>,
+    pub(super) ns_symbols: BTreeMap<(String, String), SymbolEntry>,
     /// Rust module identifier for each TypeScript namespace (kept separate from `symbols` so
     /// declaration-merged `class Foo` + `namespace Foo` never overwrite the namespace's mod name).
-    pub(super) ns_mod_names: HashMap<String, String>,
+    pub(super) ns_mod_names: BTreeMap<String, String>,
     /// Local interface definitions for utility type expansion (`Partial`, `Pick`, `Omit`, etc.).
-    pub(super) local_interfaces: HashMap<String, TsInterface>,
+    pub(super) local_interfaces: BTreeMap<String, TsInterface>,
     /// Namespace-local interface definitions.
-    pub(super) ns_interfaces: HashMap<(String, String), TsInterface>,
+    pub(super) ns_interfaces: BTreeMap<(String, String), TsInterface>,
     /// Local type alias definitions for utility type & string-key resolution.
-    pub(super) local_aliases: HashMap<String, TsTypeAlias>,
+    pub(super) local_aliases: BTreeMap<String, TsTypeAlias>,
     /// Namespace-local type alias definitions.
-    pub(super) ns_aliases: HashMap<(String, String), TsTypeAlias>,
+    pub(super) ns_aliases: BTreeMap<(String, String), TsTypeAlias>,
     /// Plain type aliases participating in a recursive cycle (degraded to `JsValue`).
-    pub(super) cyclic_aliases: HashSet<(Option<String>, String)>,
+    pub(super) cyclic_aliases: BTreeSet<(Option<String>, String)>,
     /// Top-level Rust type identifiers defined in the generated module (for prelude shadow checks).
-    pub(super) defined_type_idents: HashSet<String>,
+    pub(super) defined_type_idents: BTreeSet<String>,
     /// Per-namespace defined Rust type identifiers.
-    pub(super) ns_defined_type_idents: HashMap<String, HashSet<String>>,
+    pub(super) ns_defined_type_idents: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ResolvedDtsProgram {
@@ -60,16 +60,16 @@ impl ResolvedDtsProgram {
             options: options.clone(),
             scopes: Vec::new(),
             warnings: file.warnings.clone(),
-            symbols: HashMap::new(),
-            ns_symbols: HashMap::new(),
-            ns_mod_names: HashMap::new(),
-            local_interfaces: HashMap::new(),
-            ns_interfaces: HashMap::new(),
-            local_aliases: HashMap::new(),
-            ns_aliases: HashMap::new(),
-            cyclic_aliases: HashSet::new(),
-            defined_type_idents: HashSet::new(),
-            ns_defined_type_idents: HashMap::new(),
+            symbols: BTreeMap::new(),
+            ns_symbols: BTreeMap::new(),
+            ns_mod_names: BTreeMap::new(),
+            local_interfaces: BTreeMap::new(),
+            ns_interfaces: BTreeMap::new(),
+            local_aliases: BTreeMap::new(),
+            ns_aliases: BTreeMap::new(),
+            cyclic_aliases: BTreeSet::new(),
+            defined_type_idents: BTreeSet::new(),
+            ns_defined_type_idents: BTreeMap::new(),
         };
         program.build_from_file(&file);
         program
@@ -149,15 +149,15 @@ impl IndexedProgram {
         self.scopes = scopes;
     }
 
-    pub(super) fn compute_include_closure(&mut self, scopes: &[MergedScope]) -> HashSet<String> {
-        let mut defined = HashSet::new();
-        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    pub(super) fn compute_include_closure(&mut self, scopes: &[MergedScope]) -> BTreeSet<String> {
+        let mut defined = BTreeSet::new();
+        let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for scope in scopes {
             collect_scope_dependencies(scope, &mut defined, &mut deps);
         }
 
-        let mut retained = HashSet::new();
+        let mut retained = BTreeSet::new();
         let mut queue = VecDeque::new();
         for requested in &self.options.include {
             if !defined.contains(requested) {
@@ -218,7 +218,7 @@ impl IndexedProgram {
     pub(super) fn register_scope_symbols(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
         // Pre-collect `#[js_interface]` builder names (`{Name}Builder`) so no class/interface/alias
         // collides with a macro-synthesized builder struct in the same module.
-        let mut reserved_builders: HashSet<String> = HashSet::new();
+        let mut reserved_builders: BTreeSet<String> = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Interface(iface) => {
@@ -236,8 +236,8 @@ impl IndexedProgram {
             }
         }
 
-        let mut used_rust_names: HashSet<String> = HashSet::new();
-        let alloc_rust_type = |base: String, used: &mut HashSet<String>| -> String {
+        let mut used_rust_names: BTreeSet<String> = BTreeSet::new();
+        let alloc_rust_type = |base: String, used: &mut BTreeSet<String>| -> String {
             let mut candidate = base.clone();
             if reserved_builders.contains(&candidate) || used.contains(&candidate) {
                 candidate = format!("{base}_");
@@ -362,7 +362,7 @@ impl IndexedProgram {
 
     pub(super) fn detect_cyclic_aliases(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
         // Build directed graph among plain `TypeAlias` definitions in this scope.
-        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut alias_names: Vec<String> = Vec::new();
 
         for decl in &scope.decls {
@@ -382,7 +382,7 @@ impl IndexedProgram {
         }
 
         // Standard 3-color DFS to mark any alias participating in a cycle.
-        let mut color: HashMap<String, u8> = HashMap::new();
+        let mut color: BTreeMap<String, u8> = BTreeMap::new();
         for start in &alias_names {
             let mut stack = Vec::new();
             self.dfs_alias_cycle(start, &edges, &mut color, &mut stack, scope_id);
@@ -398,8 +398,8 @@ impl IndexedProgram {
     pub(super) fn dfs_alias_cycle(
         &mut self,
         node: &str,
-        edges: &HashMap<String, Vec<String>>,
-        color: &mut HashMap<String, u8>,
+        edges: &BTreeMap<String, Vec<String>>,
+        color: &mut BTreeMap<String, u8>,
         stack: &mut Vec<String>,
         scope_id: ScopeId<'_>,
     ) {
@@ -449,7 +449,8 @@ impl IndexedProgram {
 
                     let (type_param_list, param_renames) =
                         sanitize_type_params_with_renames(&alias.type_params);
-                    let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+                    let type_param_set: BTreeSet<String> =
+                        type_param_list.iter().cloned().collect();
                     let alias_ty = if param_renames.is_empty() {
                         alias.ty.clone()
                     } else {

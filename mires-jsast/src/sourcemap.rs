@@ -24,7 +24,7 @@
 //!   dispatch scaffolding and the stubs are code no Rust programmer wrote, and a debugger that is
 //!   told so steps over them instead of into them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::ident::push_json_string as push_string;
 use rcgjs_object::item::{ItemMap, LinkItem, MapSegment};
@@ -41,8 +41,8 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
         names: Vec::new(),
         segments: Vec::with_capacity(mappings.len()),
     };
-    let mut source_index: HashMap<String, u32> = HashMap::new();
-    let mut name_index: HashMap<String, u32> = HashMap::new();
+    let mut source_index: BTreeMap<String, u32> = BTreeMap::new();
+    let mut name_index: BTreeMap<String, u32> = BTreeMap::new();
     for mapping in mappings {
         let source = intern_table(&mut map.sources, &mut source_index, mapping.loc.file);
         let name = mapping
@@ -60,7 +60,7 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
     map
 }
 
-fn intern_table(list: &mut Vec<String>, index: &mut HashMap<String, u32>, value: String) -> u32 {
+fn intern_table(list: &mut Vec<String>, index: &mut BTreeMap<String, u32>, value: String) -> u32 {
     if let Some(&id) = index.get(&value) {
         return id;
     }
@@ -278,7 +278,7 @@ impl EncodedSegment {
 /// VLQ-encodes the segments, giving every generated line a mapping at column 0.
 fn encode(program: &str, segments: &[MapSegment], starts: &[u32]) -> String {
     let total = line_count(program);
-    let boundaries: std::collections::HashSet<u32> = starts.iter().copied().collect();
+    let boundaries: BTreeSet<u32> = starts.iter().copied().collect();
 
     let generated = EncodedSegment::generated_glue(0);
 

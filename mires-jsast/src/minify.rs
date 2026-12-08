@@ -73,7 +73,7 @@
 //!   *item* names an item mentions; recomputing it would only swap one set of junk entries (`acc`,
 //!   `_3`) for another (`a`, `b`), and the junk is what the intersection exists to discard.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::item::{ItemMap, LinkItem};
 use rcgjs_object::jslex;
@@ -222,7 +222,7 @@ impl<'a> Names<'a> {
 /// Hands out the next available local/label name into `buf` without allocating a `String`.
 fn next_local_name<'a>(
     next: &mut usize,
-    excluded: &HashSet<&str>,
+    excluded: &BTreeSet<&str>,
     buf: &'a mut [u8; 16],
 ) -> &'a str {
     loop {
@@ -357,17 +357,17 @@ fn shorten_locals_in(decl: &mut Stmt) -> BTreeMap<String, String> {
 /// the AST with zero string allocations.
 #[derive(Default)]
 struct Collect<'a> {
-    declared: HashSet<&'a str>,
+    declared: BTreeSet<&'a str>,
     /// Parameters in the order they are declared, function's own first. Deduplicated: two arrows
     /// may spell their parameter the same way.
     params: Vec<&'a str>,
     /// Occurrences of every identifier, bound or free. A name not in `declared` is free.
-    tally: HashMap<&'a str, usize>,
-    labels: HashSet<&'a str>,
-    label_tally: HashMap<&'a str, usize>,
+    tally: BTreeMap<&'a str, usize>,
+    labels: BTreeSet<&'a str>,
+    label_tally: BTreeMap<&'a str, usize>,
     has_raw: bool,
     has_es2018_logical_assign: bool,
-    catch_bindings: HashSet<&'a str>,
+    catch_bindings: BTreeSet<&'a str>,
 }
 
 impl<'a> Collect<'a> {
@@ -426,10 +426,8 @@ impl<'a> Collect<'a> {
         self.used(name);
     }
 
-    fn excluded(&self, own: Option<&'a str>) -> HashSet<&'a str> {
-        let mut excluded = HashSet::with_capacity(
-            GLOBALS.len() + self.catch_bindings.len() + self.tally.len() + 1,
-        );
+    fn excluded(&self, own: Option<&'a str>) -> BTreeSet<&'a str> {
+        let mut excluded = BTreeSet::new();
         excluded.extend(GLOBALS.iter().copied());
         excluded.extend(own);
         excluded.extend(self.catch_bindings.iter().copied());
@@ -455,7 +453,7 @@ impl<'a> Collect<'a> {
         let excluded = self.excluded(own);
         let mut next = 0usize;
         let mut buf = [0u8; 16];
-        let mut assigned_params: HashSet<&'a str> = HashSet::with_capacity(self.params.len());
+        let mut assigned_params: BTreeSet<&'a str> = BTreeSet::new();
         for &param in &self.params {
             if assigned_params.insert(param) {
                 let short = next_local_name(&mut next, &excluded, &mut buf);
@@ -484,7 +482,7 @@ impl<'a> Collect<'a> {
         if self.labels.is_empty() {
             return;
         }
-        let empty = HashSet::new();
+        let empty = BTreeSet::new();
         let mut next = 0usize;
         let mut buf = [0u8; 16];
         let mut rest: Vec<(&'a str, usize)> = self

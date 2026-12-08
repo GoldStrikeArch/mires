@@ -1,6 +1,6 @@
 //! TypeScript-to-Rust type mapping, utility type expansion, and interface flattening.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
     ExportKind, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive, TsType,
@@ -74,7 +74,7 @@ impl IndexedProgram {
         ty: &TsType,
         pos: TypePos,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
         sink: Option<&mut EmitSink>,
     ) -> RustType {
@@ -144,7 +144,7 @@ impl IndexedProgram {
         params: &[TsParam],
         return_type: &TsType,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
@@ -191,7 +191,7 @@ impl IndexedProgram {
         members: &[TsType],
         pos: TypePos,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
         sink: Option<&mut EmitSink>,
     ) -> RustType {
@@ -265,7 +265,7 @@ impl IndexedProgram {
         type_ref: &TsTypeRef,
         pos: TypePos,
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
         sink: Option<&mut EmitSink>,
     ) -> RustType {
@@ -514,7 +514,7 @@ impl IndexedProgram {
         shape: &SymbolShape,
         raw_args: &[TsType],
         scope_id: ScopeId<'_>,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         self_name: Option<&str>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
@@ -559,11 +559,11 @@ impl IndexedProgram {
         refs: &[TsTypeRef],
         scope_id: ScopeId<'_>,
         self_rust_name: &str,
-        type_params: &HashSet<String>,
+        type_params: &BTreeSet<String>,
         mut sink: Option<&mut EmitSink>,
     ) -> Vec<String> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
 
         for type_ref in refs {
             let resolved = if type_ref.path.len() == 1 {
@@ -636,7 +636,7 @@ impl IndexedProgram {
         alias: &TsTypeAlias,
         scope_id: ScopeId<'_>,
     ) -> Option<TsInterface> {
-        let mut visited = HashSet::new();
+        let mut visited = BTreeSet::new();
         visited.insert(alias.name.clone());
         let members = self.expand_utility_type_members(&alias.ty, scope_id, &mut visited)?;
         Some(TsInterface {
@@ -653,7 +653,7 @@ impl IndexedProgram {
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        visited: &mut HashSet<String>,
+        visited: &mut BTreeSet<String>,
     ) -> Option<Vec<TsInterfaceMember>> {
         match unwrap_parens(ty) {
             TsType::Reference(r) if r.path.len() == 1 => match r.path[0].as_str() {
@@ -730,7 +730,7 @@ impl IndexedProgram {
                     let target = r.type_args.first()?;
                     let key_ty = r.type_args.get(1)?;
                     let keys =
-                        self.extract_string_literal_keys(key_ty, scope_id, &mut HashSet::new())?;
+                        self.extract_string_literal_keys(key_ty, scope_id, &mut BTreeSet::new())?;
                     let members = self.resolve_interface_members(target, scope_id, visited)?;
                     let filtered = members
                         .into_iter()
@@ -746,7 +746,7 @@ impl IndexedProgram {
                     let target = r.type_args.first()?;
                     let key_ty = r.type_args.get(1)?;
                     let keys =
-                        self.extract_string_literal_keys(key_ty, scope_id, &mut HashSet::new())?;
+                        self.extract_string_literal_keys(key_ty, scope_id, &mut BTreeSet::new())?;
                     let members = self.resolve_interface_members(target, scope_id, visited)?;
                     let filtered = members
                         .into_iter()
@@ -769,7 +769,7 @@ impl IndexedProgram {
                     return None;
                 }
                 let mut combined = Vec::new();
-                let mut seen_idx: HashMap<String, usize> = HashMap::new();
+                let mut seen_idx: BTreeMap<String, usize> = BTreeMap::new();
                 for part in parts {
                     let part_members = self.resolve_interface_members(part, scope_id, visited)?;
                     for m in part_members {
@@ -801,7 +801,7 @@ impl IndexedProgram {
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        visited: &mut HashSet<String>,
+        visited: &mut BTreeSet<String>,
     ) -> Option<Vec<TsInterfaceMember>> {
         match unwrap_parens(ty) {
             TsType::Object(members) => Some(members.clone()),
@@ -898,11 +898,11 @@ impl IndexedProgram {
         iface: &TsInterface,
         type_args: &[TsType],
         scope_id: ScopeId<'_>,
-        visited: &mut HashSet<String>,
+        visited: &mut BTreeSet<String>,
     ) -> Option<Vec<TsInterfaceMember>> {
         let subst = build_type_param_subst(&iface.type_params, type_args)?;
         let mut combined: Vec<TsInterfaceMember> = Vec::new();
-        let mut seen_idx: HashMap<String, usize> = HashMap::new();
+        let mut seen_idx: BTreeMap<String, usize> = BTreeMap::new();
 
         for base_ref in &iface.extends {
             let inst_base = if subst.is_empty() {
@@ -934,9 +934,9 @@ impl IndexedProgram {
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        visited: &mut HashSet<String>,
-    ) -> Option<HashSet<String>> {
-        let mut out = HashSet::new();
+        visited: &mut BTreeSet<String>,
+    ) -> Option<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
         self.collect_string_keys_rec(ty, scope_id, &mut out, visited)?;
         if out.is_empty() {
             None
@@ -949,8 +949,8 @@ impl IndexedProgram {
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
-        out: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
+        out: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
     ) -> Option<()> {
         match unwrap_parens(ty) {
             TsType::Literal(TsLiteral::String(s)) => {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::ast::{ParamKind, TsParam, TsType, TsTypeParam};
 
@@ -62,7 +62,7 @@ fn rust_type_structural_predicates_and_rendering() {
 
 #[test]
 fn substitute_type_respects_function_type_param_shadowing() {
-    let mut subst = HashMap::new();
+    let mut subst = BTreeMap::new();
     subst.insert("T".to_owned(), type_param_ref("TReplaced".to_owned()));
     subst.insert("U".to_owned(), type_param_ref("UReplaced".to_owned()));
 

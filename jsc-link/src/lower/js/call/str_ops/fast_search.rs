@@ -1,0 +1,644 @@
+//! Fast `core::str` comparison/search hooks and `[u8]` byte-view prefix/suffix search lowering.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{Op, OpKind, RCallee, Root, ValueId};
+use mires_jsast::jsast::{self, Expr, Stmt};
+use rcgjs_object::jir::semantic::{CastKind, ConstTree, StandardOperation};
+use rcgjs_object::jir::types::TypeKind;
+
+use crate::lower::js::call::Lowered;
+use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
+
+use super::{guarded_str_affix, match_bstr_char_arg};
+
+impl JsCx<'_> {
+    /// Lowers `core::str` fast comparison/search hooks.
+    pub(in super::super) fn lower_fast_str_call(
+        &mut self,
+        op: &Op,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let is_bstr = self.bstr_enabled();
+        match operation {
+            StandardOperation::BstrEq => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_v)?;
+                let b = self.expr_of(*b_v)?;
+                Ok(Some(Lowered::value(jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    a,
+                    b,
+                ))))
+            }
+            StandardOperation::BstrCmp if is_bstr => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                let res_ty = self.ty_of(res)?;
+                let a_expr = self.expr_of(*a_v)?;
+                let b_expr = self.expr_of(*b_v)?;
+                let mut prelude = Vec::new();
+                let a = if matches!(a_expr, Expr::Ident(_) | Expr::Str(_)) {
+                    a_expr
+                } else {
+                    let (bind, id) = self.temp(a_expr);
+                    prelude.push(bind);
+                    id
+                };
+                let b = if matches!(b_expr, Expr::Ident(_) | Expr::Str(_)) {
+                    b_expr
+                } else {
+                    let (bind, id) = self.temp(b_expr);
+                    prelude.push(bind);
+                    id
+                };
+                let Some(cmp) = self.str_cmp_expr(res_ty, a, b) else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::Value(prelude, cmp)))
+            }
+            StandardOperation::BstrStartsWith
+            | StandardOperation::BstrEndsWith
+            | StandardOperation::BstrContains => self.lower_fast_str_pred(operation, args),
+            StandardOperation::BstrFindChar
+            | StandardOperation::BstrRfindChar
+            | StandardOperation::BstrFindStr
+            | StandardOperation::BstrRfindStr
+                if is_bstr =>
+            {
+                self.lower_fast_str_find(operation, args)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_fast_str_pred(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [h_v, n_v] = args else {
+            return Ok(None);
+        };
+        let const_h = self.const_str_value(*h_v);
+        let h = self.expr_of(*h_v)?;
+        let n = match self.const_utf8_from_encoded_str(*n_v) {
+            Some(encoded) => jsast::string(encoded),
+            None => self.expr_of(*n_v)?,
+        };
+        if let Expr::Str(ref lit) = n {
+            if let Some(ref h_lit) = const_h {
+                let mut prelude = Vec::new();
+                if !jsast::is_droppable(&h) {
+                    prelude.push(jsast::expr_stmt(h));
+                }
+                let matched = match operation {
+                    StandardOperation::BstrStartsWith => h_lit.starts_with(lit.as_str()),
+                    StandardOperation::BstrEndsWith => h_lit.ends_with(lit.as_str()),
+                    StandardOperation::BstrContains => h_lit.contains(lit.as_str()),
+                    _ => unreachable!("matched in lower_fast_str_call"),
+                };
+                return Ok(Some(Lowered::Value(prelude, Expr::Bool(matched))));
+            }
+            if lit.is_empty() {
+                let mut prelude = Vec::new();
+                if !jsast::is_droppable(&h) {
+                    prelude.push(jsast::expr_stmt(h));
+                }
+                return Ok(Some(Lowered::Value(prelude, Expr::Bool(true))));
+            }
+            if matches!(
+                operation,
+                StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith
+            ) {
+                let is_starts = operation == StandardOperation::BstrStartsWith;
+                if lit.encode_utf16().count() == 1 {
+                    let code = f64::from(lit.encode_utf16().next().unwrap());
+                    if is_starts {
+                        return Ok(Some(Lowered::value(jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(h, "charCodeAt", vec![jsast::num(0)]),
+                            jsast::num(code),
+                        ))));
+                    }
+                    let mut prelude = Vec::new();
+                    let h = self.hold_str_atom(h, &mut prelude);
+                    let last = jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::member(h.clone(), "length"),
+                        jsast::num(1),
+                    );
+                    return Ok(Some(Lowered::Value(
+                        prelude,
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(h, "charCodeAt", vec![last]),
+                            jsast::num(code),
+                        ),
+                    )));
+                }
+                let mut prelude = Vec::new();
+                let h = self.hold_str_atom(h, &mut prelude);
+                return Ok(Some(Lowered::Value(
+                    prelude,
+                    guarded_str_affix(is_starts, h, lit, None),
+                )));
+            }
+        }
+        if self.opts.is_optimized()
+            && self.bstr_enabled()
+            && matches!(
+                operation,
+                StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith
+            )
+        {
+            if let Some(ch_expr) = match_bstr_char_arg(&n) {
+                let is_starts = operation == StandardOperation::BstrStartsWith;
+                let mut prelude = Vec::new();
+                let expr = self.lower_bstr_char_affix(is_starts, h, ch_expr, &mut prelude);
+                return Ok(Some(Lowered::Value(prelude, expr)));
+            }
+        }
+        let method = match operation {
+            StandardOperation::BstrStartsWith => "startsWith",
+            StandardOperation::BstrEndsWith => "endsWith",
+            StandardOperation::BstrContains => "includes",
+            _ => unreachable!("matched in lower_fast_str_call"),
+        };
+        Ok(Some(Lowered::value(jsast::method_call(h, method, vec![n]))))
+    }
+
+    fn lower_fast_str_find(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [h_v, s_v, e_v, n_v] = args else {
+            return Ok(None);
+        };
+        let h = self.expr_of(*h_v)?;
+        let s = self.expr_of(*s_v)?;
+        let e = self.expr_of(*e_v)?;
+        let encoded_str = if matches!(
+            operation,
+            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr
+        ) {
+            self.const_utf8_from_encoded_str(*n_v)
+        } else {
+            None
+        };
+        let n = match encoded_str {
+            Some(lit) => jsast::string(lit),
+            None => self.expr_of(*n_v)?,
+        };
+        let const_pat: Option<(Expr, usize)> = match operation {
+            StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => self
+                .const_char_value(*n_v)
+                .or_else(|| match &n {
+                    Expr::Num(point)
+                        if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(point) =>
+                    {
+                        char::from_u32(*point as u32)
+                    }
+                    _ => None,
+                })
+                .map(|ch| {
+                    let mut buf = [0u8; 4];
+                    let utf8 = ch.encode_utf8(&mut buf);
+                    (
+                        jsast::string(crate::lower::bstr::byte_string(utf8)),
+                        utf8.len(),
+                    )
+                }),
+            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => match &n {
+                Expr::Str(lit) => Some((n.clone(), lit.chars().count())),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((pat, plen)) = const_pat {
+            let mut prelude = Vec::new();
+            if plen == 0 {
+                for expr in [h, s, e] {
+                    if !jsast::is_droppable(&expr) {
+                        prelude.push(jsast::expr_stmt(expr));
+                    }
+                }
+                return Ok(Some(Lowered::Value(prelude, jsast::num(4_294_967_295.0))));
+            }
+            let h = self.hold_str_atom(h, &mut prelude);
+            let s = self.hold_str_atom(s, &mut prelude);
+            let e = self.hold_str_atom(e, &mut prelude);
+            let is_forward = matches!(
+                operation,
+                StandardOperation::BstrFindChar | StandardOperation::BstrFindStr
+            );
+            if is_forward {
+                let search_args = if matches!(s, Expr::Num(v) if v == 0.0) {
+                    vec![pat]
+                } else {
+                    vec![pat, s]
+                };
+                let (bi, i) = self.temp(jsast::method_call(h, "indexOf", search_args));
+                prelude.push(bi);
+                let end_pos = jsast::binary(jsast::BinOp::Add, i.clone(), jsast::num(plen as f64));
+                let cond = jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::StrictNe, i.clone(), jsast::num(-1.0)),
+                    jsast::binary(jsast::BinOp::Le, end_pos, e),
+                );
+                return Ok(Some(Lowered::Value(
+                    prelude,
+                    jsast::cond(cond, i, jsast::num(4_294_967_295.0)),
+                )));
+            }
+            let (blim, lim) =
+                self.temp(jsast::binary(jsast::BinOp::Sub, e, jsast::num(plen as f64)));
+            prelude.push(blim);
+            let (bi, i) = self.temp(jsast::cond(
+                jsast::binary(jsast::BinOp::Lt, lim.clone(), s.clone()),
+                jsast::num(-1.0),
+                jsast::method_call(h, "lastIndexOf", vec![pat, lim]),
+            ));
+            prelude.push(bi);
+            return Ok(Some(Lowered::Value(
+                prelude,
+                jsast::cond(
+                    jsast::binary(jsast::BinOp::Ge, i.clone(), s),
+                    i,
+                    jsast::num(4_294_967_295.0),
+                ),
+            )));
+        }
+        let helper = match operation {
+            StandardOperation::BstrFindChar => ShimHelper::BstrFindChar,
+            StandardOperation::BstrRfindChar => ShimHelper::BstrRfindChar,
+            StandardOperation::BstrFindStr => ShimHelper::BstrFindStr,
+            StandardOperation::BstrRfindStr => ShimHelper::BstrRfindStr,
+            _ => unreachable!(),
+        };
+        Ok(Some(Lowered::value(shim_call(helper, vec![h, s, e, n]))))
+    }
+
+    /// Extracts `(base, off, len)` for a `VarSlice` byte-view while evaluating non-atomic
+    /// expressions at most once.
+    pub(super) fn extract_byte_view_var_slice(
+        &mut self,
+        bv: ByteView,
+        v: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<(Expr, Expr, Expr)> {
+        if bv.base().is_none() {
+            let expr = self.expr_of(v)?;
+            if let Expr::Object(ref entries) = expr {
+                let field = |k: &str| {
+                    entries
+                        .iter()
+                        .find(|(ek, _)| ek == k)
+                        .map(|(_, ev)| ev.clone())
+                };
+                if let (Some(b), Some(o), Some(l)) = (
+                    field(mires_jsast::ptr::BUF),
+                    field(mires_jsast::ptr::OFF),
+                    field(mires_jsast::ptr::LEN),
+                ) {
+                    let b = self.bind_atom(b, prelude);
+                    let o = self.bind_atom(o, prelude);
+                    let l = self.bind_atom(l, prelude);
+                    return Ok((b, o, l));
+                }
+            }
+            let held = self.bind_atom(expr, prelude);
+            let b = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::BUF), prelude);
+            let o = self.bind_atom(jsast::member(held.clone(), mires_jsast::ptr::OFF), prelude);
+            let l = self.bind_atom(jsast::member(held, mires_jsast::ptr::LEN), prelude);
+            return Ok((b, o, l));
+        }
+        let base_expr = self.byte_view_base_expr(bv, v)?;
+        let base = self.bind_atom(base_expr, prelude);
+        let off_expr = self.byte_view_off_expr(v)?;
+        let off = self.bind_atom(off_expr, prelude);
+        let len_expr = self.byte_view_len_expr(v)?;
+        let len = self.bind_atom(len_expr, prelude);
+        Ok((base, off, len))
+    }
+
+    /// Extracts constant raw bytes when `v` is defined purely by a constant `&[u8]` / `&[u8; N]`
+    /// / `&str` literal without side effects.
+    fn const_byte_slice(&self, mut v: ValueId) -> Option<Vec<u8>> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() => v = *src,
+                OpKind::Const(tree) => {
+                    fn decode(
+                        interns: &rcgjs_object::jir::interns::Interns,
+                        tree: &ConstTree,
+                    ) -> Option<Vec<u8>> {
+                        match tree {
+                            ConstTree::Reference(inner) => decode(interns, inner),
+                            ConstTree::Slice(items) | ConstTree::Aggregate(items) => {
+                                let mut out = Vec::with_capacity(items.len());
+                                for item in items {
+                                    let ConstTree::Scalar { bits, bytes: 1 } = item else {
+                                        return None;
+                                    };
+                                    out.push(u8::try_from(*bits).ok()?);
+                                }
+                                Some(out)
+                            }
+                            ConstTree::SliceAddress { length: 0, .. } => Some(Vec::new()),
+                            ConstTree::Str(id) => Some(interns.str(*id)?.as_bytes().to_vec()),
+                            _ => None,
+                        }
+                    }
+                    return decode(self.interns, tree);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Lowers authenticated `core::str::converts::from_utf8` / `run_utf8_validation`, and
+    /// `core::slice::<impl [u8]>::{starts_with,ends_with}` over `ByteStr` (`js-str=bytes`) views.
+    pub(in super::super) fn lower_bstr_slice_search(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let RCallee::Direct { item, link_name } = callee else {
+            return Ok(None);
+        };
+        if let Some(lowered) = self.try_lower_str_from_utf8(op, *item, *link_name, args)? {
+            return Ok(Some(lowered));
+        }
+        let Some(ascii) = self.ascii() else {
+            return Ok(None);
+        };
+        let is_starts = ascii.is_slice_starts_with(*item);
+        let is_ends = !is_starts && ascii.is_slice_ends_with(*item);
+        if !is_starts && !is_ends {
+            return Ok(None);
+        }
+        let [h_v, n_v] = args else {
+            return Ok(None);
+        };
+        let Some(res) = op.result else {
+            return Ok(None);
+        };
+        if !matches!(
+            value::kind(self.table, self.table.peeled(self.ty_of(res)?)),
+            Some(TypeKind::Bool)
+        ) {
+            return Ok(None);
+        }
+        let Some(hbv) = self.byte_view(*h_v) else {
+            return Ok(None);
+        };
+        let nbv = self.byte_view(*n_v);
+        self.lower_bstr_slice_search_views(is_starts, *h_v, hbv, *n_v, nbv)
+    }
+
+    pub(in super::super) fn lower_bstr_slice_search_views(
+        &mut self,
+        is_starts: bool,
+        h_v: ValueId,
+        hbv: ByteView,
+        n_v: ValueId,
+        nbv: Option<ByteView>,
+    ) -> Res<Option<Lowered>> {
+        if !hbv.is_slice() {
+            return Ok(None);
+        }
+        let mut prelude = Vec::new();
+        if let Some(bytes) = self
+            .const_byte_slice(n_v)
+            .or_else(|| self.const_utf8_bytes_from_encoded_str(n_v))
+            .or_else(|| {
+                nbv.and_then(|b| match b {
+                    ByteView::FullSlice { base } => base.map(|base| base.value),
+                    _ => None,
+                })
+                .and_then(|s| self.const_utf8_bytes_from_encoded_str(s))
+            })
+        {
+            let expr =
+                self.lower_bstr_slice_search_const(is_starts, h_v, hbv, &bytes, &mut prelude)?;
+            return Ok(Some(Lowered::Value(prelude, expr)));
+        }
+        let Some(nbv) = nbv else {
+            return Ok(None);
+        };
+        if !nbv.is_slice() {
+            return Ok(None);
+        }
+        let expr =
+            self.lower_bstr_slice_search_dynamic(is_starts, h_v, hbv, n_v, nbv, &mut prelude)?;
+        Ok(Some(Lowered::Value(prelude, expr)))
+    }
+
+    fn lower_bstr_slice_search_const(
+        &mut self,
+        is_starts: bool,
+        h_v: ValueId,
+        hbv: ByteView,
+        bytes: &[u8],
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
+        let nlen = bytes.len();
+        if nlen == 0 {
+            let h_expr = self.expr_of(h_v)?;
+            if !jsast::is_droppable(&h_expr) {
+                prelude.push(jsast::expr_stmt(h_expr));
+            }
+            return Ok(Expr::Bool(true));
+        }
+        let pat_str: String = bytes.iter().copied().map(char::from).collect();
+        let pat = jsast::string(pat_str.clone());
+        Ok(match hbv {
+            ByteView::FullSlice { base } => {
+                if let Some(h_bytes) = self
+                    .const_byte_slice(h_v)
+                    .or_else(|| base.and_then(|b| self.const_byte_slice(b.value)))
+                {
+                    let matched = if is_starts {
+                        h_bytes.starts_with(bytes)
+                    } else {
+                        h_bytes.ends_with(bytes)
+                    };
+                    return Ok(Expr::Bool(matched));
+                }
+                let h = self.hold_str_val(h_v, prelude)?;
+                if nlen == 1 {
+                    let code = f64::from(bytes[0]);
+                    let idx = if is_starts {
+                        jsast::num(0)
+                    } else {
+                        jsast::binary(
+                            jsast::BinOp::Sub,
+                            jsast::member(h.clone(), "length"),
+                            jsast::num(1),
+                        )
+                    };
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(h, "charCodeAt", vec![idx]),
+                        jsast::num(code),
+                    )
+                } else {
+                    guarded_str_affix(is_starts, h, &pat_str, None)
+                }
+            }
+            ByteView::VarSlice { .. } => {
+                let (base, off, len) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
+                if nlen == 1 {
+                    let code = f64::from(bytes[0]);
+                    let idx = if is_starts {
+                        off
+                    } else {
+                        jsast::binary(
+                            jsast::BinOp::Sub,
+                            jsast::binary(jsast::BinOp::Add, off, len.clone()),
+                            jsast::num(1),
+                        )
+                    };
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Gt, len, jsast::num(0)),
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(base, "charCodeAt", vec![idx]),
+                            jsast::num(code),
+                        ),
+                    )
+                } else if is_starts {
+                    let len_ok = jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64));
+                    let first_ok = jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(base.clone(), "charCodeAt", vec![off.clone()]),
+                        jsast::num(f64::from(bytes[0])),
+                    );
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::And, len_ok, first_ok),
+                        jsast::method_call(base, "startsWith", vec![pat, off]),
+                    )
+                } else {
+                    let end = jsast::binary(jsast::BinOp::Add, off, len.clone());
+                    let last_idx = jsast::binary(jsast::BinOp::Sub, end.clone(), jsast::num(1));
+                    let len_ok = jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64));
+                    let last_ok = jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(base.clone(), "charCodeAt", vec![last_idx]),
+                        jsast::num(f64::from(bytes[nlen - 1])),
+                    );
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::And, len_ok, last_ok),
+                        jsast::method_call(base, "endsWith", vec![pat, end]),
+                    )
+                }
+            }
+            ByteView::ThinPtr { .. } => unreachable!(),
+        })
+    }
+
+    fn lower_bstr_slice_search_dynamic(
+        &mut self,
+        is_starts: bool,
+        h_v: ValueId,
+        hbv: ByteView,
+        n_v: ValueId,
+        nbv: ByteView,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
+        Ok(match (hbv, nbv) {
+            (ByteView::FullSlice { .. }, ByteView::FullSlice { .. }) => {
+                let h = self.hold_str_val(h_v, prelude)?;
+                let n = self.hold_str_val(n_v, prelude)?;
+                let method = if is_starts { "startsWith" } else { "endsWith" };
+                jsast::method_call(h, method, vec![n])
+            }
+            (ByteView::FullSlice { .. }, ByteView::VarSlice { .. }) => {
+                let h = self.hold_str_val(h_v, prelude)?;
+                let (nb, no, nl) = self.extract_byte_view_var_slice(nbv, n_v, prelude)?;
+                let nsub = jsast::method_call(
+                    nb,
+                    "slice",
+                    vec![no.clone(), jsast::binary(jsast::BinOp::Add, no, nl.clone())],
+                );
+                let method = if is_starts { "startsWith" } else { "endsWith" };
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, jsast::member(h.clone(), "length"), nl),
+                    jsast::method_call(h, method, vec![nsub]),
+                )
+            }
+            (ByteView::VarSlice { .. }, ByteView::FullSlice { .. }) => {
+                let (hb, ho, hl) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
+                let n = self.hold_str_val(n_v, prelude)?;
+                let check = if is_starts {
+                    jsast::method_call(hb, "startsWith", vec![n.clone(), ho])
+                } else {
+                    jsast::method_call(
+                        hb,
+                        "endsWith",
+                        vec![n.clone(), jsast::binary(jsast::BinOp::Add, ho, hl.clone())],
+                    )
+                };
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, hl, jsast::member(n, "length")),
+                    check,
+                )
+            }
+            (ByteView::VarSlice { .. }, ByteView::VarSlice { .. }) => {
+                let (hb, ho, hl) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
+                let (nb, no, nl) = self.extract_byte_view_var_slice(nbv, n_v, prelude)?;
+                let nsub = jsast::method_call(
+                    nb,
+                    "slice",
+                    vec![no.clone(), jsast::binary(jsast::BinOp::Add, no, nl.clone())],
+                );
+                let check = if is_starts {
+                    jsast::method_call(hb, "startsWith", vec![nsub, ho])
+                } else {
+                    jsast::method_call(
+                        hb,
+                        "endsWith",
+                        vec![nsub, jsast::binary(jsast::BinOp::Add, ho, hl.clone())],
+                    )
+                };
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, hl, nl),
+                    check,
+                )
+            }
+            _ => unreachable!(),
+        })
+    }
+}

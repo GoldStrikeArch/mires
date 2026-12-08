@@ -1,6 +1,6 @@
 //! `pod_init_slot` Copy-struct swap scalarization for non-escaping 1-element local slot arrays.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
     self, walk_assign_target, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt,
@@ -384,21 +384,21 @@ impl CandBits {
 
 struct PodVerifyCtx<'a> {
     arrs: Vec<&'a str>,
-    arr_to_id: HashMap<&'a str, usize>,
-    wrapper_to_id: HashMap<&'a str, usize>,
+    arr_to_id: BTreeMap<&'a str, usize>,
+    wrapper_to_id: BTreeMap<&'a str, usize>,
     wrappers: &'a BTreeMap<String, String>,
 }
 
 impl<'a> PodVerifyCtx<'a> {
     fn new(candidates: &'a BTreeSet<String>, wrappers: &'a BTreeMap<String, String>) -> Self {
         let mut arrs = Vec::with_capacity(candidates.len());
-        let mut arr_to_id = HashMap::with_capacity(candidates.len());
+        let mut arr_to_id = BTreeMap::new();
         for arr in candidates {
             let id = arrs.len();
             arrs.push(arr.as_str());
             arr_to_id.insert(arr.as_str(), id);
         }
-        let mut wrapper_to_id = HashMap::new();
+        let mut wrapper_to_id = BTreeMap::new();
         for (wrapper, arr) in wrappers {
             if let Some(&id) = arr_to_id.get(arr.as_str()) {
                 wrapper_to_id.insert(wrapper.as_str(), id);

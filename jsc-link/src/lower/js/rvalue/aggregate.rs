@@ -1,0 +1,917 @@
+//! Aggregate, fixed-array repeat, TypedArray construction, and byte-splat transmute folding.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{OpKind, ValueId};
+use mires_jsast::evaluation::OperandEvaluation;
+use mires_jsast::jsast::{self, Expr, Stmt};
+use rcgjs_object::jir::decline::OpClass;
+use rcgjs_object::jir::semantic::CastKind;
+use rcgjs_object::jir::types::{
+    AdtKind, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
+};
+
+use super::super::call::Lowered;
+use super::super::value;
+use super::super::{decline, shim_call, JsCx, Res};
+
+impl<'a> JsCx<'a> {
+    /// A fresh aggregate (`rvalue.rs::codegen_aggregate`), given the already lowered fields.
+    pub fn aggregate(
+        &mut self,
+        ty: TypeId,
+        variant: u32,
+        active_field: Option<u32>,
+        values: Vec<Expr>,
+        data_ty: Option<TypeId>,
+    ) -> Res<Expr> {
+        let table = self.table;
+        let interns = self.interns;
+        if table.is_zst(ty) {
+            return Ok(jsast::undefined());
+        }
+        let Some(descriptor) = table.get(ty) else {
+            return Err(decline(OpClass::Rvalue, "aggregate of an unknown type"));
+        };
+        // A transparent wrapper *is* its one non-1-ZST field.
+        if let Some(inner) = descriptor.js.transparent {
+            let is_union = matches!(
+                descriptor.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                }
+            );
+            if is_union {
+                if active_field.is_some_and(|active| active != inner.field) {
+                    return Ok(value::uninit(table, inner.ty));
+                }
+                return Ok(values.into_iter().next().unwrap_or_else(jsast::undefined));
+            }
+            return Ok(values
+                .into_iter()
+                .nth(inner.field as usize)
+                .unwrap_or_else(jsast::undefined));
+        }
+        match &descriptor.kind {
+            TypeKind::Array { element, length } => {
+                if self.opts.is_optimized()
+                    && !table.needs_clone(*element)
+                    && (8..=0x7fff_ffff).contains(length)
+                    && values.len() == *length as usize
+                {
+                    if let Some((ctor, is_float)) = typed_array_ctor(table, *element) {
+                        let crosses_union = table.crosses_transparent_union(*element);
+                        if values
+                            .iter()
+                            .all(|v| is_typed_array_zero_elem(v, is_float, crosses_union))
+                        {
+                            return Ok(jsast::new(
+                                jsast::id(ctor),
+                                vec![jsast::num(*length as f64)],
+                            ));
+                        }
+                        if let Some(first) = values.first() {
+                            if super::super::ast_util::is_pure_atom(first)
+                                && values.iter().skip(1).all(|v| v == first)
+                            {
+                                let alloc =
+                                    jsast::new(jsast::id(ctor), vec![jsast::num(*length as f64)]);
+                                return Ok(jsast::method_call(alloc, "fill", vec![first.clone()]));
+                            }
+                        }
+                    }
+                }
+                Ok(jsast::array(values))
+            }
+            TypeKind::Closure { .. } | TypeKind::CoroutineClosure { .. } => {
+                Ok(jsast::array(values))
+            }
+            TypeKind::Coroutine(..) => {
+                let upvars = values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| (index.to_string(), value))
+                    .collect();
+                value::enum_value(table, interns, ty, 0, upvars)
+                    .ok_or_else(|| decline(OpClass::Rvalue, "coroutine aggregate"))
+            }
+            TypeKind::Tuple(_) => Ok(if values.is_empty() {
+                jsast::undefined()
+            } else {
+                jsast::array(values)
+            }),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Enum { variants, .. } => {
+                    let Some(descriptor) = variants.get(variant as usize) else {
+                        return Err(decline(OpClass::Rvalue, "aggregate of a missing variant"));
+                    };
+                    let mut entries = Vec::new();
+                    match active_field {
+                        Some(field) => {
+                            if let (Some(value), Some(field)) = (
+                                values.into_iter().next(),
+                                descriptor.fields.get(field as usize),
+                            ) {
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                        None => {
+                            for (field, value) in descriptor.fields.iter().zip(values) {
+                                if matches!(field.key, FieldKey::Transparent) {
+                                    continue;
+                                }
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                    }
+                    value::enum_value(table, interns, ty, variant, entries)
+                        .ok_or_else(|| decline(OpClass::Rvalue, "enum aggregate"))
+                }
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    let mut entries = Vec::new();
+                    match active_field {
+                        Some(field) => {
+                            if let (Some(value), Some(field)) =
+                                (values.into_iter().next(), fields.get(field as usize))
+                            {
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                        None => {
+                            for (field, value) in fields.iter().zip(values) {
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                    }
+                    Ok(jsast::object(entries))
+                }
+                AdtKind::Opaque => Err(decline(OpClass::Rvalue, "aggregate of an opaque type")),
+            },
+            TypeKind::RawPointer { pointee, .. } => {
+                let mut values = values.into_iter();
+                let (Some(data), Some(meta)) = (values.next(), values.next()) else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "a raw pointer aggregate needs a data pointer and its metadata",
+                    ));
+                };
+                if matches!(value::kind(table, *pointee), Some(TypeKind::Dynamic { .. })) {
+                    Ok(shim_call(ShimHelper::DynFromRaw, vec![data, meta]))
+                } else {
+                    let data_val = match &data {
+                        Expr::Ident(name) => self.unique_ssa_ident_value(name),
+                        _ => None,
+                    };
+                    let meta_val = match &meta {
+                        Expr::Ident(name) => self.unique_ssa_ident_value(name),
+                        _ => None,
+                    };
+                    let result_val =
+                        self.infer_raw_ptr_aggregate_result(ty, *pointee, data_val, meta_val);
+                    self.build_fat_for_value(
+                        result_val, data_val, *pointee, true, data_ty, data, meta,
+                    )
+                }
+            }
+            other => Err(decline(
+                OpClass::Rvalue,
+                format!("aggregate of a `{other:?}` type"),
+            )),
+        }
+    }
+
+    fn aggregate_key(&self, key: FieldKey) -> Res<String> {
+        match key {
+            FieldKey::Name(id) => Ok(self.interns.str(id).unwrap_or("").to_owned()),
+            FieldKey::Index(index) => Ok(index.to_string()),
+            FieldKey::Transparent => Err(decline(
+                OpClass::Rvalue,
+                "a struct field with no key (zero-sized aggregate reached the object row)",
+            )),
+        }
+    }
+
+    /// `[v; N]` (`rvalue.rs`, `Repeat` arm). `element` is the element expression read without a
+    /// clone; `is_constant` says whether it builds a fresh value at every evaluation.
+    pub fn repeat(
+        &mut self,
+        element_ty: TypeId,
+        element: Expr,
+        count: u64,
+        is_constant: bool,
+    ) -> Expr {
+        if self.opts.is_optimized()
+            && matches!(count, 2 | 4 | 8)
+            && matches!(
+                value::kind(self.table, self.table.peeled(element_ty)),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
+            )
+            && jsast::is_droppable(&element)
+            && self.all_byte_repeats_folded_by_transmute(element_ty, count)
+        {
+            return jsast::undefined();
+        }
+        if !self.table.needs_clone(element_ty) {
+            if self.opts.is_optimized() {
+                if (8..=0x7fff_ffff).contains(&count) {
+                    if let Some((ctor, is_float)) = typed_array_ctor(self.table, element_ty) {
+                        let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
+                        let crosses_union = self.table.crosses_transparent_union(element_ty);
+                        return if is_typed_array_zero_elem(&element, is_float, crosses_union) {
+                            alloc
+                        } else {
+                            jsast::method_call(alloc, "fill", vec![element])
+                        };
+                    }
+                }
+                if count == 0 {
+                    return if jsast::is_droppable(&element) {
+                        jsast::array(Vec::new())
+                    } else {
+                        jsast::seq(vec![element, jsast::array(Vec::new())])
+                    };
+                }
+                if count == 1 {
+                    return jsast::array(vec![element]);
+                }
+                if count <= 16 {
+                    if is_cheap_repeat_atom(&element) {
+                        return jsast::array(vec![element; count as usize]);
+                    }
+                    let (bind, tmp) = self.temp(element);
+                    return Lowered::Value(vec![bind], jsast::array(vec![tmp; count as usize]))
+                        .into_expr()
+                        .expect("temp binding is an assignment");
+                }
+                if count <= 256 {
+                    return shim_call(
+                        ShimHelper::ArrRepeat,
+                        vec![jsast::num(count as f64), element],
+                    );
+                }
+            }
+            return jsast::method_call(
+                jsast::new(jsast::id("Array"), vec![jsast::num(count as f64)]),
+                "fill",
+                vec![element],
+            );
+        }
+        let (setup, mut elements) = OperandEvaluation::repeat(true, is_constant)
+            .capture(vec![element], |value| self.temp(value));
+        let element = elements.pop().expect("one repeat operand");
+        let repeated = if self.opts.is_optimized() {
+            if count == 0 {
+                jsast::array(Vec::new())
+            } else {
+                let cloned = if is_constant {
+                    element
+                } else {
+                    value::clone_expr_with(
+                        self.table,
+                        self.interns,
+                        element_ty,
+                        element,
+                        self.nested_clone,
+                    )
+                };
+                if count <= 4 {
+                    jsast::array(vec![cloned; count as usize])
+                } else {
+                    shim_call(
+                        ShimHelper::ArrRepeatFn,
+                        vec![jsast::num(count as f64), jsast::arrow(vec![], cloned)],
+                    )
+                }
+            }
+        } else {
+            let cloned = if is_constant {
+                element
+            } else {
+                value::clone_expr_with(
+                    self.table,
+                    self.interns,
+                    element_ty,
+                    element,
+                    self.nested_clone,
+                )
+            };
+            jsast::call(
+                jsast::member(jsast::id("Array"), "from"),
+                vec![
+                    jsast::object_of(vec![("length", jsast::num(count as f64))]),
+                    jsast::arrow(vec![], cloned),
+                ],
+            )
+        };
+        Lowered::Value(setup, repeated)
+            .into_expr()
+            .expect("operand captures are assignments")
+    }
+
+    /// Folds `[x; 8]` / `[x, x, ..., x]` -> `u64`/`i64` transmutes (e.g. `u64::from_ne_bytes([x; 8])`
+    /// in `hashbrown`) into `Math.imul(x & 255, 0x01010101)` for both `(lo, hi)` `Int32` lanes
+    /// (or exact `Int32` constants for constant bytes), eliminating `new Uint8Array(8).fill(x)`.
+    pub(in super::super) fn try_fold_byte_splat_to_i64_pair(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<Option<(Expr, Expr)>> {
+        if !self.is_i64_ty(to_ty) || !is_byte_array_of_len(self.table, from_ty, 8) {
+            return Ok(None);
+        }
+        let Some(splat_src) = self.extract_byte_splat_source(operand, 8) else {
+            return Ok(None);
+        };
+        match splat_src {
+            ByteSplatSource::Const(byte) => {
+                let lane = u32::from(byte).wrapping_mul(0x0101_0101) as i32;
+                let lit = jsast::num(f64::from(lane));
+                Ok(Some((lit.clone(), lit)))
+            }
+            ByteSplatSource::Value(v) => {
+                let x = self.expr_of(v)?;
+                let byte = jsast::binary(jsast::BinOp::BitAnd, x, jsast::num(255));
+                let splat = jsast::call(
+                    jsast::member(jsast::id("Math"), "imul"),
+                    vec![byte, jsast::num(f64::from(0x0101_0101u32))],
+                );
+                let lane = super::super::i64_pair::materialize(self, stmts, splat);
+                Ok(Some((lane.clone(), lane)))
+            }
+        }
+    }
+
+    /// Folds `[x; 2]` -> `u16`/`i16` and `[x; 4]` -> `u32`/`i32` transmutes from an SSA `ValueId`.
+    pub(in super::super) fn try_fold_byte_splat_to_int(
+        &mut self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+        int32_only: bool,
+    ) -> Res<Option<Expr>> {
+        let Some((signed, bits)) = self.table.int_info(to_ty) else {
+            return Ok(None);
+        };
+        if !matches!(bits, 16 | 32) {
+            return Ok(None);
+        }
+        let width = u64::from(bits / 8);
+        if !is_byte_array_of_len(self.table, from_ty, width) {
+            return Ok(None);
+        }
+        let Some(splat_src) = self.extract_byte_splat_source(operand, width) else {
+            return Ok(None);
+        };
+        let expr = match splat_src {
+            ByteSplatSource::Const(byte) => {
+                fold_const_byte_splat_int(byte, bits, signed, int32_only)
+            }
+            ByteSplatSource::Value(v) => {
+                let x = self.expr_of(v)?;
+                fold_dyn_byte_splat_int(x, bits, signed, int32_only)
+            }
+        };
+        Ok(Some(expr))
+    }
+
+    /// Folds a syntactic byte-splat expression (`new Uint8Array(N).fill(x)`, `new Uint8Array(N)`,
+    /// `new Array(N).fill(x)`, or `[x, x, ...]`) transmuted to `u16`/`i16`/`u32`/`i32`.
+    pub(super) fn try_fold_byte_splat_expr(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: &Expr,
+        int32_only: bool,
+    ) -> Option<Expr> {
+        let (signed, bits) = self.table.int_info(to_ty)?;
+        if !matches!(bits, 16 | 32) {
+            return None;
+        }
+        let width = u64::from(bits / 8);
+        if !is_byte_array_of_len(self.table, from_ty, width) {
+            return None;
+        }
+        if let Some(elem) = extract_syntactic_byte_splat(value, width) {
+            if let Expr::Num(n) = elem {
+                if n.is_finite() && n.fract() == 0.0 && (-128.0..=255.0).contains(&n) {
+                    return Some(fold_const_byte_splat_int(
+                        n as i64 as u8,
+                        bits,
+                        signed,
+                        int32_only,
+                    ));
+                }
+            }
+            return Some(fold_dyn_byte_splat_int(elem, bits, signed, int32_only));
+        }
+        if let Expr::Ident(var_name) = value {
+            let mut matching = self
+                .plan
+                .names
+                .iter()
+                .filter_map(|(&v, name)| (name == var_name).then_some(v));
+            let val_id = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            match self.extract_byte_splat_source(val_id, width)? {
+                ByteSplatSource::Const(byte) => {
+                    return Some(fold_const_byte_splat_int(byte, bits, signed, int32_only));
+                }
+                ByteSplatSource::Value(v) if !self.is_inline(v) => {
+                    let elem_name = self.plan.names.get(&v)?;
+                    return Some(fold_dyn_byte_splat_int(
+                        jsast::id(elem_name.clone()),
+                        bits,
+                        signed,
+                        int32_only,
+                    ));
+                }
+                ByteSplatSource::Value(_) => {}
+            }
+        }
+        None
+    }
+
+    /// True iff `v` has a lowered JS name in `self.plan.names` that is not shared with any other
+    /// `ValueId` (so no phi/coalesced write can overwrite that JS binding between definition and use).
+    fn has_unique_plan_name(&self, v: ValueId) -> bool {
+        let Some(name) = self.plan.names.get(&v) else {
+            return false;
+        };
+        self.plan
+            .names
+            .iter()
+            .filter(|(_, n)| *n == name)
+            .take(2)
+            .count()
+            == 1
+    }
+
+    /// Proves that none of the byte-array values in `chain` (nor any transitive `Move` alias, which
+    /// shares the same JS array object without cloning) is ever mutated, borrowed, passed to a call
+    /// or terminator edge, or otherwise escaped in `self.func`.
+    fn byte_splat_chain_is_unmutated(&self, chain: &[ValueId]) -> bool {
+        let mut checked = std::collections::BTreeSet::new();
+        let mut frontier: std::collections::BTreeSet<ValueId> = chain.iter().copied().collect();
+        while !frontier.is_empty() {
+            let batch = std::mem::take(&mut frontier);
+            for &v in &batch {
+                checked.insert(v);
+            }
+            for block in &self.func.blocks {
+                let mut bad_term = false;
+                block.term.for_each_use(|u| {
+                    if batch.contains(&u) {
+                        bad_term = true;
+                    }
+                });
+                if bad_term {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    let mut uses_batch = false;
+                    op.kind.for_each_use(|u| {
+                        if batch.contains(&u) {
+                            uses_batch = true;
+                        }
+                    });
+                    if !uses_batch {
+                        continue;
+                    }
+                    match &op.kind {
+                        // `Copy` of `[u8; N]` clones the array, so mutations to the copy cannot
+                        // affect the source value. (If the copy is on `chain`, it is already in
+                        // `checked`/`batch`.)
+                        OpKind::Copy(_) => {}
+                        // `Move` forwards the same JS array object without cloning, so any
+                        // downstream mutation/escape through the moved result mutates the source.
+                        OpKind::Move(_) => {
+                            if let Some(res) = op.result {
+                                if !checked.contains(&res) {
+                                    frontier.insert(res);
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            to,
+                            ..
+                        } if self.table.int_info(*to).is_some() => {}
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                self.interns.str(*name),
+                                Some("transmute" | "transmute_unchecked")
+                            ) && args.len() == 1
+                                && op.result.is_some_and(|r| {
+                                    self.table.int_info(self.func.values[r].ty).is_some()
+                                }) => {}
+                        OpKind::Field { .. } => {}
+                        OpKind::Drop {
+                            glue: rcgjs_object::jir::semantic::DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Resolves `operand` through `Copy`/`Move` to a `Repeat { v, count: width }` or homogeneous
+    /// `Aggregate` of `width` byte elements, provided the byte array is never mutated/aliased
+    /// before the transmute and reading `v` at the transmute site cannot reorder side effects.
+    fn extract_byte_splat_source(&self, operand: ValueId, width: u64) -> Option<ByteSplatSource> {
+        let mut cur = operand;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut chain = Vec::new();
+        while seen.insert(cur) {
+            chain.push(cur);
+            let op = self.def_of(cur)?;
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) => cur = *v,
+                OpKind::Repeat { v, count } if *count == width => {
+                    if !self.byte_splat_chain_is_unmutated(&chain) {
+                        return None;
+                    }
+                    if let Some(c) = self.resolve_const_byte(*v) {
+                        return Some(ByteSplatSource::Const(c));
+                    }
+                    if self.is_inline(cur) || (!self.is_inline(*v) && self.has_unique_plan_name(*v))
+                    {
+                        return Some(ByteSplatSource::Value(*v));
+                    }
+                    return None;
+                }
+                OpKind::Aggregate { fields, .. } if fields.len() == width as usize => {
+                    let first = *fields.first()?;
+                    if !self.byte_splat_chain_is_unmutated(&chain) {
+                        return None;
+                    }
+                    if let Some(c) = self.resolve_const_byte(first) {
+                        if fields[1..]
+                            .iter()
+                            .all(|f| self.resolve_const_byte(*f) == Some(c))
+                        {
+                            return Some(ByteSplatSource::Const(c));
+                        }
+                    }
+                    if fields[1..].iter().all(|f| *f == first)
+                        && (self.is_inline(cur)
+                            || (!self.is_inline(first) && self.has_unique_plan_name(first)))
+                    {
+                        return Some(ByteSplatSource::Value(first));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn resolve_const_byte(&self, mut v: ValueId) -> Option<u8> {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(v) {
+            let op = self.def_of(v)?;
+            match op.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => v = inner,
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { bits, .. }) => {
+                    return Some(bits as u8);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// True iff `self.func` contains at least one `OpKind::Repeat` of `[element_ty; count]` and
+    /// EVERY such repeat in `self.func` is consumed solely by a byte-splat integer `Transmute`
+    /// (so non-inlined repeat bindings can emit droppable `undefined` and be removed by AST DCE).
+    fn all_byte_repeats_folded_by_transmute(&self, element_ty: TypeId, count: u64) -> bool {
+        let table = self.table;
+        let peeled_el = table.peeled(element_ty);
+        let target_bits = (count * 8) as u32;
+        let mut seeds = Vec::new();
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::Repeat { v, count: c } = op.kind {
+                    if let Some(res) = op.result {
+                        if c == count && table.peeled(self.func.values[v].ty) == peeled_el {
+                            let safe_elem = self.resolve_const_byte(v).is_some()
+                                || self.is_inline(res)
+                                || (!self.is_inline(v) && self.has_unique_plan_name(v));
+                            if !safe_elem {
+                                return false;
+                            }
+                            seeds.push(res);
+                        }
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return false;
+        }
+        let mut uses: Vec<Vec<Option<&mires_jir_ssa::repr::Op>>> =
+            (0..self.func.values.len()).map(|_| Vec::new()).collect();
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|u| {
+                    uses[u.0 as usize].push(Some(op));
+                });
+            }
+            block.term.for_each_use(|u| {
+                uses[u.0 as usize].push(None);
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue = seeds;
+        while let Some(v) = queue.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            for site in &uses[v.0 as usize] {
+                let Some(op) = site else {
+                    return false;
+                };
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: cast_src,
+                        to,
+                        ..
+                    } if matches!(table.int_info(*to), Some((_, b)) if b == target_bits)
+                        && ((target_bits == 64 && self.is_i64_ty(*to))
+                            || (target_bits != 64
+                                && !self.is_inline(*cast_src)
+                                && self.has_unique_plan_name(*cast_src))) => {}
+                    OpKind::Intrinsic { name, .. }
+                        if matches!(
+                            self.interns.str(*name),
+                            Some("transmute" | "transmute_unchecked")
+                        ) && op.result.is_some_and(|r| {
+                            let rt = self.func.values[r].ty;
+                            matches!(table.int_info(rt), Some((_, b)) if b == target_bits)
+                                && (target_bits != 64 || self.is_i64_ty(rt))
+                        }) => {}
+                    OpKind::Drop {
+                        glue: rcgjs_object::jir::semantic::DropGlue::None,
+                        ..
+                    } => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+enum ByteSplatSource {
+    Const(u8),
+    Value(ValueId),
+}
+
+fn is_byte_array_of_len(table: &TypeTable, ty: TypeId, expected_len: u64) -> bool {
+    let peeled = table.peeled(ty);
+    matches!(
+        value::kind(table, peeled),
+        Some(TypeKind::Array { element, length })
+            if *length == expected_len
+                && matches!(
+                    value::kind(table, table.peeled(*element)),
+                    Some(TypeKind::Integer {
+                        width: IntWidth::W8,
+                        ..
+                    })
+                )
+    )
+}
+
+fn fold_const_byte_splat_int(byte: u8, bits: u32, signed: bool, int32_only: bool) -> Expr {
+    match bits {
+        16 => {
+            let v = u16::from(byte).wrapping_mul(0x0101);
+            if signed {
+                jsast::num(f64::from(v as i16))
+            } else {
+                jsast::num(f64::from(v))
+            }
+        }
+        32 => {
+            let v = u32::from(byte).wrapping_mul(0x0101_0101);
+            if signed || int32_only {
+                jsast::num(f64::from(v as i32))
+            } else {
+                jsast::num(f64::from(v))
+            }
+        }
+        _ => unreachable!("fold_const_byte_splat_int only supports 16 or 32 bits"),
+    }
+}
+
+fn fold_dyn_byte_splat_int(x: Expr, bits: u32, signed: bool, int32_only: bool) -> Expr {
+    let byte = jsast::binary(jsast::BinOp::BitAnd, x, jsast::num(255));
+    match bits {
+        16 => {
+            let prod = jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![byte, jsast::num(f64::from(0x0101u32))],
+            );
+            if signed {
+                jsast::binary(
+                    jsast::BinOp::Shr,
+                    jsast::binary(jsast::BinOp::Shl, prod, jsast::num(16)),
+                    jsast::num(16),
+                )
+            } else {
+                prod
+            }
+        }
+        32 => {
+            let prod = jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![byte, jsast::num(f64::from(0x0101_0101u32))],
+            );
+            if signed || int32_only {
+                prod
+            } else {
+                jsast::u32_wrap(prod)
+            }
+        }
+        _ => unreachable!("fold_dyn_byte_splat_int only supports 16 or 32 bits"),
+    }
+}
+
+fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
+    let expected_n = jsast::num(width as f64);
+    match expr {
+        // `new Uint8Array(N)` / `new Int8Array(N)` -> all zeros.
+        Expr::New(ctor, args)
+            if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if *arg == expected_n)
+                && matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array" || id == "Int8Array") =>
+        {
+            Some(jsast::num(0))
+        }
+        // `new Uint8Array(N).fill(x)` / `new Int8Array(N).fill(x)` / `new Array(N).fill(x)`.
+        Expr::Call(callee, args) => {
+            let [jsast::ArgOrElem::Value(fill_arg)] = args.as_slice() else {
+                return None;
+            };
+            let Expr::Member(recv, method) = callee.as_ref() else {
+                return None;
+            };
+            if method != "fill" {
+                return None;
+            }
+            let Expr::New(ctor, new_args) = recv.as_ref() else {
+                return None;
+            };
+            if matches!(new_args.as_slice(), [jsast::ArgOrElem::Value(arg)] if *arg == expected_n)
+                && matches!(ctor.as_ref(), Expr::Ident(id) if matches!(id.as_str(), "Uint8Array" | "Int8Array" | "Array"))
+            {
+                Some(fill_arg.clone())
+            } else {
+                None
+            }
+        }
+        // `[x, x, ...]` with identical pure atoms.
+        Expr::Array(elems) if elems.len() == width as usize => {
+            let first = elems.first()?.as_value()?;
+            if matches!(first, Expr::Ident(_) | Expr::Num(_))
+                && elems[1..].iter().all(|e| e.as_value() == Some(first))
+            {
+                Some(first.clone())
+            } else {
+                None
+            }
+        }
+        // `($t = x, [$t, $t, ...])` from non-atomic packed repeat.
+        Expr::Seq(items) if items.len() == 2 => {
+            let Expr::Assign(jsast::AssignTarget::Ident(tmp), rhs) = &items[0] else {
+                return None;
+            };
+            let Expr::Array(elems) = &items[1] else {
+                return None;
+            };
+            if elems.len() == width as usize
+                && elems
+                    .iter()
+                    .all(|e| matches!(e, jsast::ArgOrElem::Value(Expr::Ident(id)) if id == tmp))
+            {
+                Some((**rhs).clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a pure, cheap atomic expression safe to repeat directly in a packed
+/// JavaScript array literal `[v, v, ...]` without introducing a temp or code bloat.
+fn is_cheap_repeat_atom(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Ident(_)
+    ) || matches!(expr, Expr::Str(s) if s.len() <= 16)
+}
+
+/// Returns `(ctor_name, is_float)` when `element_ty` (unwrapping transparent wrappers and
+/// transparent unions such as `MaybeUninit<T>` of identical byte size) has a TypedArray-eligible
+/// scalar JS representation.
+pub(in super::super) fn typed_array_ctor(
+    table: &TypeTable,
+    element_ty: TypeId,
+) -> Option<(&'static str, bool)> {
+    let peeled = table.peeled(element_ty);
+    if value::size_of(table, element_ty)? != value::size_of(table, peeled)? {
+        return None;
+    }
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        }) => Some(("Uint8Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W8,
+        }) => Some(("Int8Array", false)),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        }) => Some(("Uint16Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W16,
+        }) => Some(("Int16Array", false)),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        }) => Some(("Uint32Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        }) => Some(("Int32Array", false)),
+        Some(TypeKind::Float(FloatWidth::F32)) => Some(("Float32Array", true)),
+        Some(TypeKind::Float(FloatWidth::F64)) => Some(("Float64Array", true)),
+        _ => None,
+    }
+}
+
+/// Whether `element` initializes every lane of a newly constructed JS TypedArray to all-zero bits
+/// (so `new <TypedArray>(N)` needs no `.fill(...)`).
+///
+/// For `Float32Array`/`Float64Array`, `-0.0` is NOT treated as zero because its sign bit differs
+/// from `+0.0`. For transparent unions (`MaybeUninit<T>`), `undefined` / pure `void ...` represents
+/// uninitialized storage, for which TypedArray's spec-guaranteed zero fill is sound.
+pub(super) fn is_typed_array_zero_elem(
+    element: &Expr,
+    is_float: bool,
+    crosses_union: bool,
+) -> bool {
+    if matches!(element, Expr::Num(n) if *n == 0.0 && (!is_float || n.is_sign_positive()))
+        || matches!(element, Expr::RawNum(s) if s == "0")
+    {
+        return true;
+    }
+    if !is_float
+        && matches!(
+            element,
+            Expr::Unary(jsast::UnOp::Neg, inner)
+                if matches!(inner.as_ref(), Expr::Num(n) if *n == 0.0)
+                    || matches!(inner.as_ref(), Expr::RawNum(s) if s == "0")
+        )
+    {
+        return true;
+    }
+    if crosses_union {
+        if matches!(element, Expr::Undefined) {
+            return true;
+        }
+        if matches!(
+            element,
+            Expr::Unary(jsast::UnOp::Void, inner)
+                if super::super::ast_util::is_side_effect_free_expr(inner)
+        ) {
+            return true;
+        }
+    }
+    false
+}

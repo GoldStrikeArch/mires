@@ -1,0 +1,1012 @@
+//! Cast, transmute, unsized coercion, and fat-pointer construction lowering.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::ValueId;
+use mires_jsast::evaluation::OperandEvaluation;
+use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
+use mires_jsast::ptr;
+use rcgjs_object::jir::decline::OpClass;
+use rcgjs_object::jir::semantic::CastKind;
+use rcgjs_object::jir::types::{
+    AdtKind, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind, TypeTable,
+};
+
+use super::super::call::Lowered;
+use super::super::value::{self, mask, mask_ty};
+use super::super::{decline, shim_call, JsCx, Res};
+use super::binary::float_round;
+
+impl<'a> JsCx<'a> {
+    /// `v as to` (`rvalue.rs::codegen_cast`).
+    pub fn cast(
+        &mut self,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+    ) -> Res<Expr> {
+        self.cast_with_flags(kind, from_ty, to_ty, value, false, false)
+    }
+
+    pub fn cast_with_flags(
+        &mut self,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+        int32_only: bool,
+        smi_i31: bool,
+    ) -> Res<Expr> {
+        let table = self.table;
+        match kind {
+            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, int32_only, smi_i31),
+            CastKind::FloatToInt => self.float_to_int(to_ty, value),
+            CastKind::IntToFloat => {
+                if table.int_repr(from_ty) == IntRepr::BigInt
+                    && value::float_bits(table, to_ty) == Some(32)
+                {
+                    return Ok(shim_call(ShimHelper::I2f32Big, vec![value]));
+                }
+                let value = match table.int_repr(from_ty) {
+                    IntRepr::BigInt => jsast::to_number(value),
+                    IntRepr::Number => value,
+                };
+                Ok(float_round(table, to_ty, value))
+            }
+            CastKind::FloatToFloat => Ok(float_round(table, to_ty, value)),
+            CastKind::PtrToPtr | CastKind::FnPtrToPtr => {
+                let (Some(from_pointee), Some(to_pointee)) = (
+                    value::pointee_of(table, from_ty),
+                    value::pointee_of(table, to_ty),
+                ) else {
+                    return Ok(value);
+                };
+                let value = if !value::is_raw(table, from_ty) && value::is_raw(table, to_ty) {
+                    self.ref_to_raw(from_pointee, value)
+                } else {
+                    value
+                };
+                // A `str` arm asks whether the target is mutable (`as_bytes_mut`), which only the
+                // pointer types say.
+                if let Some(converted) = self.cast_str_ptr(from_ty, to_ty, value.clone()) {
+                    return converted;
+                }
+                // Two trait-object pointers with the same principal trait (differing only in
+                // auto traits or lifetimes) share the exact `{ ptr, meta }` representation.
+                if let (
+                    Some(TypeKind::Dynamic { principal: a, .. }),
+                    Some(TypeKind::Dynamic { principal: b, .. }),
+                ) = (
+                    value::kind(table, table.peeled(from_pointee)),
+                    value::kind(table, table.peeled(to_pointee)),
+                ) {
+                    if a == b || b.is_none() {
+                        return Ok(value);
+                    }
+                }
+                if let Some(converted) =
+                    self.try_cast_byte_struct_pointees(from_pointee, to_pointee, &value)
+                {
+                    return Ok(converted);
+                }
+                match self.cast_scalar_reinterp_ptr(from_pointee, to_pointee, value) {
+                    Ok(converted) => Ok(converted),
+                    Err(value) => self.cast_pointer(from_pointee, to_pointee, value),
+                }
+            }
+            CastKind::PointerExposeProvenance => {
+                let address = match value::pointee_of(table, from_ty) {
+                    Some(pointee) => self.ptr_addr(pointee, value),
+                    None if matches!(value::kind(table, from_ty), Some(TypeKind::FnPtr { .. })) => {
+                        shim_call(ShimHelper::Addr, vec![value, jsast::num(1.0)])
+                    }
+                    None => value,
+                };
+                let address = if table.int_repr(to_ty) == IntRepr::BigInt {
+                    jsast::to_bigint(address)
+                } else {
+                    address
+                };
+                Ok(mask_ty(table, to_ty, address))
+            }
+            CastKind::PointerWithExposedProvenance | CastKind::Subtype => {
+                match self.cast_str_ptr(from_ty, to_ty, value.clone()) {
+                    Some(converted) => converted,
+                    None => Ok(value),
+                }
+            }
+            CastKind::PointerCoercion => self.pointer_coercion(from_ty, to_ty, value),
+            CastKind::DynUpcast { slot } => self.dyn_upcast(from_ty, to_ty, value, slot),
+            CastKind::Transmute => {
+                if let Some(converted) = self.try_transmute_byte_struct_ptr(from_ty, to_ty, &value)
+                {
+                    return Ok(converted);
+                }
+                if let Some(splat) =
+                    self.try_fold_byte_splat_expr(from_ty, to_ty, &value, int32_only)
+                {
+                    return Ok(splat);
+                }
+                self.transmute(from_ty, to_ty, value)
+            }
+        }
+    }
+
+    /// Intercepts thin pointer transmutes (`*mut ByteStruct <-> NonNull<u8>` / `*mut u8`) before
+    /// `unsize.rs::try_transmute` delegates to `cast_pointer` (`reproject_to_field` / `pod_view`).
+    pub(in super::super) fn try_transmute_byte_struct_ptr(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let from_ptr = table.peeled(from_ty);
+        let to_ptr = table.peeled(to_ty);
+        if !value::is_raw(table, to_ptr) {
+            return None;
+        }
+        let from_pointee = value::pointee_of(table, from_ptr)?;
+        let to_pointee = value::pointee_of(table, to_ptr)?;
+        if !table.get(from_pointee).is_some_and(|d| d.layout.is_sized())
+            || !table.get(to_pointee).is_some_and(|d| d.layout.is_sized())
+        {
+            return None;
+        }
+        let raw_value = if !value::is_raw(table, from_ptr) {
+            self.ref_to_raw(from_pointee, value.clone())
+        } else {
+            value.clone()
+        };
+        self.try_cast_byte_struct_pointees(from_pointee, to_pointee, &raw_value)
+    }
+
+    /// Casts raw pointers between byte integers (`u8`/`i8`) and 1-byte indirect structs (e.g.
+    /// `Dummy { _data: u8 }`, `Foo(u8)`, `N(u8)`, `D(bool)`):
+    ///
+    /// - `*mut ByteStruct` / `*mut [ByteStruct]` -> `*mut u8`: emits `__rt.pod_view` instead of
+    ///   `reproject_to_field`'s `{ $b: ptr.$b[ptr.$o], $o: field }`, keeping heap provenance intact
+    ///   for `dealloc`, `realloc`, uninit buffers, and slice indexing past element 0.
+    /// - `*mut u8` / `*mut [u8]` -> `*mut ByteStruct`: emits `__rt.unscale_1_ind` so fresh heap
+    ///   allocations retain a live JS Array of `ByteStruct` objects (allowing in-place `&mut T`
+    ///   mutations such as `Clone::clone_from` and `Drop::drop`), while existing byte buffers fall
+    ///   back to `__rt.pod_view`.
+    fn try_cast_byte_struct_pointees(
+        &self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        value: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let to = table.peeled(to_pointee);
+        let from_peeled = table.peeled(from_pointee);
+        let elem_from = match value::kind(table, from_peeled) {
+            Some(TypeKind::Slice(element)) => table.peeled(*element),
+            _ => from_peeled,
+        };
+        if elem_from == to {
+            return None;
+        }
+        let is_byte_int = |ty: TypeId| {
+            matches!(
+                value::kind(table, ty),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
+            )
+        };
+        let is_one_byte_indirect = |ty: TypeId| {
+            table.is_indirect(ty)
+                && value::size_of(table, ty) == Some(1)
+                && !matches!(value::kind(table, ty), Some(TypeKind::Array { .. }))
+        };
+        if is_byte_int(to) && is_one_byte_indirect(elem_from) {
+            let read_arrow =
+                super::super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
+            let write_arrow =
+                super::super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
+                    .unwrap_or_else(jsast::null);
+            return Some(shim_call(
+                ShimHelper::PodView,
+                vec![value.clone(), read_arrow, write_arrow],
+            ));
+        }
+        if is_byte_int(elem_from) && is_one_byte_indirect(to) {
+            let read_arrow =
+                super::super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
+            let write_arrow =
+                super::super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
+                    .unwrap_or_else(jsast::null);
+            let zero_factory = self.zero_factory(to);
+            return Some(shim_call(
+                ShimHelper::Unscale1Ind,
+                vec![value.clone(), zero_factory, read_arrow, write_arrow],
+            ));
+        }
+        None
+    }
+
+    /// Reinterprets a raw pointer between two different-width multi-byte scalar or thin-pointer
+    /// element types (for example `*const *const ()` / `*const [*const ()]` -> `*const u64` in
+    /// `core::any::TypeId::hash`) by composing `__rt.scale_scalar` and `__rt.unscale_scalar`.
+    ///
+    /// Returns `Err(value)` unchanged when the cast is not a cross-width multi-byte scalar
+    /// reinterpretation so the normal pointer cast matrix handles it.
+    pub(in super::super) fn cast_scalar_reinterp_ptr(
+        &self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        value: Expr,
+    ) -> Result<Expr, Expr> {
+        let table = self.table;
+        let to = table.peeled(to_pointee);
+        if table.is_zst(to) || table.is_indirect(to) {
+            return Err(value);
+        }
+        let Some(to_size) = value::size_of(table, to).filter(|&s| s > 1) else {
+            return Err(value);
+        };
+        let Some(to_kind) = reinterp_scalar_kind(table, to) else {
+            return Err(value);
+        };
+        let mut from = table.peeled(from_pointee);
+        let mut unwrap_arrays = 0u32;
+        for _ in 0..16 {
+            match value::kind(table, from) {
+                Some(TypeKind::Slice(element)) => {
+                    from = table.peeled(*element);
+                }
+                Some(TypeKind::Array { element, .. }) => {
+                    from = table.peeled(*element);
+                    unwrap_arrays += 1;
+                }
+                _ => break,
+            }
+        }
+        if from == to || table.is_zst(from) || table.is_indirect(from) {
+            return Err(value);
+        }
+        let Some(from_size) = value::size_of(table, from).filter(|&s| s > 1) else {
+            return Err(value);
+        };
+        let Some(from_kind) = reinterp_scalar_kind(table, from) else {
+            return Err(value);
+        };
+        // Same-width reinterpretation only needs byte-view conversion when the JS value
+        // representations diverge (float <-> integer bits, e.g. `&[f32]` <-> `&[u32]`).
+        if from_size == to_size && from_kind.starts_with('f') == to_kind.starts_with('f') {
+            return Err(value);
+        }
+        let mut ptr_expr = value;
+        for _ in 0..unwrap_arrays {
+            ptr_expr = shim_call(ShimHelper::Unwindow, vec![ptr_expr]);
+        }
+        let scaled = shim_call(
+            ShimHelper::ScaleScalar,
+            vec![
+                ptr_expr,
+                jsast::num(from_size as f64),
+                jsast::string(from_kind),
+            ],
+        );
+        Ok(shim_call(
+            ShimHelper::UnscaleScalar,
+            vec![
+                scaled,
+                jsast::num(to_size as f64),
+                self.zero_factory(to),
+                jsast::string(to_kind),
+            ],
+        ))
+    }
+
+    /// The pointer coercions, told apart by their two types (`rvalue.rs:601-668`).
+    fn pointer_coercion(&mut self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
+        let table = self.table;
+        let from_kind = value::kind(table, from_ty);
+        let to_kind = value::kind(table, to_ty);
+        match (from_kind, to_kind) {
+            // `ReifyFnPointer`: the function item itself, by name. The *operand* cannot say which
+            // one — a `FnDef` is zero-sized, so its value is `undefined` — and neither can `def`,
+            // which may be a trait method the impl resolves. The type table carries the resolved
+            // instance for this cast.
+            (
+                Some(TypeKind::FnDef {
+                    instance: Some(instance),
+                    ..
+                }),
+                Some(TypeKind::FnPtr { .. }),
+            ) => Ok(jsast::id(
+                self.interns
+                    .str(instance.link_name)
+                    .unwrap_or("")
+                    .to_owned(),
+            )),
+            (Some(TypeKind::FnDef { .. }), Some(TypeKind::FnPtr { .. })) => Err(decline(
+                OpClass::Cast,
+                "a `fn` pointer to a function item that does not resolve to one instance",
+            )),
+            // `ClosureFnPointer`: the `FnOnce::call_once` shim of the closure, which takes the
+            // environment as its first parameter. Only a non-capturing closure coerces, so that
+            // environment is zero-sized and `undefined` is the whole of it — but it still occupies
+            // a parameter slot, so the coercion wraps the shim to pass that `undefined` back in.
+            (
+                Some(TypeKind::Closure {
+                    fn_pointer_shim: Some(shim),
+                    ..
+                }),
+                Some(TypeKind::FnPtr { sig }),
+            ) => {
+                let target = jsast::id(self.interns.str(shim.link_name).unwrap_or("").to_owned());
+                let arity = self
+                    .interns
+                    .sig(*sig)
+                    .map(|descriptor| descriptor.inputs.len())
+                    .unwrap_or_default();
+                let params: Vec<String> = (0..arity).map(|index| format!("$a{index}")).collect();
+                let mut arguments = vec![jsast::undefined()];
+                arguments.extend(params.iter().cloned().map(jsast::id));
+                Ok(jsast::arrow(params, jsast::call(target, arguments)))
+            }
+            (Some(TypeKind::Closure { .. }), Some(TypeKind::FnPtr { .. })) => Err(decline(
+                OpClass::Cast,
+                "a closure coerced to a `fn` pointer whose `call_once` shim the type table does \
+                 not record",
+            )),
+            (
+                Some(TypeKind::RawPointer {
+                    pointee: from_pointee,
+                    ..
+                }),
+                Some(TypeKind::RawPointer {
+                    pointee: to_pointee,
+                    ..
+                }),
+            ) if from_pointee == to_pointee => {
+                if let Some(converted) = self.cast_str_ptr(from_ty, to_ty, value.clone()) {
+                    return converted;
+                }
+                Ok(value)
+            }
+            (
+                Some(TypeKind::RawPointer {
+                    pointee: from_pointee,
+                    ..
+                }),
+                Some(TypeKind::RawPointer {
+                    pointee: to_pointee,
+                    ..
+                }),
+            ) if matches!(
+                (value::kind(table, *from_pointee), value::kind(table, *to_pointee)),
+                (Some(TypeKind::Array { element, .. }), Some(_)) if table.peeled(*element) == table.peeled(*to_pointee)
+            ) =>
+            {
+                // `ArrayToPointer`.
+                Ok(ptr::slot(ptr::slot_element(value), jsast::num(0)))
+            }
+            _ => self.coerce_unsized(value, from_ty, to_ty),
+        }
+    }
+
+    /// `Unsize` (`unsize.rs::coerce_unsized`), without the rows that need a vtable name.
+    fn coerce_unsized(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
+        let table = self.table;
+        let from_kind = value::kind(table, from_ty);
+        let to_kind = value::kind(table, to_ty);
+        match (from_kind, to_kind) {
+            (
+                Some(
+                    TypeKind::Reference {
+                        pointee: source, ..
+                    }
+                    | TypeKind::RawPointer {
+                        pointee: source, ..
+                    },
+                ),
+                Some(
+                    TypeKind::Reference {
+                        pointee: target, ..
+                    }
+                    | TypeKind::RawPointer {
+                        pointee: target, ..
+                    },
+                ),
+            ) => {
+                let raw = value::is_raw(table, from_ty);
+                let (source, target) = (*source, *target);
+                if table.unsized_tail(target).is_some() {
+                    return self.fatten_tail(value, source, target);
+                }
+                let (source_tail, target_tail) = self.lockstep_tails(source, target)?;
+                self.fatten(value, source_tail, target_tail, raw)
+            }
+            (Some(TypeKind::Adt { .. }), Some(TypeKind::Adt { .. })) => {
+                let (Some(from_field), Some(to_field)) = (
+                    table.transparent_field(from_ty),
+                    table.transparent_field(to_ty),
+                ) else {
+                    return self.coerce_unsized_struct(value, from_ty, to_ty);
+                };
+                self.coerce_unsized(value, from_field.ty, to_field.ty)
+            }
+            _ => Err(decline(
+                OpClass::Unsize,
+                "an unsizing coercion between types that are neither pointers nor structs",
+            )),
+        }
+    }
+
+    /// The struct row of `coerce_unsized`: `Adt<..>` to the same `Adt<..>` with one field
+    /// coerced.
+    fn coerce_unsized_struct(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
+        let table = self.table;
+        let (Some(from), Some(to)) = (
+            table.get(table.peeled(from_ty)),
+            table.get(table.peeled(to_ty)),
+        ) else {
+            return Err(decline(OpClass::Unsize, "unsize of unknown types"));
+        };
+        let (
+            TypeKind::Adt {
+                def: def_a,
+                kind: AdtKind::Struct {
+                    fields: fields_a, ..
+                },
+                ..
+            },
+            TypeKind::Adt {
+                def: def_b,
+                kind: AdtKind::Struct {
+                    fields: fields_b, ..
+                },
+                ..
+            },
+        ) = (&from.kind, &to.kind)
+        else {
+            return Err(decline(OpClass::Unsize, "unsize between non-structs"));
+        };
+        if def_a != def_b {
+            return Err(decline(
+                OpClass::Unsize,
+                "unsize between two different structs",
+            ));
+        }
+        let (setup, mut operands) =
+            OperandEvaluation::Materialize.capture(vec![value], |value| self.temp(value));
+        let value = operands.pop().expect("one unsizing operand");
+        let mut entries = Vec::with_capacity(fields_a.len());
+        let mut coerced = false;
+        for (field_a, field_b) in fields_a.iter().zip(fields_b) {
+            let key = value::key_name(self.interns, field_a.key).unwrap_or_default();
+            let read = jsast::member(value.clone(), key.clone());
+            if field_a.ty == field_b.ty || table.is_zst(field_a.ty) {
+                entries.push((key, read));
+                continue;
+            }
+            if coerced {
+                return Err(decline(
+                    OpClass::Unsize,
+                    "a struct with more than one field to unsize",
+                ));
+            }
+            coerced = true;
+            entries.push((key, self.coerce_unsized(read, field_a.ty, field_b.ty)?));
+        }
+        if coerced {
+            Ok(Lowered::Value(setup, jsast::object(entries))
+                .into_expr()
+                .expect("operand captures are assignments"))
+        } else {
+            Err(decline(
+                OpClass::Unsize,
+                "cannot unsize a struct: no field of it changes type",
+            ))
+        }
+    }
+
+    /// `struct_lockstep_tails_for_codegen` over the table: walk both types down their last
+    /// field until they differ.
+    fn lockstep_tails(&self, source: TypeId, target: TypeId) -> Res<(TypeId, TypeId)> {
+        let table = self.table;
+        let (mut source, mut target) = (source, target);
+        for _ in 0..16 {
+            let step_pair = |a_id: TypeId, b_id: TypeId| -> Option<(TypeId, TypeId)> {
+                let (a, b) = (table.get(a_id)?, table.get(b_id)?);
+                match (&a.kind, &b.kind) {
+                    (
+                        TypeKind::Adt {
+                            def: def_a,
+                            kind: AdtKind::Struct { fields: fa, .. },
+                            ..
+                        },
+                        TypeKind::Adt {
+                            def: def_b,
+                            kind: AdtKind::Struct { fields: fb, .. },
+                            ..
+                        },
+                    ) if def_a == def_b => {
+                        let fa = fa.last()?;
+                        let fb = fb.last()?;
+                        Some((fa.ty, fb.ty))
+                    }
+                    (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
+                        Some((*ta.last()?, *tb.last()?))
+                    }
+                    _ => None,
+                }
+            };
+            // Step unpeeled first so `repr(transparent)` wrappers over ZST sized tails (e.g.
+            // `ManuallyDrop<[Zst; 2]> -> ManuallyDrop<[Zst]>`, where the sized side has no
+            // non-ZST field and therefore `js.transparent == None`) descend in lockstep.
+            if let Some((next_source, next_target)) = step_pair(source, target) {
+                source = next_source;
+                target = next_target;
+                continue;
+            }
+            let (peeled_source, peeled_target) = (table.peeled(source), table.peeled(target));
+            if let Some((next_source, next_target)) = step_pair(peeled_source, peeled_target) {
+                source = next_source;
+                target = next_target;
+                continue;
+            }
+            break;
+        }
+        Ok((source, target))
+    }
+
+    /// `unsize.rs::fatten_tail`.
+    fn fatten_tail(&mut self, value: Expr, source: TypeId, target: TypeId) -> Res<Expr> {
+        let table = self.table;
+        let (source_tail, target_tail) = self.lockstep_tails(source, target)?;
+        let meta = match (
+            value::kind(table, source_tail),
+            value::kind(table, target_tail),
+        ) {
+            (Some(TypeKind::Array { length, .. }), Some(TypeKind::Slice(_))) => {
+                jsast::num(*length as f64)
+            }
+            (_, Some(TypeKind::Dynamic { principal, .. })) => {
+                jsast::id(self.vtable_name(source_tail, *principal)?)
+            }
+            _ => {
+                return Err(decline(
+                    OpClass::Unsize,
+                    "a struct tail unsizing that is not array to slice",
+                ))
+            }
+        };
+
+        Ok(ptr::fat_dyn(value, meta))
+    }
+
+    /// `unsize.rs::fatten`, without the `dyn` rows that need a vtable name.
+    pub(super) fn fatten(
+        &mut self,
+        value: Expr,
+        source: TypeId,
+        target: TypeId,
+        raw: bool,
+    ) -> Res<Expr> {
+        let table = self.table;
+        match (value::kind(table, source), value::kind(table, target)) {
+            (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
+                let len = *length;
+                if len == 0 && !raw {
+                    if let Some(layout) = self.soa_layout(*element) {
+                        let pre = (!jsast::is_droppable(&value)).then_some(value);
+                        return Ok(super::super::ptr::sequenced(
+                            pre,
+                            super::super::soa::empty_slice_expr(layout),
+                        ));
+                    }
+                    if !table.is_zst(*element) {
+                        if matches!(&value, Expr::Array(items) if items.is_empty())
+                            || matches!(value, Expr::Undefined)
+                        {
+                            return Ok(self.empty_slice_expr(value, *element));
+                        }
+                        if let Expr::Num(n) = value {
+                            if n > 0.0 && n < 4096.0 {
+                                return Ok(shim_call(
+                                    ShimHelper::SliceFromParts,
+                                    vec![value, jsast::num(0)],
+                                ));
+                            }
+                        }
+                        return Ok(shim_call(
+                            ShimHelper::UnwindowSlice,
+                            vec![value, jsast::num(0)],
+                        ));
+                    }
+                    return Ok(self.empty_slice_expr(value, *element));
+                }
+                if !raw || table.is_zst(*element) {
+                    return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
+                }
+                Ok(shim_call(
+                    ShimHelper::UnwindowSlice,
+                    vec![value, jsast::num(len as f64)],
+                ))
+            }
+            (
+                Some(TypeKind::Dynamic { principal: a, .. }),
+                Some(TypeKind::Dynamic { principal: b, .. }),
+            ) => {
+                if a == b || b.is_none() {
+                    return Ok(value);
+                }
+                // Which supertrait slot to read is `tcx.supertrait_vtable_slot`'s answer, and no
+                // part of JIR-S records it.
+                Err(decline(
+                    OpClass::Unsize,
+                    "a `dyn` upcast, which needs the supertrait vtable slot",
+                ))
+            }
+            // `&T -> &dyn Trait`: the concrete value is the pointer, the vtable is the metadata.
+            // The data half is the *reference*, even when the pointer being coerced is a raw one:
+            // a vtable's entries take their receiver the way every other function does.
+            (_, Some(TypeKind::Dynamic { principal, .. })) => {
+                let meta = jsast::id(self.vtable_name(source, *principal)?);
+                let value = if raw {
+                    self.raw_to_ref(source, value)
+                } else {
+                    value
+                };
+                Ok(ptr::fat_dyn(value, meta))
+            }
+            _ => Err(decline(
+                OpClass::Unsize,
+                "an unsizing coercion with no known row",
+            )),
+        }
+    }
+
+    /// Lowers a non-raw zero-length array-to-slice unsizing (`&[T; 0] -> &[T]` /
+    /// `&mut [T; 0] -> &mut [T]`) without redundant `[] || []` expressions or per-call empty
+    /// buffer allocations.
+    fn empty_slice_expr(&mut self, value: Expr, element: TypeId) -> Expr {
+        let can_hoist = self.opts.is_optimized()
+            && !self.items.is_empty()
+            && self
+                .table
+                .get(self.table.peeled(element))
+                .and_then(|d| d.layout.align())
+                .unwrap_or(1)
+                <= 16;
+        match value {
+            Expr::Array(ref items) if items.is_empty() => {
+                if can_hoist {
+                    self.hoisted_empty_slice()
+                } else {
+                    ptr::fat_slice(value, jsast::num(0), jsast::num(0))
+                }
+            }
+            Expr::Undefined => {
+                if can_hoist {
+                    self.hoisted_empty_slice()
+                } else {
+                    ptr::fat_slice(jsast::array(Vec::new()), jsast::num(0), jsast::num(0))
+                }
+            }
+            Expr::Array(_) | Expr::Object(_) => ptr::fat_slice(value, jsast::num(0), jsast::num(0)),
+            other => {
+                let fallback = if can_hoist {
+                    self.hoisted_empty_buf()
+                } else {
+                    jsast::array(Vec::new())
+                };
+                ptr::fat_slice(
+                    jsast::binary(JsBinOp::Or, other, fallback),
+                    jsast::num(0),
+                    jsast::num(0),
+                )
+            }
+        }
+    }
+
+    fn hoisted_empty_buf(&mut self) -> Expr {
+        const NAME: &str = "$es_ebuf";
+        self.state
+            .hoisted_consts
+            .entry(rcgjs_object::item::JsName::new(NAME.to_owned()))
+            .or_insert_with(|| jsast::array(Vec::new()));
+        jsast::id(NAME)
+    }
+
+    fn hoisted_empty_slice(&mut self) -> Expr {
+        const NAME: &str = "$es_esl";
+        self.state
+            .hoisted_consts
+            .entry(rcgjs_object::item::JsName::new(NAME.to_owned()))
+            .or_insert_with(|| {
+                ptr::fat_slice(jsast::array(Vec::new()), jsast::num(0), jsast::num(0))
+            });
+        jsast::id(NAME)
+    }
+
+    /// `as` between two integer types (`rvalue.rs::codegen_int_to_int`).
+    pub(super) fn int_to_int(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+        int32_only: bool,
+        smi_i31: bool,
+    ) -> Res<Expr> {
+        let table = self.table;
+        if value::is_char(table, to_ty) {
+            return Ok(value);
+        }
+        let Some((signed, bits)) = table.int_info(to_ty) else {
+            return Err(decline(OpClass::Cast, "IntToInt into a non-integer"));
+        };
+        let to_repr = table.int_repr(to_ty);
+        if value::is_bool(table, from_ty) {
+            return Ok(match to_repr {
+                IntRepr::BigInt => jsast::cond(value, jsast::bigint(1), jsast::bigint(0)),
+                IntRepr::Number => jsast::cond(value, jsast::num(1), jsast::num(0)),
+            });
+        }
+        Ok(match (table.int_repr(from_ty), to_repr) {
+            (IntRepr::Number, IntRepr::Number) => {
+                if let Some((from_signed, from_bits)) = table.int_info(from_ty) {
+                    // Narrower unsigned types (`u8`, `u16`) and all signed `<= 32`-bit types are
+                    // already V8 Smi / Int32 values, so lossless casts need no mask. Keep `>>> 0`
+                    // on non-`int32_only` 32-bit unsigned-to-unsigned casts (`u32 as usize`) so
+                    // V8 TurboFan narrows `Double`-represented `u32` object fields (e.g. fields
+                    // storing `u32::MAX`) back to `Word32` before array indexing; `simplify_u32_wrap`
+                    // still drops it when the operand already produces a `Uint32`.
+                    let lossless = (!from_signed
+                        && !signed
+                        && (from_bits < bits || (from_bits == 32 && int32_only)))
+                        || (from_signed && signed && from_bits <= bits)
+                        || (!from_signed && signed && from_bits < bits)
+                        || (int32_only && from_signed && !signed && from_bits == 32 && bits == 32);
+                    if lossless {
+                        return Ok(value);
+                    }
+                }
+                if (int32_only || smi_i31) && !signed && bits == 32 {
+                    value::simplify_i32_wrap(value)
+                } else {
+                    mask_ty(table, to_ty, value)
+                }
+            }
+            (IntRepr::Number, IntRepr::BigInt) => {
+                jsast::bigint_mask(signed, bits, jsast::to_bigint(value))
+            }
+            (IntRepr::BigInt, IntRepr::BigInt) => jsast::bigint_mask(signed, bits, value),
+            (IntRepr::BigInt, IntRepr::Number) => {
+                jsast::to_number(jsast::bigint_mask(signed, bits, value))
+            }
+        })
+    }
+
+    /// A float to integer cast (`rvalue.rs::codegen_float_to_int`).
+    fn float_to_int(&mut self, to_ty: TypeId, value: Expr) -> Res<Expr> {
+        let Some((signed, bits)) = self.table.int_info(to_ty) else {
+            return Err(decline(OpClass::Cast, "FloatToInt into a non-integer"));
+        };
+        Ok(match self.table.int_repr(to_ty) {
+            IntRepr::BigInt => shim_call(
+                ShimHelper::F2iBig,
+                vec![value, jsast::num(bits), jsast::boolean(signed)],
+            ),
+            IntRepr::Number => {
+                let (min, max) = if signed {
+                    (
+                        -(2f64.powi(bits as i32 - 1)),
+                        2f64.powi(bits as i32 - 1) - 1.0,
+                    )
+                } else {
+                    (0.0, 2f64.powi(bits as i32) - 1.0)
+                };
+                if self.opts.is_optimized() {
+                    let (setup, x) =
+                        if matches!(value, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+                            (Vec::new(), value)
+                        } else {
+                            let (bind, tmp) = self.temp(value);
+                            (vec![bind], tmp)
+                        };
+                    let inline = if signed {
+                        jsast::cond(
+                            jsast::binary(JsBinOp::Le, x.clone(), jsast::num(min)),
+                            jsast::num(min),
+                            jsast::cond(
+                                jsast::binary(JsBinOp::Ge, x.clone(), jsast::num(max)),
+                                jsast::num(max),
+                                jsast::i32_wrap(x),
+                            ),
+                        )
+                    } else {
+                        let trunc = if bits == 32 {
+                            jsast::u32_wrap(x.clone())
+                        } else {
+                            jsast::i32_wrap(x.clone())
+                        };
+                        jsast::cond(
+                            jsast::binary(JsBinOp::Ge, x.clone(), jsast::num(max)),
+                            jsast::num(max),
+                            jsast::cond(
+                                jsast::binary(JsBinOp::Gt, x, jsast::num(0.0)),
+                                trunc,
+                                jsast::num(0.0),
+                            ),
+                        )
+                    };
+                    Lowered::Value(setup, inline)
+                        .into_expr()
+                        .expect("operand captures are assignments")
+                } else {
+                    shim_call(
+                        ShimHelper::F2i,
+                        vec![value, jsast::num(min), jsast::num(max)],
+                    )
+                }
+            }
+        })
+    }
+
+    /// Lowers a `Cast` whose destination is a 64-bit integer `(lo, hi)` pair.
+    pub(in super::super) fn i64_cast_pair_stmts(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<(Expr, Expr)> {
+        let table = self.table;
+        let to_signed = super::super::i64_pair::i64_signedness(table, to_ty).unwrap_or(false);
+        match kind {
+            CastKind::IntToInt => {
+                if self.is_i64_ty(from_ty) {
+                    return self.pair_of(operand);
+                }
+                let src = self.expr_of(operand)?;
+                let is_bool = value::is_bool(table, from_ty);
+                let (from_signed, from_bits) = table.int_info(from_ty).unwrap_or((false, 32));
+                Ok(super::super::i64_pair::cast_to_i64_pair(
+                    self,
+                    stmts,
+                    from_signed,
+                    from_bits,
+                    is_bool,
+                    from_bits == 128,
+                    src,
+                ))
+            }
+            CastKind::FloatToInt => {
+                let src = self.expr_of(operand)?;
+                Ok(super::super::i64_pair::float_to_i64_pair(
+                    self, stmts, to_signed, src,
+                ))
+            }
+            CastKind::Transmute => {
+                if let Some(pair) =
+                    self.try_fold_byte_splat_to_i64_pair(stmts, from_ty, to_ty, operand)?
+                {
+                    return Ok(pair);
+                }
+                self.transmute_to_i64_pair(stmts, from_ty, to_ty, operand)
+            }
+            CastKind::PointerExposeProvenance => {
+                let operand_expr = self.expr_of(operand)?;
+                let expr = self.cast(kind, from_ty, to_ty, operand_expr)?;
+                let expr = super::super::i64_pair::materialize(self, stmts, expr);
+                Ok(super::super::i64_pair::unpack_bigint_exprs(expr))
+            }
+            CastKind::Subtype => self.pair_of(operand),
+            _ => Err(decline(
+                OpClass::Cast,
+                format!("unsupported cast `{kind:?}` into `i64`/`u64`"),
+            )),
+        }
+    }
+
+    /// Lowers a `Cast` whose source is a 64-bit integer `(lo, hi)` pair and whose destination is
+    /// NOT a 64-bit integer.
+    pub(in super::super) fn i64_cast_expr_stmts(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<Expr> {
+        let table = self.table;
+        let from_signed = super::super::i64_pair::i64_signedness(table, from_ty).unwrap_or(false);
+        match kind {
+            CastKind::IntToInt => {
+                let (lo, hi) = self.pair_of(operand)?;
+                if value::is_char(table, to_ty) {
+                    return Ok(lo);
+                }
+                let Some((signed, bits)) = table.int_info(to_ty) else {
+                    return Err(decline(OpClass::Cast, "IntToInt into a non-integer"));
+                };
+                if table.int_repr(to_ty) == IntRepr::Number {
+                    Ok(mask(IntRepr::Number, signed, bits, lo))
+                } else {
+                    Ok(jsast::bigint_mask(
+                        signed,
+                        bits,
+                        super::super::i64_pair::pack_bigint(from_signed, lo, hi),
+                    ))
+                }
+            }
+            CastKind::IntToFloat => {
+                let (lo, hi) = self.pair_of(operand)?;
+                let float_bits = value::float_bits(table, to_ty).unwrap_or(64);
+                Ok(super::super::i64_pair::i64_pair_to_float(
+                    from_signed,
+                    float_bits,
+                    (lo, hi),
+                ))
+            }
+            CastKind::Transmute => self.transmute_from_i64_pair(stmts, from_ty, to_ty, operand),
+            CastKind::PointerWithExposedProvenance | CastKind::Subtype => {
+                let operand_expr = self.expr_of(operand)?;
+                self.cast(kind, from_ty, to_ty, operand_expr)
+            }
+            _ => Err(decline(
+                OpClass::Cast,
+                format!("unsupported cast `{kind:?}` from `i64`/`u64`"),
+            )),
+        }
+    }
+}
+
+/// Scalar view tag for cross-width multi-byte pointer reinterpretation via
+/// `__rt.scale_scalar` / `__rt.unscale_scalar`. Thin pointers on the 32-bit target are
+/// 4-byte unsigned words (`"u32"`), which enables `core::any::TypeId::hash`'s
+/// `self.data.as_ptr().cast::<u64>().offset(1)` read.
+fn reinterp_scalar_kind(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
+    match value::kind(table, ty)? {
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        } => Some("u16"),
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W16,
+        } => Some("i16"),
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        } => Some("u32"),
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        } => Some("i32"),
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        } => Some("u64"),
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W64,
+        } => Some("i64"),
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W128,
+        } => Some("u128"),
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W128,
+        } => Some("i128"),
+        TypeKind::Float(FloatWidth::F32) => Some("f32"),
+        TypeKind::Float(FloatWidth::F64) => Some("f64"),
+        TypeKind::Char => Some("u32"),
+        TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
+        {
+            Some("u32")
+        }
+        TypeKind::FnPtr { .. } => Some("u32"),
+        _ => None,
+    }
+}

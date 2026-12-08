@@ -1,6 +1,6 @@
 //! Top-level module, interface, type alias, enum, const, and function Rust code emission.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::ast::{
@@ -41,7 +41,7 @@ impl<'a> EmitContext<'a> {
     pub(super) fn generate(&mut self) -> BindgenOutput {
         let effective_banner_module = self.program.infer_banner_module();
         let mut body = String::new();
-        let mut top_level_fns = HashSet::new();
+        let mut top_level_fns = BTreeSet::new();
         let mut top_level_types = BTreeSet::new();
         for scope in &self.program.scopes {
             self.program.collect_scope_exported_rust_types(
@@ -121,13 +121,13 @@ impl<'a> EmitContext<'a> {
         scope: &MergedScope,
         scope_id: ScopeId<'_>,
         indent: usize,
-        used_free_fns: &mut HashSet<String>,
+        used_free_fns: &mut BTreeSet<String>,
         scope_visible_types: &BTreeSet<String>,
     ) {
         let pad = " ".repeat(indent);
 
         // Track type-namespace names in this scope to prevent enum module collisions.
-        let mut used_type_ns = HashSet::new();
+        let mut used_type_ns = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(c) => {
@@ -297,7 +297,7 @@ impl<'a> EmitContext<'a> {
 
                 let mut sub_body = String::new();
                 let prev_u8 = std::mem::replace(&mut self.sink.uses_uint8_array, false);
-                let mut ns_fns = HashSet::new();
+                let mut ns_fns = BTreeSet::new();
                 self.emit_scope(
                     &mut sub_body,
                     &ns.scope,
@@ -340,7 +340,7 @@ impl<'a> EmitContext<'a> {
             .unwrap_or_else(|| sanitize_type_ident(&iface.name));
         let (type_param_list, param_renames) =
             sanitize_type_params_with_renames(&iface.type_params);
-        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
 
         let renamed_extends: Vec<TsTypeRef> = if param_renames.is_empty() {
@@ -375,8 +375,8 @@ impl<'a> EmitContext<'a> {
         let mut fields: Vec<PreparedField> = Vec::new();
         let mut methods: Vec<&TsInterfaceMember> = Vec::new();
         let mut indexers: Vec<&TsInterfaceMember> = Vec::new();
-        let mut seen_js_keys = HashSet::new();
-        let mut used_field_idents: HashSet<String> = [
+        let mut seen_js_keys = BTreeSet::new();
+        let mut used_field_idents: BTreeSet<String> = [
             "as_value",
             "as_object",
             "from_value_unchecked",
@@ -509,7 +509,7 @@ impl<'a> EmitContext<'a> {
         } else {
             let _ = writeln!(out, "{pad}pub struct {struct_name}{generics_decl} {{");
             // Track names taken by fields and required methods to avoid `set_<field>` collisions.
-            let mut method_names: HashSet<String> = fields
+            let mut method_names: BTreeSet<String> = fields
                 .iter()
                 .map(|f| strip_raw_prefix(&f.rust_ident).to_owned())
                 .collect();
@@ -567,7 +567,7 @@ impl<'a> EmitContext<'a> {
         struct_name: &str,
         generics_decl: &str,
         type_param_list: &[String],
-        type_param_set: &HashSet<String>,
+        type_param_set: &BTreeSet<String>,
         fields: &[PreparedField],
         methods: &[&TsInterfaceMember],
         indexers: &[&TsInterfaceMember],
@@ -579,7 +579,7 @@ impl<'a> EmitContext<'a> {
         if methods.is_empty() && indexers.is_empty() {
             return None;
         }
-        let mut used_impl_methods: HashSet<String> =
+        let mut used_impl_methods: BTreeSet<String> =
             ["as_value", "as_object", "from_value_unchecked", "builder"]
                 .into_iter()
                 .map(str::to_owned)
@@ -706,7 +706,7 @@ impl<'a> EmitContext<'a> {
         // 4. Plain Rust type alias, pruning unused generic params (E0091) and breaking alias cycles (E0391).
         let (all_type_params, param_renames) =
             sanitize_type_params_with_renames(&alias.type_params);
-        let type_param_set: HashSet<String> = all_type_params.iter().cloned().collect();
+        let type_param_set: BTreeSet<String> = all_type_params.iter().cloned().collect();
         let alias_ty = if param_renames.is_empty() {
             alias.ty.clone()
         } else {
@@ -785,7 +785,7 @@ impl<'a> EmitContext<'a> {
         let js_string_ty = self.program.mires_ty(scope_id, "JsString");
         let js_value_ty = self.program.mires_ty(scope_id, "JsValue");
 
-        let mut used_variants = HashSet::new();
+        let mut used_variants = BTreeSet::new();
         let mut variants: Vec<(String, &str)> = Vec::with_capacity(literals.len());
         for lit in literals {
             let var_ident = string_literal_to_variant_ident(lit, &mut used_variants);
@@ -883,7 +883,7 @@ impl<'a> EmitContext<'a> {
         ts_enum: &TsEnum,
         scope_id: ScopeId<'_>,
         indent: usize,
-        used_type_ns: &mut HashSet<String>,
+        used_type_ns: &mut BTreeSet<String>,
     ) {
         let pad = " ".repeat(indent);
         let rust_name = self
@@ -960,7 +960,7 @@ impl<'a> EmitContext<'a> {
             ts_enum.name
         );
         let _ = writeln!(out, "{pad}pub mod {mod_name} {{");
-        let mut used_consts = HashSet::new();
+        let mut used_consts = BTreeSet::new();
         for (doc, member_name, val) in resolved_members {
             let const_name = allocate_unique_const_ident(&member_name, &mut used_consts);
             match val {
@@ -999,7 +999,7 @@ impl<'a> EmitContext<'a> {
         module: Option<&str>,
         js_prefix: Option<&str>,
         indent: usize,
-        used_fns: &mut HashSet<String>,
+        used_fns: &mut BTreeSet<String>,
     ) -> bool {
         let js_target = c.export.js_name(&c.name);
         let js_path = qualify_js_name(js_prefix, js_target);
@@ -1010,7 +1010,7 @@ impl<'a> EmitContext<'a> {
             return false;
         }
         let pad = " ".repeat(indent);
-        let empty_params = HashSet::new();
+        let empty_params = BTreeSet::new();
         let ret_ty = self
             .program
             .map_type(
@@ -1068,7 +1068,7 @@ impl<'a> EmitContext<'a> {
         scope_id: ScopeId<'_>,
         js_prefix: Option<&str>,
         indent: usize,
-        used_fns: &mut HashSet<String>,
+        used_fns: &mut BTreeSet<String>,
     ) -> bool {
         let js_target = f.export.js_name(&f.name);
         let js_path = qualify_js_name(js_prefix, js_target);
@@ -1080,7 +1080,7 @@ impl<'a> EmitContext<'a> {
         }
         let pad = " ".repeat(indent);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&f.type_params);
-        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
 
         let renamed_params: Vec<TsParam> = if param_renames.is_empty() {
