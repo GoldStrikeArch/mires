@@ -65,7 +65,7 @@ use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
 use classes::ExportWireName;
 #[cfg(test)]
 use dedup_items::dedup;
-use dedup_items::dedup_with_rlib_start;
+use dedup_items::dedup_with_source_ranks;
 #[cfg(test)]
 use emit::print_units_with_opts;
 use emit::{
@@ -131,18 +131,15 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
     }
     drop(read_scope);
     let sources = items.sources.into_map();
+    let inputs = LinkInputs {
+        items: items.items,
+        source_ranks: items.source_ranks,
+        cgu_map: items.cgu_map,
+    };
 
     match manifest.output.as_deref() {
         Some(path) => {
-            let program = emit(
-                &dcx,
-                opts,
-                &sources,
-                items.items,
-                items.rlib_start,
-                Some(path),
-                test_main,
-            );
+            let program = emit(&dcx, opts, &sources, inputs, Some(path), test_main);
             let _write_scope = crate::profile::scope("link.write_out");
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
@@ -150,15 +147,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         None => {
-            let program = emit(
-                &dcx,
-                opts,
-                &sources,
-                items.items,
-                items.rlib_start,
-                None,
-                test_main,
-            );
+            let program = emit(&dcx, opts, &sources, inputs, None, test_main);
             print!("{program}");
         }
     }
@@ -167,18 +156,21 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
     dcx.errors()
 }
 
+struct LinkInputs {
+    items: Vec<LinkItem>,
+    source_ranks: Vec<u32>,
+    cgu_map: partition::CguPartitionMap,
+}
+
 fn emit(
     dcx: &Sink,
     opts: &Opts,
     sources: &BTreeMap<String, String>,
-    items: Vec<LinkItem>,
-    rlib_start: usize,
+    inputs: LinkInputs,
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
-    resolve_with_rlib_start(
-        dcx, opts, sources, items, rlib_start, "program", path, test_main,
-    )
+    resolve_with_inputs(dcx, opts, sources, inputs, "program", path, test_main)
 }
 
 /// Extracts a normalized Rust crate name (`-` → `_`) from an `.rlib` path.
@@ -334,8 +326,11 @@ impl SourceCollector {
 
 struct Read {
     items: Vec<LinkItem>,
-    /// Index into `items` where `.rlib` items begin (items before this came from leaf `.o` files).
-    rlib_start: usize,
+    /// Source stability rank parallel to `items`: `0` for leaf `.o` files, `1, 2, ...`
+    /// incrementing per `.rlib` in Cargo/rustc's reverse-topological link order.
+    source_ranks: Vec<u32>,
+    current_rank: u32,
+    cgu_map: partition::CguPartitionMap,
     sources: SourceCollector,
     /// The first header seen, and where it came from. Every later object is held to it.
     header: Option<(String, crate::item::Header)>,
@@ -345,9 +340,24 @@ impl Read {
     fn new(source_map: bool, initial_sources: impl IntoIterator<Item = (String, String)>) -> Self {
         Self {
             items: Vec::new(),
-            rlib_start: usize::MAX,
+            source_ranks: Vec::new(),
+            current_rank: 0,
+            cgu_map: partition::CguPartitionMap::default(),
             sources: SourceCollector::new(source_map, initial_sources),
             header: None,
+        }
+    }
+
+    fn advance_rlib_rank(&mut self) {
+        self.current_rank = self.current_rank.saturating_add(1);
+    }
+
+    fn register_cgu_object(&mut self, label: &str, items: &[LinkItem]) {
+        if let Some(obj) = items
+            .iter()
+            .find_map(|item| partition::backing_object(&item.jir))
+        {
+            self.cgu_map.register_object(label, obj);
         }
     }
 
@@ -385,7 +395,10 @@ impl Read {
 
     fn merge_header_and_items(&mut self, dcx: &Sink, label: &str, read: crate::item::ReadObject) {
         self.check_header(dcx, label, &read.header);
+        self.register_cgu_object(label, &read.items);
         self.items.extend(read.items);
+        self.source_ranks
+            .resize(self.items.len(), self.current_rank);
     }
 
     fn merge_header_and_slice(
@@ -396,7 +409,10 @@ impl Read {
         slice: &[LinkItem],
     ) {
         self.check_header(dcx, label, header);
+        self.register_cgu_object(label, slice);
         self.items.extend(slice.iter().cloned());
+        self.source_ranks
+            .resize(self.items.len(), self.current_rank);
     }
 
     fn check_header(&mut self, dcx: &Sink, label: &str, header: &crate::item::Header) {
@@ -476,8 +492,8 @@ fn read_all_inputs(
         for path in objects {
             read_into(dcx, path, items);
         }
-        items.rlib_start = items.items.len();
         for path in rlibs {
+            items.advance_rlib_rank();
             let first = items.items.len();
             read_archive_into(dcx, path, items);
             process_rlib_linkage(
@@ -615,8 +631,8 @@ fn read_all_inputs(
             ParsedInput::Archive(_) => unreachable!("object input cannot be archive"),
         }
     }
-    items.rlib_start = items.items.len();
     for (idx, parsed) in parsed_iter.enumerate() {
+        items.advance_rlib_rank();
         let first = items.items.len();
         match parsed {
             ParsedInput::Error(msg) => dcx.err(msg),
@@ -681,8 +697,8 @@ fn read_all_inputs_cached(
             Err(err) => dcx.err(err),
         }
     }
-    items.rlib_start = items.items.len();
     for (path, result) in rlibs.iter().zip(loaded_rlibs) {
+        items.advance_rlib_rank();
         let first = items.items.len();
         match result {
             Ok(cached_rlib) => {
@@ -778,6 +794,7 @@ fn read_archive_into(dcx: &Sink, path: &Path, out: &mut Read) {
 /// ecosystem fallbacks installed.
 struct DedupedTable<'a> {
     table: BTreeMap<JsName, LinkItem>,
+    cgu_map: partition::CguPartitionMap,
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
@@ -789,6 +806,7 @@ const NO_PARENT: u32 = u32::MAX;
 /// Phase 2: reachability walked and reachable JIR bodies decoded.
 struct DecodedProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
+    cgu_map: partition::CguPartitionMap,
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
@@ -802,6 +820,7 @@ struct DecodedProgram<'a> {
 /// finalization.
 struct LoweredProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
+    cgu_map: partition::CguPartitionMap,
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
@@ -821,6 +840,7 @@ enum FinalizedStep {
 /// checked, zombies/misses reported, and static initialization order materialized.
 struct FinalizedProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
+    cgu_map: partition::CguPartitionMap,
     conflicts: Option<Vec<ConflictRecord>>,
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
@@ -836,17 +856,20 @@ impl<'a> DedupedTable<'a> {
     fn from_items(
         dcx: &Sink,
         opts: &Opts,
-        mut items: Vec<LinkItem>,
-        rlib_start: usize,
+        mut inputs: LinkInputs,
         path: Option<&'a Path>,
         test_main: Option<&'a str>,
     ) -> Option<Self> {
         if let Some(shim_module) = opts.esm_shim_module() {
-            items.push(shim_import(opts, shim_module));
+            inputs.items.push(shim_import(opts, shim_module));
+            if !inputs.source_ranks.is_empty() {
+                inputs.source_ranks.push(0);
+            }
         }
 
         let mut conflicts = opts.link.jir_dump_conflicts.as_ref().map(|_| Vec::new());
-        let mut table = dedup_with_rlib_start(dcx, items, rlib_start, conflicts.as_mut());
+        let mut table =
+            dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
         if let Some(main_sym) = test_main {
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
@@ -861,6 +884,7 @@ impl<'a> DedupedTable<'a> {
         insert_weak_fallbacks(&mut table, &config.opts);
         Some(Self {
             table,
+            cgu_map: inputs.cgu_map,
             conflicts,
             config,
             test_main,
@@ -880,6 +904,7 @@ impl<'a> DedupedTable<'a> {
         parent_idx.resize(reachable.len(), NO_PARENT);
         DecodedProgram {
             table: self.table,
+            cgu_map: self.cgu_map,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
@@ -979,6 +1004,7 @@ impl<'a> DedupedTable<'a> {
         }
         DecodedProgram {
             table: self.table,
+            cgu_map: self.cgu_map,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
@@ -992,7 +1018,13 @@ impl<'a> DedupedTable<'a> {
 impl<'a> DecodedProgram<'a> {
     fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
         materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let lane_run = lane::run(dcx, &mut self.table, &self.reachable, &self.config.opts);
+        let lane_run = lane::run_with_cgu(
+            dcx,
+            &mut self.table,
+            &self.reachable,
+            &self.config.opts,
+            &self.cgu_map,
+        );
         if crate::opt::witness::strict_zero_failures() {
             eprintln!(
                 "[witness] recorded={} failed={}",
@@ -1018,6 +1050,7 @@ impl<'a> DecodedProgram<'a> {
         }
         LoweredProgram {
             table: self.table,
+            cgu_map: self.cgu_map,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
@@ -1331,6 +1364,7 @@ impl<'a> LoweredProgram<'a> {
         });
         FinalizedProgram {
             table: self.table,
+            cgu_map: self.cgu_map,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
@@ -1508,7 +1542,7 @@ impl FinalizedProgram<'_> {
         {
             if let Some(out_path) = self.config.output() {
                 let out = crate::profile::time("link.dev_esm", || {
-                    dev_esm::emit_dev_esm(
+                    dev_esm::emit_dev_esm_with_cgu(
                         dcx,
                         &self.config.opts,
                         sources,
@@ -1518,6 +1552,7 @@ impl FinalizedProgram<'_> {
                         &self.layout,
                         out_path,
                         unit_test_main,
+                        &self.cgu_map,
                     )
                 });
                 write_reports_and_sidecars(dcx, label, &self, None);
@@ -1636,34 +1671,32 @@ fn resolve(
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
-    resolve_with_rlib_start(
+    resolve_with_inputs(
         dcx,
         opts,
         sources,
-        items,
-        usize::MAX,
+        LinkInputs {
+            items,
+            source_ranks: Vec::new(),
+            cgu_map: partition::CguPartitionMap::default(),
+        },
         label,
         path,
         test_main,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal link resolver threads rlib boundary into dedup"
-)]
-fn resolve_with_rlib_start(
+fn resolve_with_inputs(
     dcx: &Sink,
     opts: &Opts,
     sources: &BTreeMap<String, String>,
-    items: Vec<LinkItem>,
-    rlib_start: usize,
+    inputs: LinkInputs,
     label: &str,
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
     let Some(deduped) = crate::profile::time("link.dedup_items", || {
-        DedupedTable::from_items(dcx, opts, items, rlib_start, path, test_main)
+        DedupedTable::from_items(dcx, opts, inputs, path, test_main)
     }) else {
         return String::new();
     };

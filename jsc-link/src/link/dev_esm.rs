@@ -37,9 +37,9 @@ use super::classes::{synthesize_classes, ExportWireName};
 use super::emit::{
     emit_wasm_bindgen_error, export_name_of, is_wasm_bindgen_symbol, Unit, UnitDest,
 };
-use super::partition::partition_id_for;
 #[cfg(test)]
-use super::partition::PartitionId;
+use super::partition::{partition_id_for, PartitionId};
+use super::partition::{partition_id_for_with_cgu, CguPartitionMap};
 use super::{FinalizedStep, SHIM_NAMESPACE};
 
 const HASH_HEADER_PREFIX: &str = "// mires-dev-hash:";
@@ -79,7 +79,7 @@ struct RelImportSpan {
 struct ItemScan<'a> {
     uses_rt: bool,
     referenced_items: Vec<&'a str>,
-    partition_bucket: Option<u8>,
+    partition_bucket: Option<u32>,
     already_exports_self: bool,
     unknown_rt_members: BTreeSet<String>,
     rel_dyn_imports: Vec<RelImportSpan>,
@@ -168,6 +168,7 @@ impl<'a> DefaultExport<'a> {
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "matches FinalizedProgram::emit inputs directly"
@@ -182,6 +183,36 @@ pub(super) fn emit_dev_esm(
     layout: &[FinalizedStep],
     out_path: &Path,
     test_main: Option<&str>,
+) -> DevEsmOutput {
+    emit_dev_esm_with_cgu(
+        dcx,
+        opts,
+        sources,
+        table,
+        reachable,
+        stubs,
+        layout,
+        out_path,
+        test_main,
+        &CguPartitionMap::default(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches FinalizedProgram::emit inputs directly"
+)]
+pub(super) fn emit_dev_esm_with_cgu(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    stubs: &[LinkItem],
+    layout: &[FinalizedStep],
+    out_path: &Path,
+    test_main: Option<&str>,
+    cgu_map: &CguPartitionMap,
 ) -> DevEsmOutput {
     let out_dir = out_path
         .parent()
@@ -199,7 +230,7 @@ pub(super) fn emit_dev_esm(
 
     let scans: Vec<ItemScan<'_>> = {
         let _prof = crate::profile::scope("link.dev_esm.scan");
-        scan_source_items(&source_items)
+        scan_source_items(&source_items, cgu_map)
     };
 
     let mut unknown_rt_members = BTreeSet::new();
@@ -325,7 +356,10 @@ pub(super) fn emit_dev_esm(
     }
 }
 
-fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
+fn scan_source_items<'a>(
+    source_items: &[SourceItem<'a>],
+    cgu_map: &CguPartitionMap,
+) -> Vec<ItemScan<'a>> {
     let mut initial_is_partition = Vec::with_capacity(source_items.len());
     let mut all_defined: HashSet<&'a str> = HashSet::with_capacity(source_items.len());
     let mut globals_bindings: HashSet<&'a str> = HashSet::new();
@@ -363,6 +397,7 @@ fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
                     &globals_bindings,
                     &mutable_globals_bindings,
                     &known_rt_helpers,
+                    cgu_map,
                 )
             })
             .collect();
@@ -384,6 +419,7 @@ fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
                 &globals_bindings,
                 &mutable_globals_bindings,
                 &known_rt_helpers,
+                cgu_map,
             ));
         }
         out
@@ -400,7 +436,7 @@ fn partition_source_items<'a>(
     scans: &[ItemScan<'a>],
 ) -> (Vec<usize>, Vec<(String, Vec<usize>)>) {
     let mut globals_indices: Vec<usize> = Vec::new();
-    let mut partition_groups: BTreeMap<(&'a str, u8), Vec<usize>> = BTreeMap::new();
+    let mut partition_groups: BTreeMap<(&'a str, u32), Vec<usize>> = BTreeMap::new();
     for (idx, (src, scan)) in source_items.iter().zip(scans).enumerate() {
         if let Some(bucket) = scan.partition_bucket {
             partition_groups
@@ -902,6 +938,7 @@ fn scan_item<'a>(
     globals_bindings: &HashSet<&'a str>,
     mutable_globals_bindings: &HashSet<&'a str>,
     known_rt_helpers: &HashSet<&str>,
+    cgu_map: &CguPartitionMap,
 ) -> ItemScan<'a> {
     let item_name = item.name.as_str();
     let mut uses_rt = item.refs.contains(SHIM_NAMESPACE);
@@ -946,7 +983,8 @@ fn scan_item<'a>(
         return ItemScan {
             uses_rt,
             referenced_items,
-            partition_bucket: check_global_mutations.then(|| partition_id_for(item).bucket),
+            partition_bucket: check_global_mutations
+                .then(|| partition_id_for_with_cgu(item, cgu_map).bucket),
             already_exports_self,
             unknown_rt_members: BTreeSet::new(),
             rel_dyn_imports: Vec::new(),
@@ -1064,7 +1102,7 @@ fn scan_item<'a>(
         uses_rt,
         referenced_items,
         partition_bucket: (check_global_mutations && !mutates_global_binding)
-            .then(|| partition_id_for(item).bucket),
+            .then(|| partition_id_for_with_cgu(item, cgu_map).bucket),
         already_exports_self,
         unknown_rt_members,
         rel_dyn_imports,
@@ -1117,19 +1155,27 @@ fn sanitize_crate_component(name: &str) -> String {
     }
 }
 
-fn partition_filename_parts(crate_name: &str, bucket: u8) -> String {
+fn partition_filename_parts(crate_name: &str, bucket: u32) -> String {
     if is_clean_lowercase_crate(crate_name) {
-        format!("p_{crate_name}_{bucket:02x}.mjs")
+        if bucket < 0x100 {
+            format!("p_{crate_name}_{bucket:02x}.mjs")
+        } else {
+            format!("p_{crate_name}_{bucket:08x}.mjs")
+        }
     } else {
         let sanitized = sanitize_crate_component(crate_name);
         let digest = Hash128::of(crate_name.as_bytes());
-        format!("p_{sanitized}__{:08x}_{bucket:02x}.mjs", digest.lo as u32)
+        if bucket < 0x100 {
+            format!("p_{sanitized}__{:08x}_{bucket:02x}.mjs", digest.lo as u32)
+        } else {
+            format!("p_{sanitized}__{:08x}_{bucket:08x}.mjs", digest.lo as u32)
+        }
     }
 }
 
 fn pick_unique_partition_filename(
     crate_name: &str,
-    bucket: u8,
+    bucket: u32,
     used_lower: &mut HashSet<String>,
 ) -> String {
     let base = partition_filename_parts(crate_name, bucket);
@@ -1149,7 +1195,7 @@ fn pick_unique_partition_filename(
 }
 
 fn assign_partition_list(
-    partitions: BTreeMap<(&str, u8), Vec<usize>>,
+    partitions: BTreeMap<(&str, u32), Vec<usize>>,
 ) -> Vec<(String, Vec<usize>)> {
     let mut out = Vec::with_capacity(partitions.len());
     let mut used_lower: HashSet<String> = HashSet::with_capacity(partitions.len());
@@ -3112,13 +3158,19 @@ mod tests {
             crate_name: String::new(),
             bucket: 0,
         };
+        let p_cgu = PartitionId {
+            crate_name: "sqlparser".to_owned(),
+            bucket: 0x80ab_cdef,
+        };
         groups.insert(p_clean.clone(), vec![0]);
         groups.insert(p_upper, vec![1]);
         groups.insert(p_dash, vec![2]);
         groups.insert(p_empty, vec![3]);
+        groups.insert(p_cgu.clone(), vec![4]);
 
         let names = assign_partition_filenames(&groups);
         assert_eq!(names[&p_clean], "p_sqlparser_03.mjs");
+        assert_eq!(names[&p_cgu], "p_sqlparser_80abcdef.mjs");
         let lower_unique: BTreeSet<String> = names
             .values()
             .map(|name| name.to_ascii_lowercase())

@@ -50,9 +50,9 @@ use crate::plan::abi_flat::AbiPlan;
 use crate::plan::ir_cost::estimate_inline_cost;
 use crate::rt_helper::RtHelper;
 
-use super::stage1::{solve_stage1, ThinLtoPartitionSlice, ThinLtoPlan};
+use super::stage1::{ThinLtoPartitionSlice, ThinLtoPlan};
 
-/// Per-item lane outcome returned by [`run_thin_lto`] to `lane/driver.rs` for `LaneRun` assembly.
+/// Per-item lane outcome returned by [`run_thin_lto_with_cgu`] to `lane/driver.rs` for `LaneRun` assembly.
 #[derive(Clone, Debug)]
 pub(crate) enum ThinLtoItemOutcome {
     Applied {
@@ -129,15 +129,25 @@ pub(crate) struct ThinLtoLowerBatchOutput {
     pub(crate) added_items: bool,
 }
 
+/// Inputs passed to [`ThinLtoLowerer::build_indexes`] so the driver can build scoped or
+/// parallel `ItemIndex` / `DropGlueIndex` / `VtableIndex` tables without scanning untouched
+/// cache-hit items.
+pub(crate) struct ThinLtoIndexInput<'a> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) work_names: &'a [JsName],
+    pub(crate) cha_vtable_names: &'a BTreeSet<JsName>,
+    pub(crate) summary_vtables: &'a BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
+    pub(crate) summary_drop_glues: &'a BTreeMap<TypeId, JsName>,
+    pub(crate) any_missing_summary: bool,
+}
+
 /// Callback boundary implemented by `link/lane/driver.rs` so Stage 2 reuses the driver's exact
 /// index builders, `build_funcs`, `prepare_opt_func`, `lower_one_item`, and `prepare_apply`
 /// without duplicating driver lowering logic.
 pub(crate) trait ThinLtoLowerer {
     fn build_indexes(
         &self,
-        table: &BTreeMap<JsName, LinkItem>,
-        summary_vtables: &BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
-        summary_drop_glues: &BTreeMap<TypeId, JsName>,
+        input: ThinLtoIndexInput<'_>,
     ) -> (ItemIndex, DropGlueIndex, VtableIndex);
 
     fn build_funcs(
@@ -148,6 +158,13 @@ pub(crate) trait ThinLtoLowerer {
     ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>;
 
     fn lower_miss_batch(&self, input: ThinLtoLowerBatchInput<'_>) -> ThinLtoLowerBatchOutput;
+}
+
+struct MissDecodeSet {
+    miss_offered: Vec<JsName>,
+    import_names: BTreeSet<JsName>,
+    cha_vtable_names: BTreeSet<JsName>,
+    cha_target_methods: BTreeSet<JsName>,
 }
 
 struct PartitionWork {
@@ -208,12 +225,13 @@ struct PartitionPhaseOOutput {
     witnesses_failed: u32,
 }
 
-/// Stage 1 -> Stage 2 -> Stage 3 ThinLTO entry point.
-pub(crate) fn run_thin_lto(
+/// Stage 1 -> Stage 2 -> Stage 3 ThinLTO entry point using CGU-aligned partition provenance.
+pub(crate) fn run_thin_lto_with_cgu(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    cgu_map: &partition::CguPartitionMap,
     runner: &dyn ThinLtoLowerer,
 ) -> ThinLtoRunResult {
     let _total_scope = crate::profile::scope("thin_lto.total");
@@ -227,12 +245,14 @@ pub(crate) fn run_thin_lto(
         }
     });
     let bigint_prefix = bigint_names.as_ref().map(BigIntNames::ok);
-    let global_plan = partition::GlobalPlan::ThinLto(Box::new(solve_stage1(
-        table,
-        reachable,
-        opts,
-        bigint_prefix.as_deref(),
-    )));
+    let global_plan =
+        partition::GlobalPlan::ThinLto(Box::new(super::stage1::solve_stage1_with_cgu(
+            table,
+            reachable,
+            opts,
+            bigint_prefix.as_deref(),
+            cgu_map,
+        )));
     let partition::GlobalPlan::ThinLto(mut plan) = global_plan else {
         unreachable!("invariant: ThinLTO Stage 1 always constructs GlobalPlan::ThinLto");
     };
@@ -282,6 +302,34 @@ pub(crate) fn run_thin_lto(
         witnesses_recorded: spliced.witnesses_recorded,
         ..ThinLtoAccumulatedStats::default()
     };
+
+    if std::env::var_os("RCGJS_THIN_LTO_DEBUG").is_some_and(|v| !v.is_empty() && v != "0") {
+        let mut misses: Vec<(usize, &str, u32, usize)> = spliced
+            .miss_indices
+            .iter()
+            .map(|&i| {
+                let p = &partitions[i];
+                (
+                    p.offered_items.len(),
+                    p.slice.partition.crate_name.as_str(),
+                    p.slice.partition.bucket,
+                    p.slice.inline_imports.len(),
+                )
+            })
+            .collect();
+        misses.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let miss_items: usize = misses.iter().map(|m| m.0).sum();
+        eprintln!(
+            "[thin-lto] parts={} misses={} miss_offered={} extra_miss={}",
+            partitions.len(),
+            misses.len(),
+            miss_items,
+            extra_miss_offered.len()
+        );
+        for (cnt, krate, bucket, imps) in misses.into_iter().take(20) {
+            eprintln!("  miss: crate={krate} bucket={bucket:#010x} offered={cnt} imports={imps}");
+        }
+    }
 
     let had_misses = !spliced.miss_indices.is_empty() || !extra_miss_offered.is_empty();
     let (bstr_const_items_pending, miss_reachable) = if had_misses {
@@ -426,35 +474,42 @@ fn run_thin_lto_misses(
     });
 
     // Step 3a: Minimal decode set for miss partitions + their imports/deps/CHA targets.
-    let (miss_offered, import_names, cha_target_methods) =
-        crate::profile::time("thin_lto.decode_miss", || {
-            decode_for_miss_partitions(
-                dcx,
-                table,
-                &mut reachable_mut,
-                &mut live,
-                partitions,
-                &spliced.miss_indices,
-                &mut extra_miss_offered,
-                plan,
-                opts,
-            )
-        });
-
-    let (item_index, drop_glue_index, vtable_index) =
-        crate::profile::time("thin_lto.build_indexes", || {
-            runner.build_indexes(
-                table,
-                &plan.vtables_from_summary,
-                &plan.drop_glue_from_summary,
-            )
-        });
+    let MissDecodeSet {
+        miss_offered,
+        import_names,
+        cha_vtable_names,
+        cha_target_methods,
+    } = crate::profile::time("thin_lto.decode_miss", || {
+        decode_for_miss_partitions(
+            dcx,
+            table,
+            &mut reachable_mut,
+            &mut live,
+            partitions,
+            &spliced.miss_indices,
+            &mut extra_miss_offered,
+            plan,
+            opts,
+        )
+    });
 
     // Build `VerifiedFunc<PreAbi>` for miss items + inline imports + CHA devirt targets.
     let mut build_names: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
     build_names.extend(import_names.iter().cloned());
     build_names.extend(cha_target_methods.iter().cloned());
     let build_list: Vec<JsName> = build_names.into_iter().collect();
+
+    let (item_index, drop_glue_index, vtable_index) =
+        crate::profile::time("thin_lto.build_indexes", || {
+            runner.build_indexes(ThinLtoIndexInput {
+                table,
+                work_names: &build_list,
+                cha_vtable_names: &cha_vtable_names,
+                summary_vtables: &plan.vtables_from_summary,
+                summary_drop_glues: &plan.drop_glue_from_summary,
+                any_missing_summary: plan.any_missing_summary,
+            })
+        });
 
     let env = ThinLtoLowerEnv {
         opts,
@@ -470,12 +525,18 @@ fn run_thin_lto_misses(
         runner.build_funcs(table, &build_list, &env)
     });
 
-    let has_custom_allocator = table.values().any(|item| {
-        matches!(
-            item.allocator_provider,
-            AllocatorProvider::Custom | AllocatorProvider::Conflict
-        )
-    });
+    let need_prune_invoke = opts.applies(OptimizerPass::AstDce)
+        && OPass::Dce.enabled()
+        && built_funcs
+            .values()
+            .any(|res| res.as_ref().is_ok_and(|func| func.has_invoke()));
+    let has_custom_allocator = need_prune_invoke
+        && table.values().any(|item| {
+            matches!(
+                item.allocator_provider,
+                AllocatorProvider::Custom | AllocatorProvider::Conflict
+            )
+        });
 
     // Step 3b: Partition-independent Phase O across miss partitions.
     let phase_o_results = crate::profile::time("thin_lto.phase_o", || {
@@ -1000,7 +1061,7 @@ fn decode_for_miss_partitions(
     extra_miss_offered: &mut Vec<JsName>,
     plan: &ThinLtoPlan,
     opts: &Opts,
-) -> (Vec<JsName>, BTreeSet<JsName>, BTreeSet<JsName>) {
+) -> MissDecodeSet {
     let mut miss_offered: Vec<JsName> = Vec::new();
     let mut miss_set: BTreeSet<JsName> = BTreeSet::new();
     for &idx in miss_indices {
@@ -1180,7 +1241,12 @@ fn decode_for_miss_partitions(
     miss_offered.dedup();
     extra_miss_offered.sort();
     extra_miss_offered.dedup();
-    (miss_offered, import_names, cha_target_methods)
+    MissDecodeSet {
+        miss_offered,
+        import_names,
+        cha_vtable_names,
+        cha_target_methods,
+    }
 }
 
 // -------------------------------------------------------------------------------------------

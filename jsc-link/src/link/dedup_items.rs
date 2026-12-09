@@ -27,31 +27,32 @@ pub(super) fn dedup(
     items: Vec<LinkItem>,
     conflicts: &mut Vec<ConflictRecord>,
 ) -> BTreeMap<JsName, LinkItem> {
-    dedup_with_rlib_start(dcx, items, usize::MAX, Some(conflicts))
+    dedup_with_source_ranks(dcx, items, &[], Some(conflicts))
 }
 
-/// Deduplicates items like [`dedup`], preferring immutable `.rlib` backing objects (indices
-/// `>= rlib_start`) over volatile leaf `.o` objects when two copies normalize to equal bodies
-/// (`MergeDecision::Merge`). Keeping the upstream `.rlib` `Arc<Object>` prevents edits to a leaf
-/// crate from changing `SectionId::Interns`/`Origins` checksums of shared upstream generic
-/// monomorphizations and invalidating unrelated cached partitions.
-pub(super) fn dedup_with_rlib_start(
+/// Deduplicates items like [`dedup`], preferring immutable `.rlib` backing objects (rank `> 0`)
+/// over volatile leaf `.o` objects (rank `0`) and preferring the defining crate (then more
+/// upstream `.rlib`s, higher rank in Cargo/rustc's reverse-topological link order) when two copies
+/// normalize to equal bodies (`MergeDecision::Merge`). Keeping the most edit-stable upstream
+/// `Arc<Object>` prevents edits to downstream crates from changing `SectionId::Interns`/`Origins`
+/// checksums of shared generic monomorphizations and invalidating unrelated cached partitions.
+pub(super) fn dedup_with_source_ranks(
     dcx: &Sink,
     items: Vec<LinkItem>,
-    rlib_start: usize,
+    source_ranks: &[u32],
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> BTreeMap<JsName, LinkItem> {
-    let mut slots: Vec<(Option<LinkItem>, bool)> = Vec::with_capacity(items.len());
+    let mut slots: Vec<(Option<LinkItem>, u32)> = Vec::with_capacity(items.len());
     let mut index_by_name: HashMap<JsName, usize> = HashMap::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
-        let item_from_rlib = idx >= rlib_start;
+        let item_rank = source_ranks.get(idx).copied().unwrap_or(0);
         let Some(&slot_idx) = index_by_name.get(&item.name) else {
             let slot_idx = slots.len();
             index_by_name.insert(item.name.clone(), slot_idx);
-            slots.push((Some(item), item_from_rlib));
+            slots.push((Some(item), item_rank));
             continue;
         };
-        let (existing_opt, existing_from_rlib) = &mut slots[slot_idx];
+        let (existing_opt, existing_rank) = &mut slots[slot_idx];
         let existing = existing_opt
             .as_mut()
             .expect("invariant: dedup slot populated before merge");
@@ -68,9 +69,9 @@ pub(super) fn dedup_with_rlib_start(
                 apply_duplicate(
                     dcx,
                     existing,
-                    existing_from_rlib,
+                    existing_rank,
                     item,
-                    item_from_rlib,
+                    item_rank,
                     decision,
                     conflicts.as_deref_mut(),
                 );
@@ -101,16 +102,23 @@ fn is_defining_crate(item: &LinkItem) -> bool {
     }
     let path = item.debug_path.as_str();
     let trimmed = path.strip_prefix('<').unwrap_or(path);
-    trimmed
+    if trimmed
         .strip_prefix(item.crate_name.as_str())
         .is_some_and(|rest| rest.starts_with("::") || rest.is_empty())
+    {
+        return true;
+    }
+    item.name
+        .as_str()
+        .strip_prefix(item.crate_name.as_str())
+        .is_some_and(|rest| rest.starts_with('$'))
 }
 
 fn should_prefer_incoming_backing(
     existing: &LinkItem,
-    existing_from_rlib: bool,
+    existing_rank: u32,
     incoming: &LinkItem,
-    incoming_from_rlib: bool,
+    incoming_rank: u32,
 ) -> bool {
     if existing.zombies.len() != incoming.zombies.len()
         || existing.map.segments.is_empty() != incoming.map.segments.is_empty()
@@ -118,13 +126,21 @@ fn should_prefer_incoming_backing(
     {
         return false;
     }
-    if !existing_from_rlib && incoming_from_rlib {
+    if existing_rank == 0 && incoming_rank > 0 {
         return true;
     }
-    existing_from_rlib
-        && incoming_from_rlib
-        && !is_defining_crate(existing)
-        && is_defining_crate(incoming)
+    if existing_rank > 0 && incoming_rank > 0 {
+        let existing_def = is_defining_crate(existing);
+        let incoming_def = is_defining_crate(incoming);
+        if incoming_def && !existing_def {
+            return true;
+        }
+        if existing_def && !incoming_def {
+            return false;
+        }
+        return incoming_rank > existing_rank;
+    }
+    false
 }
 
 /// Whether a copy's producer recorded that it owes cleanup it could not lower: it has no JIR body,
@@ -158,9 +174,9 @@ fn cleanup_body(item: &LinkItem) -> bool {
 fn apply_duplicate(
     dcx: &Sink,
     existing: &mut LinkItem,
-    existing_from_rlib: &mut bool,
+    existing_rank: &mut u32,
     item: LinkItem,
-    item_from_rlib: bool,
+    item_rank: u32,
     decision: MergeDecision,
     conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
@@ -168,7 +184,7 @@ fn apply_duplicate(
         let owes = |item: &LinkItem| declined_cleanup(item) || cleanup_body(item);
         if declined_cleanup(&item) && !owes(existing) {
             adopt_body(existing, item);
-            *existing_from_rlib = item_from_rlib;
+            *existing_rank = item_rank;
             return;
         }
         if declined_cleanup(existing) && !owes(&item) {
@@ -177,8 +193,7 @@ fn apply_duplicate(
     }
     match decision {
         MergeDecision::Merge => {
-            if should_prefer_incoming_backing(existing, *existing_from_rlib, &item, item_from_rlib)
-            {
+            if should_prefer_incoming_backing(existing, *existing_rank, &item, item_rank) {
                 let mut winner = item;
                 winner.merge_physical_summary(existing);
                 winner.merge_thin_summary(existing);
@@ -186,7 +201,7 @@ fn apply_duplicate(
                 let winner_crate = std::mem::take(&mut winner.crate_name);
                 adopt_body(existing, winner);
                 existing.crate_name = winner_crate;
-                *existing_from_rlib = item_from_rlib;
+                *existing_rank = item_rank;
             } else {
                 existing.merge_physical_summary(&item);
                 existing.merge_thin_summary(&item);
@@ -199,7 +214,7 @@ fn apply_duplicate(
         MergeDecision::Available(Side::Right) => {
             existing.merge_duplicate_metadata(&item);
             adopt_body(existing, item);
-            *existing_from_rlib = item_from_rlib;
+            *existing_rank = item_rank;
         }
         MergeDecision::Choose { keep, .. } => {
             if let Some(conflicts) = conflicts {
@@ -208,7 +223,7 @@ fn apply_duplicate(
             existing.merge_duplicate_metadata(&item);
             if keep == Side::Right {
                 adopt_body(existing, item);
-                *existing_from_rlib = item_from_rlib;
+                *existing_rank = item_rank;
             }
         }
         MergeDecision::Error(_) => report_collision(dcx, existing, &item),
@@ -289,4 +304,163 @@ fn report_collision(dcx: &Sink, existing: &LinkItem, item: &LinkItem) {
          (`JS_EXTRA_ARGS='...' scripts/build_sysroot.sh`)",
     );
     diag.emit();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use crate::item::{ItemKind, ItemMap, ItemSummary, LinkJir, Linkage};
+    use crate::jir::hash::Hash128;
+    use crate::jir::semantic::{DefinitionId, ItemId};
+
+    use super::*;
+
+    fn mk_merge_item(
+        name: &str,
+        crate_name: &str,
+        debug_path: &str,
+        js: &str,
+        hash: u64,
+    ) -> LinkItem {
+        let js_name = JsName::new(name.to_owned());
+        let h = Hash128 { lo: hash, hi: 0 };
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 42,
+            },
+            instantiation: 42,
+        };
+        let summary = ItemSummary::synthetic_available(js_name.clone(), Some(id)).with_hashes(h, h);
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: js.to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: crate_name.to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_summary(summary),
+        }
+    }
+
+    #[test]
+    fn is_defining_crate_recognizes_local_debug_paths_without_crate_prefix() {
+        let local_copy = mk_merge_item("foo$bar$baz$h01", "foo", "bar::baz", "/*foo*/", 7);
+        let foreign_copy = mk_merge_item("foo$bar$baz$h01", "app", "foo::bar::baz", "/*app*/", 7);
+        let prefix_clash =
+            mk_merge_item("foo_extra$bar$h01", "foo", "foo_extra::bar", "/*clash*/", 7);
+        let angle_copy = mk_merge_item(
+            "core$fmt$h01",
+            "core",
+            "<core::fmt::Formatter>::write_str",
+            "/*core*/",
+            7,
+        );
+
+        assert!(is_defining_crate(&local_copy));
+        assert!(!is_defining_crate(&foreign_copy));
+        assert!(!is_defining_crate(&prefix_clash));
+        assert!(is_defining_crate(&angle_copy));
+    }
+
+    #[test]
+    fn dedup_prefers_rlib_over_leaf_defining_crate_over_non_defining_and_upstream_rlib() {
+        let dcx = Sink::new();
+
+        // 1. Defining crate `.rlib` wins over downstream `.rlib` even when `debug_path` omits the
+        //    crate prefix (crate-local rustc debug_path).
+        let downstream = mk_merge_item(
+            "mid$util$helper$h01",
+            "app_lib",
+            "mid::util::helper",
+            "/*downstream*/",
+            11,
+        );
+        let defining = mk_merge_item(
+            "mid$util$helper$h01",
+            "mid",
+            "util::helper",
+            "/*defining*/",
+            11,
+        );
+        let leaf = mk_merge_item(
+            "mid$util$helper$h01",
+            "leaf_bin",
+            "mid::util::helper",
+            "/*leaf*/",
+            11,
+        );
+        let table =
+            dedup_with_source_ranks(&dcx, vec![leaf, downstream, defining], &[0, 1, 2], None);
+        assert_eq!(dcx.errors(), 0);
+        let kept = &table[&JsName::new("mid$util$helper$h01".to_owned())];
+        assert_eq!(kept.crate_name, "mid");
+        assert_eq!(kept.js, "/*defining*/");
+
+        // Defining crate stays pinned even if a higher-rank non-defining upstream `.rlib` appears later.
+        let defining_low = mk_merge_item(
+            "mid$util$helper$h02",
+            "mid",
+            "util::helper",
+            "/*defining*/",
+            12,
+        );
+        let non_defining_high = mk_merge_item(
+            "mid$util$helper$h02",
+            "other_upstream",
+            "mid::util::helper",
+            "/*other*/",
+            12,
+        );
+        let table2 =
+            dedup_with_source_ranks(&dcx, vec![defining_low, non_defining_high], &[1, 5], None);
+        assert_eq!(dcx.errors(), 0);
+        assert_eq!(
+            table2[&JsName::new("mid$util$helper$h02".to_owned())].crate_name,
+            "mid"
+        );
+
+        // 2. When neither `.rlib` is the defining crate (e.g. a generic monomorphization from
+        //    `core` emitted in two intermediate crates), the more upstream `.rlib` (higher rank)
+        //    wins, while same-rank ties keep the first-seen copy deterministically.
+        let mono_down = mk_merge_item(
+            "core$iter$map$h03",
+            "app_ui",
+            "core::iter::map",
+            "/*app_ui*/",
+            13,
+        );
+        let mono_up_first = mk_merge_item(
+            "core$iter$map$h03",
+            "shared_dep",
+            "core::iter::map",
+            "/*shared_dep_cgu0*/",
+            13,
+        );
+        let mono_up_second = mk_merge_item(
+            "core$iter$map$h03",
+            "shared_dep",
+            "core::iter::map",
+            "/*shared_dep_cgu1*/",
+            13,
+        );
+        let table3 = dedup_with_source_ranks(
+            &dcx,
+            vec![mono_down, mono_up_first, mono_up_second],
+            &[1, 3, 3],
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        let kept3 = &table3[&JsName::new("core$iter$map$h03".to_owned())];
+        assert_eq!(kept3.crate_name, "shared_dep");
+        assert_eq!(kept3.js, "/*shared_dep_cgu0*/");
+    }
 }

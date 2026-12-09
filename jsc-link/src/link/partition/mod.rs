@@ -6,6 +6,7 @@
 //! the same partitioning, cache keying, and Stage 2/3 runner.
 
 pub(crate) mod cache;
+mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,10 @@ use rcgjs_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, BorrowKind, CallSemantic, CastKind, ConstTree, DropGlue,
     GlobalReference, HostPayload, Terminator,
 };
-use rcgjs_object::jir::summary::{ItemClass, ItemSummary, ThinFlags, THIN_SUMMARY_FORMAT};
+use rcgjs_object::jir::summary::{
+    ItemClass, ItemSummary, PhysicalSummary, ThinFlags, PHYSICAL_SUMMARY_FORMAT,
+    THIN_SUMMARY_FORMAT,
+};
 use rcgjs_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::{ItemKind, Object, SectionId};
 
@@ -37,25 +41,100 @@ use self::cache::{
     ProgramStrProvHint, PARTITION_CACHE_SCHEMA,
 };
 
-/// Number of edit-stable module hash buckets per crate.
-const PARTITION_BUCKETS: u8 = 16;
+/// Number of edit-stable fallback module hash buckets per crate (bit 31 clear, disjoint from
+/// CGU-aligned buckets which set bit 31).
+const FALLBACK_PARTITION_BUCKETS: u32 = 64;
 
 /// Maximum number of partitions stored in one monotonic `fat_str = true` witness entry.
 const MAX_WITNESS_PARTITIONS: usize = 32;
 
-const MAX_PROBE_SINK_DISCOVERY: usize = 48;
-const MAX_PROBE_CANDIDATES: usize = 16;
-const MAX_PROBE_PATH_NODES: usize = 256;
-const MAX_PROBE_CALLEE_CLOSURE: usize = 48;
-const MAX_PROBE_COMPLETE_TOTAL: usize = 512;
-const MAX_PROBE_TOTAL_NAMES: usize = 1536;
-const MAX_PROBE_TYPE_ID_ANCHORS: usize = 4;
-
-/// Stable partition identity derived purely from `(crate_name, module_prefix(debug_path))`.
+/// Stable partition identity derived from `(crate_name, cgu_bucket)` when CGU provenance is
+/// available (`bit 31` set), or `(crate_name, fallback_module_prefix)` (`0..64`, `bit 31` clear)
+/// for synthesized and non-`.rcgu.o` items.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PartitionId {
     pub(crate) crate_name: String,
-    pub(crate) bucket: u8,
+    pub(crate) bucket: u32,
+}
+
+/// Deterministic mapping from backing [`Object`] section fingerprints to stable CGU partition
+/// buckets (`bit 31` set).
+///
+/// Keyed on section checksums ([`object_section_fingerprint`]) rather than raw `Arc` pointers so
+/// allocator address reuse across `Arc` drops can never mis-assign a partition.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CguPartitionMap {
+    by_obj_fp: BTreeMap<Hash128, u32>,
+}
+
+impl CguPartitionMap {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_obj_fp.is_empty()
+    }
+
+    pub(crate) fn register_object(&mut self, label: &str, object: &Object) {
+        let Some(tag) = extract_stable_cgu_tag(label) else {
+            return;
+        };
+        let mut hasher = Hasher128::new();
+        hasher.write(b"mires.cgu.bucket.v1\0");
+        hasher.write(tag.as_bytes());
+        let digest = hasher.finish();
+        let bucket = 0x8000_0000 | ((digest.lo as u32) & 0x7fff_ffff);
+        self.by_obj_fp
+            .insert(object_section_fingerprint(object), bucket);
+    }
+
+    pub(crate) fn bucket_for_object(&self, object: &Object) -> Option<u32> {
+        if self.by_obj_fp.is_empty() {
+            return None;
+        }
+        self.by_obj_fp
+            .get(&object_section_fingerprint(object))
+            .copied()
+    }
+}
+
+/// Content-derived fingerprint of an [`Object`]'s section table (`(SectionId, checksum)` pairs).
+pub(crate) fn object_section_fingerprint(object: &Object) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.cgu.obj_fp.v1\0");
+    hasher.write(&(object.sections.len() as u64).to_le_bytes());
+    for entry in &object.sections {
+        hasher.write(&entry.id.to_le_bytes());
+        hasher.write(&entry.checksum.to_bytes());
+    }
+    hasher.finish()
+}
+
+/// Extracts an edit-stable CGU identifier from an object path or archive-member label
+/// (`<rlib>(<member>)` or `<path>`), stripping volatile incremental session tags.
+pub(crate) fn extract_stable_cgu_tag(label: &str) -> Option<&str> {
+    let member = label
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('(').map(|(_, inner)| inner))
+        .unwrap_or(label);
+    let base = match member.rfind(['/', '\\']) {
+        Some(pos) => &member[pos + 1..],
+        None => member,
+    };
+    let stem = base.strip_suffix(".rcgu.o")?;
+    let (prefix, last) = stem.rsplit_once('.')?;
+    if last == "rcgjs-sources" {
+        return None;
+    }
+    if !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && (prefix.ends_with("-cgu") || prefix.ends_with(".cgu") || prefix == "cgu")
+    {
+        let cgu_start = stem.len() - (3 + 1 + last.len());
+        return Some(&stem[cgu_start..]);
+    }
+    let (_, cgu_hash) = prefix.rsplit_once('.')?;
+    if cgu_hash.is_empty() || cgu_hash == "rcgjs-sources" {
+        return None;
+    }
+    Some(cgu_hash)
 }
 
 /// Whole-program lowering plan computed in Stage 1 and sliced per partition in Stage 2.
@@ -86,7 +165,7 @@ pub(crate) struct GlobalPlanSlice {
     pub(crate) full_key: Hash128,
 }
 
-/// Per-item lane outcome returned by [`run_baseline`] to `lane/driver.rs` for [`LaneRun`]
+/// Per-item lane outcome returned by [`run_baseline_with_cgu`] to `lane/driver.rs` for [`LaneRun`]
 /// assembly.
 #[derive(Clone, Debug)]
 pub(crate) enum BaselineItemOutcome {
@@ -265,16 +344,22 @@ pub(crate) fn active_cache_dir_for_thin_lto(opts: &Opts) -> Option<PathBuf> {
 /// Whether JIR decoding for `opts` requires S5 origin tables (`OriginTable`).
 ///
 /// Unminified output uses `OriginTable::locals` for readable local names; minified builds only
-/// need origins when emitting source maps, lane telemetry, or optimization warnings.
+/// need origins when emitting source maps, lane sidecars/optimization reports, or workspace
+/// optimization warnings.
 pub(crate) fn needs_origins(opts: &Opts) -> bool {
     !opts.link.minify.is_enabled()
         || opts.link.source_map
-        || opts.needs_lane_telemetry()
-        || opts.optimization_warnings()
+        || opts.link.lane_sidecar
+        || opts.link.optimization_report.is_some()
+        || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
+        || (opts.is_optimized()
+            && opts.optimization_warnings()
+            && opts.link.workspace_root.is_some())
 }
 
 /// Extracts up to the first two `::`-separated path segments of `debug_path` (e.g.
 /// `"sqlparser::parser::Parser::parse_expr"` → `"sqlparser::parser"`).
+#[cfg(test)]
 pub(crate) fn module_prefix(debug_path: &str) -> &str {
     let bytes = debug_path.as_bytes();
     let mut colons_seen = 0u8;
@@ -293,17 +378,68 @@ pub(crate) fn module_prefix(debug_path: &str) -> &str {
     debug_path
 }
 
-/// Derives an edit-stable [`PartitionId`] purely from `(item.crate_name, module_prefix)` without
-/// depending on total item count.
+/// Extracts a deep module prefix for fallback (non-CGU) partitioning, ignoring `::` inside `<...>`
+/// generic brackets. Keeps up to 3 top-level segments while dropping the trailing item name on
+/// 3-segment paths (`a::b::fn` -> `a::b`, `a::b::c::fn` -> `a::b::c`).
+pub(crate) fn fallback_module_prefix(debug_path: &str) -> &str {
+    let bytes = debug_path.as_bytes();
+    let mut depth = 0u32;
+    let mut second_colon = None;
+    let mut colons_seen = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' if i == 0 || bytes[i - 1] != b'-' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                colons_seen += 1;
+                if colons_seen == 2 {
+                    second_colon = Some(i);
+                } else if colons_seen == 3 {
+                    return &debug_path[..i];
+                }
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match second_colon {
+        Some(pos) => &debug_path[..pos],
+        None => debug_path,
+    }
+}
+
+/// Derives an edit-stable [`PartitionId`], preferring the item's CGU bucket from `cgu_map`
+/// (`bit 31` set) and falling back to [`partition_id_for`] (`0..64`, `bit 31` clear) for
+/// synthesized or non-`.rcgu.o` items.
+pub(crate) fn partition_id_for_with_cgu(item: &LinkItem, cgu_map: &CguPartitionMap) -> PartitionId {
+    let cgu_bucket = if cgu_map.is_empty() {
+        None
+    } else {
+        backing_object(&item.jir).and_then(|obj| cgu_map.bucket_for_object(obj))
+    };
+    if let Some(bucket) = cgu_bucket {
+        return PartitionId {
+            crate_name: item.crate_name.clone(),
+            bucket,
+        };
+    }
+    partition_id_for(item)
+}
+
+/// Derives an edit-stable [`PartitionId`] purely from `(item.crate_name, fallback_module_prefix)`
+/// without depending on total item count.
 pub(crate) fn partition_id_for(item: &LinkItem) -> PartitionId {
-    let prefix = module_prefix(&item.debug_path);
+    let prefix = fallback_module_prefix(&item.debug_path);
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.id.v1\0");
+    hasher.write(b"mires.partition.id.v2\0");
     hasher.write(item.crate_name.as_bytes());
     hasher.write(&[0xff]);
     hasher.write(prefix.as_bytes());
     let digest = hasher.finish();
-    let bucket = (digest.lo % u64::from(PARTITION_BUCKETS)) as u8;
+    let bucket = (digest.lo % u64::from(FALLBACK_PARTITION_BUCKETS)) as u32;
     PartitionId {
         crate_name: item.crate_name.clone(),
         bucket,
@@ -382,18 +518,19 @@ fn debug_path_mentions_std_facade(path: &str) -> bool {
     false
 }
 
-/// Partitions `reachable` items deterministically by [`PartitionId`], sorting and deduplicating
-/// item names inside each partition.
-pub(crate) fn partition_items(
+/// Partitions `reachable` items deterministically by [`PartitionId`] using `cgu_map`, sorting and
+/// deduplicating item names inside each partition.
+pub(crate) fn partition_items_with_cgu(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
+    cgu_map: &CguPartitionMap,
 ) -> BTreeMap<PartitionId, Vec<JsName>> {
     let mut parts: BTreeMap<PartitionId, Vec<JsName>> = BTreeMap::new();
     for name in reachable {
         let Some(item) = table.get(name) else {
             continue;
         };
-        let pid = partition_id_for(item);
+        let pid = partition_id_for_with_cgu(item, cgu_map);
         parts.entry(pid).or_default().push(name.clone());
     }
     for names in parts.values_mut() {
@@ -401,6 +538,15 @@ pub(crate) fn partition_items(
         names.dedup();
     }
     parts
+}
+
+/// Partitions `reachable` items deterministically by fallback [`PartitionId`].
+#[cfg(test)]
+pub(crate) fn partition_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+) -> BTreeMap<PartitionId, Vec<JsName>> {
+    partition_items_with_cgu(table, reachable, &CguPartitionMap::default())
 }
 
 pub(crate) fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {
@@ -416,7 +562,7 @@ fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
         .map(|entry| entry.checksum)
 }
 
-fn backing_object(jir: &LinkJir) -> Option<&Object> {
+pub(crate) fn backing_object(jir: &LinkJir) -> Option<&Object> {
     match jir {
         LinkJir::Encoded { object, .. } => Some(object.as_ref()),
         LinkJir::Decoded {
@@ -488,6 +634,81 @@ pub(crate) fn compute_opts_hash(opts: &Opts) -> Hash128 {
     opts_hash(opts)
 }
 
+fn valid_physical(summary: &ItemSummary) -> Option<&PhysicalSummary> {
+    summary.physical().filter(|phys| {
+        phys.format == PHYSICAL_SUMMARY_FORMAT
+            && Some(phys.semantic_hash) == summary.semantic_hash()
+    })
+}
+
+fn plain_fn_interface<'a>(
+    dep: &'a LinkItem,
+    core_and_alloc_ids: &BTreeSet<u64>,
+) -> Option<(&'a ItemSummary, &'a PhysicalSummary)> {
+    if dep.kind != ItemKind::Fn || dep.debug_path.contains("{{closure}}") {
+        return None;
+    }
+    let is_stdlib = matches!(dep.crate_name.as_str(), "std" | "mires_std")
+        || is_core_or_alloc_item(dep, core_and_alloc_ids);
+    if is_stdlib {
+        return None;
+    }
+    let summary = dep.jir.summary()?;
+    if !summary.has_body() || !summary.abi().is_some_and(|abi| !abi.caller_location) {
+        return None;
+    }
+    let phys = valid_physical(summary)?;
+    Some((summary, phys))
+}
+
+fn hash_external_dep_for_baseline(
+    hasher: &mut Hasher128,
+    dep: &LinkItem,
+    core_and_alloc_ids: &BTreeSet<u64>,
+) {
+    let kind_bytes =
+        postcard::to_allocvec(&dep.kind).expect("ItemKind serialization is infallible");
+    hash_bytes(hasher, &kind_bytes);
+    hash_str(hasher, &dep.crate_name);
+    let linkage_bytes =
+        postcard::to_allocvec(&dep.linkage).expect("Linkage serialization is infallible");
+    hash_bytes(hasher, &linkage_bytes);
+
+    if let Some((summary, phys)) = plain_fn_interface(dep, core_and_alloc_ids) {
+        // Baseline `dev` lowering performs zero inlining; callers observe only interface facts
+        // (`key`, `abi`, `drop_glue_ty`, parameter/result `TypeId`s) for plain non-stdlib
+        // functions, so body-only edits and CGU `Interns` churn need not invalidate callers in
+        // other CGUs or downstream crates.
+        hasher.write(&[1]);
+        let key_bytes =
+            postcard::to_allocvec(&summary.key).expect("SemanticKey serialization is infallible");
+        hash_bytes(hasher, &key_bytes);
+        hasher.write(&[1]);
+        let abi_bytes = postcard::to_allocvec(&summary.abi())
+            .expect("AbiSignature serialization is infallible");
+        hash_bytes(hasher, &abi_bytes);
+        match summary.thin().and_then(|thin| thin.drop_glue_ty) {
+            Some(ty) => {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+            None => hasher.write(&[0]),
+        }
+        hasher.write(&phys.result.ty.0.to_le_bytes());
+        hasher.write(&(phys.parameters.len() as u64).to_le_bytes());
+        for param in &phys.parameters {
+            hasher.write(&param.ty.0.to_le_bytes());
+        }
+        return;
+    }
+
+    hasher.write(&[2]);
+    hash_item_summary_and_sections(hasher, dep, false, false);
+    if dep.kind == ItemKind::Const || !dep.jir.has_body() {
+        hash_str(hasher, &dep.js);
+    }
+}
+
 /// Computes a partition's plan-independent `content_key` using ONLY S2 summaries, S1/S5 section
 /// checksums, and baseline text (ZERO JIR body decoding or S1 interns decompression).
 pub(crate) fn compute_content_key(
@@ -496,13 +717,14 @@ pub(crate) fn compute_content_key(
     table: &BTreeMap<JsName, LinkItem>,
     opts: &Opts,
     opts_digest: Hash128,
+    core_and_alloc_ids: &BTreeSet<u64>,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.content.v1\0");
+    hasher.write(b"mires.partition.content.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&opts_digest.to_bytes());
     hash_str(&mut hasher, &pid.crate_name);
-    hasher.write(&[pid.bucket]);
+    hasher.write(&pid.bucket.to_le_bytes());
 
     let own_set: BTreeSet<&JsName> = item_names.iter().collect();
     let mut ext_deps: BTreeSet<&JsName> = BTreeSet::new();
@@ -544,17 +766,7 @@ pub(crate) fn compute_content_key(
             continue;
         };
         hash_str(&mut hasher, dep_name.as_str());
-        let kind_bytes =
-            postcard::to_allocvec(&dep.kind).expect("ItemKind serialization is infallible");
-        hash_bytes(&mut hasher, &kind_bytes);
-        hash_str(&mut hasher, &dep.crate_name);
-        let linkage_bytes =
-            postcard::to_allocvec(&dep.linkage).expect("Linkage serialization is infallible");
-        hash_bytes(&mut hasher, &linkage_bytes);
-        hash_item_summary_and_sections(&mut hasher, dep, false, false);
-        if dep.kind == ItemKind::Const || !dep.jir.has_body() {
-            hash_str(&mut hasher, &dep.js);
-        }
+        hash_external_dep_for_baseline(&mut hasher, dep, core_and_alloc_ids);
     }
 
     hasher.finish()
@@ -660,7 +872,7 @@ pub(crate) fn compute_full_key(
 
 fn compute_program_strprov_key(partition_keys: &[(PartitionId, Hash128)], opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.strprov.v2\0");
+    hasher.write(b"mires.partition.strprov.v3\0");
     hasher.write(&exe_fingerprint().to_bytes());
     let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
@@ -671,7 +883,7 @@ fn compute_program_strprov_key(partition_keys: &[(PartitionId, Hash128)], opts: 
     hasher.write(&(partition_keys.len() as u64).to_le_bytes());
     for (pid, content_key) in partition_keys {
         hash_str(&mut hasher, &pid.crate_name);
-        hasher.write(&[pid.bucket]);
+        hasher.write(&pid.bucket.to_le_bytes());
         hasher.write(&content_key.to_bytes());
     }
     hasher.finish()
@@ -1240,17 +1452,18 @@ pub(crate) fn body_needs_box_sym_non_enum(body: Option<&Body>) -> bool {
 // Move-consumed Stage 1 → Stage 2 → Stage 3 pipeline (AGENTS.md Pattern 1)
 // -------------------------------------------------------------------------------------------
 
-/// Entry point for [`GlobalPlan::Baseline`] partitioned caching.
-pub(crate) fn run_baseline(
+/// Entry point for [`GlobalPlan::Baseline`] partitioned caching using CGU-aligned partitioning.
+pub(crate) fn run_baseline_with_cgu(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
     cache_dir: &Path,
+    cgu_map: &CguPartitionMap,
     runner: &dyn BaselineLowerer,
 ) -> BaselineRunResult {
     let _total_scope = crate::profile::scope("partition.total");
-    PartitionedSession::new(dcx, table, reachable, opts, cache_dir)
+    PartitionedSession::new(dcx, table, reachable, opts, cache_dir, cgu_map)
         .plan_stage1(runner)
         .execute_stage2(runner)
         .splice_stage3()
@@ -1282,6 +1495,7 @@ struct PartitionedSession<'a> {
     reachable: Vec<JsName>,
     opts: &'a Opts,
     cache: PartitionCache,
+    cgu_map: &'a CguPartitionMap,
 }
 
 struct Stage1Planned<'a> {
@@ -1318,6 +1532,7 @@ impl<'a> PartitionedSession<'a> {
         reachable: &[JsName],
         opts: &'a Opts,
         cache_dir: &Path,
+        cgu_map: &'a CguPartitionMap,
     ) -> Self {
         Self {
             dcx,
@@ -1325,6 +1540,7 @@ impl<'a> PartitionedSession<'a> {
             reachable: reachable.to_vec(),
             opts,
             cache: PartitionCache::new(cache_dir.to_path_buf()),
+            cgu_map,
         }
     }
 
@@ -1342,19 +1558,22 @@ impl<'a> PartitionedSession<'a> {
         let bigint_prefix = bigint_names.as_ref().map(BigIntNames::ok);
         let bstr_bytes_enabled = true;
 
+        let core_and_alloc_ids = discover_core_and_alloc_crate_ids(self.table);
         let mut raw_partitions: Vec<(PartitionId, Vec<JsName>)> =
-            partition_items(self.table, &self.reachable)
+            partition_items_with_cgu(self.table, &self.reachable, self.cgu_map)
                 .into_iter()
                 .collect();
         let mut content_keys = crate::profile::time("partition.keys", || {
             let table: &BTreeMap<JsName, LinkItem> = self.table;
             let opts = self.opts;
+            let core_and_alloc_ids = &core_and_alloc_ids;
             crate::par::map(&raw_partitions, |(pid, names)| {
-                compute_content_key(pid, names, table, opts, opts_digest)
+                compute_content_key(pid, names, table, opts, opts_digest, core_and_alloc_ids)
             })
         });
 
-        let mut thin_scan = scan_stage1_thin_summaries(self.table, &self.reachable, true);
+        let mut thin_scan =
+            scan_stage1_thin_summaries(self.table, &self.reachable, core_and_alloc_ids, true);
         let resolved = resolve_stage1_str_prov_and_panic(
             &mut self,
             &mut raw_partitions,
@@ -1425,7 +1644,7 @@ fn resolve_stage1_str_prov_and_panic(
         .flatten()
         .map(|h| h.fat_str);
 
-    let part_key_map: BTreeMap<(&str, u8), Hash128> = raw_partitions
+    let part_key_map: BTreeMap<(&str, u32), Hash128> = raw_partitions
         .iter()
         .zip(content_keys.iter())
         .map(|((pid, _), &k)| ((pid.crate_name.as_str(), pid.bucket), k))
@@ -1446,7 +1665,7 @@ fn resolve_stage1_str_prov_and_panic(
             match_strprov_witness(&session.cache, ctx_key, &part_key_map)
         };
 
-    let s2_fast_fat_str: Option<bool> = match str_prov_mode {
+    let mut s2_fast_fat_str: Option<bool> = match str_prov_mode {
         StrProvenanceMode::Fat => Some(true),
         StrProvenanceMode::Off => Some(false),
         StrProvenanceMode::Auto => {
@@ -1461,6 +1680,29 @@ fn resolve_stage1_str_prov_and_panic(
             }
         }
     };
+
+    // Cold/invalidated fast probe: try proving `fat_str = true` from a small subset of
+    // `HAS_STR_PROV_SINK` candidates + shortest root paths + small complete-closure callees
+    // BEFORE reading/probing per-partition `.meta` sidecars or falling back to whole-program
+    // SSA construction (`stage1_full`).
+    let mut resolved_by_probe = false;
+    if s2_fast_fat_str.is_none()
+        && str_prov_mode == StrProvenanceMode::Auto
+        && thin_scan.all_valid_thin
+        && thin_scan.all_have_abi
+        && !thin_scan.sink_candidates.is_empty()
+        && try_stage1_fat_str_probe(
+            session,
+            thin_scan,
+            &part_key_map,
+            opts_digest,
+            prog_key,
+            runner,
+        )
+    {
+        s2_fast_fat_str = Some(true);
+        resolved_by_probe = true;
+    }
 
     // When S2 summaries + ABI metadata already resolve every Stage 1 fact (including exact
     // per-partition `type_id_epoch`), skip reading/probing per-partition `.meta` sidecars.
@@ -1480,15 +1722,26 @@ fn resolve_stage1_str_prov_and_panic(
     };
 
     // On incremental warm edits without complete S2 resolution, probe ONLY the edited
-    // partitions' metadata when some partitions already have cached `.meta` sidecars.
+    // partitions' metadata when at least one *offered* partition already has a cached `.meta`
+    // sidecar (never on cold builds where only trivially-empty non-offered partitions are `Some`).
     let thin_resolves_meta = thin_scan.all_valid_thin
         && thin_scan.all_have_abi
         && (str_prov_mode != StrProvenanceMode::Auto || !thin_scan.any_non_std_str_prov_sink);
-    if !s2_resolves_all
+    let any_cached_offered_meta = !s2_resolves_all
         && !thin_resolves_meta
-        && metas.iter().any(Option::is_some)
-        && metas.iter().any(Option::is_none)
-    {
+        && raw_partitions
+            .iter()
+            .zip(metas.iter())
+            .any(|((_, names), m)| {
+                m.is_some()
+                    && names.iter().any(|name| {
+                        session
+                            .table
+                            .get(name)
+                            .is_some_and(|item| is_offered_item(item, session.opts))
+                    })
+            });
+    if any_cached_offered_meta && metas.iter().any(Option::is_none) {
         probe_missing_metas_incremental(session, raw_partitions, content_keys, &mut metas, runner);
     }
 
@@ -1519,7 +1772,7 @@ fn resolve_stage1_str_prov_and_panic(
             match_strprov_witness(&session.cache, ctx_key, &part_key_map)
         };
 
-    let mut fast_fat_str = s2_fast_fat_str.or_else(|| {
+    let fast_fat_str = s2_fast_fat_str.or_else(|| {
         if str_prov_mode != StrProvenanceMode::Auto {
             return None;
         }
@@ -1531,28 +1784,6 @@ fn resolve_stage1_str_prov_and_panic(
             None
         }
     });
-
-    // Cold/invalidated fast probe: try proving `fat_str = true` from a small subset of
-    // `HAS_STR_PROV_SINK` candidates + shortest root paths + small complete-closure callees
-    // before falling back to whole-program SSA construction (`stage1_full`).
-    let mut resolved_by_probe = false;
-    if fast_fat_str.is_none()
-        && str_prov_mode == StrProvenanceMode::Auto
-        && thin_scan.all_valid_thin
-        && thin_scan.all_have_abi
-        && !thin_scan.sink_candidates.is_empty()
-        && try_stage1_fat_str_probe(
-            session,
-            thin_scan,
-            &part_key_map,
-            opts_digest,
-            prog_key,
-            runner,
-        )
-    {
-        fast_fat_str = Some(true);
-        resolved_by_probe = true;
-    }
     drop(part_key_map);
 
     if let Some(fat_str) = fast_fat_str {
@@ -1581,12 +1812,19 @@ fn resolve_stage1_str_prov_and_panic(
             session,
             raw_partitions,
             content_keys,
+            &thin_scan.core_and_alloc_ids,
             opts_digest,
             str_prov_mode,
             runner,
         );
         if session.reachable.len() != prev_len {
-            *thin_scan = scan_stage1_thin_summaries(session.table, &session.reachable, false);
+            let core_and_alloc_ids = std::mem::take(&mut thin_scan.core_and_alloc_ids);
+            *thin_scan = scan_stage1_thin_summaries(
+                session.table,
+                &session.reachable,
+                core_and_alloc_ids,
+                false,
+            );
         }
         Stage1Resolved {
             fat_str: full_outcome.fat_str,
@@ -1613,9 +1851,9 @@ struct Stage1ThinScan {
 fn scan_stage1_thin_summaries(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
+    core_and_alloc_ids: BTreeSet<u64>,
     log_debug: bool,
 ) -> Stage1ThinScan {
-    let core_and_alloc_ids = discover_core_and_alloc_crate_ids(table);
     let str_prov_debug = log_debug
         && std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
     let mut str_prov_debug_shown = 0usize;
@@ -1861,7 +2099,7 @@ fn compute_partition_type_id_deps_epoch(
 fn match_strprov_witness(
     cache: &PartitionCache,
     context_key: Hash128,
-    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+    part_key_map: &BTreeMap<(&str, u32), Hash128>,
 ) -> bool {
     let Some(set) = cache.read_strprov_witnesses(context_key) else {
         return false;
@@ -1877,9 +2115,10 @@ fn match_strprov_witness(
 fn witness_funcs_to_partitions(
     witness_funcs: &BTreeSet<JsName>,
     table: &BTreeMap<JsName, LinkItem>,
-    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+    part_key_map: &BTreeMap<(&str, u32), Hash128>,
     has_type_id: bool,
-) -> Option<Vec<(String, u8, Hash128)>> {
+    cgu_map: &CguPartitionMap,
+) -> Option<Vec<(String, u32, Hash128)>> {
     if witness_funcs.is_empty() {
         return None;
     }
@@ -1888,10 +2127,10 @@ fn witness_funcs_to_partitions(
         let seeds: Vec<JsName> = witness_funcs.iter().cloned().collect();
         expanded_funcs.extend(collect_zero_arg_callees(table, &seeds));
     }
-    let mut parts: BTreeMap<(String, u8), Hash128> = BTreeMap::new();
+    let mut parts: BTreeMap<(String, u32), Hash128> = BTreeMap::new();
     for name in &expanded_funcs {
         let item = table.get(name)?;
-        let pid = partition_id_for(item);
+        let pid = partition_id_for_with_cgu(item, cgu_map);
         let &content_key = part_key_map.get(&(pid.crate_name.as_str(), pid.bucket))?;
         parts.insert((pid.crate_name, pid.bucket), content_key);
     }
@@ -1909,7 +2148,7 @@ fn witness_funcs_to_partitions(
 fn write_strprov_witnesses_best_effort(
     cache: &PartitionCache,
     context_key: Hash128,
-    entries: Vec<Vec<(String, u8, Hash128)>>,
+    entries: Vec<Vec<(String, u32, Hash128)>>,
 ) {
     if entries.is_empty() {
         return;
@@ -1922,244 +2161,38 @@ fn write_strprov_witnesses_best_effort(
     }
 }
 
-fn expand_s2_fn_closure(
-    table: &BTreeMap<JsName, LinkItem>,
-    seed: &JsName,
-    limit: usize,
-) -> Option<BTreeSet<JsName>> {
-    let mut visited: BTreeSet<JsName> = BTreeSet::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    visited.insert(seed.clone());
-    queue.push_back(seed.clone());
-    while let Some(name) = queue.pop_front() {
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        for dep in &item.refs {
-            let Some(dep_item) = table.get(dep) else {
-                continue;
-            };
-            if dep_item.kind != ItemKind::Fn || !dep_item.jir.has_body() {
-                continue;
-            }
-            if visited.insert(dep.clone()) {
-                if visited.len() > limit {
-                    return None;
-                }
-                queue.push_back(dep.clone());
-            }
-        }
-    }
-    Some(visited)
-}
-
 fn try_stage1_fat_str_probe(
     session: &mut PartitionedSession<'_>,
     thin_scan: &Stage1ThinScan,
-    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+    part_key_map: &BTreeMap<(&str, u32), Hash128>,
     opts_digest: Hash128,
     prog_key: Hash128,
     runner: &dyn BaselineLowerer,
 ) -> bool {
     let _scope = crate::profile::scope("partition.stage1_probe");
-    let reachable_set: BTreeSet<&JsName> = session.reachable.iter().collect();
-    let sink_set: BTreeSet<&JsName> = thin_scan.sink_candidates.iter().collect();
-
-    // Shortest-path S2 BFS from root seeds to discover the closest non-stdlib sink candidates.
-    let seeds = crate::analysis::reach::root_seeds(session.table, &session.opts.link.roots, false);
-    let mut parent: BTreeMap<JsName, JsName> = BTreeMap::new();
-    let mut dist: BTreeMap<JsName, u32> = BTreeMap::new();
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    let mut discovered_sinks: Vec<(u32, u16, JsName)> = Vec::new();
-    let mut cutoff_dist: Option<u32> = None;
-
-    for seed in seeds {
-        if reachable_set.contains(&seed) && dist.insert(seed.clone(), 0).is_none() {
-            if sink_set.contains(&seed) {
-                let op_count = session
-                    .table
-                    .get(&seed)
-                    .and_then(|it| it.jir.summary())
-                    .and_then(ItemSummary::thin)
-                    .map_or(u16::MAX, |t| t.op_count);
-                discovered_sinks.push((0, op_count, seed.clone()));
-            }
-            queue.push_back(seed);
-        }
-    }
-    while let Some(cur) = queue.pop_front() {
-        let cur_dist = dist[&cur];
-        if cutoff_dist.is_some_and(|cap| cur_dist > cap) {
-            break;
-        }
-        let Some(item) = session.table.get(&cur) else {
-            continue;
-        };
-        for dep in &item.refs {
-            if !reachable_set.contains(dep) || dist.contains_key(dep) {
-                continue;
-            }
-            let next_dist = cur_dist.saturating_add(1);
-            dist.insert(dep.clone(), next_dist);
-            parent.insert(dep.clone(), cur.clone());
-            if sink_set.contains(dep) {
-                let op_count = session
-                    .table
-                    .get(dep)
-                    .and_then(|it| it.jir.summary())
-                    .and_then(ItemSummary::thin)
-                    .map_or(u16::MAX, |t| t.op_count);
-                discovered_sinks.push((next_dist, op_count, dep.clone()));
-                if discovered_sinks.len() >= MAX_PROBE_SINK_DISCOVERY && cutoff_dist.is_none() {
-                    cutoff_dist = Some(next_dist);
-                }
-            }
-            queue.push_back(dep.clone());
-        }
-    }
-    if discovered_sinks.is_empty() {
-        return false;
-    }
-
-    discovered_sinks.sort();
-    let mut selected_cands: Vec<JsName> = Vec::new();
-    let mut used_pids: BTreeSet<PartitionId> = BTreeSet::new();
-    let mut deferred_cands: Vec<JsName> = Vec::new();
-    for (_, _, cand) in discovered_sinks {
-        let pid = session.table.get(&cand).map(partition_id_for);
-        if pid.is_none_or(|p| used_pids.insert(p)) {
-            selected_cands.push(cand);
-            if selected_cands.len() >= MAX_PROBE_CANDIDATES {
-                break;
-            }
-        } else {
-            deferred_cands.push(cand);
-        }
-    }
-    for cand in deferred_cands {
-        if selected_cands.len() >= MAX_PROBE_CANDIDATES {
-            break;
-        }
-        selected_cands.push(cand);
-    }
-
-    let mut path_nodes: BTreeSet<JsName> = BTreeSet::new();
-    let mut probe_set: BTreeSet<JsName> = BTreeSet::new();
-    let mut complete_candidates: BTreeSet<JsName> = BTreeSet::new();
-    for cand in &selected_cands {
-        let mut chain: Vec<JsName> = Vec::new();
-        let mut cur: &JsName = cand;
-        loop {
-            if session
-                .table
-                .get(cur)
-                .is_some_and(|it| it.kind == ItemKind::Fn && it.jir.has_body())
-            {
-                chain.push(cur.clone());
-            }
-            match parent.get(cur) {
-                Some(prev) => cur = prev,
-                None => break,
-            }
-        }
-        let new_path_count = chain.iter().filter(|n| !path_nodes.contains(*n)).count();
-        if !path_nodes.is_empty() && path_nodes.len() + new_path_count > MAX_PROBE_PATH_NODES {
-            continue;
-        }
-        for n in chain {
-            path_nodes.insert(n.clone());
-            probe_set.insert(n);
-        }
-        probe_set.insert(cand.clone());
-
-        if let Some(closure) = expand_s2_fn_closure(session.table, cand, MAX_PROBE_CALLEE_CLOSURE) {
-            if complete_candidates.len() + closure.len() <= MAX_PROBE_COMPLETE_TOTAL {
-                complete_candidates.extend(closure.iter().cloned());
-                probe_set.extend(closure);
-            }
-        }
-        if let Some(cand_item) = session.table.get(cand) {
-            for dep in &cand_item.refs {
-                if !session
-                    .table
-                    .get(dep)
-                    .is_some_and(|it| it.kind == ItemKind::Fn && it.jir.has_body())
-                {
-                    continue;
-                }
-                if complete_candidates.contains(dep) {
-                    continue;
-                }
-                if let Some(closure) =
-                    expand_s2_fn_closure(session.table, dep, MAX_PROBE_CALLEE_CLOSURE)
-                {
-                    if complete_candidates.len() + closure.len() <= MAX_PROBE_COMPLETE_TOTAL {
-                        complete_candidates.extend(closure.iter().cloned());
-                        probe_set.extend(closure);
-                    }
-                }
-            }
-        }
-    }
-
-    if thin_scan.any_type_id {
-        let mut anchors: Vec<(u16, JsName)> = session
-            .reachable
-            .iter()
-            .filter_map(|name| {
-                let item = session.table.get(name)?;
-                if item.kind != ItemKind::Fn || !item.jir.has_body() {
-                    return None;
-                }
-                let thin = item.jir.summary()?.thin()?;
-                thin.flags
-                    .contains(ThinFlags::HAS_TYPE_ID)
-                    .then_some((thin.op_count, name.clone()))
-            })
-            .collect();
-        anchors.sort();
-        for (_, anchor) in anchors.into_iter().take(MAX_PROBE_TYPE_ID_ANCHORS) {
-            probe_set.insert(anchor);
-        }
-        let seeds_vec: Vec<JsName> = probe_set.iter().cloned().collect();
-        probe_set.extend(collect_zero_arg_callees(session.table, &seeds_vec));
-    }
-
-    if probe_set.is_empty() || probe_set.len() > MAX_PROBE_TOTAL_NAMES {
-        return false;
-    }
-    let probe_names: Vec<JsName> = probe_set.into_iter().collect();
-    decode_name_set(session.dcx, session.table, &probe_names, session.opts);
-
-    let probe_thin_type_id_fns = probe_names
-        .iter()
-        .filter(|name| {
-            session
-                .table
-                .get(*name)
-                .and_then(|it| it.jir.summary())
-                .and_then(ItemSummary::thin)
-                .is_some_and(|t| t.flags.contains(ThinFlags::HAS_TYPE_ID))
-        })
-        .count();
-
-    let Some(witness_func_sets) = runner.probe_stage1_fat_str(Stage1ProbeInput {
-        table: session.table,
-        probe_names: &probe_names,
-        complete_candidates: &complete_candidates,
-        s2_core_and_alloc_ids: &thin_scan.core_and_alloc_ids,
-        need_type_id_fold: thin_scan.any_type_id,
-        total_thin_type_id_fns: thin_scan.total_type_id_fns,
-        probe_thin_type_id_fns,
-        opts: session.opts,
-    }) else {
+    let cgu_map = session.cgu_map;
+    let Some(witness_func_sets) = probe::run_stage1_fat_str_probe(
+        session.dcx,
+        session.table,
+        &session.reachable,
+        session.opts,
+        thin_scan,
+        runner,
+        |item| partition_id_for_with_cgu(item, cgu_map),
+    ) else {
         return false;
     };
 
-    let witness_entries: Vec<Vec<(String, u8, Hash128)>> = witness_func_sets
+    let witness_entries: Vec<Vec<(String, u32, Hash128)>> = witness_func_sets
         .iter()
         .filter_map(|w| {
-            witness_funcs_to_partitions(w, session.table, part_key_map, thin_scan.any_type_id)
+            witness_funcs_to_partitions(
+                w,
+                session.table,
+                part_key_map,
+                thin_scan.any_type_id,
+                session.cgu_map,
+            )
         })
         .collect();
     let ctx_key = compute_strprov_witness_context_key(
@@ -2322,6 +2355,7 @@ fn run_stage1_full_analysis(
     session: &mut PartitionedSession<'_>,
     raw_partitions: &mut Vec<(PartitionId, Vec<JsName>)>,
     content_keys: &mut Vec<Hash128>,
+    core_and_alloc_ids: &BTreeSet<u64>,
     opts_digest: Hash128,
     str_prov_mode: StrProvenanceMode,
     runner: &dyn BaselineLowerer,
@@ -2335,13 +2369,14 @@ fn run_stage1_full_analysis(
         session.opts,
     );
     if session.reachable.len() != prev_len {
-        *raw_partitions = partition_items(session.table, &session.reachable)
-            .into_iter()
-            .collect();
+        *raw_partitions =
+            partition_items_with_cgu(session.table, &session.reachable, session.cgu_map)
+                .into_iter()
+                .collect();
         let table: &BTreeMap<JsName, LinkItem> = session.table;
         let opts = session.opts;
         *content_keys = crate::par::map(raw_partitions, |(pid, names)| {
-            compute_content_key(pid, names, table, opts, opts_digest)
+            compute_content_key(pid, names, table, opts, opts_digest, core_and_alloc_ids)
         });
     }
     let live: BTreeSet<JsName> = session.reachable.iter().cloned().collect();
@@ -2409,7 +2444,12 @@ fn run_stage1_full_analysis(
         );
         write_strprov_hint_best_effort(&session.cache, final_prog_key, full.fat_str);
         if full.fat_str && !full.str_prov_witnesses.is_empty() {
-            let final_thin = scan_stage1_thin_summaries(session.table, &session.reachable, false);
+            let final_thin = scan_stage1_thin_summaries(
+                session.table,
+                &session.reachable,
+                core_and_alloc_ids.clone(),
+                false,
+            );
             let meta_any_type_id = computed_metas
                 .iter()
                 .any(|m| m.is_some_and(|meta| meta.uses_type_id));
@@ -2419,12 +2459,12 @@ fn run_stage1_full_analysis(
                 meta_any_type_id
             };
             if !witness_has_type_id || final_thin.all_have_abi {
-                let final_part_key_map: BTreeMap<(&str, u8), Hash128> = raw_partitions
+                let final_part_key_map: BTreeMap<(&str, u32), Hash128> = raw_partitions
                     .iter()
                     .zip(content_keys.iter())
                     .map(|((pid, _), &k)| ((pid.crate_name.as_str(), pid.bucket), k))
                     .collect();
-                let witness_entries: Vec<Vec<(String, u8, Hash128)>> = full
+                let witness_entries: Vec<Vec<(String, u32, Hash128)>> = full
                     .str_prov_witnesses
                     .iter()
                     .filter_map(|w| {
@@ -2433,6 +2473,7 @@ fn run_stage1_full_analysis(
                             session.table,
                             &final_part_key_map,
                             witness_has_type_id,
+                            session.cgu_map,
                         )
                     })
                     .collect();
@@ -2466,11 +2507,11 @@ fn compute_type_id_epoch(
         return None;
     }
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.type_id_epoch.v2\0");
+    hasher.write(b"mires.partition.type_id_epoch.v3\0");
     for (((pid, _), &key), meta) in raw_partitions.iter().zip(content_keys).zip(metas) {
         if meta.is_none_or(|m| m.has_zero_arg_bool_or_tid) {
             hash_str(&mut hasher, &pid.crate_name);
-            hasher.write(&[pid.bucket]);
+            hasher.write(&pid.bucket.to_le_bytes());
             hasher.write(&key.to_bytes());
         }
     }
@@ -2488,11 +2529,11 @@ fn compute_type_id_epoch_for_records(
         return None;
     }
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.type_id_epoch.v2\0");
+    hasher.write(b"mires.partition.type_id_epoch.v3\0");
     for (record, meta) in partitions.iter().zip(metas) {
         if meta.is_none_or(|m| m.has_zero_arg_bool_or_tid) {
             hash_str(&mut hasher, &record.slice.partition.crate_name);
-            hasher.write(&[record.slice.partition.bucket]);
+            hasher.write(&record.slice.partition.bucket.to_le_bytes());
             hasher.write(&record.slice.content_key.to_bytes());
         }
     }
@@ -3392,6 +3433,7 @@ mod tests {
         for item in [x1, y1, b1] {
             table_before.insert(item.name.clone(), item);
         }
+        let no_std = BTreeSet::new();
         let reach_before: Vec<JsName> = table_before.keys().cloned().collect();
         let parts_before = partition_items(&table_before, &reach_before);
         let key_y_before = compute_content_key(
@@ -3400,6 +3442,7 @@ mod tests {
             &table_before,
             &opts,
             opts_digest,
+            &no_std,
         );
         let key_b_before = compute_content_key(
             &pid_b,
@@ -3407,6 +3450,7 @@ mod tests {
             &table_before,
             &opts,
             opts_digest,
+            &no_std,
         );
 
         // Add and remove items in crate_a::mod_x; neither crate_a::mod_y nor crate_b may shift.
@@ -3430,7 +3474,8 @@ mod tests {
                 &parts_after[&pid_y],
                 &table_after,
                 &opts,
-                opts_digest
+                opts_digest,
+                &no_std,
             ),
             key_y_before,
             "adding item in crate_a::mod_x must not change crate_a::mod_y content_key"
@@ -3441,7 +3486,8 @@ mod tests {
                 &parts_after[&pid_b],
                 &table_after,
                 &opts,
-                opts_digest
+                opts_digest,
+                &no_std,
             ),
             key_b_before,
             "adding item in crate_a::mod_x must not change crate_b content_key"
@@ -3452,6 +3498,7 @@ mod tests {
     fn keys_invalidate_on_semantic_hash_opts_and_fat_str_changes() {
         let opts = Opts::default();
         let opts_digest = opts_hash(&opts);
+        let no_std = BTreeSet::new();
 
         let mut table = BTreeMap::new();
         let f1 = synthetic_summary_item(
@@ -3465,7 +3512,7 @@ mod tests {
         let names = vec![f1.name.clone()];
         table.insert(f1.name.clone(), f1);
 
-        let key_v1 = compute_content_key(&pid, &names, &table, &opts, opts_digest);
+        let key_v1 = compute_content_key(&pid, &names, &table, &opts, opts_digest, &no_std);
 
         // 1. Semantic hash change invalidates `content_key`.
         let mut table_v2 = table.clone();
@@ -3479,14 +3526,20 @@ mod tests {
                 Hash128::of(b"body-v2"),
             ),
         );
-        let key_v2 = compute_content_key(&pid, &names, &table_v2, &opts, opts_digest);
+        let key_v2 = compute_content_key(&pid, &names, &table_v2, &opts, opts_digest, &no_std);
         assert_ne!(key_v1, key_v2);
 
         // 2. Lowering-affecting option change invalidates `content_key`.
         let mut opts_es2018 = opts;
         opts_es2018.link.ecma_target = EcmaTarget::Es2018;
-        let key_es2018 =
-            compute_content_key(&pid, &names, &table, &opts_es2018, opts_hash(&opts_es2018));
+        let key_es2018 = compute_content_key(
+            &pid,
+            &names,
+            &table,
+            &opts_es2018,
+            opts_hash(&opts_es2018),
+            &no_std,
+        );
         assert_ne!(key_v1, key_es2018);
 
         // 3. `fat_str` / `track_panic_unwind` change invalidates `full_key`.
@@ -3707,10 +3760,17 @@ mod tests {
             full_calls: AtomicUsize::new(0),
             full_fat_str: true,
         };
+        let empty_cgu = CguPartitionMap::default();
         let mut table_clean = table.clone();
-        let planned_clean =
-            PartitionedSession::new(&dcx, &mut table_clean, &reachable_clean, &opts, &cache_dir)
-                .plan_stage1(&runner_clean);
+        let planned_clean = PartitionedSession::new(
+            &dcx,
+            &mut table_clean,
+            &reachable_clean,
+            &opts,
+            &cache_dir,
+            &empty_cgu,
+        )
+        .plan_stage1(&runner_clean);
         assert!(!planned_clean.plan.fat_str);
         assert_eq!(
             runner_clean.full_calls.load(Ordering::Relaxed),
@@ -3734,9 +3794,15 @@ mod tests {
             full_calls: AtomicUsize::new(0),
             full_fat_str: true,
         };
-        let planned_sink =
-            PartitionedSession::new(&dcx, &mut table_sink, &reachable_sink, &opts, &cache_dir)
-                .plan_stage1(&runner_sink);
+        let planned_sink = PartitionedSession::new(
+            &dcx,
+            &mut table_sink,
+            &reachable_sink,
+            &opts,
+            &cache_dir,
+            &empty_cgu,
+        )
+        .plan_stage1(&runner_sink);
         assert!(planned_sink.plan.fat_str);
         assert_eq!(
             runner_sink.full_calls.load(Ordering::Relaxed),
@@ -3990,9 +4056,11 @@ mod tests {
             witness_funcs: vec![witness_set],
         };
 
+        let empty_cgu = CguPartitionMap::default();
+
         // 1. Cold run: no cached witness yet -> runs `stage1_full` once and persists witness.
         let mut t1 = table.clone();
-        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir)
+        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         assert!(p1.plan.fat_str);
         assert_eq!(runner.full_calls.load(Ordering::Relaxed), 1);
@@ -4014,7 +4082,7 @@ mod tests {
                 params: 1,
             }),
         );
-        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir)
+        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         assert!(p2.plan.fat_str);
         assert_eq!(
@@ -4040,7 +4108,7 @@ mod tests {
                 params: 2,
             }),
         );
-        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir)
+        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         assert!(!p3.plan.fat_str);
         assert_eq!(
@@ -4123,8 +4191,9 @@ mod tests {
                 .full_key
         };
 
+        let empty_cgu = CguPartitionMap::default();
         let mut t1 = base.clone();
-        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir)
+        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         let dep_k1 = full_key_of(&p1, &dep_pid);
         let leaf_k1 = full_key_of(&p1, &leaf_pid);
@@ -4145,7 +4214,7 @@ mod tests {
                 params: 0,
             }),
         );
-        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir)
+        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         assert_eq!(
             full_key_of(&p2, &dep_pid),
@@ -4171,7 +4240,7 @@ mod tests {
                 params: 0,
             }),
         );
-        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir)
+        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir, &empty_cgu)
             .plan_stage1(&runner);
         assert_ne!(
             full_key_of(&p3, &dep_pid),
@@ -4182,5 +4251,573 @@ mod tests {
         if cache_dir.exists() {
             std::fs::remove_dir_all(&cache_dir).expect("clean temp dir");
         }
+    }
+
+    #[test]
+    fn needs_origins_skips_minified_release_fast_without_workspace_or_source_map() {
+        use crate::opts::{MinifyMode, Profile};
+
+        let mut rf = Opts::for_profile(Profile::ReleaseFast);
+        rf.link.source_map = false;
+        rf.link.workspace_root = None;
+        rf.link.lane_sidecar = false;
+        rf.link.optimization_report = None;
+        assert!(rf.link.minify.is_enabled());
+        assert!(rf.is_optimized());
+        assert!(rf.optimization_warnings());
+        assert!(!needs_origins(&rf));
+
+        let mut rf_ws = rf.clone();
+        rf_ws.link.workspace_root = Some(PathBuf::from("/workspace"));
+        assert!(needs_origins(&rf_ws));
+
+        let mut rf_sm = rf.clone();
+        rf_sm.link.source_map = true;
+        assert!(needs_origins(&rf_sm));
+
+        let mut rf_unmin = rf.clone();
+        rf_unmin.link.minify = MinifyMode::Off;
+        assert!(needs_origins(&rf_unmin));
+
+        let mut rf_sidecar = rf;
+        rf_sidecar.link.lane_sidecar = true;
+        assert!(needs_origins(&rf_sidecar));
+
+        // Unoptimized (`dev`) with minification enabled and `workspace_root` set never runs
+        // `report::warn_misses`, so origins are not required.
+        let mut dev_min = Opts::for_profile(Profile::Dev);
+        dev_min.link.minify = MinifyMode::Locals;
+        dev_min.link.source_map = false;
+        dev_min.link.workspace_root = Some(PathBuf::from("/workspace"));
+        assert!(!needs_origins(&dev_min));
+    }
+
+    #[test]
+    fn extract_stable_cgu_tag_handles_incremental_non_incremental_windows_and_pseudo_cgus() {
+        // Incremental `.rlib(...)` member: strips volatile session tag.
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "/tmp/deps/librcgjs_object-17eb2c555b0f6a96.rlib(rcgjs_object-17eb2c555b0f6a96.006o3miq28mlefb0cdkgqgggz.0d7h0fy.rcgu.o)"
+            ),
+            Some("006o3miq28mlefb0cdkgqgggz")
+        );
+        // Incremental leaf `.o`: same CGU hash across two different volatile session tags.
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "target/debug/deps/app-beabc827.2a2t2u99ssody516nk4hufc0i.1tdp1o3.rcgu.o"
+            ),
+            Some("2a2t2u99ssody516nk4hufc0i")
+        );
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "target/debug/deps/app-beabc827.2a2t2u99ssody516nk4hufc0i.0123456.rcgu.o"
+            ),
+            Some("2a2t2u99ssody516nk4hufc0i")
+        );
+        // Windows paths (including parentheses in directory names).
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "C:\\Program Files (x86)\\ws\\target\\debug\\deps\\app-1234.9iv239xzhrsm6mnar4kw00m5m.1li6jb2.rcgu.o"
+            ),
+            Some("9iv239xzhrsm6mnar4kw00m5m")
+        );
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "C:\\ws\\deps\\libfoo-1234.rlib(foo-1234.006o3miq28mlefb0cdkgqgggz.0d7h0fy.rcgu.o)"
+            ),
+            Some("006o3miq28mlefb0cdkgqgggz")
+        );
+        // Non-incremental `-cgu.<digits>` format.
+        assert_eq!(
+            extract_stable_cgu_tag(
+                "/tmp/libadler2-b4bff959.rlib(adler2-b4bff959.adler2.3f281c20-cgu.0.rcgu.o)"
+            ),
+            Some("cgu.0")
+        );
+        assert_eq!(
+            extract_stable_cgu_tag("target/release/deps/app-0123abcd.app.0123abcd-cgu.15.rcgu.o"),
+            Some("cgu.15")
+        );
+        // Pseudo-CGU and non-`.rcgu.o` files return `None`.
+        assert_eq!(
+            extract_stable_cgu_tag("app-1234.rcgjs-sources.rcgu.o"),
+            None
+        );
+        assert_eq!(
+            extract_stable_cgu_tag("app-1234.rcgjs-sources.1abc2de.rcgu.o"),
+            None
+        );
+        assert_eq!(extract_stable_cgu_tag("target/debug/deps/app.o"), None);
+        assert_eq!(extract_stable_cgu_tag("a..b.rcgu.o"), None);
+        assert_eq!(extract_stable_cgu_tag("single.rcgu.o"), None);
+    }
+
+    #[test]
+    fn fallback_module_prefix_handles_depth_and_generics() {
+        assert_eq!(
+            fallback_module_prefix("sqlparser::parser::Parser::parse_expr"),
+            "sqlparser::parser::Parser"
+        );
+        assert_eq!(
+            fallback_module_prefix("sqlparser::dialect::postgresql::PostgreSqlDialect::is_start"),
+            "sqlparser::dialect::postgresql"
+        );
+        assert_eq!(
+            fallback_module_prefix("crate_a::entry::run"),
+            "crate_a::entry"
+        );
+        assert_eq!(
+            fallback_module_prefix("crate_a::entry::helper"),
+            "crate_a::entry"
+        );
+        assert_eq!(fallback_module_prefix("crate_a::main"), "crate_a::main");
+        assert_eq!(fallback_module_prefix("main"), "main");
+        assert_eq!(
+            fallback_module_prefix("<alloc::vec::Vec<T> as core::ops::Drop>::drop"),
+            "<alloc::vec::Vec<T> as core::ops::Drop>::drop"
+        );
+        assert_eq!(
+            fallback_module_prefix("<dyn Fn(i32) -> core::option::Option<i32>>::call::<u8>"),
+            "<dyn Fn(i32) -> core::option::Option<i32>>::call"
+        );
+    }
+
+    struct TestI32FnSpec<'a> {
+        crate_name: &'a str,
+        crate_id: u64,
+        local_hash: u64,
+        name: &'a str,
+        debug_path: &'a str,
+        refs: &'a [&'a str],
+        arg_ty: TypeId,
+        res_ty: TypeId,
+        body_const: u128,
+        caller_location: bool,
+        extra_intern: &'a str,
+    }
+
+    fn encode_test_i32_fn(spec: TestI32FnSpec<'_>) -> LinkItem {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{write_object, JirItem, JsItem, JsItemPayload, ObjectIdentity};
+        use rcgjs_object::jir::origin::OriginTable;
+        use rcgjs_object::jir::semantic::{
+            AbiSignature, BasicBlock, Constant, DefinitionId, FnBody, InlineHint, ItemId, Local,
+            LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Signature, Statement,
+            StatementKind,
+        };
+        use rcgjs_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
+
+        let mk_int32 = |id: TypeId, signed: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+
+        let mut interns = Interns::default();
+        interns.types.insert(mk_int32(TypeId(1), false));
+        interns.types.insert(mk_int32(TypeId(2), true));
+        let path_id = interns.strings.intern(spec.debug_path.to_owned());
+        let _ = interns.strings.intern(spec.extra_intern.to_owned());
+
+        let mut locals = IndexVec::new();
+        locals.push(Local {
+            ty: spec.res_ty,
+            role: LocalRole::Return,
+        });
+        locals.push(Local {
+            ty: spec.arg_ty,
+            role: LocalRole::Argument,
+        });
+        let mut blocks = IndexVec::new();
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: spec.res_ty,
+                    },
+                    value: Rvalue::Use(Operand {
+                        ty: spec.res_ty,
+                        kind: OperandKind::Constant(Constant::Scalar {
+                            bits: spec.body_const,
+                            bytes: 4,
+                        }),
+                    }),
+                },
+            }],
+            terminator: Terminator::Return,
+        });
+        let js_item = JsItem::new_jir(
+            JsName::new(spec.name.to_owned()),
+            ItemKind::Fn,
+            spec.refs
+                .iter()
+                .map(|r| JsName::new((*r).to_owned()))
+                .collect(),
+            Vec::new(),
+            Linkage::internal(),
+            spec.debug_path.to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: spec.crate_id,
+                            local_hash: spec.local_hash,
+                        },
+                        instantiation: u128::from(spec.local_hash),
+                    },
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![spec.arg_ty],
+                        result: spec.res_ty,
+                        abi: AbiSignature {
+                            parameters: 1 + u16::from(spec.caller_location),
+                            spread: None,
+                            caller_location: spec.caller_location,
+                            inline: InlineHint::Never,
+                        },
+                    },
+                    locals,
+                    blocks,
+                }),
+                origins: OriginTable::empty(path_id),
+            }),
+        );
+        let bytes = write_object(
+            &[js_item],
+            spec.crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        crate::item::read_object(&bytes)
+            .expect("valid object")
+            .expect("contains rcgjs object")
+            .items
+            .pop()
+            .expect("one item")
+    }
+
+    #[test]
+    fn cgu_partitioning_isolates_siblings_in_different_rcgu_objects() {
+        const U32_TY: TypeId = TypeId(1);
+        let opts = Opts::default();
+        let opts_digest = opts_hash(&opts);
+        let no_std = BTreeSet::new();
+
+        // Two items in the SAME crate and SAME module prefix (would collide under fallback
+        // partitioning), compiled into two separate incremental `.rcgu.o` CGUs.
+        let cgu1_v1 = encode_test_i32_fn(TestI32FnSpec {
+            crate_name: "my_crate",
+            crate_id: 10,
+            local_hash: 1,
+            name: "my_crate$m$f1",
+            debug_path: "my_crate::m::f1",
+            refs: &[],
+            arg_ty: U32_TY,
+            res_ty: U32_TY,
+            body_const: 1,
+            caller_location: false,
+            extra_intern: "cgu1_intern_v1",
+        });
+        let cgu2 = encode_test_i32_fn(TestI32FnSpec {
+            crate_name: "my_crate",
+            crate_id: 10,
+            local_hash: 2,
+            name: "my_crate$m$f2",
+            debug_path: "my_crate::m::f2",
+            refs: &[],
+            arg_ty: U32_TY,
+            res_ty: U32_TY,
+            body_const: 2,
+            caller_location: false,
+            extra_intern: "cgu2_intern",
+        });
+        assert_eq!(partition_id_for(&cgu1_v1), partition_id_for(&cgu2));
+
+        let mut map_v1 = CguPartitionMap::default();
+        map_v1.register_object(
+            "target/debug/deps/my_crate-deadbeef.aaa111bbb.sess1.rcgu.o",
+            backing_object(&cgu1_v1.jir).expect("cgu1 object"),
+        );
+        map_v1.register_object(
+            "target/debug/deps/my_crate-deadbeef.ccc222ddd.sess1.rcgu.o",
+            backing_object(&cgu2.jir).expect("cgu2 object"),
+        );
+
+        let pid1_v1 = partition_id_for_with_cgu(&cgu1_v1, &map_v1);
+        let pid2_v1 = partition_id_for_with_cgu(&cgu2, &map_v1);
+        assert_ne!(pid1_v1, pid2_v1);
+        assert_ne!(pid1_v1.bucket & 0x8000_0000, 0);
+        assert_ne!(pid2_v1.bucket & 0x8000_0000, 0);
+
+        let mut table_v1 = BTreeMap::new();
+        table_v1.insert(cgu1_v1.name.clone(), cgu1_v1);
+        table_v1.insert(cgu2.name.clone(), cgu2.clone());
+        let reach: Vec<JsName> = table_v1.keys().cloned().collect();
+        let parts_v1 = partition_items_with_cgu(&table_v1, &reach, &map_v1);
+        let key1_v1 = compute_content_key(
+            &pid1_v1,
+            &parts_v1[&pid1_v1],
+            &table_v1,
+            &opts,
+            opts_digest,
+            &no_std,
+        );
+        let key2_v1 = compute_content_key(
+            &pid2_v1,
+            &parts_v1[&pid2_v1],
+            &table_v1,
+            &opts,
+            opts_digest,
+            &no_std,
+        );
+
+        // Edit CGU 1's body & interns under a new incremental session tag while CGU 2 stays untouched.
+        let cgu1_v2 = encode_test_i32_fn(TestI32FnSpec {
+            crate_name: "my_crate",
+            crate_id: 10,
+            local_hash: 1,
+            name: "my_crate$m$f1",
+            debug_path: "my_crate::m::f1",
+            refs: &[],
+            arg_ty: U32_TY,
+            res_ty: U32_TY,
+            body_const: 99,
+            caller_location: false,
+            extra_intern: "cgu1_intern_v2_mutated",
+        });
+        let mut map_v2 = CguPartitionMap::default();
+        map_v2.register_object(
+            "target/debug/deps/my_crate-deadbeef.aaa111bbb.sess2.rcgu.o",
+            backing_object(&cgu1_v2.jir).expect("cgu1 v2 object"),
+        );
+        map_v2.register_object(
+            "target/debug/deps/my_crate-deadbeef.ccc222ddd.sess2.rcgu.o",
+            backing_object(&cgu2.jir).expect("cgu2 object"),
+        );
+        assert_eq!(partition_id_for_with_cgu(&cgu1_v2, &map_v2), pid1_v1);
+        assert_eq!(partition_id_for_with_cgu(&cgu2, &map_v2), pid2_v1);
+
+        let mut table_v2 = BTreeMap::new();
+        table_v2.insert(cgu1_v2.name.clone(), cgu1_v2);
+        table_v2.insert(cgu2.name.clone(), cgu2);
+        let parts_v2 = partition_items_with_cgu(&table_v2, &reach, &map_v2);
+        let key1_v2 = compute_content_key(
+            &pid1_v1,
+            &parts_v2[&pid1_v1],
+            &table_v2,
+            &opts,
+            opts_digest,
+            &no_std,
+        );
+        let key2_v2 = compute_content_key(
+            &pid2_v1,
+            &parts_v2[&pid2_v1],
+            &table_v2,
+            &opts,
+            opts_digest,
+            &no_std,
+        );
+        assert_ne!(key1_v1, key1_v2);
+        assert_eq!(
+            key2_v1, key2_v2,
+            "editing CGU 1 must not invalidate untouched sibling CGU 2"
+        );
+    }
+
+    #[test]
+    fn baseline_content_key_uses_interface_only_hash_for_plain_external_fns_and_fails_closed() {
+        const U32_TY: TypeId = TypeId(1);
+        const I32_TY: TypeId = TypeId(2);
+        let opts = Opts::default();
+        let opts_digest = opts_hash(&opts);
+        let no_std = BTreeSet::new();
+
+        let caller = encode_test_i32_fn(TestI32FnSpec {
+            crate_name: "app",
+            crate_id: 10,
+            local_hash: 1,
+            name: "app$entry$run",
+            debug_path: "app::entry::run",
+            refs: &["dep$util$helper"],
+            arg_ty: U32_TY,
+            res_ty: U32_TY,
+            body_const: 1,
+            caller_location: false,
+            extra_intern: "app_intern",
+        });
+        let pid_caller = partition_id_for(&caller);
+        let caller_names = vec![caller.name.clone()];
+
+        let key_with_dep = |dep: LinkItem| -> Hash128 {
+            let mut table = BTreeMap::new();
+            table.insert(caller.name.clone(), caller.clone());
+            table.insert(dep.name.clone(), dep);
+            compute_content_key(
+                &pid_caller,
+                &caller_names,
+                &table,
+                &opts,
+                opts_digest,
+                &no_std,
+            )
+        };
+
+        let dep_spec = |debug_path: &'static str,
+                        arg_ty: TypeId,
+                        res_ty: TypeId,
+                        body_const: u128,
+                        caller_location: bool,
+                        extra_intern: &'static str| {
+            encode_test_i32_fn(TestI32FnSpec {
+                crate_name: "dep",
+                crate_id: 20,
+                local_hash: 2,
+                name: "dep$util$helper",
+                debug_path,
+                refs: &[],
+                arg_ty,
+                res_ty,
+                body_const,
+                caller_location,
+                extra_intern,
+            })
+        };
+
+        // 1. Plain external Fn: body + CGU Interns churn keeps caller `content_key` identical.
+        let key_v1 = key_with_dep(dep_spec(
+            "dep::util::helper",
+            U32_TY,
+            U32_TY,
+            11,
+            false,
+            "dep_intern_v1",
+        ));
+        assert_eq!(
+            key_with_dep(dep_spec(
+                "dep::util::helper",
+                U32_TY,
+                U32_TY,
+                42,
+                false,
+                "dep_intern_v2_changed",
+            )),
+            key_v1,
+            "body-only edit to plain non-stdlib external Fn must preserve dev caller content_key"
+        );
+
+        // 2. Signature (arg/return type) change MUST invalidate.
+        assert_ne!(
+            key_with_dep(dep_spec(
+                "dep::util::helper",
+                U32_TY,
+                I32_TY,
+                11,
+                false,
+                "dep_intern_v1",
+            )),
+            key_v1
+        );
+        assert_ne!(
+            key_with_dep(dep_spec(
+                "dep::util::helper",
+                I32_TY,
+                U32_TY,
+                11,
+                false,
+                "dep_intern_v1",
+            )),
+            key_v1
+        );
+
+        // 3. `#[track_caller]` external Fn fails closed on body edits.
+        let key_tc_v1 = key_with_dep(dep_spec(
+            "dep::util::helper",
+            U32_TY,
+            U32_TY,
+            11,
+            true,
+            "dep_intern_v1",
+        ));
+        assert_ne!(key_tc_v1, key_v1);
+        assert_ne!(
+            key_with_dep(dep_spec(
+                "dep::util::helper",
+                U32_TY,
+                U32_TY,
+                42,
+                true,
+                "dep_intern_v1",
+            )),
+            key_tc_v1,
+            "#[track_caller] external dep must fail closed on body edits"
+        );
+
+        // 4. Closure external Fn fails closed on body edits.
+        assert_ne!(
+            key_with_dep(dep_spec(
+                "dep::util::make::{{closure}}",
+                U32_TY,
+                U32_TY,
+                11,
+                false,
+                "dep_intern_v1",
+            )),
+            key_with_dep(dep_spec(
+                "dep::util::make::{{closure}}",
+                U32_TY,
+                U32_TY,
+                42,
+                false,
+                "dep_intern_v1",
+            )),
+            "closure external dep must fail closed on body edits"
+        );
+
+        // 5. `Static` external dep fails closed on semantic hash edits.
+        let mut static_v1 = synthetic_summary_item(
+            "dep$util$helper",
+            "dep",
+            "dep::util::STATIC_VAL",
+            &[],
+            Hash128::of(b"static-v1"),
+        );
+        static_v1.kind = ItemKind::Static;
+        let mut static_v2 = synthetic_summary_item(
+            "dep$util$helper",
+            "dep",
+            "dep::util::STATIC_VAL",
+            &[],
+            Hash128::of(b"static-v2"),
+        );
+        static_v2.kind = ItemKind::Static;
+        assert_ne!(
+            key_with_dep(static_v1),
+            key_with_dep(static_v2),
+            "static external dep must fail closed on semantic hash edits"
+        );
     }
 }

@@ -24,7 +24,7 @@ use rcgjs_object::jir::hash::{Hash128, Hasher128};
 
 use crate::item::{FlatZombie, ItemKind, ItemMap, JsName, ZombieKind};
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 3;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 4;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
@@ -156,7 +156,7 @@ pub(crate) struct ProgramStrProvHint {
 /// prior Stage 1 proof of `fat_str = true` under `context_key`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StrProvWitnessSet {
-    pub(crate) entries: Vec<Vec<(String, u8, Hash128)>>,
+    pub(crate) entries: Vec<Vec<(String, u32, Hash128)>>,
 }
 
 // Tuple wire shapes serialized via `postcard` without requiring `serde` directly in `jsc-link`.
@@ -187,7 +187,7 @@ type WirePartition = (
 );
 type WireMeta = (u32, Hash128, bool, bool, bool, bool, bool);
 type WireStrProvHint = (u32, Hash128, bool);
-type WireStrProvWitnessSet = (u32, Hash128, Vec<Vec<(String, u8, Hash128)>>);
+type WireStrProvWitnessSet = (u32, Hash128, Vec<Vec<(String, u32, Hash128)>>);
 
 /// Content-addressed disk cache rooted at a single directory.
 #[derive(Clone, Debug)]
@@ -488,9 +488,9 @@ impl PartitionCache {
     pub(crate) fn record_strprov_witnesses(
         &self,
         context_key: Hash128,
-        new_entries: Vec<Vec<(String, u8, Hash128)>>,
+        new_entries: Vec<Vec<(String, u32, Hash128)>>,
     ) -> io::Result<()> {
-        let mut merged: Vec<Vec<(String, u8, Hash128)>> = Vec::new();
+        let mut merged: Vec<Vec<(String, u32, Hash128)>> = Vec::new();
         for entry in new_entries {
             if !entry.is_empty() && !merged.contains(&entry) {
                 merged.push(entry);
@@ -785,8 +785,8 @@ mod tests {
         assert_eq!(cache.read_strprov_witnesses(ctx), None);
 
         let w1 = vec![
-            ("app".to_owned(), 1u8, Hash128::of(b"p1")),
-            ("core".to_owned(), 2u8, Hash128::of(b"p2")),
+            ("app".to_owned(), 1u32, Hash128::of(b"p1")),
+            ("core".to_owned(), 0x8000_0002u32, Hash128::of(b"p2")),
         ];
         cache
             .record_strprov_witnesses(ctx, vec![w1.clone()])
@@ -799,7 +799,7 @@ mod tests {
         for i in 0..(MAX_STRPROV_WITNESSES + 4) {
             batch.push(vec![(
                 format!("crate_{i}"),
-                (i % 16) as u8,
+                (i % 64) as u32,
                 Hash128::of(&i.to_le_bytes()),
             )]);
         }

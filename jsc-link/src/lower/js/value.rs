@@ -37,7 +37,7 @@ const MIN_SIZE_CLONED_STRUCT_LIVE_FIELDS: usize = 6;
 
 /// Prefix of synthesized per-type deep-clone helpers for large enums and (in `ReleaseSize`)
 /// medium deep-cloning enums and large deep-cloning structs.
-const LARGE_ENUM_CLONE_PREFIX: &str = "$__mires_clone_";
+pub const LARGE_ENUM_CLONE_PREFIX: &str = "$__mires_clone_";
 
 /// Outlining policy for structural deep clones in [`clone_expr_with_policy`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2377,22 +2377,16 @@ fn build_clone_helper_lowering(
     }
 }
 
-/// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
-/// referenced by `referenced` that is not already in `existing`, using only `reachable` items'
-/// specialized `TypeTable`s (never unreachable items whose `Interns` were not rewritten by
-/// `plan::enum_repr::specialize_table`).
-pub fn needed_enum_clone_lowerings_with_pod_flat(
+fn needed_enum_clone_lowerings_inner(
     work_table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     referenced: &BTreeSet<JsName>,
-    existing: &BTreeSet<JsName>,
+    is_existing: impl Fn(&JsName) -> bool,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
     let mut queue: VecDeque<JsName> = referenced
         .iter()
-        .filter(|name| {
-            !existing.contains(*name) && name.as_str().starts_with(LARGE_ENUM_CLONE_PREFIX)
-        })
+        .filter(|name| !is_existing(name) && name.as_str().starts_with(LARGE_ENUM_CLONE_PREFIX))
         .cloned()
         .collect();
     if queue.is_empty() {
@@ -2425,7 +2419,7 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
     let mut emitted: BTreeSet<JsName> = BTreeSet::new();
     let mut out = Vec::new();
     while let Some(name) = queue.pop_front() {
-        if existing.contains(&name) || !emitted.insert(name.clone()) {
+        if is_existing(&name) || !emitted.insert(name.clone()) {
             continue;
         }
         let Some((ty, nested_clone, policy)) = parse_large_enum_clone_helper_name(name.as_str())
@@ -2441,7 +2435,7 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
             continue;
         };
         for r in &lowering.refs {
-            if !existing.contains(r)
+            if !is_existing(r)
                 && !emitted.contains(r)
                 && r.as_str().starts_with(LARGE_ENUM_CLONE_PREFIX)
             {
@@ -2451,6 +2445,45 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
         out.push((name, lowering));
     }
     out
+}
+
+/// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
+/// referenced by `referenced` that is not already in `existing`, using only `reachable` items'
+/// specialized `TypeTable`s (never unreachable items whose `Interns` were not rewritten by
+/// `plan::enum_repr::specialize_table`).
+#[cfg(test)]
+pub fn needed_enum_clone_lowerings_with_pod_flat(
+    work_table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    referenced: &BTreeSet<JsName>,
+    existing: &BTreeSet<JsName>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Vec<(JsName, crate::lower::LoweredItem)> {
+    needed_enum_clone_lowerings_inner(
+        work_table,
+        reachable,
+        referenced,
+        |name| existing.contains(name),
+        pod_flat,
+    )
+}
+
+/// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
+/// referenced by `referenced` that is not already present in `work_table`, checking
+/// `work_table.contains_key` directly so callers never have to clone all `work_table.keys()`.
+pub fn needed_enum_clone_lowerings_for_table(
+    work_table: &BTreeMap<JsName, LinkItem>,
+    candidate_items: &[JsName],
+    referenced: &BTreeSet<JsName>,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+) -> Vec<(JsName, crate::lower::LoweredItem)> {
+    needed_enum_clone_lowerings_inner(
+        work_table,
+        candidate_items,
+        referenced,
+        |name| work_table.contains_key(name),
+        pod_flat,
+    )
 }
 
 #[cfg(test)]
@@ -5082,6 +5115,147 @@ mod tests {
         assert!(
             deep_cloned.contains(".slice()"),
             "IIFE returning deep struct must still clone nested bytes field: {deep_cloned}"
+        );
+    }
+
+    #[test]
+    fn needed_enum_clone_lowerings_for_table_matches_with_pod_flat() {
+        use std::sync::Arc;
+
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
+        use crate::jir::summary::ItemSummary;
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let arr_ty = TypeId(2);
+        let inner_enum = TypeId(40);
+        let outer_enum = TypeId(41);
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_arr(arr_ty, u32_ty, 4));
+        let inner_desc = mk_int_tag_enum(
+            &mut interns,
+            inner_enum,
+            40,
+            &[
+                ("I0", &[("a", arr_ty)]),
+                ("I1", &[("b", u32_ty)]),
+                ("I2", &[]),
+                ("I3", &[]),
+                ("I4", &[]),
+                ("I5", &[]),
+                ("I6", &[]),
+                ("I7", &[]),
+                ("I8", &[]),
+            ],
+        );
+        interns.intern_type(inner_desc);
+        let outer_desc = mk_int_tag_enum(
+            &mut interns,
+            outer_enum,
+            41,
+            &[
+                ("O0", &[("inner", inner_enum)]),
+                ("O1", &[("b", u32_ty)]),
+                ("O2", &[]),
+                ("O3", &[]),
+                ("O4", &[]),
+                ("O5", &[]),
+                ("O6", &[]),
+                ("O7", &[]),
+                ("O8", &[]),
+            ],
+        );
+        interns.intern_type(outer_desc);
+
+        let fn_name = JsName::new("app$use_enums$h1".to_owned());
+        let summary = ItemSummary::synthetic_available(fn_name.clone(), None);
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        table.insert(
+            fn_name.clone(),
+            LinkItem {
+                name: fn_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "app::use_enums".to_owned(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_summary_with_interns(summary, Arc::new(interns)),
+            },
+        );
+
+        let nc = crate::lower::NestedClone::default();
+        let outer_helper = JsName::new(clone_helper_name(outer_enum, nc, ClonePolicy::Speed));
+        let inner_helper = JsName::new(clone_helper_name(inner_enum, nc, ClonePolicy::Speed));
+        let non_clone_ref = JsName::new("app$other$h2".to_owned());
+        let referenced = BTreeSet::from([outer_helper.clone(), non_clone_ref]);
+        let candidates = vec![fn_name];
+
+        let existing: BTreeSet<JsName> = table.keys().cloned().collect();
+        let expected = needed_enum_clone_lowerings_with_pod_flat(
+            &table,
+            &candidates,
+            &referenced,
+            &existing,
+            None,
+        );
+        let actual = needed_enum_clone_lowerings_for_table(&table, &candidates, &referenced, None);
+        assert_eq!(
+            actual.len(),
+            2,
+            "must synthesize outer and transitive inner helpers"
+        );
+        assert_eq!(actual.len(), expected.len());
+        for ((a_name, a_item), (e_name, e_item)) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a_name, e_name);
+            assert_eq!(a_item.refs, e_item.refs);
+            assert_eq!(
+                jsast::stmt_to_string(&a_item.decl),
+                jsast::stmt_to_string(&e_item.decl)
+            );
+        }
+
+        // When the inner helper is already present in `table`, both paths omit it identically.
+        table.insert(
+            inner_helper.clone(),
+            LinkItem {
+                name: inner_helper,
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "large enum clone helper".to_owned(),
+                crate_name: "generated".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::Synthesized,
+            },
+        );
+        let existing2: BTreeSet<JsName> = table.keys().cloned().collect();
+        let expected2 = needed_enum_clone_lowerings_with_pod_flat(
+            &table,
+            &candidates,
+            &referenced,
+            &existing2,
+            None,
+        );
+        let actual2 = needed_enum_clone_lowerings_for_table(&table, &candidates, &referenced, None);
+        assert_eq!(actual2.len(), 1);
+        assert_eq!(actual2[0].0, outer_helper);
+        assert_eq!(actual2[0].0, expected2[0].0);
+        assert_eq!(
+            jsast::stmt_to_string(&actual2[0].1.decl),
+            jsast::stmt_to_string(&expected2[0].1.decl)
         );
     }
 }

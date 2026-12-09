@@ -2,7 +2,8 @@
 //! transactional lowering with retry, and installation into the link item table.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::analysis::arena::ProgramBoundsFacts;
@@ -58,33 +59,46 @@ use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 /// declines in C would leave its callers printing calls in the old shape, which is a miscompile, so
 /// the run restarts from A with an **empty** plan. One retry is a fixed point — the empty plan
 /// touches nothing, so nothing it touched can decline.
+#[cfg(test)]
 pub(crate) fn run(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
 ) -> LaneRun {
+    let default_cgu = crate::link::partition::CguPartitionMap::default();
+    run_with_cgu(dcx, table, reachable, opts, &default_cgu)
+}
+
+pub(crate) fn run_with_cgu(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    cgu_map: &crate::link::partition::CguPartitionMap,
+) -> LaneRun {
     if opts.use_thin_lto() {
-        return run_thin_lto_lane(dcx, table, reachable, opts);
+        return run_thin_lto_lane_with_cgu(dcx, table, reachable, opts, cgu_map);
     }
     if let Some(cache_dir) = crate::link::partition::active_cache_dir(opts) {
-        return run_partitioned_baseline(dcx, table, reachable, opts, &cache_dir);
+        return run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, &cache_dir, cgu_map);
     }
     let fault = abi_fault();
     run_with_opts(dcx, table, reachable, opts, fault.as_deref())
 }
 
-pub(super) fn run_thin_lto_lane(
+pub(super) fn run_thin_lto_lane_with_cgu(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
+    cgu_map: &crate::link::partition::CguPartitionMap,
 ) -> LaneRun {
-    use crate::link::thin_lto::stage2::{run_thin_lto, ThinLtoItemOutcome};
+    use crate::link::thin_lto::stage2::{run_thin_lto_with_cgu, ThinLtoItemOutcome};
 
     let _lane_scope = crate::profile::scope("lane.total");
     let runner = DriverThinLtoRunner;
-    let res = run_thin_lto(dcx, table, reachable, opts, &runner);
+    let res = run_thin_lto_with_cgu(dcx, table, reachable, opts, cgu_map, &runner);
 
     let o = OGroup {
         inline: res.inline_stats,
@@ -179,29 +193,9 @@ struct DriverThinLtoRunner;
 impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
     fn build_indexes(
         &self,
-        table: &BTreeMap<JsName, LinkItem>,
-        summary_vtables: &BTreeMap<
-            (
-                rcgjs_object::jir::types::TypeId,
-                Option<rcgjs_object::jir::semantic::DefinitionId>,
-            ),
-            JsName,
-        >,
-        summary_drop_glues: &BTreeMap<rcgjs_object::jir::types::TypeId, JsName>,
+        input: crate::link::thin_lto::stage2::ThinLtoIndexInput<'_>,
     ) -> (ItemIndex, DropGlueIndex, VtableIndex) {
-        let (items, mut drop_glue) = item_index(table);
-        for (&ty, name) in summary_drop_glues {
-            drop_glue
-                .entry(ty)
-                .or_insert_with(|| name.as_str().to_owned());
-        }
-        let mut vtables = vtable_index(table);
-        for (&key, name) in summary_vtables {
-            vtables
-                .entry(key)
-                .or_insert_with(|| name.as_str().to_owned());
-        }
-        (items, drop_glue, vtables)
+        build_thin_lto_indexes(input)
     }
 
     fn build_funcs(
@@ -389,46 +383,41 @@ fn lower_thin_lto_batch(
     let mut added_items = false;
     let mut synthesized_names: BTreeSet<JsName> = BTreeSet::new();
 
-    let mut clone_referenced: BTreeSet<JsName> = lowered
-        .iter()
-        .filter_map(|(_, res, _, _)| res.as_ref().ok())
-        .flat_map(|lowering| lowering.refs.iter().cloned())
-        .collect();
-    for item in table.values() {
-        clone_referenced.extend(item.refs.iter().cloned());
-    }
-    let existing_names: BTreeSet<JsName> = table.keys().cloned().collect();
-    for (helper_name, helper_lowering) in
-        crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
-            table,
-            miss_offered,
-            &clone_referenced,
-            &existing_names,
-            Some(&empty_pod_flat),
-        )
-    {
-        defined.insert(helper_name.clone());
-        live.insert(helper_name.clone());
-        synthesized_names.insert(helper_name.clone());
-        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper_name.clone()) {
-            slot.insert(LinkItem {
-                name: helper_name.clone(),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: helper_lowering.refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "large enum clone helper".to_owned(),
-                crate_name: "generated".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            });
-            lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
-            added_items = true;
+    let clone_referenced = collect_missing_enum_clone_refs(&lowered, table);
+    if !clone_referenced.is_empty() {
+        for (helper_name, helper_lowering) in
+            crate::lower::js::value::needed_enum_clone_lowerings_for_table(
+                table,
+                miss_offered,
+                &clone_referenced,
+                Some(&empty_pod_flat),
+            )
+        {
+            defined.insert(helper_name.clone());
+            live.insert(helper_name.clone());
+            synthesized_names.insert(helper_name.clone());
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                table.entry(helper_name.clone())
+            {
+                slot.insert(LinkItem {
+                    name: helper_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: helper_lowering.refs.clone(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "large enum clone helper".to_owned(),
+                    crate_name: "generated".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: Default::default(),
+                });
+                lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+                added_items = true;
+            }
         }
     }
 
@@ -585,24 +574,7 @@ fn lower_thin_lto_batch(
     let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
     let run_post_opt = !PassGroup::PostOpt.is_disabled();
     let ascii_statics = if run_bstr_opt && !fat_str {
-        let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
-        for (_, res, _, _) in &lowered {
-            if let Ok(item) = res {
-                if let jsast::Stmt::Const(name, init) = &item.decl {
-                    let is_ascii_const = match init {
-                        jsast::Expr::Str(s) => s.is_ascii(),
-                        jsast::Expr::Array(elems) if elems.len() == 1 => {
-                            matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
-                        }
-                        _ => false,
-                    };
-                    if is_ascii_const {
-                        names.insert(name.clone());
-                    }
-                }
-            }
-        }
-        names
+        collect_ascii_statics_for_lowered(table, &lowered)
     } else {
         BTreeSet::new()
     };
@@ -832,6 +804,7 @@ fn lower_thin_lto_batch(
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_partitioned_baseline(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -839,9 +812,23 @@ pub(super) fn run_partitioned_baseline(
     opts: &Opts,
     cache_dir: &std::path::Path,
 ) -> LaneRun {
+    let default_cgu = crate::link::partition::CguPartitionMap::default();
+    run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, &default_cgu)
+}
+
+pub(super) fn run_partitioned_baseline_with_cgu(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    cache_dir: &std::path::Path,
+    cgu_map: &crate::link::partition::CguPartitionMap,
+) -> LaneRun {
     let _lane_scope = crate::profile::scope("lane.total");
     let runner = DriverBaselineRunner;
-    let res = crate::link::partition::run_baseline(dcx, table, reachable, opts, cache_dir, &runner);
+    let res = crate::link::partition::run_baseline_with_cgu(
+        dcx, table, reachable, opts, cache_dir, cgu_map, &runner,
+    );
     let mut outcomes = BTreeMap::new();
     for (name, outcome) in res.outcomes {
         let (class, disposition) = match outcome {
@@ -1068,19 +1055,9 @@ fn lower_partition_miss_batch(
     } = input;
 
     let miss_set: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
-    let (items_idx, drop_glue_idx) = item_index(table);
-    let vtables_idx = vtable_index(table);
+    let (mut items_idx, mut drop_glue_idx, mut vtables_idx, core_crate_ids) =
+        build_scoped_indexes_for_dev(table, live, miss_offered);
     let heap_state = HeapSnapshot::conservative_dev(plan.fat_str);
-    let ctx = Ctx {
-        opts,
-        items: &items_idx,
-        drop_glue: &drop_glue_idx,
-        vtables: &vtables_idx,
-        byte_views: heap_state.byte_views,
-        heap: &heap_state.heap,
-        fat_str: plan.fat_str,
-        track_panic_unwind: plan.track_panic_unwind,
-    };
 
     // Register helper names before Phase C and Stage 7 refusal validation.
     for helper in crate::lower::js::i64_pair::HELPER_NAMES {
@@ -1183,7 +1160,19 @@ fn lower_partition_miss_batch(
         all_funcs.retain(|name, _| fallback_set.contains(name));
         all_funcs
     } else {
-        let mut built = build_funcs(table, &fallback_offered, &ctx);
+        let mut built = {
+            let build_ctx = Ctx {
+                opts,
+                items: &items_idx,
+                drop_glue: &drop_glue_idx,
+                vtables: &vtables_idx,
+                byte_views: heap_state.byte_views,
+                heap: &heap_state.heap,
+                fat_str: plan.fat_str,
+                track_panic_unwind: plan.track_panic_unwind,
+            };
+            build_funcs(table, &fallback_offered, &build_ctx)
+        };
         let any_miss_type_id = built.iter().any(|(name, res)| {
             res.as_ref()
                 .ok()
@@ -1210,14 +1199,22 @@ fn lower_partition_miss_batch(
                     }
                 }
             }
+            if !extra_to_decode.is_empty() {
+                refresh_index_entries_for_names(
+                    table,
+                    &extra_to_decode,
+                    &core_crate_ids,
+                    &mut items_idx,
+                    &mut drop_glue_idx,
+                    &mut vtables_idx,
+                );
+            }
             if !helper_names.is_empty() {
-                let extra_ctx_items = item_index(table);
-                let extra_vtables = vtable_index(table);
                 let extra_ctx = Ctx {
                     opts,
-                    items: &extra_ctx_items.0,
-                    drop_glue: &extra_ctx_items.1,
-                    vtables: &extra_vtables,
+                    items: &items_idx,
+                    drop_glue: &drop_glue_idx,
+                    vtables: &vtables_idx,
                     byte_views: heap_state.byte_views,
                     heap: &heap_state.heap,
                     fat_str: plan.fat_str,
@@ -1265,6 +1262,17 @@ fn lower_partition_miss_batch(
             live.insert(helper);
         }
     }
+
+    let ctx = Ctx {
+        opts,
+        items: &items_idx,
+        drop_glue: &drop_glue_idx,
+        vtables: &vtables_idx,
+        byte_views: heap_state.byte_views,
+        heap: &heap_state.heap,
+        fat_str: plan.fat_str,
+        track_panic_unwind: plan.track_panic_unwind,
+    };
 
     let (mut lowered, _retry) = if fallback_offered.is_empty() {
         (Vec::new(), false)
@@ -1318,46 +1326,41 @@ fn lower_partition_miss_batch(
     let mut added_items = false;
     let mut synthesized_names: BTreeSet<JsName> = BTreeSet::new();
 
-    let mut clone_referenced: BTreeSet<JsName> = lowered
-        .iter()
-        .filter_map(|(_, res, _, _)| res.as_ref().ok())
-        .flat_map(|lowering| lowering.refs.iter().cloned())
-        .collect();
-    for item in table.values() {
-        clone_referenced.extend(item.refs.iter().cloned());
-    }
-    let existing_names: BTreeSet<JsName> = table.keys().cloned().collect();
-    for (helper_name, helper_lowering) in
-        crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
-            table,
-            miss_offered,
-            &clone_referenced,
-            &existing_names,
-            Some(&empty_pod_flat),
-        )
-    {
-        defined.insert(helper_name.clone());
-        live.insert(helper_name.clone());
-        synthesized_names.insert(helper_name.clone());
-        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper_name.clone()) {
-            slot.insert(LinkItem {
-                name: helper_name.clone(),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: helper_lowering.refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "large enum clone helper".to_owned(),
-                crate_name: "generated".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            });
-            lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
-            added_items = true;
+    let clone_referenced = collect_missing_enum_clone_refs(&lowered, table);
+    if !clone_referenced.is_empty() {
+        for (helper_name, helper_lowering) in
+            crate::lower::js::value::needed_enum_clone_lowerings_for_table(
+                table,
+                miss_offered,
+                &clone_referenced,
+                Some(&empty_pod_flat),
+            )
+        {
+            defined.insert(helper_name.clone());
+            live.insert(helper_name.clone());
+            synthesized_names.insert(helper_name.clone());
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                table.entry(helper_name.clone())
+            {
+                slot.insert(LinkItem {
+                    name: helper_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: helper_lowering.refs.clone(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "large enum clone helper".to_owned(),
+                    crate_name: "generated".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: Default::default(),
+                });
+                lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+                added_items = true;
+            }
         }
     }
 
@@ -2419,8 +2422,7 @@ impl<'a> LaneSession<'a> {
         let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
         // Every item of the program by its semantic identity: what the host lowering resolves a
         // closure body's name and arity through (`lower/js/host.rs`).
-        let (items, drop_glue) = item_index(table);
-        let vtables = vtable_index(table);
+        let (items, drop_glue, vtables) = item_and_vtable_index_full(table);
         let original_names = offered(table, reachable, opts);
         let names = original_names.clone();
 
@@ -3607,43 +3609,51 @@ impl LaneCore<'_> {
             || fat_region.has_added_items();
         // Synthesize deduplicated deep-clone helpers for large enums BEFORE `hoist_consts::run`
         // so internal tag encoding and BigInt hoisting process them in lockstep with callers.
-        let mut clone_referenced: BTreeSet<JsName> = lowered
-            .iter()
-            .filter_map(|(_, res, _, _)| res.as_ref().ok())
-            .flat_map(|lowering| lowering.refs.iter().cloned())
-            .collect();
+        let mut clone_referenced = collect_missing_enum_clone_refs(lowered, self.table);
+        let clone_prefix = crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX;
         for item in self.table.values() {
-            clone_referenced.extend(item.refs.iter().cloned());
+            if item.refs.is_empty() {
+                continue;
+            }
+            for r in item
+                .refs
+                .range::<str, _>(str_range_from(clone_prefix))
+                .take_while(|r| r.as_str().starts_with(clone_prefix))
+            {
+                if !self.table.contains_key(r) {
+                    clone_referenced.insert(r.clone());
+                }
+            }
         }
-        let existing_names: BTreeSet<JsName> = self.table.keys().cloned().collect();
-        for (helper_name, helper_lowering) in
-            crate::lower::js::value::needed_enum_clone_lowerings_with_pod_flat(
-                self.table,
-                self.reachable,
-                &clone_referenced,
-                &existing_names,
-                Some(self.indexes.pod_flat()),
-            )
-        {
-            let inserted = self.try_insert_generated_item(LinkItem {
-                name: helper_name.clone(),
-                kind: ItemKind::Fn,
-                js: String::new(),
-                refs: helper_lowering.refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "large enum clone helper".to_owned(),
-                crate_name: "generated".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            });
-            if inserted {
-                lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
-                added_items = true;
+        if !clone_referenced.is_empty() {
+            for (helper_name, helper_lowering) in
+                crate::lower::js::value::needed_enum_clone_lowerings_for_table(
+                    self.table,
+                    self.reachable,
+                    &clone_referenced,
+                    Some(self.indexes.pod_flat()),
+                )
+            {
+                let inserted = self.try_insert_generated_item(LinkItem {
+                    name: helper_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: helper_lowering.refs.clone(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: "large enum clone helper".to_owned(),
+                    crate_name: "generated".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: Default::default(),
+                });
+                if inserted {
+                    lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+                    added_items = true;
+                }
             }
         }
         // Synthesize shared module-level `const` bindings for pure immutable promoted constant
@@ -5305,76 +5315,1226 @@ fn abi_fault() -> Option<String> {
         .filter(|item| !item.is_empty())
 }
 
-/// Every item of the program by its [`crate::jir::ItemId`], with the JavaScript name and parameter
-/// shape a host lowering needs to spell a call to it.
-///
-/// The index is built once per lane pass, before any item is replaced, for the same reason
-/// `defined` is: the loop holds `&mut` on one item of the same table.
-pub(super) fn item_index(table: &BTreeMap<JsName, LinkItem>) -> (ItemIndex, DropGlueIndex) {
-    let mut index = ItemIndex::new();
-    let mut drop_glue = DropGlueIndex::new();
-    let (_, core_crate_ids) = crate::link::collect_panic_location_context(table);
-    for (name, item) in table {
-        let Some(summary) = item.jir.summary() else {
+fn str_range_from(prefix: &str) -> (Bound<&str>, Bound<&str>) {
+    (Bound::Included(prefix), Bound::Unbounded)
+}
+
+/// Collects only missing `$__mires_clone_*` helper references emitted by `lowered` (not already
+/// defined in `table`), avoiding full-table `item.refs` and `table.keys()` clones on warm edits.
+fn collect_missing_enum_clone_refs(
+    lowered: &[Lowered],
+    table: &BTreeMap<JsName, LinkItem>,
+) -> BTreeSet<JsName> {
+    let prefix = crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX;
+    let mut out = BTreeSet::new();
+    for (_, res, _, _) in lowered {
+        let Ok(lowering) = res else { continue };
+        if lowering.refs.is_empty() {
+            continue;
+        }
+        for r in lowering
+            .refs
+            .range::<str, _>(str_range_from(prefix))
+            .take_while(|r| r.as_str().starts_with(prefix))
+        {
+            if !table.contains_key(r) {
+                out.insert(r.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Collects module-level immutable ASCII string/slot const names relevant to `lowered` items,
+/// probing only referenced `Const`/`Static` table entries on small miss batches instead of
+/// scanning the entire link table.
+fn collect_ascii_statics_for_lowered(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &[Lowered],
+) -> BTreeSet<String> {
+    let any_rt_user = lowered.iter().any(|(_, res, _, _)| {
+        res.as_ref()
+            .is_ok_and(|item| item.refs.contains(crate::link::SHIM_NAMESPACE))
+    });
+    if !any_rt_user {
+        return BTreeSet::new();
+    }
+    let mut names = if lowered.len().saturating_mul(8) < table.len() {
+        let mut candidates: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for (_, res, _, _) in lowered {
+            let Ok(item) = res else { continue };
+            if !item.refs.contains(crate::link::SHIM_NAMESPACE) {
+                continue;
+            }
+            for r in &item.refs {
+                if candidates.contains_key(r) {
+                    continue;
+                }
+                let Some(target) = table.get(r) else {
+                    continue;
+                };
+                if !matches!(target.kind, ItemKind::Const | ItemKind::Static) {
+                    continue;
+                }
+                let js = target.code().trim();
+                if !js.starts_with("const ") {
+                    continue;
+                }
+                candidates.insert(
+                    r.clone(),
+                    LinkItem {
+                        name: r.clone(),
+                        kind: target.kind,
+                        js: js.to_owned(),
+                        refs: BTreeSet::new(),
+                        zombies: Vec::new(),
+                        linkage: Linkage::internal(),
+                        debug_path: String::new(),
+                        crate_name: String::new(),
+                        synthesized: None,
+                        map: ItemMap::default(),
+                        dts: None,
+                        optimization: Default::default(),
+                        allocator_provider: Default::default(),
+                        jir: Default::default(),
+                    },
+                );
+            }
+        }
+        if candidates.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::link::hoist_consts::collect_ascii_const_names(&candidates)
+        }
+    } else {
+        crate::link::hoist_consts::collect_ascii_const_names(table)
+    };
+    for (_, res, _, _) in lowered {
+        if let Ok(item) = res {
+            if let jsast::Stmt::Const(name, init) = &item.decl {
+                let is_ascii_const = match init {
+                    jsast::Expr::Str(s) => s.is_ascii(),
+                    jsast::Expr::Array(elems) if elems.len() == 1 => {
+                        matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
+                    }
+                    _ => false,
+                };
+                if is_ascii_const {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+const SCOPED_INDEX_MIN_TABLE: usize = 1_024;
+
+fn use_scoped_indexes(table_len: usize, work_len: usize) -> bool {
+    table_len > SCOPED_INDEX_MIN_TABLE && work_len.saturating_mul(8) < table_len
+}
+
+#[derive(Default)]
+struct BodyIndexNeeds<'a> {
+    item_ids: BTreeSet<rcgjs_object::jir::semantic::ItemId>,
+    direct_link_names: BTreeSet<&'a str>,
+    needs_vtable: bool,
+    needs_drop_glue: bool,
+}
+
+fn record_direct_ref<'a>(
+    direct: rcgjs_object::jir::semantic::DirectItemRef,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    needs.item_ids.insert(direct.item);
+    if let Some(link_name) = interns.and_then(|i| i.str(direct.link_name)) {
+        needs.direct_link_names.insert(link_name);
+    }
+}
+
+fn record_fn_or_closure_ty<'a>(
+    interns: &'a rcgjs_object::jir::interns::Interns,
+    ty: rcgjs_object::jir::types::TypeId,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::ItemId;
+    use rcgjs_object::jir::types::TypeKind;
+    let peeled = interns.types.peeled(ty);
+    for candidate_ty in [ty, peeled] {
+        let Some(desc) = interns.types.get(candidate_ty) else {
             continue;
         };
-        let Some(id) = summary.key.item else {
-            continue;
-        };
-        let abi = summary.abi().unwrap_or_default();
-        let caller_location_def = item
-            .jir
-            .body()
-            .zip(item.jir.interns())
-            .and_then(|(body, interns)| crate::link::item_caller_location_def(body, interns));
-        let is_zst_closure_receiver = item
-            .jir
-            .body()
-            .and_then(crate::jir::Body::as_fn)
-            .and_then(|body| body.signature.arguments.first().copied())
-            .zip(item.jir.interns())
-            .is_some_and(|(first, interns)| {
-                interns.types.is_zst(first)
-                    && matches!(
-                        crate::lower::js::value::kind(&interns.types, interns.types.peeled(first)),
-                        Some(crate::jir::types::TypeKind::Closure { .. })
-                    )
-            });
-        index.insert(
-            id,
-            ItemEntry {
-                name: name.as_str().to_owned(),
-                params: summary.abi().map(|abi| abi.parameters as usize),
-                result: item
-                    .jir
-                    .body()
-                    .and_then(crate::jir::Body::as_fn)
-                    .map(|body| body.signature.result),
-                arguments: item
-                    .jir
-                    .body()
-                    .and_then(crate::jir::Body::as_fn)
-                    .map(|body| body.signature.arguments.clone())
-                    .unwrap_or_default(),
-                caller_location: abi.caller_location,
-                caller_location_def,
-                is_core: core_crate_ids.contains(&id.definition.crate_id),
-                is_zst_closure_receiver,
-                standard: match item.jir.body().and_then(crate::jir::Body::semantic) {
-                    Some(BodySemantic::Standard(operation)) => Some(operation),
-                    _ => None,
-                },
+        match &desc.kind {
+            TypeKind::Closure {
+                def,
+                fn_pointer_shim,
+                ..
+            } => {
+                needs.item_ids.insert(ItemId {
+                    definition: *def,
+                    instantiation: candidate_ty.0,
+                });
+                if let Some(shim) = fn_pointer_shim {
+                    record_direct_ref(*shim, Some(interns), needs);
+                }
+            }
+            TypeKind::FnDef { def, instance, .. } => {
+                needs.item_ids.insert(ItemId {
+                    definition: *def,
+                    instantiation: candidate_ty.0,
+                });
+                if let Some(direct) = instance {
+                    record_direct_ref(*direct, Some(interns), needs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_global_ref_needs<'a>(
+    target: &rcgjs_object::jir::semantic::GlobalReference,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::GlobalReference;
+    match target {
+        GlobalReference::Function(direct) => record_direct_ref(*direct, interns, needs),
+        GlobalReference::Static(_) | GlobalReference::Type(_) => {}
+    }
+}
+
+fn collect_const_tree_needs<'a>(
+    root: &rcgjs_object::jir::semantic::ConstTree,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::ConstTree;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+            ConstTree::Global { target, offset: _ } => {
+                collect_global_ref_needs(target, interns, needs);
+            }
+            ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+                stack.push(inner);
+            }
+            ConstTree::Aggregate(items)
+            | ConstTree::Slice(items)
+            | ConstTree::ConstSlot {
+                elements: items, ..
+            } => {
+                stack.extend(items.iter());
+            }
+            ConstTree::Variant { variant: _, fields } => {
+                stack.extend(fields.iter());
+            }
+        }
+    }
+}
+
+fn collect_operand_needs<'a>(
+    op: &rcgjs_object::jir::semantic::Operand,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::{Constant, OperandKind};
+    match &op.kind {
+        OperandKind::Copy(_) | OperandKind::Move(_) | OperandKind::RuntimeCheck(_) => {}
+        OperandKind::Constant(constant) => match constant {
+            Constant::ZeroSized | Constant::Scalar { .. } | Constant::String(_) => {}
+            Constant::Pointer { target, offset: _ } => {
+                collect_global_ref_needs(target, interns, needs);
+            }
+            Constant::Memory(tree) => collect_const_tree_needs(tree, interns, needs),
+        },
+    }
+}
+
+fn collect_rvalue_needs<'a>(
+    value: &rcgjs_object::jir::semantic::Rvalue,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::{CastKind, Rvalue};
+    match value {
+        Rvalue::Use(op)
+        | Rvalue::Repeat { value: op, .. }
+        | Rvalue::Unary { value: op, .. }
+        | Rvalue::WrapUnsafeBinder(op) => collect_operand_needs(op, interns, needs),
+        Rvalue::Cast {
+            kind,
+            value,
+            result: _,
+        } => {
+            if matches!(kind, CastKind::PointerCoercion) {
+                needs.needs_vtable = true;
+            }
+            collect_operand_needs(value, interns, needs);
+        }
+        Rvalue::Binary { op: _, left, right } => {
+            collect_operand_needs(left, interns, needs);
+            collect_operand_needs(right, interns, needs);
+        }
+        Rvalue::Aggregate {
+            kind: _,
+            result: _,
+            operands,
+        } => {
+            for op in operands {
+                collect_operand_needs(op, interns, needs);
+            }
+        }
+        Rvalue::Reference { .. }
+        | Rvalue::RawPointer { .. }
+        | Rvalue::Discriminant(_)
+        | Rvalue::CopyForDeref(_)
+        | Rvalue::Reborrow { .. } => {}
+    }
+}
+
+fn collect_stmt_needs<'a>(
+    kind: &rcgjs_object::jir::semantic::StatementKind,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::StatementKind;
+    match kind {
+        StatementKind::Assign {
+            destination: _,
+            value,
+        } => collect_rvalue_needs(value, interns, needs),
+        StatementKind::Assume(op) => collect_operand_needs(op, interns, needs),
+        StatementKind::CopyNonOverlapping {
+            source,
+            destination,
+            count,
+        } => {
+            collect_operand_needs(source, interns, needs);
+            collect_operand_needs(destination, interns, needs);
+            collect_operand_needs(count, interns, needs);
+        }
+        StatementKind::SetDiscriminant { .. }
+        | StatementKind::StorageLive(_)
+        | StatementKind::StorageDead(_)
+        | StatementKind::Nop => {}
+    }
+}
+
+fn collect_terminator_needs<'a>(
+    term: &rcgjs_object::jir::semantic::Terminator,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::{CallSemantic, Callee, DropGlue, HostPayload, Terminator};
+    use rcgjs_object::jir::types::TypeKind;
+    match term {
+        Terminator::Switch {
+            discriminant,
+            targets: _,
+            otherwise: _,
+        } => collect_operand_needs(discriminant, interns, needs),
+        Terminator::Call(call) => {
+            let mut is_host_call = false;
+            match &call.callee {
+                Callee::Direct(direct) => {
+                    record_direct_ref(*direct, interns, needs);
+                    if interns
+                        .and_then(|i| i.str(direct.link_name))
+                        .is_some_and(crate::lower::js::host::is_marker_name)
+                    {
+                        is_host_call = true;
+                    }
+                }
+                Callee::Indirect {
+                    function,
+                    signature: _,
+                } => collect_operand_needs(function, interns, needs),
+                Callee::Intrinsic {
+                    name: _,
+                    types: _,
+                    fallback,
+                } => {
+                    if let Some(direct) = fallback {
+                        record_direct_ref(*direct, interns, needs);
+                    }
+                }
+                Callee::Foreign { .. }
+                | Callee::Virtual { .. }
+                | Callee::Runtime { .. }
+                | Callee::Nop => {}
+            }
+            match &call.semantic {
+                CallSemantic::Host(payload) => {
+                    is_host_call = true;
+                    match payload {
+                        HostPayload::Marker {
+                            section: _,
+                            def: _,
+                            helpers,
+                        } => {
+                            for &(_, direct) in helpers {
+                                record_direct_ref(direct, interns, needs);
+                            }
+                        }
+                        HostPayload::Extern(_)
+                        | HostPayload::Block(_)
+                        | HostPayload::Map { .. } => {}
+                    }
+                }
+                CallSemantic::Ordinary
+                | CallSemantic::GlobalAllocator
+                | CallSemantic::RawParts
+                | CallSemantic::Standard(_) => {}
+            }
+            if is_host_call {
+                needs.needs_drop_glue = true;
+                if let Some(interns) = interns {
+                    for arg in &call.arguments {
+                        record_fn_or_closure_ty(interns, arg.ty, needs);
+                        if let Some(TypeKind::Reference { pointee, .. }) = interns
+                            .types
+                            .get(interns.types.peeled(arg.ty))
+                            .map(|d| &d.kind)
+                        {
+                            record_fn_or_closure_ty(interns, *pointee, needs);
+                        }
+                    }
+                }
+            }
+            for arg in &call.arguments {
+                collect_operand_needs(arg, interns, needs);
+            }
+        }
+        Terminator::Drop {
+            place: _,
+            target: _,
+            unwind: _,
+            replace: _,
+            async_drop: _,
+            glue,
+        } => match glue {
+            DropGlue::Direct(direct) => record_direct_ref(*direct, interns, needs),
+            DropGlue::None | DropGlue::Dynamic => {}
+        },
+        Terminator::Assert {
+            condition,
+            expected: _,
+            message,
+            target: _,
+            unwind: _,
+            track_caller: _,
+        } => {
+            collect_operand_needs(condition, interns, needs);
+            message.for_each_operand(|op| collect_operand_needs(op, interns, needs));
+        }
+        Terminator::Goto(_)
+        | Terminator::Return
+        | Terminator::Unreachable
+        | Terminator::UnwindResume
+        | Terminator::UnwindTerminate(_)
+        | Terminator::FalseEdge { .. }
+        | Terminator::FalseUnwind { .. } => {}
+    }
+}
+
+/// Exhaustively collects every `ItemId` (and `VtableIndex` / `DropGlueIndex` demand) that
+/// lowering, inlining, or devirtualization of `body` can query.
+fn collect_body_item_ids_and_needs<'a>(
+    body: &rcgjs_object::jir::semantic::Body,
+    interns: Option<&'a rcgjs_object::jir::interns::Interns>,
+    needs: &mut BodyIndexNeeds<'a>,
+) {
+    use rcgjs_object::jir::semantic::{Body, VtableMethod};
+    use rcgjs_object::jir::types::TypeKind;
+    match body {
+        Body::Function(func) => {
+            needs.item_ids.insert(func.item);
+            if let Some(interns) = interns {
+                for &arg_ty in &func.signature.arguments {
+                    if let Some(TypeKind::Reference { pointee, .. }) =
+                        interns.types.get(arg_ty).map(|d| &d.kind)
+                    {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(direct),
+                            ..
+                        }) = interns.types.get(*pointee).map(|d| &d.kind)
+                        {
+                            record_direct_ref(*direct, Some(interns), needs);
+                        }
+                    }
+                }
+            }
+            for block in &func.blocks {
+                for stmt in &block.statements {
+                    collect_stmt_needs(&stmt.kind, interns, needs);
+                }
+                collect_terminator_needs(&block.terminator, interns, needs);
+            }
+        }
+        Body::Static(stat) => {
+            needs.item_ids.insert(stat.item);
+            collect_const_tree_needs(&stat.init, interns, needs);
+        }
+        Body::Vtable(vtable) => {
+            needs.item_ids.insert(vtable.item);
+            if let Some(direct) = vtable.drop_in_place {
+                record_direct_ref(direct, interns, needs);
+            }
+            for method in &vtable.methods {
+                match method {
+                    VtableMethod::Method(direct) => record_direct_ref(*direct, interns, needs),
+                    VtableMethod::Vacant | VtableMethod::TraitVPtr(_) => {}
+                }
+            }
+        }
+    }
+}
+
+fn scan_item_for_core_ids(
+    item: &LinkItem,
+    auth_core: &mut BTreeSet<u64>,
+    named_core: &mut BTreeSet<u64>,
+) {
+    let Some(body) = item.jir.body() else {
+        return;
+    };
+    let crate_id = body.item().definition.crate_id;
+    if let Some(func) = body.as_fn() {
+        if matches!(
+            func.semantic,
+            BodySemantic::Standard(op) if crate::analysis::std_index::is_core_std_op(op)
+        ) {
+            auth_core.insert(crate_id);
+        }
+        for block in &func.blocks {
+            if let rcgjs_object::jir::semantic::Terminator::Call(call) = &block.terminator {
+                if let rcgjs_object::jir::semantic::CallSemantic::Standard(op) = call.semantic {
+                    if crate::analysis::std_index::is_core_std_op(op) {
+                        if let rcgjs_object::jir::semantic::Callee::Direct(callee_ref) =
+                            &call.callee
+                        {
+                            auth_core.insert(callee_ref.item.definition.crate_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if item.crate_name == "core" {
+        if let Some(interns) = item.jir.interns() {
+            let (origin_crate, _) = crate::lower::semantic_ops::item_origin_info(item, interns);
+            if origin_crate == "core" {
+                named_core.insert(crate_id);
+            }
+        }
+    }
+}
+
+fn discover_core_crate_ids_from_entries(entries: &[(&JsName, &LinkItem)]) -> BTreeSet<u64> {
+    let n = entries.len();
+    let threads = crate::par::num_threads();
+    if n > SCOPED_INDEX_MIN_TABLE && threads > 1 {
+        let n_chunks = (threads * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let ranges: Vec<std::ops::Range<usize>> = (0..n)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(n))
+            .collect();
+        let partials = crate::par::map(&ranges, |range| {
+            let mut auth = BTreeSet::new();
+            let mut named = BTreeSet::new();
+            for &(_, item) in &entries[range.clone()] {
+                scan_item_for_core_ids(item, &mut auth, &mut named);
+            }
+            (auth, named)
+        });
+        let mut auth_core = BTreeSet::new();
+        let mut named_core = BTreeSet::new();
+        for (auth, named) in partials {
+            auth_core.extend(auth);
+            named_core.extend(named);
+        }
+        if !auth_core.is_empty() {
+            auth_core
+        } else {
+            named_core
+        }
+    } else {
+        let mut auth_core = BTreeSet::new();
+        let mut named_core = BTreeSet::new();
+        for &(_, item) in entries {
+            scan_item_for_core_ids(item, &mut auth_core, &mut named_core);
+        }
+        if !auth_core.is_empty() {
+            auth_core
+        } else {
+            named_core
+        }
+    }
+}
+
+fn discover_core_crate_ids_full(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<u64> {
+    if table.len() <= SCOPED_INDEX_MIN_TABLE {
+        return crate::link::collect_panic_location_context(table).1;
+    }
+    if crate::par::num_threads() > 1 {
+        let entries: Vec<(&JsName, &LinkItem)> = table.iter().collect();
+        discover_core_crate_ids_from_entries(&entries)
+    } else {
+        let mut auth_core = BTreeSet::new();
+        let mut named_core = BTreeSet::new();
+        for item in table.values() {
+            scan_item_for_core_ids(item, &mut auth_core, &mut named_core);
+        }
+        if !auth_core.is_empty() {
+            auth_core
+        } else {
+            named_core
+        }
+    }
+}
+
+fn discover_core_crate_ids_fast<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    candidates: &mut Vec<(&'a JsName, &'a LinkItem)>,
+    seen_candidates: &mut BTreeSet<&'a JsName>,
+) -> BTreeSet<u64> {
+    let mut auth_core = BTreeSet::new();
+    let mut named_core = BTreeSet::new();
+    for &(_, item) in candidates.iter() {
+        scan_item_for_core_ids(item, &mut auth_core, &mut named_core);
+    }
+    if !auth_core.is_empty() {
+        let mut missing_cids: BTreeSet<u64> = auth_core
+            .iter()
+            .copied()
+            .filter(|cid| {
+                !candidates.iter().any(|(_, item)| {
+                    item.jir
+                        .summary()
+                        .and_then(|s| s.key.item)
+                        .is_some_and(|id| id.definition.crate_id == *cid)
+                })
+            })
+            .collect();
+        if !missing_cids.is_empty() {
+            for (k, item) in table
+                .range::<str, _>(str_range_from("core$"))
+                .take_while(|(k, _)| k.as_str().starts_with("core$"))
+            {
+                if let Some(id) = item.jir.summary().and_then(|s| s.key.item) {
+                    if missing_cids.remove(&id.definition.crate_id) {
+                        if seen_candidates.insert(k) {
+                            candidates.push((k, item));
+                        }
+                        if missing_cids.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return auth_core;
+    }
+
+    let mut core_summary_cids: BTreeSet<u64> = BTreeSet::new();
+    let mut saw_any_core_prefix = false;
+    let mut first_decoded_core: Option<(&'a JsName, &'a LinkItem)> = None;
+    for (k, item) in table
+        .range::<str, _>(str_range_from("core$"))
+        .take_while(|(k, _)| k.as_str().starts_with("core$"))
+    {
+        saw_any_core_prefix = true;
+        if item.crate_name == "core" {
+            if let Some(id) = item.jir.summary().and_then(|s| s.key.item) {
+                core_summary_cids.insert(id.definition.crate_id);
+            }
+        }
+        if item.jir.body().is_some() {
+            scan_item_for_core_ids(item, &mut auth_core, &mut named_core);
+            if item.crate_name == "core" && first_decoded_core.is_none() {
+                first_decoded_core = Some((k, item));
+            }
+        }
+    }
+    if let Some((k, item)) = first_decoded_core {
+        if seen_candidates.insert(k) {
+            candidates.push((k, item));
+        }
+    }
+    if !auth_core.is_empty() {
+        return auth_core;
+    }
+    if core_summary_cids.len() > 1
+        || named_core.len() > 1
+        || (!named_core.is_empty()
+            && !core_summary_cids.is_empty()
+            && named_core != core_summary_cids)
+        || !saw_any_core_prefix
+    {
+        return discover_core_crate_ids_full(table);
+    }
+    named_core
+}
+
+fn build_item_entry(
+    name: &JsName,
+    item: &LinkItem,
+    core_crate_ids: &BTreeSet<u64>,
+) -> Option<(rcgjs_object::jir::semantic::ItemId, ItemEntry)> {
+    let summary = item.jir.summary()?;
+    let id = summary.key.item?;
+    let abi = summary.abi().unwrap_or_default();
+    let caller_location_def = item
+        .jir
+        .body()
+        .zip(item.jir.interns())
+        .and_then(|(body, interns)| crate::link::item_caller_location_def(body, interns));
+    let is_zst_closure_receiver = item
+        .jir
+        .body()
+        .and_then(crate::jir::Body::as_fn)
+        .and_then(|body| body.signature.arguments.first().copied())
+        .zip(item.jir.interns())
+        .is_some_and(|(first, interns)| {
+            interns.types.is_zst(first)
+                && matches!(
+                    crate::lower::js::value::kind(&interns.types, interns.types.peeled(first)),
+                    Some(crate::jir::types::TypeKind::Closure { .. })
+                )
+        });
+    Some((
+        id,
+        ItemEntry {
+            name: name.as_str().to_owned(),
+            params: summary.abi().map(|abi| abi.parameters as usize),
+            result: item
+                .jir
+                .body()
+                .and_then(crate::jir::Body::as_fn)
+                .map(|body| body.signature.result),
+            arguments: item
+                .jir
+                .body()
+                .and_then(crate::jir::Body::as_fn)
+                .map(|body| body.signature.arguments.clone())
+                .unwrap_or_default(),
+            caller_location: abi.caller_location,
+            caller_location_def,
+            is_core: core_crate_ids.contains(&id.definition.crate_id),
+            is_zst_closure_receiver,
+            standard: match item.jir.body().and_then(crate::jir::Body::semantic) {
+                Some(BodySemantic::Standard(operation)) => Some(operation),
+                _ => None,
             },
+        },
+    ))
+}
+
+fn insert_item_index_entry(
+    name: &JsName,
+    item: &LinkItem,
+    core_crate_ids: &BTreeSet<u64>,
+    items: &mut ItemIndex,
+    drop_glue: &mut DropGlueIndex,
+    vtables: &mut VtableIndex,
+) {
+    if let Some((id, entry)) = build_item_entry(name, item, core_crate_ids) {
+        items.insert(id, entry);
+    }
+    if let Some(BodySemantic::DropGlue { ty, .. }) =
+        item.jir.body().and_then(crate::jir::Body::semantic)
+    {
+        drop_glue.insert(ty, name.as_str().to_owned());
+    }
+    if let Some(vtable) = item.jir.body().and_then(crate::jir::Body::as_vtable) {
+        vtables.insert(
+            (vtable.concrete, vtable.trait_ref),
+            name.as_str().to_owned(),
         );
-        // A body that says it IS a type's drop glue is how a host lowering names the glue of a
-        // closure or a future it hands to the runtime (`lower/js/host.rs`).
+    }
+}
+
+fn refresh_index_entries_for_names(
+    table: &BTreeMap<JsName, LinkItem>,
+    names: &[JsName],
+    core_crate_ids: &BTreeSet<u64>,
+    items: &mut ItemIndex,
+    drop_glue: &mut DropGlueIndex,
+    vtables: &mut VtableIndex,
+) {
+    for name in names {
+        if let Some((k, item)) = table.get_key_value(name) {
+            insert_item_index_entry(k, item, core_crate_ids, items, drop_glue, vtables);
+        }
+    }
+}
+
+fn push_candidate<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    name: &JsName,
+    seen: &mut BTreeSet<&'a JsName>,
+    out: &mut Vec<(&'a JsName, &'a LinkItem)>,
+) -> Option<(&'a JsName, &'a LinkItem)> {
+    let (k, item) = table.get_key_value(name)?;
+    if seen.insert(k) {
+        out.push((k, item));
+    }
+    Some((k, item))
+}
+
+struct ScopedIndexes {
+    items: ItemIndex,
+    drop_glue: DropGlueIndex,
+    vtables: VtableIndex,
+    core_crate_ids: BTreeSet<u64>,
+    needs_vtable: bool,
+    needs_drop_glue: bool,
+}
+
+fn build_scoped_indexes_inner(
+    table: &BTreeMap<JsName, LinkItem>,
+    work_names: &[JsName],
+    extra_seed_names: Option<&BTreeSet<JsName>>,
+) -> ScopedIndexes {
+    let mut candidates: Vec<(&JsName, &LinkItem)> =
+        Vec::with_capacity(work_names.len().saturating_mul(4));
+    let mut seen_candidates: BTreeSet<&JsName> = BTreeSet::new();
+
+    for name in work_names {
+        let Some((_, item)) = push_candidate(table, name, &mut seen_candidates, &mut candidates)
+        else {
+            continue;
+        };
+        for dep in &item.refs {
+            if let Some((_, dep_item)) =
+                push_candidate(table, dep, &mut seen_candidates, &mut candidates)
+            {
+                if matches!(
+                    dep_item.kind,
+                    ItemKind::Vtable | ItemKind::Static | ItemKind::Const
+                ) {
+                    for hop in &dep_item.refs {
+                        push_candidate(table, hop, &mut seen_candidates, &mut candidates);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(seeds) = extra_seed_names {
+        for seed in seeds {
+            if let Some((_, seed_item)) =
+                push_candidate(table, seed, &mut seen_candidates, &mut candidates)
+            {
+                for dep in &seed_item.refs {
+                    push_candidate(table, dep, &mut seen_candidates, &mut candidates);
+                }
+            }
+        }
+    }
+    // Include decoded `core$panic$` items (e.g. `core::panic::Location::caller`) so
+    // `caller_location_def` and `core` crate identity stay intact for panic-location keys.
+    for (k, item) in table
+        .range::<str, _>(str_range_from("core$panic$"))
+        .take_while(|(k, _)| k.as_str().starts_with("core$panic$"))
+    {
+        if item.jir.body().is_some() && seen_candidates.insert(k) {
+            candidates.push((k, item));
+        }
+    }
+
+    let core_crate_ids = discover_core_crate_ids_fast(table, &mut candidates, &mut seen_candidates);
+    if !core_crate_ids.is_empty() {
+        let mut missing_core_cids: BTreeSet<u64> = core_crate_ids
+            .iter()
+            .copied()
+            .filter(|cid| {
+                !candidates.iter().any(|(_, item)| {
+                    item.jir
+                        .summary()
+                        .and_then(|s| s.key.item)
+                        .is_some_and(|id| id.definition.crate_id == *cid)
+                })
+            })
+            .collect();
+        if !missing_core_cids.is_empty() {
+            for (k, item) in table {
+                if let Some(id) = item.jir.summary().and_then(|s| s.key.item) {
+                    if missing_core_cids.remove(&id.definition.crate_id) {
+                        if seen_candidates.insert(k) {
+                            candidates.push((k, item));
+                        }
+                        if missing_core_cids.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut items = ItemIndex::new();
+    let mut drop_glue = DropGlueIndex::new();
+    let mut vtables = VtableIndex::new();
+    for &(name, item) in &candidates {
+        insert_item_index_entry(
+            name,
+            item,
+            &core_crate_ids,
+            &mut items,
+            &mut drop_glue,
+            &mut vtables,
+        );
+    }
+
+    let mut needs = BodyIndexNeeds::default();
+    for name in work_names {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if let Some(body) = item.jir.body() {
+            collect_body_item_ids_and_needs(body, item.jir.interns(), &mut needs);
+        }
+    }
+    for &(_, item) in &candidates {
+        if let Some(body) = item.jir.body() {
+            if body.is_vtable() {
+                collect_body_item_ids_and_needs(body, item.jir.interns(), &mut needs);
+            }
+        }
+    }
+
+    for &link_name in &needs.direct_link_names {
+        if let Some((k, item)) = table.get_key_value(link_name) {
+            if seen_candidates.insert(k) {
+                insert_item_index_entry(
+                    k,
+                    item,
+                    &core_crate_ids,
+                    &mut items,
+                    &mut drop_glue,
+                    &mut vtables,
+                );
+            }
+        }
+    }
+
+    // Fail-closed fallback: scan `table` only for any referenced `ItemId` still absent from
+    // `items` (e.g. a closure `ItemId` or an item missing from `item.refs`).
+    let missing_ids: HashSet<rcgjs_object::jir::semantic::ItemId> = needs
+        .item_ids
+        .into_iter()
+        .filter(|id| !items.contains_key(id))
+        .collect();
+    if !missing_ids.is_empty() {
+        for (name, item) in table {
+            let Some(id) = item.jir.summary().and_then(|s| s.key.item) else {
+                continue;
+            };
+            if missing_ids.contains(&id) {
+                insert_item_index_entry(
+                    name,
+                    item,
+                    &core_crate_ids,
+                    &mut items,
+                    &mut drop_glue,
+                    &mut vtables,
+                );
+            }
+        }
+    }
+
+    if items.is_empty() {
+        for (name, item) in table {
+            if item.jir.summary().and_then(|s| s.key.item).is_some() {
+                insert_item_index_entry(
+                    name,
+                    item,
+                    &core_crate_ids,
+                    &mut items,
+                    &mut drop_glue,
+                    &mut vtables,
+                );
+                break;
+            }
+        }
+    }
+
+    ScopedIndexes {
+        items,
+        drop_glue,
+        vtables,
+        core_crate_ids,
+        needs_vtable: needs.needs_vtable,
+        needs_drop_glue: needs.needs_drop_glue,
+    }
+}
+
+fn collect_decoded_drop_glues_into(
+    table: &BTreeMap<JsName, LinkItem>,
+    drop_glue: &mut DropGlueIndex,
+) {
+    for (name, item) in table {
         if let Some(BodySemantic::DropGlue { ty, .. }) =
             item.jir.body().and_then(crate::jir::Body::semantic)
         {
             drop_glue.insert(ty, name.as_str().to_owned());
         }
     }
-    (index, drop_glue)
+}
+
+fn collect_decoded_vtables_into(table: &BTreeMap<JsName, LinkItem>, vtables: &mut VtableIndex) {
+    for (name, item) in table {
+        if let Some(vtable) = item.jir.body().and_then(crate::jir::Body::as_vtable) {
+            vtables.insert(
+                (vtable.concrete, vtable.trait_ref),
+                name.as_str().to_owned(),
+            );
+        }
+    }
+}
+
+fn populate_dev_vtables_and_drop_glues(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    needs_vtable: bool,
+    needs_drop_glue: bool,
+    vtables: &mut VtableIndex,
+    drop_glue: &mut DropGlueIndex,
+) {
+    if !needs_vtable && !needs_drop_glue {
+        return;
+    }
+    let mut thin_vtables: Vec<(
+        (
+            rcgjs_object::jir::types::TypeId,
+            Option<rcgjs_object::jir::semantic::DefinitionId>,
+        ),
+        &JsName,
+    )> = Vec::new();
+    let mut thin_drop_glues: Vec<(rcgjs_object::jir::types::TypeId, &JsName)> = Vec::new();
+    for (name, item) in table {
+        if needs_vtable {
+            if let Some(vtable) = item.jir.body().and_then(crate::jir::Body::as_vtable) {
+                vtables.insert(
+                    (vtable.concrete, vtable.trait_ref),
+                    name.as_str().to_owned(),
+                );
+            } else if item.kind == ItemKind::Vtable {
+                if let Some(vfact) = item
+                    .jir
+                    .summary()
+                    .and_then(|s| s.thin())
+                    .and_then(|t| t.vtable_fact.as_ref())
+                {
+                    if live.contains(name) {
+                        thin_vtables.push(((vfact.concrete, vfact.trait_ref), name));
+                    }
+                }
+            }
+        }
+        if needs_drop_glue {
+            if let Some(BodySemantic::DropGlue { ty, .. }) =
+                item.jir.body().and_then(crate::jir::Body::semantic)
+            {
+                drop_glue.insert(ty, name.as_str().to_owned());
+            } else if let Some(ty) = item
+                .jir
+                .summary()
+                .and_then(|s| s.thin())
+                .and_then(|t| t.drop_glue_ty)
+            {
+                if live.contains(name) {
+                    thin_drop_glues.push((ty, name));
+                }
+            }
+        }
+    }
+    for (key, name) in thin_vtables {
+        vtables
+            .entry(key)
+            .or_insert_with(|| name.as_str().to_owned());
+    }
+    for (ty, name) in thin_drop_glues {
+        drop_glue
+            .entry(ty)
+            .or_insert_with(|| name.as_str().to_owned());
+    }
+}
+
+fn build_thin_lto_indexes(
+    input: crate::link::thin_lto::stage2::ThinLtoIndexInput<'_>,
+) -> (ItemIndex, DropGlueIndex, VtableIndex) {
+    let crate::link::thin_lto::stage2::ThinLtoIndexInput {
+        table,
+        work_names,
+        cha_vtable_names,
+        summary_vtables,
+        summary_drop_glues,
+        any_missing_summary,
+    } = input;
+
+    if use_scoped_indexes(table.len(), work_names.len()) {
+        let mut scoped = build_scoped_indexes_inner(table, work_names, Some(cha_vtable_names));
+        if scoped.needs_drop_glue {
+            if any_missing_summary {
+                collect_decoded_drop_glues_into(table, &mut scoped.drop_glue);
+            }
+            for (&ty, name) in summary_drop_glues {
+                scoped
+                    .drop_glue
+                    .entry(ty)
+                    .or_insert_with(|| name.as_str().to_owned());
+            }
+        }
+        if scoped.needs_vtable {
+            if any_missing_summary {
+                collect_decoded_vtables_into(table, &mut scoped.vtables);
+            }
+            for (&key, name) in summary_vtables {
+                scoped
+                    .vtables
+                    .entry(key)
+                    .or_insert_with(|| name.as_str().to_owned());
+            }
+        }
+        return (scoped.items, scoped.drop_glue, scoped.vtables);
+    }
+
+    let (items, mut drop_glue, mut vtables) = item_and_vtable_index_full(table);
+    for (&ty, name) in summary_drop_glues {
+        drop_glue
+            .entry(ty)
+            .or_insert_with(|| name.as_str().to_owned());
+    }
+    for (&key, name) in summary_vtables {
+        vtables
+            .entry(key)
+            .or_insert_with(|| name.as_str().to_owned());
+    }
+    (items, drop_glue, vtables)
+}
+
+fn build_scoped_indexes_for_dev(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    miss_offered: &[JsName],
+) -> (ItemIndex, DropGlueIndex, VtableIndex, BTreeSet<u64>) {
+    if use_scoped_indexes(table.len(), miss_offered.len()) {
+        let mut scoped = build_scoped_indexes_inner(table, miss_offered, None);
+        populate_dev_vtables_and_drop_glues(
+            table,
+            live,
+            scoped.needs_vtable,
+            scoped.needs_drop_glue,
+            &mut scoped.vtables,
+            &mut scoped.drop_glue,
+        );
+        return (
+            scoped.items,
+            scoped.drop_glue,
+            scoped.vtables,
+            scoped.core_crate_ids,
+        );
+    }
+    item_and_vtable_index_full_with_core(table)
+}
+
+fn item_and_vtable_index_full_with_core(
+    table: &BTreeMap<JsName, LinkItem>,
+) -> (ItemIndex, DropGlueIndex, VtableIndex, BTreeSet<u64>) {
+    let n = table.len();
+    let threads = crate::par::num_threads();
+    if n > SCOPED_INDEX_MIN_TABLE && threads > 1 {
+        let entries: Vec<(&JsName, &LinkItem)> = table.iter().collect();
+        let core_crate_ids = discover_core_crate_ids_from_entries(&entries);
+        let n_chunks = (threads * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let ranges: Vec<std::ops::Range<usize>> = (0..n)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(n))
+            .collect();
+        let partials = crate::par::map(&ranges, |range| {
+            let mut chunk_items = Vec::new();
+            let mut chunk_drop_glue = Vec::new();
+            let mut chunk_vtables = Vec::new();
+            for &(name, item) in &entries[range.clone()] {
+                if let Some((id, entry)) = build_item_entry(name, item, &core_crate_ids) {
+                    chunk_items.push((id, entry));
+                }
+                if let Some(BodySemantic::DropGlue { ty, .. }) =
+                    item.jir.body().and_then(crate::jir::Body::semantic)
+                {
+                    chunk_drop_glue.push((ty, name.as_str().to_owned()));
+                }
+                if let Some(vtable) = item.jir.body().and_then(crate::jir::Body::as_vtable) {
+                    chunk_vtables.push((
+                        (vtable.concrete, vtable.trait_ref),
+                        name.as_str().to_owned(),
+                    ));
+                }
+            }
+            (chunk_items, chunk_drop_glue, chunk_vtables)
+        });
+        let mut items = ItemIndex::new();
+        let mut drop_glue = DropGlueIndex::new();
+        let mut vtables = VtableIndex::new();
+        for (chunk_items, chunk_drop_glue, chunk_vtables) in partials {
+            for (id, entry) in chunk_items {
+                items.insert(id, entry);
+            }
+            for (ty, name) in chunk_drop_glue {
+                drop_glue.insert(ty, name);
+            }
+            for (key, name) in chunk_vtables {
+                vtables.insert(key, name);
+            }
+        }
+        return (items, drop_glue, vtables, core_crate_ids);
+    }
+
+    let core_crate_ids = discover_core_crate_ids_full(table);
+    let mut items = ItemIndex::new();
+    let mut drop_glue = DropGlueIndex::new();
+    let mut vtables = VtableIndex::new();
+    for (name, item) in table {
+        insert_item_index_entry(
+            name,
+            item,
+            &core_crate_ids,
+            &mut items,
+            &mut drop_glue,
+            &mut vtables,
+        );
+    }
+    (items, drop_glue, vtables, core_crate_ids)
+}
+
+fn item_and_vtable_index_full(
+    table: &BTreeMap<JsName, LinkItem>,
+) -> (ItemIndex, DropGlueIndex, VtableIndex) {
+    let (items, drop_glue, vtables, _) = item_and_vtable_index_full_with_core(table);
+    (items, drop_glue, vtables)
+}
+
+/// Every item of the program by its [`crate::jir::ItemId`], with the JavaScript name and parameter
+/// shape a host lowering needs to spell a call to it.
+///
+/// The index is built once per lane pass, before any item is replaced, for the same reason
+/// `defined` is: the loop holds `&mut` on one item of the same table.
+#[cfg(test)]
+pub(super) fn item_index(table: &BTreeMap<JsName, LinkItem>) -> (ItemIndex, DropGlueIndex) {
+    let (items, drop_glue, _, _) = item_and_vtable_index_full_with_core(table);
+    (items, drop_glue)
 }
 
 /// Every vtable item of the program by the `(concrete type, principal trait)` pair it is the
@@ -5382,17 +6542,10 @@ pub(super) fn item_index(table: &BTreeMap<JsName, LinkItem>) -> (ItemIndex, Drop
 ///
 /// Built the same way and for the same reason as [`item_index`]: the vtable item itself is the
 /// authoritative mapping from `(concrete type, principal trait)` to its linked JS name.
+#[cfg(test)]
 pub(super) fn vtable_index(table: &BTreeMap<JsName, LinkItem>) -> VtableIndex {
     let mut index = VtableIndex::new();
-    for (name, item) in table {
-        let Some(vtable) = item.jir.body().and_then(crate::jir::Body::as_vtable) else {
-            continue;
-        };
-        index.insert(
-            (vtable.concrete, vtable.trait_ref),
-            name.as_str().to_owned(),
-        );
-    }
+    collect_decoded_vtables_into(table, &mut index);
     index
 }
 
@@ -5524,6 +6677,9 @@ fn prepare_commits(
     fat_str_opt_base: &FatStrOptCtx,
     lowered: Vec<Lowered>,
 ) -> Vec<PreparedCommit> {
+    if lowered.is_empty() {
+        return Vec::new();
+    }
     let needs_telemetry = opts.needs_lane_telemetry();
     let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
     let run_post_opt = !PassGroup::PostOpt.is_disabled();
@@ -5551,24 +6707,7 @@ fn prepare_commits(
         }
     }
     let ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
-        let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
-        for (_, res, _, _) in &lowered {
-            if let Ok(item) = res {
-                if let jsast::Stmt::Const(name, init) = &item.decl {
-                    let is_ascii_const = match init {
-                        jsast::Expr::Str(s) => s.is_ascii(),
-                        jsast::Expr::Array(elems) if elems.len() == 1 => {
-                            matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
-                        }
-                        _ => false,
-                    };
-                    if is_ascii_const {
-                        names.insert(name.clone());
-                    }
-                }
-            }
-        }
-        names
+        collect_ascii_statics_for_lowered(table, &lowered)
     } else {
         BTreeSet::new()
     };
@@ -7044,5 +8183,557 @@ mod phase_state_tests {
                 "touched declined function must fail closed"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture constructs core, referenced, unreferenced, vtable, and drop-glue items to compare scoped vs full index lookups"
+    )]
+    fn scoped_build_indexes_matches_full_including_unrefd_item_id_fallback() {
+        use std::collections::BTreeMap;
+
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{
+            read_object, write_object, ItemKind, JirItem, LinkItem, Linkage, ObjectIdentity,
+        };
+        use rcgjs_object::jir::interns::Interns;
+        use rcgjs_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable};
+        use rcgjs_object::jir::semantic::*;
+        use rcgjs_object::jir::types::*;
+        use rcgjs_object::jir::CallerLocation;
+
+        const U32: TypeId = TypeId(10);
+        const REF_U32: TypeId = TypeId(11);
+        const DYN_TRAIT: TypeId = TypeId(12);
+        const REF_DYN: TypeId = TypeId(13);
+
+        let trait_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 500,
+        };
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let add_types = |interns: &mut Interns| {
+            interns.intern_type(TypeDescriptor {
+                id: U32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: U32,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: REF_U32,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: U32,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: REF_U32,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: Some(PointerForm::Slot),
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: DYN_TRAIT,
+                name: None,
+                kind: TypeKind::Dynamic {
+                    principal: Some(trait_def),
+                    auto: Vec::new(),
+                },
+                layout: LayoutFacts::unsized_layout(0, align4),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: DYN_TRAIT,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: REF_DYN,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: DYN_TRAIT,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, align4),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: REF_DYN,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: Some(PointerForm::FatDyn),
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+        };
+
+        let make_origins = |item_path, body: &Body| {
+            let stmt_count: usize = body
+                .function_blocks()
+                .iter()
+                .map(|b| b.statements.len())
+                .sum();
+            let mk = |kind| Origin {
+                kind,
+                source: None,
+                local_name: None,
+                inline_stack: Vec::new(),
+            };
+            OriginTable {
+                origins: IndexVec::from(vec![
+                    mk(OriginKind::Statement),
+                    mk(OriginKind::Terminator),
+                    mk(OriginKind::Local),
+                ]),
+                statements: vec![OriginId(0); stmt_count],
+                terminators: IndexVec::from(vec![OriginId(1); body.function_blocks().len()]),
+                locals: IndexVec::from(vec![OriginId(2); body.function_locals().len()]),
+                item_path,
+                root: None,
+            }
+        };
+
+        let mk_id = |crate_id: u64, local_hash: u64| ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: u128::from(local_hash),
+        };
+        let leaf_fn = |item: ItemId, semantic: BodySemantic| {
+            Body::Function(FnBody {
+                item,
+                locals: IndexVec::from(vec![Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                }]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+                semantic,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 0,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            })
+        };
+
+        let core_id = mk_id(99, 1);
+        let refd_id = mk_id(1, 2);
+        let unrefd_id = mk_id(1, 3);
+        let unrelated_id = mk_id(2, 4);
+        let vt_id = mk_id(1, 5);
+        let vt_method_id = mk_id(1, 6);
+        let drop_glue_id = mk_id(1, 7);
+        let caller_plain_id = mk_id(1, 8);
+        let caller_rich_id = mk_id(1, 9);
+
+        let core_name = JsName::new("core$str$len$h1".to_owned());
+        let refd_name = JsName::new("app$refd$h2".to_owned());
+        let unrefd_name = JsName::new("app$unrefd$h3".to_owned());
+        let unrelated_name = JsName::new("other$unused$h4".to_owned());
+        let vt_name = JsName::new("app$vtable$h5".to_owned());
+        let vt_method_name = JsName::new("app$vt_method$h6".to_owned());
+        let drop_glue_name = JsName::new("app$drop_u32$h7".to_owned());
+        let caller_plain_name = JsName::new("app$caller_plain$h8".to_owned());
+        let caller_rich_name = JsName::new("app$caller_rich$h9".to_owned());
+
+        // Core object with an authenticated `StandardOperation::StrLen` body.
+        let core_bytes = {
+            let mut interns = Interns::new();
+            add_types(&mut interns);
+            let path = interns.intern_str("core::str::len");
+            let body = leaf_fn(core_id, BodySemantic::Standard(StandardOperation::StrLen));
+            let origins = make_origins(path, &body);
+            let item = rcgjs_object::item::JsItem::new_jir(
+                core_name,
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "core::str::len".to_owned(),
+                rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
+            write_object(
+                &[item],
+                "core",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        // App object with referenced, unreferenced (with missing alias link_name), unrelated,
+        // vtable, drop glue, and two callers (plain vs pointer-coercion + host).
+        let app_bytes = {
+            let mut interns = Interns::new();
+            add_types(&mut interns);
+            let refd_link = interns.intern_str(refd_name.as_str());
+            let missing_alias_link = interns.intern_str("app$missing_alias$h999");
+            let vt_method_link = interns.intern_str(vt_method_name.as_str());
+            let host_marker = interns.intern_str("new");
+
+            let mk_js = |interns: &mut Interns,
+                         name: &JsName,
+                         kind: ItemKind,
+                         refs: BTreeSet<JsName>,
+                         debug_path: &str,
+                         body: Body| {
+                let p = interns.intern_str(debug_path);
+                let origins = make_origins(p, &body);
+                rcgjs_object::item::JsItem::new_jir(
+                    name.clone(),
+                    kind,
+                    refs,
+                    Vec::new(),
+                    Linkage::internal(),
+                    debug_path.to_owned(),
+                    rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+                )
+            };
+
+            let caller_plain_body = Body::Function(FnBody {
+                item: caller_plain_id,
+                locals: IndexVec::from(vec![Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                }]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: refd_id,
+                                link_name: refd_link,
+                            }),
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: unrefd_id,
+                                link_name: missing_alias_link,
+                            }),
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            target: Some(BlockId(2)),
+                            unwind: Unwind::Continue,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: U32,
+                    abi: AbiSignature::default(),
+                },
+            });
+
+            let caller_rich_body = Body::Function(FnBody {
+                item: caller_rich_id,
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: REF_U32,
+                    },
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: REF_DYN,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(2),
+                                    projection: Vec::new(),
+                                    ty: REF_DYN,
+                                },
+                                value: Rvalue::Cast {
+                                    kind: CastKind::PointerCoercion,
+                                    value: Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(1),
+                                            projection: Vec::new(),
+                                            ty: REF_U32,
+                                        }),
+                                        ty: REF_U32,
+                                    },
+                                    result: REF_DYN,
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: refd_id,
+                                link_name: refd_link,
+                            }),
+                            semantic: CallSemantic::Host(HostPayload::Map {
+                                marker: host_marker,
+                            }),
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![REF_U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            });
+
+            let vt_body = Body::Vtable(VtableBody {
+                item: vt_id,
+                concrete: U32,
+                trait_ref: Some(trait_def),
+                drop_in_place: None,
+                size: 4,
+                align: align4,
+                methods: vec![VtableMethod::Method(DirectItemRef {
+                    item: vt_method_id,
+                    link_name: vt_method_link,
+                })],
+            });
+
+            let items = vec![
+                mk_js(
+                    &mut interns,
+                    &refd_name,
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    "app::refd",
+                    leaf_fn(refd_id, BodySemantic::Ordinary),
+                ),
+                mk_js(
+                    &mut interns,
+                    &unrefd_name,
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    "app::unrefd",
+                    leaf_fn(unrefd_id, BodySemantic::Ordinary),
+                ),
+                mk_js(
+                    &mut interns,
+                    &unrelated_name,
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    "other::unused",
+                    leaf_fn(unrelated_id, BodySemantic::Ordinary),
+                ),
+                mk_js(
+                    &mut interns,
+                    &vt_method_name,
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    "app::vt_method",
+                    leaf_fn(vt_method_id, BodySemantic::Ordinary),
+                ),
+                mk_js(
+                    &mut interns,
+                    &vt_name,
+                    ItemKind::Vtable,
+                    BTreeSet::from([vt_method_name]),
+                    "app::vtable",
+                    vt_body,
+                ),
+                mk_js(
+                    &mut interns,
+                    &drop_glue_name,
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    "app::drop_u32",
+                    leaf_fn(drop_glue_id, BodySemantic::drop_glue(U32)),
+                ),
+                // Deliberately omit `unrefd_name` from `refs` to exercise the fail-closed fallback.
+                mk_js(
+                    &mut interns,
+                    &caller_plain_name,
+                    ItemKind::Fn,
+                    BTreeSet::from([refd_name.clone()]),
+                    "app::caller_plain",
+                    caller_plain_body,
+                ),
+                mk_js(
+                    &mut interns,
+                    &caller_rich_name,
+                    ItemKind::Fn,
+                    BTreeSet::from([refd_name.clone()]),
+                    "app::caller_rich",
+                    caller_rich_body,
+                ),
+            ];
+            write_object(
+                &items,
+                "app",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for bytes in [&core_bytes, &app_bytes] {
+            let read = read_object(bytes)
+                .expect("valid object")
+                .expect("rcgjs object");
+            for mut item in read.items {
+                assert!(item.jir.decode().expect("decode"));
+                table.insert(item.name.clone(), item);
+            }
+        }
+        // Keep `unrefd_name` absent from `caller_plain.refs` after object decode.
+        table
+            .get_mut(&caller_plain_name)
+            .expect("caller_plain present")
+            .refs = BTreeSet::from([refd_name]);
+
+        let (full_items, full_drop_glue) = super::item_index(&table);
+        let full_vtables = super::vtable_index(&table);
+
+        let assert_entry_eq = |scoped: &super::ItemIndex, id: ItemId| {
+            let a = scoped.get(&id).expect("scoped index must contain item");
+            let e = full_items.get(&id).expect("full index must contain item");
+            assert_eq!(a.name, e.name);
+            assert_eq!(a.params, e.params);
+            assert_eq!(a.result, e.result);
+            assert_eq!(a.arguments, e.arguments);
+            assert_eq!(a.caller_location, e.caller_location);
+            assert_eq!(a.caller_location_def, e.caller_location_def);
+            assert_eq!(a.is_core, e.is_core);
+            assert_eq!(a.is_zst_closure_receiver, e.is_zst_closure_receiver);
+            assert_eq!(a.standard, e.standard);
+        };
+
+        // 1. Plain caller: finds referenced item, fail-closed unreferenced item, and core crate,
+        //    skips unrelated item, and reports no vtable / drop-glue demand.
+        let scoped_plain = super::build_scoped_indexes_inner(&table, &[caller_plain_name], None);
+        assert!(!scoped_plain.needs_vtable);
+        assert!(!scoped_plain.needs_drop_glue);
+        assert_entry_eq(&scoped_plain.items, caller_plain_id);
+        assert_entry_eq(&scoped_plain.items, refd_id);
+        assert_entry_eq(&scoped_plain.items, unrefd_id);
+        assert_entry_eq(&scoped_plain.items, core_id);
+        assert!(scoped_plain.items[&core_id].is_core);
+        assert!(!scoped_plain.items[&refd_id].is_core);
+        assert!(!scoped_plain.items.contains_key(&unrelated_id));
+
+        // 2. Pointer-coercion + host caller: detects vtable & drop-glue demand and matches full
+        //    vtable / drop-glue lookups once populated.
+        let mut scoped_rich = super::build_scoped_indexes_inner(&table, &[caller_rich_name], None);
+        assert!(scoped_rich.needs_vtable);
+        assert!(scoped_rich.needs_drop_glue);
+        assert_entry_eq(&scoped_rich.items, caller_rich_id);
+        assert_entry_eq(&scoped_rich.items, refd_id);
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        super::populate_dev_vtables_and_drop_glues(
+            &table,
+            &live,
+            scoped_rich.needs_vtable,
+            scoped_rich.needs_drop_glue,
+            &mut scoped_rich.vtables,
+            &mut scoped_rich.drop_glue,
+        );
+        assert_eq!(
+            scoped_rich.vtables.get(&(U32, Some(trait_def))),
+            full_vtables.get(&(U32, Some(trait_def)))
+        );
+        assert_eq!(scoped_rich.drop_glue.get(&U32), full_drop_glue.get(&U32));
     }
 }

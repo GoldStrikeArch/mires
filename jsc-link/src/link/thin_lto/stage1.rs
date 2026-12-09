@@ -24,12 +24,13 @@ use crate::jir::summary::{
     THIN_SUMMARY_FORMAT,
 };
 use crate::link::partition::{
-    self, cache::exe_fingerprint, needs_origins, partition_id_for, PartitionId,
+    self, cache::exe_fingerprint, needs_origins, partition_id_for_with_cgu, CguPartitionMap,
+    PartitionId,
 };
 use crate::opts::Opts;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v2\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v3\0";
 
 /// Upper bound on cross-partition callee bodies imported read-only into any single partition.
 const MAX_IMPORTS_PER_PARTITION: usize = 256;
@@ -110,23 +111,43 @@ pub(crate) struct ThinLtoPlan {
 }
 
 /// Stage 1 entry point: solves [`ThinLtoPlan`] solely from S2 summaries in
-/// `O(|reachable| + |edges|)`.
+/// `O(|reachable| + |edges|)` using fallback partitioning (without CGU provenance).
+#[cfg(test)]
 pub(crate) fn solve_stage1(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     opts: &Opts,
     bigint_prefix: Option<&str>,
 ) -> ThinLtoPlan {
-    solve_stage1_with_str_prov_mode(
+    solve_stage1_with_cgu(
+        table,
+        reachable,
+        opts,
+        bigint_prefix,
+        &CguPartitionMap::default(),
+    )
+}
+
+/// Stage 1 entry point using CGU-aligned partitioning from `cgu_map`.
+pub(crate) fn solve_stage1_with_cgu(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    bigint_prefix: Option<&str>,
+    cgu_map: &CguPartitionMap,
+) -> ThinLtoPlan {
+    solve_stage1_with_str_prov_mode_and_cgu(
         table,
         reachable,
         opts,
         bigint_prefix,
         str_provenance::env_mode(),
+        cgu_map,
     )
 }
 
 /// Deterministic Stage 1 entry point with an explicit [`StrProvenanceMode`].
+#[cfg(test)]
 pub(crate) fn solve_stage1_with_str_prov_mode(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -134,10 +155,29 @@ pub(crate) fn solve_stage1_with_str_prov_mode(
     bigint_prefix: Option<&str>,
     str_prov_mode: StrProvenanceMode,
 ) -> ThinLtoPlan {
+    solve_stage1_with_str_prov_mode_and_cgu(
+        table,
+        reachable,
+        opts,
+        bigint_prefix,
+        str_prov_mode,
+        &CguPartitionMap::default(),
+    )
+}
+
+/// Deterministic Stage 1 entry point with an explicit [`StrProvenanceMode`] and CGU partition map.
+pub(crate) fn solve_stage1_with_str_prov_mode_and_cgu(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &Opts,
+    bigint_prefix: Option<&str>,
+    str_prov_mode: StrProvenanceMode,
+    cgu_map: &CguPartitionMap,
+) -> ThinLtoPlan {
     let _scope = crate::profile::scope("thin_lto.stage1");
 
     let (entries, reach_index, has_missing_table_item) = build_reachable_index(table, reachable);
-    let (part_ids, part_items, item_part) = partition_dense_entries(&entries);
+    let (part_ids, part_items, item_part) = partition_dense_entries(&entries, cgu_map);
     let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
 
     let scan = scan_summaries_dense(
@@ -368,6 +408,7 @@ fn build_reachable_index<'a>(
 
 fn partition_dense_entries(
     entries: &[(&JsName, &LinkItem)],
+    cgu_map: &CguPartitionMap,
 ) -> (Vec<PartitionId>, Vec<Vec<u32>>, Vec<u32>) {
     let n = entries.len();
     let n_threads = crate::par::num_threads();
@@ -381,7 +422,7 @@ fn partition_dense_entries(
         let locals: Vec<BTreeMap<PartitionId, Vec<u32>>> = crate::par::map(&ranges, |range| {
             let mut local: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
             for (offset, &(_, item)) in entries[range.clone()].iter().enumerate() {
-                let pid = partition_id_for(item);
+                let pid = partition_id_for_with_cgu(item, cgu_map);
                 local
                     .entry(pid)
                     .or_default()
@@ -406,7 +447,7 @@ fn partition_dense_entries(
     } else {
         let mut combined: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
         for (idx, &(_, item)) in entries.iter().enumerate() {
-            let pid = partition_id_for(item);
+            let pid = partition_id_for_with_cgu(item, cgu_map);
             combined.entry(pid).or_default().push(idx as u32);
         }
         combined
@@ -1253,7 +1294,7 @@ fn compute_slice_full_key(ctx: &SliceBuildCtx<'_>, parts: &SliceKeyParts<'_>) ->
     hash_global_flags(&mut hasher, ctx.globals);
 
     hash_str(&mut hasher, &parts.pid.crate_name);
-    hasher.write(&[parts.pid.bucket]);
+    hasher.write(&parts.pid.bucket.to_le_bytes());
 
     // 1. Partition's own items (already sorted by `JsName`).
     hasher.write(&(parts.part_items.len() as u64).to_le_bytes());
@@ -1495,15 +1536,21 @@ fn hash_external_dep_item(
             hash_opt_abi(hasher, summary.abi());
             hash_opt_type_id(hasher, summary.thin().and_then(|thin| thin.drop_glue_ty));
 
-            // For non-inlined, non-stdlib functions carrying a matching `PhysicalSummary`, Stage 2
-            // callers observe ONLY interface facts (`key`, `abi`, `arguments`, `result`,
-            // `drop_glue_ty`, `crate_name`), never the callee's body. Omitting `semantic_hash`
-            // stops body-only edits from cascading misses to non-inlining callers. Statics,
-            // vtables, stdlib items (`BodySemantic::Standard` / `caller_location_def`), and items
-            // lacking a matching `PhysicalSummary` fail closed via `semantic_hash`.
+            // For non-inlined, non-stdlib, non-`#[track_caller]`, non-closure functions carrying a
+            // matching `PhysicalSummary`, Stage 2 callers observe ONLY interface facts (`key`,
+            // `abi`, `arguments`, `result`, `drop_glue_ty`, `crate_name`), never the callee's
+            // body. Omitting `semantic_hash` stops body-only edits from cascading misses to
+            // non-inlining callers. Statics, vtables, stdlib items (`BodySemantic::Standard`),
+            // `#[track_caller]` (`caller_location_def`), closures (`is_zst_closure_receiver`), and
+            // items lacking a matching `PhysicalSummary` fail closed via `semantic_hash`.
             let is_stdlib = matches!(dep.crate_name.as_str(), "std" | "mires_std")
                 || partition::is_core_or_alloc_item(dep, core_and_alloc_ids);
-            if dep.kind == ItemKind::Fn && has_body && !is_stdlib {
+            let is_plain_fn = dep.kind == ItemKind::Fn
+                && has_body
+                && !is_stdlib
+                && summary.abi().is_some_and(|abi| !abi.caller_location)
+                && !dep.debug_path.contains("{{closure}}");
+            if is_plain_fn {
                 if let Some(phys) = valid_physical(summary) {
                     hasher.write(&[1]);
                     hash_type_id(hasher, phys.result.ty);
@@ -3458,12 +3505,31 @@ mod tests {
             "body-only edit to non-inlined external Fn must not invalidate caller partition"
         );
 
-        // 2. ABI edit (`caller_location`) MUST invalidate caller's partition key.
-        let helper_loc =
+        // 2. ABI edit (`caller_location`) MUST invalidate caller's partition key, and subsequent
+        //    body edits to a `#[track_caller]` external dep fail closed.
+        let helper_loc_v1 =
             encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, true, InlineHint::Never);
+        let key_loc_v1 = solve(&caller, &helper_loc_v1).slices[&pid_a].full_key;
+        assert_ne!(key_loc_v1, key_a_v1);
+        let helper_loc_v2 =
+            encode_helper_fn_item(helper_id, 42, U32_TY, U32_TY, true, InlineHint::Never);
         assert_ne!(
-            solve(&caller, &helper_loc).slices[&pid_a].full_key,
-            key_a_v1
+            solve(&caller, &helper_loc_v2).slices[&pid_a].full_key,
+            key_loc_v1,
+            "#[track_caller] external dep must fail closed on body edits"
+        );
+
+        // 2b. Closure external dep fails closed on body edits.
+        let mut closure_v1 =
+            encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, false, InlineHint::Never);
+        closure_v1.debug_path = "crate_b::lib::make::{{closure}}".to_owned();
+        let mut closure_v2 =
+            encode_helper_fn_item(helper_id, 42, U32_TY, U32_TY, false, InlineHint::Never);
+        closure_v2.debug_path = "crate_b::lib::make::{{closure}}".to_owned();
+        assert_ne!(
+            solve(&caller, &closure_v1).slices[&pid_a].full_key,
+            solve(&caller, &closure_v2).slices[&pid_a].full_key,
+            "closure external dep must fail closed on body edits"
         );
 
         // 3. Result type edit (`u32 -> i32`) MUST invalidate caller's partition key.
