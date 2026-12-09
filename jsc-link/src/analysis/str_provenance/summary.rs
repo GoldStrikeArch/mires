@@ -41,13 +41,32 @@ impl<'a> SummaryTable<'a> {
     }
 
     #[inline]
-    fn idx_of(&self, name: &str) -> Option<usize> {
+    pub(super) fn idx_of(&self, name: &str) -> Option<usize> {
         self.name_to_idx.get(name).copied()
     }
 
     #[inline]
     pub(super) fn get(&self, name: &str) -> Option<&FuncSummary> {
         self.idx_of(name).map(|idx| &self.entries[idx])
+    }
+
+    #[inline]
+    pub(super) fn get_idx(&self, idx: usize) -> &FuncSummary {
+        &self.entries[idx]
+    }
+
+    pub(super) fn from_subset(entries: impl IntoIterator<Item = (&'a str, FuncSummary)>) -> Self {
+        let mut name_to_idx = HashMap::new();
+        let mut vec = Vec::new();
+        for (name, summary) in entries {
+            let idx = vec.len();
+            name_to_idx.insert(name, idx);
+            vec.push(summary);
+        }
+        Self {
+            name_to_idx,
+            entries: vec,
+        }
     }
 
     #[inline]
@@ -62,6 +81,49 @@ impl<'a> SummaryTable<'a> {
             idx
         });
     }
+}
+
+/// Extracts sorted, deduplicated direct callees and `CastKind::PointerCoercion` `FnDef` targets
+/// in `af`'s reachable blocks — the exact interprocedural edges read by `compute_all_summaries`.
+pub(super) fn collect_func_summary_deps<'a>(af: &ActiveFunc<'a>) -> (Vec<&'a str>, Vec<&'a str>) {
+    let ty_table = &af.interns.types;
+    let mut direct_callees: Vec<&'a str> = Vec::new();
+    let mut coerced_fns: Vec<&'a str> = Vec::new();
+    for &b_idx in af.facts.flow.reached_blocks() {
+        for op in af.func.blocks[b_idx].all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } => {
+                    if let Some(callee) = af.interns.str(*link_name) {
+                        direct_callees.push(callee);
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    ..
+                } => {
+                    if let Some(TypeKind::FnDef {
+                        instance: Some(inst),
+                        ..
+                    }) = value::kind(ty_table, ty_table.peeled(*from))
+                    {
+                        if let Some(target) = af.interns.str(inst.link_name) {
+                            coerced_fns.push(target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    direct_callees.sort_unstable();
+    direct_callees.dedup();
+    coerced_fns.sort_unstable();
+    coerced_fns.dedup();
+    (direct_callees, coerced_fns)
 }
 
 struct SummaryDependents {

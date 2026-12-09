@@ -1,6 +1,6 @@
 //! Cross-crate duplicate item merging and conflict autopsy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::diag::Sink;
 use crate::item::{JsName, LinkItem, CLEANUP_LOWERING_REQUIRED};
@@ -41,13 +41,20 @@ pub(super) fn dedup_with_rlib_start(
     rlib_start: usize,
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> BTreeMap<JsName, LinkItem> {
-    let mut table: BTreeMap<JsName, (LinkItem, bool)> = BTreeMap::new();
+    let mut slots: Vec<(Option<LinkItem>, bool)> = Vec::with_capacity(items.len());
+    let mut index_by_name: HashMap<JsName, usize> = HashMap::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
         let item_from_rlib = idx >= rlib_start;
-        let Some((existing, existing_from_rlib)) = table.get_mut(&item.name) else {
-            table.insert(item.name.clone(), (item, item_from_rlib));
+        let Some(&slot_idx) = index_by_name.get(&item.name) else {
+            let slot_idx = slots.len();
+            index_by_name.insert(item.name.clone(), slot_idx);
+            slots.push((Some(item), item_from_rlib));
             continue;
         };
+        let (existing_opt, existing_from_rlib) = &mut slots[slot_idx];
+        let existing = existing_opt
+            .as_mut()
+            .expect("invariant: dedup slot populated before merge");
         match (existing.jir.summary(), item.jir.summary()) {
             (Some(left), Some(right)) => {
                 if existing.synthesized.is_some()
@@ -74,9 +81,17 @@ pub(super) fn dedup_with_rlib_start(
             _ => report_collision(dcx, existing, &item),
         }
     }
-    table
+    let mut ordered: Vec<(JsName, usize)> = index_by_name.into_iter().collect();
+    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ordered
         .into_iter()
-        .map(|(name, (item, _))| (name, item))
+        .map(|(name, slot_idx)| {
+            let item = slots[slot_idx]
+                .0
+                .take()
+                .expect("invariant: each dedup slot index is unique");
+            (name, item)
+        })
         .collect()
 }
 
@@ -168,7 +183,7 @@ fn apply_duplicate(
                 winner.merge_physical_summary(existing);
                 winner.merge_thin_summary(existing);
                 winner.merge_duplicate_metadata(existing);
-                let winner_crate = winner.crate_name.clone();
+                let winner_crate = std::mem::take(&mut winner.crate_name);
                 adopt_body(existing, winner);
                 existing.crate_name = winner_crate;
                 *existing_from_rlib = item_from_rlib;

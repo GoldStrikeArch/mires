@@ -2,7 +2,7 @@
 //! injection, artifact manifests, source maps, `.d.ts` sidecars, export clauses, and stubs.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,11 +43,26 @@ impl UnitDest {
     }
 }
 
-/// Either borrowed references to unmodified unit items (zero-copy `dev` fast path) or owned
-/// slim copies materialized only when item renaming, allocator minification, static `let -> var`
-/// rewrites, or minified inline-runtime call rewrites mutate items.
+enum PreparedItem<'a> {
+    Borrowed(&'a LinkItem),
+    Owned(Box<LinkItem>),
+}
+
+impl PreparedItem<'_> {
+    fn as_ref(&self) -> &LinkItem {
+        match self {
+            Self::Borrowed(item) => item,
+            Self::Owned(item) => item.as_ref(),
+        }
+    }
+}
+
+/// Either borrowed references to unmodified unit items (zero-copy `dev` fast path), mixed
+/// borrowed/owned entries (zero-copy for items untouched by minified inline-runtime rewrites), or
+/// owned slim copies materialized when item renaming or static `let -> var` rewrites mutate items.
 enum PreparedItems<'a> {
     Borrowed(&'a [&'a LinkItem]),
+    Mixed(Vec<PreparedItem<'a>>),
     Owned(Vec<LinkItem>),
 }
 
@@ -55,21 +70,8 @@ impl PreparedItems<'_> {
     fn as_refs(&self) -> Cow<'_, [&LinkItem]> {
         match self {
             Self::Borrowed(items) => Cow::Borrowed(items),
+            Self::Mixed(items) => Cow::Owned(items.iter().map(PreparedItem::as_ref).collect()),
             Self::Owned(items) => Cow::Owned(items.iter().collect()),
-        }
-    }
-
-    fn make_owned(&mut self) -> &mut [LinkItem] {
-        if let Self::Borrowed(items) = *self {
-            let owned = items
-                .iter()
-                .map(|orig| slim_clone_item(orig, orig.js.clone(), orig.map.clone()))
-                .collect();
-            *self = Self::Owned(owned);
-        }
-        match self {
-            Self::Owned(items) => items.as_mut_slice(),
-            Self::Borrowed(_) => unreachable!("converted to Owned above"),
         }
     }
 }
@@ -239,7 +241,7 @@ pub(super) struct PrintedUnit {
 pub(super) fn build_deployment_manifest(
     opts: &Opts,
     unit: &Unit<'_>,
-    printed: &[PrintedUnit],
+    printed: &mut [PrintedUnit],
     label: &str,
     path: Option<&Path>,
     split: bool,
@@ -256,8 +258,8 @@ pub(super) fn build_deployment_manifest(
         .to_owned(),
         entries: BTreeMap::new(),
         artifacts: printed
-            .first()
-            .map(|unit| unit.artifacts.clone())
+            .first_mut()
+            .map(|unit| std::mem::take(&mut unit.artifacts))
             .unwrap_or_default(),
     };
     if !split {
@@ -291,7 +293,7 @@ pub(super) fn build_deployment_manifest(
 pub(super) fn finalize_deployment_manifest(
     dcx: &Sink,
     path: &Path,
-    deployment: &mut ArtifactManifest,
+    mut deployment: ArtifactManifest,
 ) {
     let names = deployment
         .artifacts
@@ -309,7 +311,7 @@ pub(super) fn finalize_deployment_manifest(
         }
     }
     let manifest_path = mires_jsast::artifact::manifest_path(path);
-    if let Err(error) = ValidatedManifest::validate(deployment.clone())
+    if let Err(error) = ValidatedManifest::validate(deployment)
         .and_then(|validated| validated.write(&manifest_path))
     {
         dcx.err(format!(
@@ -469,7 +471,11 @@ pub(super) fn print_units_with_box_sym_mode(
                 synthesized_test_main: test_main_js.is_some(),
             },
         );
-        let item_total: usize = item_bytes.values().sum();
+        let item_total: usize = if opts.link.optimization_report.is_some() {
+            item_bytes.values().sum()
+        } else {
+            renamed_refs.iter().map(|item| item.js.len()).sum()
+        };
         let synthesized_bytes = text
             .len()
             .checked_sub(item_total)
@@ -794,17 +800,8 @@ fn prepare_inline_runtime(
                 box_sym_mode,
             ) {
                 Ok(prelude) if !prelude.source.is_empty() => {
-                    let owned_items = prepared.make_owned();
                     let member_idents = &prelude.member_idents;
-                    if owned_items.len() > 1 && crate::par::num_threads() > 1 {
-                        crate::par::for_each_mut(owned_items, |item| {
-                            rewrite_rt_member_calls_in_item(item, member_idents);
-                        });
-                    } else {
-                        for item in owned_items.iter_mut() {
-                            rewrite_rt_member_calls_in_item(item, member_idents);
-                        }
-                    }
+                    rewrite_rt_member_calls_prepared(prepared, member_idents);
                     *tails.wide_bv_js =
                         rewrite_rt_member_calls_str(tails.wide_bv_js, member_idents);
                     *tails.classes_js =
@@ -858,7 +855,7 @@ fn items_have_bare_rt_ref(items: &[&LinkItem], direct: &BTreeSet<String>) -> boo
     found.load(Ordering::Relaxed)
 }
 
-fn collect_idents_borrowed<'a>(source: &'a str, out: &mut BTreeSet<&'a str>) {
+fn collect_idents_borrowed<'a>(source: &'a str, out: &mut HashSet<&'a str>) {
     crate::jslex::for_each_non_trivia_token(source, |tok, text| {
         if tok.kind == TokenKind::Ident {
             out.insert(text);
@@ -868,32 +865,37 @@ fn collect_idents_borrowed<'a>(source: &'a str, out: &mut BTreeSet<&'a str>) {
 
 fn collect_program_idents(items: &[&LinkItem], extra_slices: &[&str]) -> BTreeSet<String> {
     let workers = crate::par::num_threads();
-    if workers <= 1 || items.len() <= 32 {
-        let mut borrowed = BTreeSet::new();
+    let merged: HashSet<&str> = if workers <= 1 || items.len() <= 32 {
+        let mut borrowed = HashSet::new();
         for item in items {
             collect_idents_borrowed(&item.js, &mut borrowed);
         }
         for &slice in extra_slices {
             collect_idents_borrowed(slice, &mut borrowed);
         }
-        return borrowed.into_iter().map(str::to_owned).collect();
-    }
-    let chunks = byte_balanced_item_chunks(items, workers);
-    let partials: Vec<BTreeSet<&str>> = crate::par::map(&chunks, |chunk| {
-        let mut local = BTreeSet::new();
-        for &item in *chunk {
-            collect_idents_borrowed(&item.js, &mut local);
+        borrowed
+    } else {
+        let chunks = byte_balanced_item_chunks(items, workers);
+        let partials: Vec<HashSet<&str>> = crate::par::map(&chunks, |chunk| {
+            let mut local = HashSet::new();
+            for &item in *chunk {
+                collect_idents_borrowed(&item.js, &mut local);
+            }
+            local
+        });
+        let cap: usize = partials.iter().map(HashSet::len).max().unwrap_or(0);
+        let mut merged: HashSet<&str> = HashSet::with_capacity(cap);
+        for partial in partials {
+            merged.extend(partial);
         }
-        local
-    });
-    let mut merged: BTreeSet<&str> = BTreeSet::new();
-    for partial in partials {
-        merged.extend(partial);
-    }
-    for &slice in extra_slices {
-        collect_idents_borrowed(slice, &mut merged);
-    }
-    merged.into_iter().map(str::to_owned).collect()
+        for &slice in extra_slices {
+            collect_idents_borrowed(slice, &mut merged);
+        }
+        merged
+    };
+    let mut sorted: Vec<&str> = merged.into_iter().collect();
+    sorted.sort_unstable();
+    sorted.into_iter().map(str::to_owned).collect()
 }
 
 fn byte_balanced_item_chunks<'a>(
@@ -943,12 +945,14 @@ fn is_mutation_punct(punct: &str) -> bool {
     )
 }
 
-fn is_property_or_key_ident(source: &str, tokens: &[crate::jslex::Token], idx: usize) -> bool {
-    let prev = idx.checked_sub(1).map(|i| tokens[i]);
+fn is_prop_or_key_window(
+    source: &str,
+    prev: Option<crate::jslex::Token>,
+    next: Option<crate::jslex::Token>,
+) -> bool {
     if prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "." | "?.")) {
         return true;
     }
-    let next = tokens.get(idx + 1);
     prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(source), "{" | ","))
         && next.is_some_and(|n| n.kind == TokenKind::Punct && n.text(source) == ":")
 }
@@ -960,57 +964,64 @@ fn has_bare_rt_ref(source: &str, direct: &BTreeSet<String>) -> bool {
     if !source.contains("__rt") {
         return false;
     }
-    let mut tokens = Vec::with_capacity(source.len() / 6);
-    crate::jslex::for_each_non_trivia_token(source, |tok, _| tokens.push(tok));
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev3: Option<crate::jslex::Token> = None;
+    let mut prev2: Option<crate::jslex::Token> = None;
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    let mut next2 = iter.next();
+    let mut next3 = iter.next();
 
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind != TokenKind::Ident || tok.text(source) != "__rt" {
-            continue;
-        }
-        if is_property_or_key_ident(source, &tokens, idx) {
-            // `globalThis.__rt` / `globalThis?.__rt` is scanned by `runtime_shim` as a runtime
-            // reference; fall back rather than omitting `const __rt` / leaving it unrewritten.
-            let is_global_this_rt = idx >= 2
-                && tokens[idx - 1].kind == TokenKind::Punct
-                && matches!(tokens[idx - 1].text(source), "." | "?.")
-                && tokens[idx - 2].kind == TokenKind::Ident
-                && tokens[idx - 2].text(source) == "globalThis"
-                && !is_property_or_key_ident(source, &tokens, idx - 2);
-            if is_global_this_rt {
-                return true;
+    while let Some(tok) = curr {
+        if tok.kind == TokenKind::Ident && tok.text(source) == "__rt" {
+            if is_prop_or_key_window(source, prev1, next1) {
+                // `globalThis.__rt` / `globalThis?.__rt` is scanned by `runtime_shim` as a runtime
+                // reference; fall back rather than omitting `const __rt` / leaving it unrewritten.
+                let is_global_this_rt = prev1.is_some_and(|p1| {
+                    p1.kind == TokenKind::Punct && matches!(p1.text(source), "." | "?.")
+                }) && prev2.is_some_and(|p2| {
+                    p2.kind == TokenKind::Ident && p2.text(source) == "globalThis"
+                }) && !is_prop_or_key_window(source, prev3, prev1);
+                if is_global_this_rt {
+                    return true;
+                }
+            } else {
+                let prev_mutates = prev1.is_some_and(|p| {
+                    (p.kind == TokenKind::Ident && p.text(source) == "delete")
+                        || (p.kind == TokenKind::Punct && matches!(p.text(source), "++" | "--"))
+                });
+                if prev_mutates {
+                    return true;
+                }
+                let (Some(dot), Some(member)) = (next1, next2) else {
+                    return true;
+                };
+                if dot.kind != TokenKind::Punct
+                    || dot.text(source) != "."
+                    || member.kind != TokenKind::Ident
+                    || !direct.contains(member.text(source))
+                {
+                    return true;
+                }
+                if crate::jslex::contains_line_terminator(&source[tok.start..member.end]) {
+                    return true;
+                }
+                let next_mutates = next3.is_some_and(|n| {
+                    n.kind == TokenKind::Punct && is_mutation_punct(n.text(source))
+                });
+                if next_mutates {
+                    return true;
+                }
             }
-            continue;
         }
-        let prev_mutates = idx.checked_sub(1).is_some_and(|i| {
-            let p = tokens[i];
-            (p.kind == TokenKind::Ident && p.text(source) == "delete")
-                || (p.kind == TokenKind::Punct && matches!(p.text(source), "++" | "--"))
-        });
-        if prev_mutates {
-            return true;
-        }
-        let Some(dot) = tokens.get(idx + 1) else {
-            return true;
-        };
-        let Some(member) = tokens.get(idx + 2) else {
-            return true;
-        };
-        if dot.kind != TokenKind::Punct
-            || dot.text(source) != "."
-            || member.kind != TokenKind::Ident
-            || !direct.contains(member.text(source))
-        {
-            return true;
-        }
-        if crate::jslex::contains_line_terminator(&source[tok.start..member.end]) {
-            return true;
-        }
-        let next_mutates = tokens
-            .get(idx + 3)
-            .is_some_and(|n| n.kind == TokenKind::Punct && is_mutation_punct(n.text(source)));
-        if next_mutates {
-            return true;
-        }
+        prev3 = prev2;
+        prev2 = prev1;
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = next2;
+        next2 = next3;
+        next3 = iter.next();
     }
     false
 }
@@ -1030,18 +1041,18 @@ fn collect_rt_member_spans<'a>(
     if !source.contains("__rt") || member_idents.is_empty() {
         return Vec::new();
     }
-    let mut tokens = Vec::with_capacity(source.len() / 6);
-    crate::jslex::for_each_non_trivia_token(source, |tok, _| tokens.push(tok));
-
+    let mut iter = crate::jslex::Lexer::new(source).filter(|tok| !tok.is_trivia());
+    let mut prev1: Option<crate::jslex::Token> = None;
+    let mut curr = iter.next();
+    let mut next1 = iter.next();
+    let mut next2 = iter.next();
     let mut spans = Vec::new();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = tokens[idx];
+    while let Some(tok) = curr {
         if tok.kind == TokenKind::Ident
             && tok.text(source) == "__rt"
-            && !is_property_or_key_ident(source, &tokens, idx)
+            && !is_prop_or_key_window(source, prev1, next1)
         {
-            if let (Some(dot), Some(member)) = (tokens.get(idx + 1), tokens.get(idx + 2)) {
+            if let (Some(dot), Some(member)) = (next1, next2) {
                 if dot.kind == TokenKind::Punct
                     && dot.text(source) == "."
                     && member.kind == TokenKind::Ident
@@ -1049,45 +1060,106 @@ fn collect_rt_member_spans<'a>(
                 {
                     if let Some(mangled) = member_idents.get(member.text(source)) {
                         spans.push((tok.start, member.end, mangled.as_str()));
-                        idx += 3;
+                        prev1 = Some(member);
+                        curr = iter.next();
+                        next1 = iter.next();
+                        next2 = iter.next();
                         continue;
                     }
                 }
             }
         }
-        idx += 1;
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = next2;
+        next2 = iter.next();
     }
     spans
 }
 
-fn rewrite_rt_member_calls_str(source: &str, member_idents: &BTreeMap<String, String>) -> String {
-    let spans = collect_rt_member_spans(source, member_idents);
-    if spans.is_empty() {
-        return source.to_owned();
+fn rewrite_rt_member_calls_prepared<'a>(
+    prepared: &mut PreparedItems<'a>,
+    member_idents: &BTreeMap<String, String>,
+) {
+    match prepared {
+        PreparedItems::Borrowed(items) => {
+            let slice = *items;
+            let rewrite_one = |orig: &'a LinkItem| -> PreparedItem<'a> {
+                match rewrite_rt_member_calls_from_ref(orig, member_idents) {
+                    Some((js, map)) => {
+                        PreparedItem::Owned(Box::new(slim_clone_item(orig, js, map)))
+                    }
+                    None => PreparedItem::Borrowed(orig),
+                }
+            };
+            let workers = crate::par::num_threads();
+            let mixed: Vec<PreparedItem<'a>> = if slice.len() > 64 && workers > 1 {
+                let n_chunks = (workers * 8).clamp(1, slice.len());
+                let chunk_size = slice.len().div_ceil(n_chunks).max(1);
+                let chunks: Vec<&'a [&'a LinkItem]> = slice.chunks(chunk_size).collect();
+                crate::par::map(&chunks, |chunk| {
+                    chunk
+                        .iter()
+                        .map(|&orig| rewrite_one(orig))
+                        .collect::<Vec<_>>()
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            } else {
+                slice.iter().map(|&orig| rewrite_one(orig)).collect()
+            };
+            *prepared = PreparedItems::Mixed(mixed);
+        }
+        PreparedItems::Owned(owned_items) => {
+            if owned_items.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::for_each_mut(owned_items, |item| {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                });
+            } else {
+                for item in owned_items.iter_mut() {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                }
+            }
+        }
+        PreparedItems::Mixed(mixed_items) => {
+            let rewrite_slot = |slot: &mut PreparedItem<'a>| match slot {
+                PreparedItem::Borrowed(orig) => {
+                    let orig = *orig;
+                    if let Some((js, map)) = rewrite_rt_member_calls_from_ref(orig, member_idents) {
+                        *slot = PreparedItem::Owned(Box::new(slim_clone_item(orig, js, map)));
+                    }
+                }
+                PreparedItem::Owned(item) => {
+                    rewrite_rt_member_calls_in_item(item, member_idents);
+                }
+            };
+            if mixed_items.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::for_each_mut(mixed_items, rewrite_slot);
+            } else {
+                for slot in mixed_items.iter_mut() {
+                    rewrite_slot(slot);
+                }
+            }
+        }
     }
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    for (start, end, mangled) in spans {
-        out.push_str(&source[cursor..start]);
-        out.push_str(mangled);
-        cursor = end;
-    }
-    out.push_str(&source[cursor..]);
-    out
 }
 
-fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &BTreeMap<String, String>) {
-    let spans = collect_rt_member_spans(&item.js, member_idents);
+fn rewrite_rt_member_calls_from_ref(
+    orig: &LinkItem,
+    member_idents: &BTreeMap<String, String>,
+) -> Option<(String, ItemMap)> {
+    let spans = collect_rt_member_spans(&orig.js, member_idents);
     if spans.is_empty() {
-        return;
+        return None;
     }
-    let source = &item.js;
+    let source = &orig.js;
     let mut out = String::with_capacity(source.len());
     let mut output_cursor = 0usize;
     let mut scan_cursor = 0usize;
     let mut line = 0u32;
     let mut col = 0u32;
-    let track_map = !item.map.segments.is_empty();
+    let track_map = !orig.map.segments.is_empty();
     let mut replacements = if track_map {
         Vec::with_capacity(spans.len())
     } else {
@@ -1112,12 +1184,36 @@ fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &BTreeMap
         output_cursor = end_byte;
     }
     out.push_str(&source[output_cursor..]);
-    item.js = out;
 
+    let mut map = orig.map.clone();
     if track_map {
-        for segment in &mut item.map.segments {
+        for segment in &mut map.segments {
             segment.col = adjust_column(segment.line, segment.col, &replacements);
         }
+    }
+    Some((out, map))
+}
+
+fn rewrite_rt_member_calls_str(source: &str, member_idents: &BTreeMap<String, String>) -> String {
+    let spans = collect_rt_member_spans(source, member_idents);
+    if spans.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, mangled) in spans {
+        out.push_str(&source[cursor..start]);
+        out.push_str(mangled);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &BTreeMap<String, String>) {
+    if let Some((js, map)) = rewrite_rt_member_calls_from_ref(item, member_idents) {
+        item.js = js;
+        item.map = map;
     }
 }
 
@@ -1252,7 +1348,7 @@ fn build_program_metadata(
     ctx: &FinalizeUnitContext<'_>,
 ) -> ProgramMetadata {
     let mut imports = BTreeMap::new();
-    let mut items = BTreeSet::new();
+    let mut item_ids: Vec<String> = Vec::with_capacity(unit.items.len());
     let mut exports = BTreeSet::new();
     // Every compiler-generated import stores its module specifier as the item's debug path.
     // This holds for extern imports, DOM imports, the runtime, and cross-chunk imports.
@@ -1260,7 +1356,7 @@ fn build_program_metadata(
         if item.kind == ItemKind::Import {
             imports.insert(item.debug_path.clone(), None);
         } else {
-            items.insert(root_identity(item));
+            item_ids.push(root_identity(item));
         }
         if item.linkage.is_exported() {
             match ExportWireName::parse(export_name_of(item)) {
@@ -1296,12 +1392,30 @@ fn build_program_metadata(
             );
         }
     }
+    item_ids.sort_unstable();
+    item_ids.dedup();
+    let items: BTreeSet<String> = item_ids.into_iter().collect();
     if ctx.synthesized_test_main {
         exports.insert("main".to_owned());
     }
     let mut dynamic_imports = BTreeSet::new();
-    for item in renamed_refs {
-        collect_dynamic_relative_imports_into(&item.js, &mut dynamic_imports);
+    let workers = crate::par::num_threads();
+    if renamed_refs.len() > 256 && workers > 1 {
+        let chunks = byte_balanced_item_chunks(renamed_refs, workers);
+        let partials: Vec<BTreeSet<String>> = crate::par::map(&chunks, |chunk| {
+            let mut local = BTreeSet::new();
+            for &item in *chunk {
+                collect_dynamic_relative_imports_into(&item.js, &mut local);
+            }
+            local
+        });
+        for partial in partials {
+            dynamic_imports.extend(partial);
+        }
+    } else {
+        for item in renamed_refs {
+            collect_dynamic_relative_imports_into(&item.js, &mut dynamic_imports);
+        }
     }
     for &slice in ctx.extra_slices {
         collect_dynamic_relative_imports_into(slice, &mut dynamic_imports);
@@ -1414,8 +1528,14 @@ fn finalize_unit_outputs(
     renamed_refs: &[&LinkItem],
     mut ctx: FinalizeUnitContext<'_>,
 ) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
+    let want_item_bytes = opts.link.optimization_report.is_some();
     let UnitDest::File(path) = &unit.dest else {
-        return (build_item_bytes(renamed_refs), BTreeMap::new());
+        let item_bytes = if want_item_bytes {
+            build_item_bytes(renamed_refs)
+        } else {
+            BTreeMap::new()
+        };
+        return (item_bytes, BTreeMap::new());
     };
     let source_map_plan = opts
         .link
@@ -1426,24 +1546,40 @@ fn finalize_unit_outputs(
     let program_file = ArtifactPath::from_file_name(path).ok();
 
     let Some(plan) = source_map_plan else {
-        let item_bytes = build_item_bytes(renamed_refs);
-        let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
-        let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-        let (dts_outcome, program_entry) = if parallel && dts_prep.is_some() {
+        let (item_bytes, meta, dts_outcome, program_entry) = if parallel {
             std::thread::scope(|scope| {
-                let dts_handle = scope.spawn(|| dts_prep.map(write_and_hash_declarations));
-                let program_entry = program_file
-                    .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
-                (
-                    dts_handle.join().expect("dts sidecar worker panicked"),
-                    program_entry,
-                )
+                let hash_handle = scope.spawn(|| {
+                    program_file
+                        .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())))
+                });
+                let dts_handle = opts.link.dts.then(|| {
+                    scope.spawn(|| write_and_hash_declarations(prepare_declarations(path, unit)))
+                });
+                let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
+                let item_bytes = if want_item_bytes {
+                    build_item_bytes(renamed_refs)
+                } else {
+                    BTreeMap::new()
+                };
+                let program_entry = hash_handle.join().expect("program hash worker panicked");
+                let dts_outcome =
+                    dts_handle.map(|h| h.join().expect("dts sidecar worker panicked"));
+                (item_bytes, meta, dts_outcome, program_entry)
             })
         } else {
-            let dts_outcome = dts_prep.map(write_and_hash_declarations);
+            let item_bytes = if want_item_bytes {
+                build_item_bytes(renamed_refs)
+            } else {
+                BTreeMap::new()
+            };
+            let dts_outcome = opts
+                .link
+                .dts
+                .then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
+            let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
             let program_entry = program_file
                 .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
-            (dts_outcome, program_entry)
+            (item_bytes, meta, dts_outcome, program_entry)
         };
         let dts_sidecar = match dts_outcome {
             Some(Ok(sidecar)) => Some(sidecar),
@@ -1464,7 +1600,11 @@ fn finalize_unit_outputs(
             let sm_handle = scope.spawn(|| {
                 crate::sourcemap::build_bytes(sources, text, renamed_refs, ctx.starts, &plan.file)
             });
-            let item_bytes = build_item_bytes(renamed_refs);
+            let item_bytes = if want_item_bytes {
+                build_item_bytes(renamed_refs)
+            } else {
+                BTreeMap::new()
+            };
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
             let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
             let map_bytes = sm_handle.join().expect("source map worker panicked");
@@ -1473,7 +1613,11 @@ fn finalize_unit_outputs(
     } else {
         let map_bytes =
             crate::sourcemap::build_bytes(sources, text, renamed_refs, ctx.starts, &plan.file);
-        let item_bytes = build_item_bytes(renamed_refs);
+        let item_bytes = if want_item_bytes {
+            build_item_bytes(renamed_refs)
+        } else {
+            BTreeMap::new()
+        };
         let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
         let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
         (map_bytes, item_bytes, meta, dts_prep)
@@ -1911,12 +2055,33 @@ pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts
         ),
     ];
 
-    for (symbol, compact_js, readable_js) in specs {
-        if table.contains_key(symbol) {
+    let mut pending: [bool; 2] = [
+        !table.contains_key(specs[0].0),
+        !table.contains_key(specs[1].0),
+    ];
+    if !pending[0] && !pending[1] {
+        return;
+    }
+    let mut found = [false; 2];
+    for item in table.values() {
+        if item.refs.is_empty() {
             continue;
         }
-        let referenced = table.values().any(|item| item.refs.contains(symbol));
-        if !referenced {
+        if pending[0] && !found[0] && item.refs.contains(specs[0].0) {
+            found[0] = true;
+            pending[0] = false;
+        }
+        if pending[1] && !found[1] && item.refs.contains(specs[1].0) {
+            found[1] = true;
+            pending[1] = false;
+        }
+        if !pending[0] && !pending[1] {
+            break;
+        }
+    }
+
+    for ((symbol, compact_js, readable_js), is_referenced) in specs.into_iter().zip(found) {
+        if !is_referenced {
             continue;
         }
         let name = JsName::new(symbol.to_owned());
@@ -1958,29 +2123,51 @@ pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts
 /// The call is unreachable, so any body would do; a body that throws is the one that keeps the
 /// property worth having, namely that a *reachable* call to a function the collector never produced
 /// says so, loudly, at the point of the mistake instead of as a bare `ReferenceError`.
-pub(crate) fn stub_missing(
+fn collect_missing_stubs(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
+    mut wbg_missing: Option<&mut BTreeSet<String>>,
 ) -> Vec<LinkItem> {
-    let mut missing: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut live_items: Vec<&LinkItem> = Vec::with_capacity(reachable.len());
+    let mut live_in_table: HashSet<&str> = HashSet::with_capacity(reachable.len());
     for name in reachable {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
+        if let Some(item) = table.get(name) {
+            live_items.push(item);
+            live_in_table.insert(item.name.as_str());
+        }
+    }
+    let mut checked_present: HashSet<&str> = HashSet::new();
+    let mut missing: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    for item in live_items {
         for referenced in &item.refs {
+            let name_str = referenced.as_str();
+            if live_in_table.contains(name_str) || checked_present.contains(name_str) {
+                continue;
+            }
+            let is_wbg = wbg_missing.is_some() && is_wasm_bindgen_symbol(name_str);
             // The namer's 16-hex `$h` suffix is what makes an identifier certainly an item's
             // name rather than a local, a property or a JavaScript builtin. See `naming.rs`.
-            if table.contains_key(referenced)
-                || !is_namer_name(referenced.as_str())
-                || missing.contains_key(referenced)
-            {
+            let is_namer = !is_wbg && is_namer_name(name_str);
+            if !is_wbg && !is_namer {
+                continue;
+            }
+            if !is_wbg && missing.contains_key(referenced) {
+                continue;
+            }
+            if table.contains_key(referenced) {
+                checked_present.insert(name_str);
+                continue;
+            }
+            if is_wbg {
+                if let Some(wbg) = wbg_missing.as_deref_mut() {
+                    wbg.insert(name_str.to_owned());
+                }
                 continue;
             }
             let js = format!(
-                "\nfunction {name}() {{\n  throw new Error(\"rustc_codegen_js: `{name}` was \
+                "\nfunction {name_str}() {{\n  throw new Error(\"rustc_codegen_js: `{name_str}` was \
                  never codegenned; the monomorphization collector proved every call to it \
                  unreachable\");\n}}\n",
-                name = referenced.as_str(),
             );
             missing.insert(
                 referenced.clone(),
@@ -1991,7 +2178,7 @@ pub(crate) fn stub_missing(
                     refs: Default::default(),
                     zombies: Vec::new(),
                     linkage: Linkage::internal(),
-                    debug_path: format!("stub for `{}`", referenced.as_str()),
+                    debug_path: format!("stub for `{name_str}`"),
                     crate_name: "generated".to_owned(),
                     synthesized: None,
                     map: ItemMap::default(),
@@ -2006,6 +2193,13 @@ pub(crate) fn stub_missing(
     missing.into_values().collect()
 }
 
+pub(crate) fn stub_missing(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+) -> Vec<LinkItem> {
+    collect_missing_stubs(table, reachable, None)
+}
+
 /// Like [`stub_missing`], but reports an actionable link error instead of emitting a silent
 /// runtime stub whenever any unresolved reference matches [`is_wasm_bindgen_symbol`].
 pub(crate) fn stub_missing_checked(
@@ -2014,24 +2208,7 @@ pub(crate) fn stub_missing_checked(
     reachable: &[JsName],
 ) -> Vec<LinkItem> {
     let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
-    for name in reachable {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        for referenced in &item.refs {
-            if !table.contains_key(referenced) && is_wasm_bindgen_symbol(referenced.as_str()) {
-                wbg_missing.insert(referenced.as_str().to_owned());
-            }
-        }
-    }
-    let mut stubs = Vec::new();
-    for stub in stub_missing(table, reachable) {
-        if is_wasm_bindgen_symbol(stub.name.as_str()) {
-            wbg_missing.insert(stub.name.as_str().to_owned());
-        } else {
-            stubs.push(stub);
-        }
-    }
+    let stubs = collect_missing_stubs(table, reachable, Some(&mut wbg_missing));
     emit_wasm_bindgen_error(dcx, &wbg_missing);
     stubs
 }
@@ -2535,7 +2712,7 @@ assert.strictEqual(helper(), 42);
                 test_main: None,
             },
         ];
-        let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &units, false);
+        let mut printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &units, false);
         assert_eq!(dcx.errors(), 0);
         assert_eq!(
             printed[0].artifacts["entry.mjs"]
@@ -2548,18 +2725,22 @@ assert.strictEqual(helper(), 42);
         let mut deployment = build_deployment_manifest(
             &opts,
             &units[0],
-            &printed,
+            &mut printed,
             "entry",
             Some(&entry_path),
             false,
         );
-        for unit in &printed[1..] {
-            deployment.artifacts.extend(unit.artifacts.clone());
+        for unit in &mut printed[1..] {
+            deployment
+                .artifacts
+                .extend(std::mem::take(&mut unit.artifacts));
         }
-        finalize_deployment_manifest(&dcx, &entry_path, &mut deployment);
+        finalize_deployment_manifest(&dcx, &entry_path, deployment);
         assert_eq!(dcx.errors(), 0);
+        let written = ValidatedManifest::read(&mires_jsast::artifact::manifest_path(&entry_path))
+            .expect("read finalized manifest");
         assert_eq!(
-            deployment.artifacts["entry.mjs"]
+            written.manifest().artifacts["entry.mjs"]
                 .imports
                 .get("./counter.mjs"),
             Some(&Some("counter.mjs".to_owned())),

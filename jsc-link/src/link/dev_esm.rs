@@ -8,8 +8,8 @@
 //!   binding) in topological `layout` order, preventing cross-module TDZ and read-only ESM binding
 //!   mutation errors.
 //! - `p_<crate>_<bucket>.mjs`: hoisted `ItemKind::Fn` declarations partitioned by edit-stable
-//!   [`PartitionId`], wired via hoisted ES module imports/exports and write-if-changed content
-//!   hash headers (`// mires-dev-hash:<32-hex>\n`).
+//!   [`super::partition::PartitionId`], wired via hoisted ES module imports/exports and
+//!   write-if-changed content hash headers (`// mires-dev-hash:<32-hex>\n`).
 //! - `<dir>/<stem>.mjs` (returned as `entry_js`): thin entry barrel importing public exports,
 //!   synthesizing `#[js_export] impl` ES6 classes, and emitting `export { ... }` / `test_main`.
 //!
@@ -37,7 +37,9 @@ use super::classes::{synthesize_classes, ExportWireName};
 use super::emit::{
     emit_wasm_bindgen_error, export_name_of, is_wasm_bindgen_symbol, Unit, UnitDest,
 };
-use super::partition::{partition_id_for, PartitionId};
+use super::partition::partition_id_for;
+#[cfg(test)]
+use super::partition::PartitionId;
 use super::{FinalizedStep, SHIM_NAMESPACE};
 
 const HASH_HEADER_PREFIX: &str = "// mires-dev-hash:";
@@ -76,8 +78,8 @@ struct RelImportSpan {
 
 struct ItemScan<'a> {
     uses_rt: bool,
-    referenced_items: BTreeSet<&'a str>,
-    mutates_global_binding: bool,
+    referenced_items: Vec<&'a str>,
+    partition_bucket: Option<u8>,
     already_exports_self: bool,
     unknown_rt_members: BTreeSet<String>,
     rel_dyn_imports: Vec<RelImportSpan>,
@@ -97,15 +99,38 @@ impl<'a> PreparedItem<'a> {
     }
 }
 
+struct CrossModuleGraph<'a> {
+    globals_uses_rt: bool,
+    globals_imports: Vec<(ModuleOwner, Vec<&'a str>)>,
+    globals_exports: Vec<&'a str>,
+    part_uses_rt: Vec<bool>,
+    part_imports: Vec<Vec<(ModuleOwner, Vec<&'a str>)>>,
+    part_exports: Vec<Vec<&'a str>>,
+}
+
 struct ModuleWriteJob<'a> {
-    file_name: String,
-    file_path: PathBuf,
-    map_path: PathBuf,
+    file_name: &'a str,
     uses_rt: bool,
-    imports: Vec<(String, Vec<&'a str>)>,
-    items: Vec<PreparedItem<'a>>,
+    imports: Vec<(ModuleOwner, Vec<&'a str>)>,
+    item_indices: &'a [usize],
     exports: Vec<&'a str>,
     is_partition: bool,
+}
+
+struct PartsDirSnapshot {
+    existing: HashMap<String, bool>,
+    managed_names: Vec<String>,
+}
+
+struct ModuleWriteCtx<'a> {
+    parts_dir: &'a Path,
+    partition_list: &'a [(String, Vec<usize>)],
+    source_items: &'a [SourceItem<'a>],
+    scans: &'a [ItemScan<'a>],
+    sources: &'a BTreeMap<String, String>,
+    source_hashes: &'a HashMap<&'a str, Hash128>,
+    existing: Option<&'a HashMap<String, bool>>,
+    source_map: bool,
 }
 
 enum ModuleWriteOutcome {
@@ -172,11 +197,140 @@ pub(super) fn emit_dev_esm(
 
     let (source_items, fallback_shim_spec) = collect_source_items(table, reachable, stubs, layout);
 
+    let scans: Vec<ItemScan<'_>> = {
+        let _prof = crate::profile::scope("link.dev_esm.scan");
+        scan_source_items(&source_items)
+    };
+
+    let mut unknown_rt_members = BTreeSet::new();
+    for scan in &scans {
+        unknown_rt_members.extend(scan.unknown_rt_members.iter().cloned());
+    }
+    report_unknown_rt_members(dcx, opts, &unknown_rt_members);
+
+    let (globals_indices, partition_list, owner_of, mut graph) = {
+        let _prof = crate::profile::scope("link.dev_esm.graph");
+        let (globals_indices, partition_list) = partition_source_items(&source_items, &scans);
+        let owner_of = build_owner_map(&source_items, &globals_indices, &partition_list);
+        let runtime_enabled = opts.runtime_mode() != RuntimeMode::None;
+        let graph = build_cross_module_graph(
+            &scans,
+            &globals_indices,
+            &partition_list,
+            &owner_of,
+            runtime_enabled,
+        );
+        (globals_indices, partition_list, owner_of, graph)
+    };
+
+    let has_globals = !globals_indices.is_empty();
+    let entry = build_entry_barrel(
+        dcx,
+        opts,
+        stem,
+        &parts_dir_name,
+        &source_items,
+        &owner_of,
+        &partition_list,
+        has_globals,
+        test_main,
+        &mut graph.globals_exports,
+        &mut graph.part_exports,
+    );
+
+    finalize_module_exports(&source_items, &scans, &mut graph);
+
+    if let Err(err) = fs::create_dir_all(&parts_dir) {
+        dcx.err(format!("error creating `{}`: {err}", parts_dir.display()));
+        return DevEsmOutput {
+            entry_js: entry.js,
+            stats: DevEsmStats {
+                total_partitions: partition_list.len(),
+                written_partitions: 0,
+                unchanged_partitions: 0,
+            },
+        };
+    }
+
+    let snapshot = snapshot_parts_dir(&parts_dir);
+    let existing = snapshot.as_ref().ok().map(|snap| &snap.existing);
+
+    let runtime_enabled = opts.runtime_mode() != RuntimeMode::None;
+    let any_uses_rt = runtime_enabled
+        && (graph.globals_uses_rt || entry.uses_rt || graph.part_uses_rt.iter().any(|&u| u));
+    if any_uses_rt {
+        write_runtime_module(dcx, opts, &parts_dir, fallback_shim_spec, existing);
+    }
+
+    let (written_partitions, unchanged_partitions) = {
+        let _prof = crate::profile::scope("link.dev_esm.write");
+        let jobs = build_module_write_jobs(&globals_indices, &partition_list, graph);
+        let source_map = opts.link.source_map;
+        let source_hashes = if source_map {
+            precompute_source_hashes(sources)
+        } else {
+            HashMap::new()
+        };
+        let ctx = ModuleWriteCtx {
+            parts_dir: &parts_dir,
+            partition_list: &partition_list,
+            source_items: &source_items,
+            scans: &scans,
+            sources,
+            source_hashes: &source_hashes,
+            existing,
+            source_map,
+        };
+        let outcomes: Vec<ModuleWriteOutcome> =
+            crate::par::map(&jobs, |job| write_module_job(job, &ctx));
+
+        let mut written_partitions = 0usize;
+        let mut unchanged_partitions = 0usize;
+        for (job, outcome) in jobs.iter().zip(outcomes) {
+            match outcome {
+                ModuleWriteOutcome::Written => {
+                    if job.is_partition {
+                        written_partitions += 1;
+                    }
+                }
+                ModuleWriteOutcome::Unchanged => {
+                    if job.is_partition {
+                        unchanged_partitions += 1;
+                    }
+                }
+                ModuleWriteOutcome::Failed(err) => dcx.err(err),
+            }
+        }
+        (written_partitions, unchanged_partitions)
+    };
+
+    cleanup_stale_part_files(
+        dcx,
+        &parts_dir,
+        snapshot,
+        opts,
+        any_uses_rt,
+        has_globals,
+        &partition_list,
+    );
+    write_dts_if_enabled(dcx, opts, out_path, stem, &source_items);
+
+    DevEsmOutput {
+        entry_js: entry.js,
+        stats: DevEsmStats {
+            total_partitions: partition_list.len(),
+            written_partitions,
+            unchanged_partitions,
+        },
+    }
+}
+
+fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
     let mut initial_is_partition = Vec::with_capacity(source_items.len());
-    let mut all_defined: HashSet<&str> = HashSet::with_capacity(source_items.len());
-    let mut globals_bindings: HashSet<&str> = HashSet::new();
-    let mut mutable_globals_bindings: HashSet<&str> = HashSet::new();
-    for src in &source_items {
+    let mut all_defined: HashSet<&'a str> = HashSet::with_capacity(source_items.len());
+    let mut globals_bindings: HashSet<&'a str> = HashSet::new();
+    let mut mutable_globals_bindings: HashSet<&'a str> = HashSet::new();
+    for src in source_items {
         let name = src.item.name.as_str();
         all_defined.insert(name);
         let in_partition = !src.force_globals
@@ -191,56 +345,87 @@ pub(super) fn emit_dev_esm(
         }
     }
 
-    let known_rt_helpers = &crate::runtime_shim::shim().members;
-    let scans: Vec<ItemScan<'_>> = {
-        let work: Vec<usize> = (0..source_items.len()).collect();
-        crate::par::map(&work, |&idx| {
-            scan_item(
+    let known_rt_helpers: HashSet<&str> = crate::runtime_shim::shim()
+        .members
+        .keys()
+        .map(String::as_str)
+        .collect();
+
+    let n = source_items.len();
+    let workers = crate::par::num_threads();
+    if workers <= 1 || n < 64 {
+        return (0..n)
+            .map(|idx| {
+                scan_item(
+                    source_items[idx].item,
+                    initial_is_partition[idx],
+                    &all_defined,
+                    &globals_bindings,
+                    &mutable_globals_bindings,
+                    &known_rt_helpers,
+                )
+            })
+            .collect();
+    }
+
+    let n_chunks = (workers * 8).clamp(1, n);
+    let chunk_size = n.div_ceil(n_chunks).max(1);
+    let ranges: Vec<std::ops::Range<usize>> = (0..n)
+        .step_by(chunk_size)
+        .map(|start| start..(start + chunk_size).min(n))
+        .collect();
+    let chunk_scans: Vec<Vec<ItemScan<'a>>> = crate::par::map(&ranges, |range| {
+        let mut out = Vec::with_capacity(range.len());
+        for idx in range.clone() {
+            out.push(scan_item(
                 source_items[idx].item,
                 initial_is_partition[idx],
                 &all_defined,
                 &globals_bindings,
                 &mutable_globals_bindings,
-                known_rt_helpers,
-            )
-        })
-    };
-
-    let mut unknown_rt_members = BTreeSet::new();
-    for scan in &scans {
-        unknown_rt_members.extend(scan.unknown_rt_members.iter().cloned());
+                &known_rt_helpers,
+            ));
+        }
+        out
+    });
+    let mut scans = Vec::with_capacity(n);
+    for chunk in chunk_scans {
+        scans.extend(chunk);
     }
-    report_unknown_rt_members(dcx, opts, &unknown_rt_members);
+    scans
+}
 
+fn partition_source_items<'a>(
+    source_items: &[SourceItem<'a>],
+    scans: &[ItemScan<'a>],
+) -> (Vec<usize>, Vec<(String, Vec<usize>)>) {
     let mut globals_indices: Vec<usize> = Vec::new();
-    let mut partition_groups: BTreeMap<PartitionId, Vec<usize>> = BTreeMap::new();
-    for (idx, src) in source_items.iter().enumerate() {
-        let in_partition = initial_is_partition[idx] && !scans[idx].mutates_global_binding;
-        if in_partition {
-            let pid = partition_id_for(src.item);
-            partition_groups.entry(pid).or_default().push(idx);
+    let mut partition_groups: BTreeMap<(&'a str, u8), Vec<usize>> = BTreeMap::new();
+    for (idx, (src, scan)) in source_items.iter().zip(scans).enumerate() {
+        if let Some(bucket) = scan.partition_bucket {
+            partition_groups
+                .entry((src.item.crate_name.as_str(), bucket))
+                .or_default()
+                .push(idx);
         } else {
             globals_indices.push(idx);
         }
     }
-    for indices in partition_groups.values_mut() {
-        indices.sort_by(|&a, &b| source_items[a].item.name.cmp(&source_items[b].item.name));
-    }
+    let mut partition_list = assign_partition_list(partition_groups);
+    crate::par::for_each_mut(&mut partition_list, |(_, indices)| {
+        indices
+            .sort_unstable_by(|&a, &b| source_items[a].item.name.cmp(&source_items[b].item.name));
+    });
+    (globals_indices, partition_list)
+}
 
-    let partition_filenames = assign_partition_filenames(&partition_groups);
-    let partition_list: Vec<(String, Vec<usize>)> = partition_groups
-        .into_iter()
-        .map(|(pid, indices)| {
-            let file_name = partition_filenames
-                .get(&pid)
-                .cloned()
-                .expect("invariant: every partition has an assigned filename");
-            (file_name, indices)
-        })
-        .collect();
-
-    let mut owner_of: HashMap<&str, ModuleOwner> = HashMap::with_capacity(source_items.len());
-    for &idx in &globals_indices {
+fn build_owner_map<'a>(
+    source_items: &[SourceItem<'a>],
+    globals_indices: &[usize],
+    partition_list: &[(String, Vec<usize>)],
+) -> HashMap<&'a str, ModuleOwner> {
+    let mut owner_of: HashMap<&'a str, ModuleOwner> = HashMap::with_capacity(source_items.len());
+    for &idx in globals_indices {
         owner_of.insert(source_items[idx].item.name.as_str(), ModuleOwner::Globals);
     }
     for (p_idx, (_, indices)) in partition_list.iter().enumerate() {
@@ -251,233 +436,229 @@ pub(super) fn emit_dev_esm(
             );
         }
     }
+    owner_of
+}
 
-    let mut globals_imports: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-    let mut globals_exports: BTreeSet<&str> = BTreeSet::new();
-    let mut part_imports: Vec<BTreeMap<ModuleOwner, BTreeSet<&str>>> =
-        vec![BTreeMap::new(); partition_list.len()];
-    let mut part_exports: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); partition_list.len()];
+fn group_sorted_edges<'a>(
+    mut edges: Vec<(ModuleOwner, &'a str)>,
+) -> Vec<(ModuleOwner, Vec<&'a str>)> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut grouped: Vec<(ModuleOwner, Vec<&'a str>)> = Vec::new();
+    for (owner, sym) in edges {
+        if let Some((last_owner, syms)) = grouped.last_mut() {
+            if *last_owner == owner {
+                syms.push(sym);
+                continue;
+            }
+        }
+        grouped.push((owner, vec![sym]));
+    }
+    grouped
+}
 
-    let runtime_enabled = opts.runtime_mode() != RuntimeMode::None;
+fn build_cross_module_graph<'a>(
+    scans: &[ItemScan<'a>],
+    globals_indices: &[usize],
+    partition_list: &[(String, Vec<usize>)],
+    owner_of: &HashMap<&'a str, ModuleOwner>,
+    runtime_enabled: bool,
+) -> CrossModuleGraph<'a> {
     let globals_uses_rt = runtime_enabled && globals_indices.iter().any(|&idx| scans[idx].uses_rt);
-    for &idx in &globals_indices {
+    let mut globals_edges: Vec<(ModuleOwner, &'a str)> = Vec::new();
+    for &idx in globals_indices {
         for &sym in &scans[idx].referenced_items {
             if let Some(&ModuleOwner::Partition(target_p)) = owner_of.get(sym) {
-                globals_imports.entry(target_p).or_default().insert(sym);
-                part_exports[target_p].insert(sym);
+                globals_edges.push((ModuleOwner::Partition(target_p), sym));
             }
         }
     }
+    let globals_imports = group_sorted_edges(globals_edges);
 
-    let mut part_uses_rt = Vec::with_capacity(partition_list.len());
-    for (p_idx, (_, indices)) in partition_list.iter().enumerate() {
-        let uses_rt = runtime_enabled && indices.iter().any(|&idx| scans[idx].uses_rt);
+    type PartitionImportSummary<'b> = (bool, Vec<(ModuleOwner, Vec<&'b str>)>);
+
+    let n_parts = partition_list.len();
+    let workers = crate::par::num_threads();
+    let part_results: Vec<PartitionImportSummary<'a>> = if workers <= 1 || n_parts < 16 {
+        partition_list
+            .iter()
+            .enumerate()
+            .map(|(p_idx, (_, indices))| {
+                compute_partition_imports(p_idx, indices, scans, owner_of, runtime_enabled)
+            })
+            .collect()
+    } else {
+        let n_chunks = (workers * 8).clamp(1, n_parts);
+        let chunk_size = n_parts.div_ceil(n_chunks).max(1);
+        let ranges: Vec<std::ops::Range<usize>> = (0..n_parts)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(n_parts))
+            .collect();
+        let chunk_out: Vec<Vec<PartitionImportSummary<'a>>> = crate::par::map(&ranges, |range| {
+            let mut out = Vec::with_capacity(range.len());
+            for p_idx in range.clone() {
+                out.push(compute_partition_imports(
+                    p_idx,
+                    &partition_list[p_idx].1,
+                    scans,
+                    owner_of,
+                    runtime_enabled,
+                ));
+            }
+            out
+        });
+        let mut flat = Vec::with_capacity(n_parts);
+        for chunk in chunk_out {
+            flat.extend(chunk);
+        }
+        flat
+    };
+
+    let mut globals_exports: Vec<&'a str> = Vec::new();
+    let mut part_exports: Vec<Vec<&'a str>> = (0..n_parts).map(|_| Vec::new()).collect();
+    for (owner, syms) in &globals_imports {
+        if let ModuleOwner::Partition(target_p) = *owner {
+            part_exports[target_p].extend(syms.iter().copied());
+        }
+    }
+
+    let mut part_uses_rt = Vec::with_capacity(n_parts);
+    let mut part_imports = Vec::with_capacity(n_parts);
+    for (uses_rt, imports) in part_results {
+        for (owner, syms) in &imports {
+            match *owner {
+                ModuleOwner::Globals => globals_exports.extend(syms.iter().copied()),
+                ModuleOwner::Partition(target_p) => {
+                    part_exports[target_p].extend(syms.iter().copied());
+                }
+            }
+        }
         part_uses_rt.push(uses_rt);
-        for &idx in indices {
-            for &sym in &scans[idx].referenced_items {
-                let Some(&target) = owner_of.get(sym) else {
-                    continue;
-                };
-                if target == ModuleOwner::Partition(p_idx) {
-                    continue;
-                }
-                part_imports[p_idx].entry(target).or_default().insert(sym);
-                match target {
-                    ModuleOwner::Globals => {
-                        globals_exports.insert(sym);
-                    }
-                    ModuleOwner::Partition(target_p) => {
-                        part_exports[target_p].insert(sym);
-                    }
-                }
+        part_imports.push(imports);
+    }
+
+    CrossModuleGraph {
+        globals_uses_rt,
+        globals_imports,
+        globals_exports,
+        part_uses_rt,
+        part_imports,
+        part_exports,
+    }
+}
+
+fn compute_partition_imports<'a>(
+    p_idx: usize,
+    indices: &[usize],
+    scans: &[ItemScan<'a>],
+    owner_of: &HashMap<&'a str, ModuleOwner>,
+    runtime_enabled: bool,
+) -> (bool, Vec<(ModuleOwner, Vec<&'a str>)>) {
+    let uses_rt = runtime_enabled && indices.iter().any(|&idx| scans[idx].uses_rt);
+    let mut edges: Vec<(ModuleOwner, &'a str)> = Vec::new();
+    for &idx in indices {
+        for &sym in &scans[idx].referenced_items {
+            let Some(&target) = owner_of.get(sym) else {
+                continue;
+            };
+            if target != ModuleOwner::Partition(p_idx) {
+                edges.push((target, sym));
             }
         }
     }
+    (uses_rt, group_sorted_edges(edges))
+}
 
-    let has_globals = !globals_indices.is_empty();
-    let entry = build_entry_barrel(
-        dcx,
-        opts,
-        stem,
-        &parts_dir_name,
-        &source_items,
-        &owner_of,
-        &partition_list,
-        has_globals,
-        test_main,
-        &mut globals_exports,
-        &mut part_exports,
-    );
-
-    let self_exported: HashSet<&str> = source_items
+fn finalize_module_exports<'a>(
+    source_items: &[SourceItem<'a>],
+    scans: &[ItemScan<'a>],
+    graph: &mut CrossModuleGraph<'a>,
+) {
+    let self_exported: HashSet<&'a str> = source_items
         .iter()
         .enumerate()
         .filter(|(idx, _)| scans[*idx].already_exports_self)
         .map(|(_, src)| src.item.name.as_str())
         .collect();
-    globals_exports.retain(|sym| !self_exported.contains(sym));
-    for exports in &mut part_exports {
-        exports.retain(|sym| !self_exported.contains(sym));
+    if !self_exported.is_empty() {
+        graph
+            .globals_exports
+            .retain(|sym| !self_exported.contains(sym));
     }
+    graph.globals_exports.sort_unstable();
+    graph.globals_exports.dedup();
 
-    if let Err(err) = fs::create_dir_all(&parts_dir) {
-        dcx.err(format!("error creating `{}`: {err}", parts_dir.display()));
-        return DevEsmOutput {
-            entry_js: entry.js,
-            stats: DevEsmStats {
-                total_partitions: partition_list.len(),
-                written_partitions: 0,
-                unchanged_partitions: 0,
-            },
-        };
-    }
-
-    let any_uses_rt =
-        runtime_enabled && (globals_uses_rt || entry.uses_rt || part_uses_rt.iter().any(|&u| u));
-    let mut live_files: BTreeSet<String> = BTreeSet::new();
-    if any_uses_rt {
-        write_runtime_module(dcx, opts, &parts_dir, fallback_shim_spec);
-        live_files.insert("runtime.mjs".to_owned());
-    }
-
-    let mut jobs = build_module_write_jobs(
-        &parts_dir,
-        opts.link.source_map,
-        &source_items,
-        &scans,
-        &globals_indices,
-        globals_uses_rt,
-        globals_imports,
-        globals_exports,
-        &partition_list,
-        &part_uses_rt,
-        &part_imports,
-        &part_exports,
-        &mut live_files,
-    );
-
-    let source_map = opts.link.source_map;
-    let outcomes: Vec<ModuleWriteOutcome> =
-        crate::par::map(&jobs, |job| write_module_job(job, sources, source_map));
-
-    let mut written_partitions = 0usize;
-    let mut unchanged_partitions = 0usize;
-    for (job, outcome) in jobs.iter().zip(outcomes) {
-        match outcome {
-            ModuleWriteOutcome::Written => {
-                if job.is_partition {
-                    written_partitions += 1;
-                }
-            }
-            ModuleWriteOutcome::Unchanged => {
-                if job.is_partition {
-                    unchanged_partitions += 1;
-                }
-            }
-            ModuleWriteOutcome::Failed(err) => dcx.err(err),
+    crate::par::for_each_mut(&mut graph.part_exports, |exports| {
+        if !self_exported.is_empty() {
+            exports.retain(|sym| !self_exported.contains(sym));
         }
-    }
-    jobs.clear();
-
-    cleanup_stale_part_files(dcx, &parts_dir, &live_files);
-    write_dts_if_enabled(dcx, opts, out_path, stem, &source_items);
-
-    DevEsmOutput {
-        entry_js: entry.js,
-        stats: DevEsmStats {
-            total_partitions: partition_list.len(),
-            written_partitions,
-            unchanged_partitions,
-        },
-    }
+        exports.sort_unstable();
+        exports.dedup();
+    });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "assembles per-module write jobs from precomputed ownership and import/export tables"
-)]
 fn build_module_write_jobs<'a>(
-    parts_dir: &Path,
-    source_map: bool,
-    source_items: &[SourceItem<'a>],
-    scans: &[ItemScan<'a>],
-    globals_indices: &[usize],
-    globals_uses_rt: bool,
-    globals_imports: BTreeMap<usize, BTreeSet<&'a str>>,
-    globals_exports: BTreeSet<&'a str>,
-    partition_list: &[(String, Vec<usize>)],
-    part_uses_rt: &[bool],
-    part_imports: &[BTreeMap<ModuleOwner, BTreeSet<&'a str>>],
-    part_exports: &[BTreeSet<&'a str>],
-    live_files: &mut BTreeSet<String>,
+    globals_indices: &'a [usize],
+    partition_list: &'a [(String, Vec<usize>)],
+    graph: CrossModuleGraph<'a>,
 ) -> Vec<ModuleWriteJob<'a>> {
     let has_globals = !globals_indices.is_empty();
     let mut jobs: Vec<ModuleWriteJob<'a>> =
         Vec::with_capacity(usize::from(has_globals) + partition_list.len());
     if has_globals {
-        let file_name = "globals.mjs".to_owned();
-        live_files.insert(file_name.clone());
-        if source_map {
-            live_files.insert(format!("{file_name}.map"));
-        }
-        let imports: Vec<(String, Vec<&'a str>)> = globals_imports
-            .into_iter()
-            .map(|(target_p, syms)| {
-                (
-                    format!("./{}", partition_list[target_p].0),
-                    syms.into_iter().collect(),
-                )
-            })
-            .collect();
-        let items: Vec<PreparedItem<'a>> = globals_indices
-            .iter()
-            .map(|&idx| prepare_emitted_item(source_items[idx].item, &scans[idx]))
-            .collect();
         jobs.push(ModuleWriteJob {
-            file_path: parts_dir.join(&file_name),
-            map_path: parts_dir.join(format!("{file_name}.map")),
-            file_name,
-            uses_rt: globals_uses_rt,
-            imports,
-            items,
-            exports: globals_exports.into_iter().collect(),
+            file_name: "globals.mjs",
+            uses_rt: graph.globals_uses_rt,
+            imports: graph.globals_imports,
+            item_indices: globals_indices,
+            exports: graph.globals_exports,
             is_partition: false,
         });
     }
 
-    for (p_idx, (file_name, indices)) in partition_list.iter().enumerate() {
-        live_files.insert(file_name.clone());
-        if source_map {
-            live_files.insert(format!("{file_name}.map"));
-        }
-        let imports: Vec<(String, Vec<&'a str>)> = part_imports[p_idx]
-            .iter()
-            .map(|(&target, syms)| {
-                let spec = match target {
-                    ModuleOwner::Globals => "./globals.mjs".to_owned(),
-                    ModuleOwner::Partition(target_p) => {
-                        format!("./{}", partition_list[target_p].0)
-                    }
-                };
-                (spec, syms.iter().copied().collect())
-            })
-            .collect();
-        let items: Vec<PreparedItem<'a>> = indices
-            .iter()
-            .map(|&idx| prepare_emitted_item(source_items[idx].item, &scans[idx]))
-            .collect();
+    for (((file_name, indices), uses_rt), (imports, exports)) in partition_list
+        .iter()
+        .zip(graph.part_uses_rt)
+        .zip(graph.part_imports.into_iter().zip(graph.part_exports))
+    {
         jobs.push(ModuleWriteJob {
-            file_path: parts_dir.join(file_name),
-            map_path: parts_dir.join(format!("{file_name}.map")),
-            file_name: file_name.clone(),
-            uses_rt: part_uses_rt[p_idx],
+            file_name: file_name.as_str(),
+            uses_rt,
             imports,
-            items,
-            exports: part_exports[p_idx].iter().copied().collect(),
+            item_indices: indices.as_slice(),
+            exports,
             is_partition: true,
         });
     }
     jobs
+}
+
+fn snapshot_parts_dir(parts_dir: &Path) -> std::io::Result<PartsDirSnapshot> {
+    let entries = fs::read_dir(parts_dir)?;
+    let mut existing: HashMap<String, bool> = HashMap::new();
+    let mut managed_names: Vec<String> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().is_file(),
+            _ => false,
+        };
+        if name.ends_with(".mjs") || name.ends_with(".mjs.map") {
+            managed_names.push(name.clone());
+        }
+        existing.insert(name, is_file);
+    }
+    Ok(PartsDirSnapshot {
+        existing,
+        managed_names,
+    })
 }
 
 fn collect_source_items<'a>(
@@ -486,9 +667,10 @@ fn collect_source_items<'a>(
     stubs: &'a [LinkItem],
     layout: &'a [FinalizedStep],
 ) -> (Vec<SourceItem<'a>>, Option<&'a str>) {
-    let mut out = Vec::with_capacity(layout.len().max(reachable.len()) + stubs.len());
+    let cap = layout.len().max(reachable.len()) + stubs.len();
+    let mut out = Vec::with_capacity(cap);
     let mut fallback_shim_spec: Option<&'a str> = None;
-    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(cap);
 
     let mut push_item = |item: &'a LinkItem, force_globals: bool| {
         if item.kind == ItemKind::Import && item.name.as_str() == SHIM_NAMESPACE {
@@ -622,7 +804,7 @@ fn check_already_exports_self(js: &str, item_name: &str) -> bool {
     name_tok.is_some_and(|tok| tok.kind == TokenKind::Ident && tok.text(head) == item_name)
 }
 
-fn all_rt_members_known_fast(js: &str, known_rt_helpers: &BTreeMap<String, String>) -> bool {
+fn all_rt_members_known_fast(js: &str, known_rt_helpers: &HashSet<&str>) -> bool {
     let bytes = js.as_bytes();
     for (idx, _) in js.match_indices("__rt.") {
         if idx > 0 {
@@ -641,11 +823,53 @@ fn all_rt_members_known_fast(js: &str, known_rt_helpers: &BTreeMap<String, Strin
         if end == start {
             continue;
         }
-        if !known_rt_helpers.contains_key(&js[start..end]) {
+        if !known_rt_helpers.contains(&js[start..end]) {
             return false;
         }
     }
     true
+}
+
+/// Fast zero-false-negative pre-check for relative dynamic imports (`import("./...")`,
+/// `import("../...")`, `import(".")`, `import("..")`, single- or double-quoted) so identifiers
+/// like `parse_import` do not force verified JIR items through full `jslex` tokenization.
+fn has_rel_dyn_import_candidate(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("import") {
+        let start = search + rel;
+        let after_import = start + 6;
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
+                search = after_import;
+                continue;
+            }
+        }
+        let mut i = after_import;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            i += 1;
+        }
+        match bytes.get(i).copied() {
+            Some(b'/' | 0x80..=0xff) => return true,
+            Some(b'(') => {
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    i += 1;
+                }
+                match bytes.get(i).copied() {
+                    Some(b'/' | 0x80..=0xff) => return true,
+                    Some(b'"' | b'\'') if bytes.get(i + 1) == Some(&b'.') => return true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        search = after_import;
+    }
+    false
 }
 
 fn is_mutation_punct(punct: &str) -> bool {
@@ -677,16 +901,16 @@ fn scan_item<'a>(
     all_defined: &HashSet<&'a str>,
     globals_bindings: &HashSet<&'a str>,
     mutable_globals_bindings: &HashSet<&'a str>,
-    known_rt_helpers: &BTreeMap<String, String>,
+    known_rt_helpers: &HashSet<&str>,
 ) -> ItemScan<'a> {
     let item_name = item.name.as_str();
     let mut uses_rt = item.refs.contains(SHIM_NAMESPACE);
-    let mut referenced_items: BTreeSet<&'a str> = BTreeSet::new();
+    let mut referenced_items: Vec<&'a str> = Vec::with_capacity(item.refs.len());
     for referenced in &item.refs {
         let name = referenced.as_str();
         if name != item_name {
             if let Some(&defined) = all_defined.get(name) {
-                referenced_items.insert(defined);
+                referenced_items.push(defined);
             }
         }
     }
@@ -695,7 +919,7 @@ fn scan_item<'a>(
         return ItemScan {
             uses_rt,
             referenced_items,
-            mutates_global_binding: false,
+            partition_bucket: None,
             already_exports_self: false,
             unknown_rt_members: BTreeSet::new(),
             rel_dyn_imports: Vec::new(),
@@ -704,7 +928,7 @@ fn scan_item<'a>(
 
     let js = item.js.as_str();
     let already_exports_self = check_already_exports_self(js, item_name);
-    let scan_dyn_imports = js.contains("import");
+    let scan_dyn_imports = has_rel_dyn_import_candidate(js);
 
     // Verified JIR-lowered functions already carry exact free-identifier `item.refs`; skip full
     // `jslex` tokenization unless the function may dynamically import, mutate a non-const global,
@@ -722,13 +946,14 @@ fn scan_item<'a>(
         return ItemScan {
             uses_rt,
             referenced_items,
-            mutates_global_binding: false,
+            partition_bucket: check_global_mutations.then(|| partition_id_for(item).bucket),
             already_exports_self,
             unknown_rt_members: BTreeSet::new(),
             rel_dyn_imports: Vec::new(),
         };
     }
 
+    let initial_ref_len = referenced_items.len();
     let mut mutates_global_binding = false;
     let mut unknown_rt_members: BTreeSet<String> = BTreeSet::new();
     let mut rel_dyn_imports: Vec<RelImportSpan> = Vec::new();
@@ -797,14 +1022,14 @@ fn scan_item<'a>(
                             && member.kind == TokenKind::Ident
                         {
                             let member_name = member.text(js);
-                            if !known_rt_helpers.contains_key(member_name) {
+                            if !known_rt_helpers.contains(member_name) {
                                 unknown_rt_members.insert(member_name.to_owned());
                             }
                         }
                     }
                 } else if slice != item_name {
                     if let Some(&defined) = all_defined.get(slice) {
-                        referenced_items.insert(defined);
+                        referenced_items.push(defined);
                         if check_global_mutations
                             && !mutates_global_binding
                             && globals_bindings.contains(defined)
@@ -830,10 +1055,16 @@ fn scan_item<'a>(
         next2 = tokens.next();
     }
 
+    if referenced_items.len() > initial_ref_len && referenced_items.len() > 1 {
+        referenced_items.sort_unstable();
+        referenced_items.dedup();
+    }
+
     ItemScan {
         uses_rt,
         referenced_items,
-        mutates_global_binding,
+        partition_bucket: (check_global_mutations && !mutates_global_binding)
+            .then(|| partition_id_for(item).bucket),
         already_exports_self,
         unknown_rt_members,
         rel_dyn_imports,
@@ -886,41 +1117,64 @@ fn sanitize_crate_component(name: &str) -> String {
     }
 }
 
-fn partition_filename(pid: &PartitionId) -> String {
-    if is_clean_lowercase_crate(&pid.crate_name) {
-        format!("p_{}_{:02x}.mjs", pid.crate_name, pid.bucket)
+fn partition_filename_parts(crate_name: &str, bucket: u8) -> String {
+    if is_clean_lowercase_crate(crate_name) {
+        format!("p_{crate_name}_{bucket:02x}.mjs")
     } else {
-        let sanitized = sanitize_crate_component(&pid.crate_name);
-        let digest = Hash128::of(pid.crate_name.as_bytes());
-        format!(
-            "p_{sanitized}__{:08x}_{:02x}.mjs",
-            digest.lo as u32, pid.bucket
-        )
+        let sanitized = sanitize_crate_component(crate_name);
+        let digest = Hash128::of(crate_name.as_bytes());
+        format!("p_{sanitized}__{:08x}_{bucket:02x}.mjs", digest.lo as u32)
     }
 }
 
+fn pick_unique_partition_filename(
+    crate_name: &str,
+    bucket: u8,
+    used_lower: &mut HashSet<String>,
+) -> String {
+    let base = partition_filename_parts(crate_name, bucket);
+    let lower = base.to_ascii_lowercase();
+    if used_lower.insert(lower) {
+        return base;
+    }
+    let stem = base.strip_suffix(".mjs").unwrap_or(&base);
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{stem}_{suffix}.mjs");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn assign_partition_list(
+    partitions: BTreeMap<(&str, u8), Vec<usize>>,
+) -> Vec<(String, Vec<usize>)> {
+    let mut out = Vec::with_capacity(partitions.len());
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(partitions.len());
+    for ((crate_name, bucket), indices) in partitions {
+        let file_name = pick_unique_partition_filename(crate_name, bucket, &mut used_lower);
+        out.push((file_name, indices));
+    }
+    out
+}
+
+#[cfg(test)]
+fn partition_filename(pid: &PartitionId) -> String {
+    partition_filename_parts(&pid.crate_name, pid.bucket)
+}
+
+#[cfg(test)]
 fn assign_partition_filenames(
     partitions: &BTreeMap<PartitionId, Vec<usize>>,
 ) -> BTreeMap<PartitionId, String> {
     let mut out = BTreeMap::new();
     let mut used_lower: HashSet<String> = HashSet::with_capacity(partitions.len());
     for pid in partitions.keys() {
-        let base = partition_filename(pid);
-        let lower = base.to_ascii_lowercase();
-        if used_lower.insert(lower) {
-            out.insert(pid.clone(), base);
-            continue;
-        }
-        let stem = base.strip_suffix(".mjs").unwrap_or(&base);
-        let mut suffix = 2u32;
-        loop {
-            let candidate = format!("{stem}_{suffix}.mjs");
-            if used_lower.insert(candidate.to_ascii_lowercase()) {
-                out.insert(pid.clone(), candidate);
-                break;
-            }
-            suffix += 1;
-        }
+        let file_name =
+            pick_unique_partition_filename(&pid.crate_name, pid.bucket, &mut used_lower);
+        out.insert(pid.clone(), file_name);
     }
     out
 }
@@ -1136,8 +1390,8 @@ fn build_entry_barrel<'a>(
     partition_list: &[(String, Vec<usize>)],
     has_globals: bool,
     test_main: Option<&str>,
-    globals_exports: &mut BTreeSet<&'a str>,
-    part_exports: &mut [BTreeSet<&'a str>],
+    globals_exports: &mut Vec<&'a str>,
+    part_exports: &mut [Vec<&'a str>],
 ) -> EntryBarrel {
     let mut exported_items: Vec<&'a LinkItem> = source_items
         .iter()
@@ -1152,10 +1406,10 @@ fn build_entry_barrel<'a>(
             entry_imports.entry(owner).or_default().insert(sym);
             match owner {
                 ModuleOwner::Globals => {
-                    globals_exports.insert(sym);
+                    globals_exports.push(sym);
                 }
                 ModuleOwner::Partition(p_idx) => {
-                    part_exports[p_idx].insert(sym);
+                    part_exports[p_idx].push(sym);
                 }
             }
         }
@@ -1362,6 +1616,7 @@ fn write_runtime_module(
     opts: &Opts,
     parts_dir: &Path,
     fallback_shim_spec: Option<&str>,
+    existing: Option<&HashMap<String, bool>>,
 ) {
     let runtime_path = parts_dir.join("runtime.mjs");
     let (header, full_text): (Cow<'_, str>, Cow<'_, str>) = match opts.runtime_mode() {
@@ -1409,11 +1664,37 @@ fn write_runtime_module(
         RuntimeMode::None => return,
     };
 
-    if file_matches_hash(&runtime_path, header.as_bytes()) {
+    let runtime_exists =
+        existing.is_none_or(|map| map.get("runtime.mjs").copied().unwrap_or(false));
+    if runtime_exists && file_matches_hash(&runtime_path, header.as_bytes()) {
         return;
     }
     if let Err(err) = fs::write(&runtime_path, full_text.as_bytes()) {
         dcx.err(format!("error writing `{}`: {err}", runtime_path.display()));
+    }
+}
+
+fn precompute_source_hashes(sources: &BTreeMap<String, String>) -> HashMap<&str, Hash128> {
+    if sources.is_empty() {
+        return HashMap::new();
+    }
+    let entries: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if entries.len() > 8 && crate::par::num_threads() > 1 {
+        let hashes: Vec<Hash128> =
+            crate::par::map(&entries, |&(_, text)| Hash128::of(text.as_bytes()));
+        entries
+            .into_iter()
+            .zip(hashes)
+            .map(|((k, _), h)| (k, h))
+            .collect()
+    } else {
+        entries
+            .into_iter()
+            .map(|(k, text)| (k, Hash128::of(text.as_bytes())))
+            .collect()
     }
 }
 
@@ -1422,14 +1703,15 @@ fn hash_str(hasher: &mut Hasher128, s: &str) {
     hasher.write(s.as_bytes());
 }
 
-fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, sources: &BTreeMap<String, String>) {
+fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, source_hashes: &HashMap<&str, Hash128>) {
     hasher.write(&(map.sources.len() as u64).to_le_bytes());
     for src in &map.sources {
         hash_str(hasher, src);
-        match sources.get(src) {
-            Some(text) => {
+        match source_hashes.get(src.as_str()) {
+            Some(digest) => {
                 hasher.write(&[1]);
-                hash_str(hasher, text);
+                hasher.write(&digest.lo.to_le_bytes());
+                hasher.write(&digest.hi.to_le_bytes());
             }
             None => hasher.write(&[0]),
         }
@@ -1463,13 +1745,27 @@ fn hash_item_map(hasher: &mut Hasher128, map: &ItemMap, sources: &BTreeMap<Strin
     }
 }
 
-fn render_module_imports(job: &ModuleWriteJob<'_>) -> String {
+fn import_spec_name(owner: ModuleOwner, partition_list: &[(String, Vec<usize>)]) -> &str {
+    match owner {
+        ModuleOwner::Globals => "globals.mjs",
+        ModuleOwner::Partition(target_p) => partition_list[target_p].0.as_str(),
+    }
+}
+
+fn render_module_imports(
+    job: &ModuleWriteJob<'_>,
+    partition_list: &[(String, Vec<usize>)],
+) -> String {
     let mut out = String::new();
     if job.uses_rt {
         out.push_str("import * as __rt from \"./runtime.mjs\";\n");
     }
-    for (spec, syms) in &job.imports {
-        write_named_import(&mut out, syms.iter().copied(), spec);
+    let mut spec = String::new();
+    for (owner, syms) in &job.imports {
+        spec.clear();
+        spec.push_str("./");
+        spec.push_str(import_spec_name(*owner, partition_list));
+        write_named_import(&mut out, syms.iter().copied(), &spec);
     }
     out
 }
@@ -1481,54 +1777,118 @@ fn render_module_exports(exports: &[&str]) -> String {
     format!("export {{ {} }};\n", exports.join(", "))
 }
 
-fn compute_module_hash(
+fn compute_module_hash<'a>(
     job: &ModuleWriteJob<'_>,
-    imports_js: &str,
-    exports_js: &str,
-    sources: &BTreeMap<String, String>,
-    source_map: bool,
+    items: impl ExactSizeIterator<Item = &'a LinkItem>,
+    ctx: &ModuleWriteCtx<'_>,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.dev_esm.module.v1\0");
-    hasher.write(&[u8::from(source_map)]);
-    if source_map {
-        hash_str(&mut hasher, &job.file_name);
+    hasher.write(b"mires.dev_esm.module.v2\0");
+    hasher.write(&[u8::from(ctx.source_map), u8::from(job.uses_rt)]);
+    if ctx.source_map {
+        hash_str(&mut hasher, job.file_name);
     }
-    hash_str(&mut hasher, imports_js);
-    hasher.write(&(job.items.len() as u64).to_le_bytes());
-    for prepared in &job.items {
-        let item = prepared.as_ref();
-        hash_str(&mut hasher, &item.js);
-        hasher.write(&[u8::from(!item.js.ends_with('\n'))]);
-        if source_map {
-            hash_item_map(&mut hasher, &item.map, sources);
+    hasher.write(&(job.imports.len() as u64).to_le_bytes());
+    for (owner, syms) in &job.imports {
+        hash_str(&mut hasher, import_spec_name(*owner, ctx.partition_list));
+        hasher.write(&(syms.len() as u64).to_le_bytes());
+        for &sym in syms {
+            hash_str(&mut hasher, sym);
         }
     }
-    hash_str(&mut hasher, exports_js);
+    hasher.write(&(items.len() as u64).to_le_bytes());
+    for item in items {
+        hash_str(&mut hasher, &item.js);
+        hasher.write(&[u8::from(!item.js.ends_with('\n'))]);
+        if ctx.source_map {
+            hash_item_map(&mut hasher, &item.map, ctx.source_hashes);
+        }
+    }
+    hasher.write(&(job.exports.len() as u64).to_le_bytes());
+    for &sym in &job.exports {
+        hash_str(&mut hasher, sym);
+    }
     hasher.finish()
+}
+
+fn has_existing_map(existing: &HashMap<String, bool>, file_name: &str) -> bool {
+    let mut stack_buf = [0u8; 128];
+    let total = file_name.len() + 4;
+    if total <= stack_buf.len() {
+        stack_buf[..file_name.len()].copy_from_slice(file_name.as_bytes());
+        stack_buf[file_name.len()..total].copy_from_slice(b".map");
+        if let Ok(name) = std::str::from_utf8(&stack_buf[..total]) {
+            return existing.get(name).copied().unwrap_or(false);
+        }
+    }
+    let mut owned = String::with_capacity(total);
+    owned.push_str(file_name);
+    owned.push_str(".map");
+    existing.get(owned.as_str()).copied().unwrap_or(false)
 }
 
 fn count_newlines(text: &str) -> u32 {
     text.bytes().filter(|&b| b == b'\n').count() as u32
 }
 
-fn write_module_job(
-    job: &ModuleWriteJob<'_>,
-    sources: &BTreeMap<String, String>,
-    source_map: bool,
-) -> ModuleWriteOutcome {
-    let imports_js = render_module_imports(job);
-    let exports_js = render_module_exports(&job.exports);
-    let digest = compute_module_hash(job, &imports_js, &exports_js, sources, source_map);
-    let header = format_hash_header(digest);
+fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> ModuleWriteOutcome {
+    let needs_rewrite = job.item_indices.iter().any(|&idx| {
+        (ctx.source_items[idx].item.kind == ItemKind::Import
+            && ctx.source_items[idx].item.js.contains('.'))
+            || !ctx.scans[idx].rel_dyn_imports.is_empty()
+    });
+    let rewritten: Vec<PreparedItem<'_>> = if needs_rewrite {
+        job.item_indices
+            .iter()
+            .map(|&idx| prepare_emitted_item(ctx.source_items[idx].item, &ctx.scans[idx]))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let map_up_to_date = !source_map || job.map_path.is_file();
-    if map_up_to_date && file_matches_hash(&job.file_path, header.as_bytes()) {
+    let digest = if needs_rewrite {
+        compute_module_hash(job, rewritten.iter().map(PreparedItem::as_ref), ctx)
+    } else {
+        compute_module_hash(
+            job,
+            job.item_indices
+                .iter()
+                .map(|&idx| ctx.source_items[idx].item),
+            ctx,
+        )
+    };
+    let header = format_hash_header(digest);
+    let file_path = ctx.parts_dir.join(job.file_name);
+
+    let file_exists = ctx
+        .existing
+        .is_none_or(|map| map.get(job.file_name).copied().unwrap_or(false));
+    let map_up_to_date = if !ctx.source_map {
+        true
+    } else if let Some(map) = ctx.existing {
+        has_existing_map(map, job.file_name)
+    } else {
+        ctx.parts_dir
+            .join(format!("{}.map", job.file_name))
+            .is_file()
+    };
+    if file_exists && map_up_to_date && file_matches_hash(&file_path, header.as_bytes()) {
         return ModuleWriteOutcome::Unchanged;
     }
 
-    let items_bytes: usize = job.items.iter().map(|p| p.as_ref().js.len() + 1).sum();
-    let sm_comment = if source_map {
+    let item_refs: Vec<&LinkItem> = if needs_rewrite {
+        rewritten.iter().map(PreparedItem::as_ref).collect()
+    } else {
+        job.item_indices
+            .iter()
+            .map(|&idx| ctx.source_items[idx].item)
+            .collect()
+    };
+
+    let imports_js = render_module_imports(job, ctx.partition_list);
+    let exports_js = render_module_exports(&job.exports);
+    let items_bytes: usize = item_refs.iter().map(|item| item.js.len() + 1).sum();
+    let sm_comment = if ctx.source_map {
         format!("//# sourceMappingURL={}.map\n", job.file_name)
     } else {
         String::new()
@@ -1539,67 +1899,92 @@ fn write_module_job(
     text.push_str(&imports_js);
 
     let mut line = 1u32 + count_newlines(&imports_js);
-    let mut starts = if source_map {
-        Vec::with_capacity(job.items.len())
+    let mut starts = if ctx.source_map {
+        Vec::with_capacity(item_refs.len())
     } else {
         Vec::new()
     };
-    for prepared in &job.items {
-        let js = prepared.as_ref().js.as_str();
-        if source_map {
+    for &item in &item_refs {
+        let js = item.js.as_str();
+        if ctx.source_map {
             starts.push(line);
             line += count_newlines(js);
         }
         text.push_str(js);
         if !js.ends_with('\n') {
             text.push('\n');
-            if source_map {
+            if ctx.source_map {
                 line += 1;
             }
         }
     }
     text.push_str(&exports_js);
 
-    if source_map {
-        let item_refs: Vec<&LinkItem> = job.items.iter().map(PreparedItem::as_ref).collect();
+    if ctx.source_map {
+        let map_path = ctx.parts_dir.join(format!("{}.map", job.file_name));
         let map_bytes =
-            crate::sourcemap::build_bytes(sources, &text, &item_refs, &starts, &job.file_name);
-        if let Err(err) = fs::write(&job.map_path, &map_bytes) {
+            crate::sourcemap::build_bytes(ctx.sources, &text, &item_refs, &starts, job.file_name);
+        if let Err(err) = fs::write(&map_path, &map_bytes) {
             return ModuleWriteOutcome::Failed(format!(
                 "error writing `{}`: {err}",
-                job.map_path.display()
+                map_path.display()
             ));
         }
         text.push_str(&sm_comment);
     }
 
-    if let Err(err) = fs::write(&job.file_path, text.as_bytes()) {
+    if let Err(err) = fs::write(&file_path, text.as_bytes()) {
         return ModuleWriteOutcome::Failed(format!(
             "error writing `{}`: {err}",
-            job.file_path.display()
+            file_path.display()
         ));
     }
     ModuleWriteOutcome::Written
 }
 
-fn cleanup_stale_part_files(dcx: &Sink, parts_dir: &Path, live_files: &BTreeSet<String>) {
-    let entries = match fs::read_dir(parts_dir) {
-        Ok(entries) => entries,
+fn cleanup_stale_part_files(
+    dcx: &Sink,
+    parts_dir: &Path,
+    snapshot: std::io::Result<PartsDirSnapshot>,
+    opts: &Opts,
+    any_uses_rt: bool,
+    has_globals: bool,
+    partition_list: &[(String, Vec<usize>)],
+) {
+    let source_map = opts.link.source_map;
+    let snap = match snapshot {
+        Ok(snap) => snap,
         Err(err) => {
             dcx.err(format!("error reading `{}`: {err}", parts_dir.display()));
             return;
         }
     };
+    if snap.managed_names.is_empty() {
+        return;
+    }
+
+    let mut live_mjs: HashSet<&str> = HashSet::with_capacity(
+        usize::from(any_uses_rt) + usize::from(has_globals) + partition_list.len(),
+    );
+    if any_uses_rt {
+        live_mjs.insert("runtime.mjs");
+    }
+    if has_globals {
+        live_mjs.insert("globals.mjs");
+    }
+    for (file_name, _) in partition_list {
+        live_mjs.insert(file_name.as_str());
+    }
+
     let mut stale: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
+    for name in snap.managed_names {
+        let is_live = if let Some(base) = name.strip_suffix(".map") {
+            source_map && base != "runtime.mjs" && live_mjs.contains(base)
+        } else {
+            live_mjs.contains(name.as_str())
         };
-        let is_managed = name.ends_with(".mjs") || name.ends_with(".mjs.map");
-        if is_managed && !live_files.contains(name) {
-            stale.push(entry.path());
+        if !is_live {
+            stale.push(parts_dir.join(name));
         }
     }
     stale.sort();

@@ -8,7 +8,8 @@
 //! warm incremental builds and across `RCGJS_THREADS=1` vs. `N`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
@@ -29,13 +30,13 @@ use crate::analysis::callgraph;
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::type_escape::InternsKey;
 use crate::diag::Sink;
-use crate::item::{ItemMap, JsName, LinkItem, LinkJir, Linkage};
+use crate::item::{FlatZombie, ItemMap, JsName, LinkItem, LinkJir, Linkage};
 use crate::link::partition::cache::{
     CachedItem, CachedPartition, CachedSynthesizedItem, PartitionCache, PARTITION_CACHE_SCHEMA,
 };
 use crate::link::partition::{
     self, active_cache_dir_for_thin_lto, decode_name_set, ensure_core_and_location_decoded,
-    is_offered_item, prepare_bstr_const_items,
+    is_offered_item,
 };
 use crate::lower::bigint::BigIntNames;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
@@ -154,6 +155,36 @@ struct PartitionWork {
     offered_items: Vec<JsName>,
 }
 
+struct PreparedCachedItem {
+    name: JsName,
+    js: String,
+    refs: BTreeSet<JsName>,
+    map: ItemMap,
+    dts: Option<crate::dts::Dts>,
+    zombies: Vec<FlatZombie>,
+    refs_changed: bool,
+}
+
+struct PreparedCachedSynth {
+    name: JsName,
+    kind: ItemKind,
+    js: String,
+    refs: BTreeSet<JsName>,
+    map: ItemMap,
+    debug_path: String,
+}
+
+struct PreparedCachedPartition {
+    items: Vec<Option<PreparedCachedItem>>,
+    hoisted_consts: Vec<PreparedCachedSynth>,
+    bigints: BTreeSet<String>,
+    witnesses_recorded: u32,
+}
+
+fn str_range_from(prefix: &str) -> (Bound<&str>, Bound<&str>) {
+    (Bound::Included(prefix), Bound::Unbounded)
+}
+
 struct HitSpliceState {
     outcomes: BTreeMap<JsName, ThinLtoItemOutcome>,
     all_bigints: BTreeSet<String>,
@@ -188,11 +219,13 @@ pub(crate) fn run_thin_lto(
     let _total_scope = crate::profile::scope("thin_lto.total");
 
     // Step 1: Stage 1 summary-only solve (zero body decoding).
-    let bigint_names = if opts.link.ecma_target == EcmaTarget::Es2018 {
-        BigIntNames::allocate(table, &[])
-    } else {
-        None
-    };
+    let bigint_names = crate::profile::time("thin_lto.bigint_alloc", || {
+        if opts.link.ecma_target == EcmaTarget::Es2018 {
+            BigIntNames::allocate(table, &[])
+        } else {
+            None
+        }
+    });
     let bigint_prefix = bigint_names.as_ref().map(BigIntNames::ok);
     let global_plan = partition::GlobalPlan::ThinLto(Box::new(solve_stage1(
         table,
@@ -200,247 +233,99 @@ pub(crate) fn run_thin_lto(
         opts,
         bigint_prefix.as_deref(),
     )));
-    let partition::GlobalPlan::ThinLto(plan) = global_plan else {
+    let partition::GlobalPlan::ThinLto(mut plan) = global_plan else {
         unreachable!("invariant: ThinLTO Stage 1 always constructs GlobalPlan::ThinLto");
     };
 
-    let partitions: Vec<PartitionWork> = plan
-        .slices
-        .values()
-        .map(|slice| {
-            let offered_items: Vec<JsName> = slice
-                .items
-                .iter()
-                .filter(|name| {
-                    table
-                        .get(*name)
-                        .is_some_and(|item| is_offered_item(item, opts))
-                })
-                .cloned()
-                .collect();
-            PartitionWork {
-                slice: slice.clone(),
-                offered_items,
-            }
-        })
-        .collect();
+    let mut partitions = crate::profile::time("thin_lto.prep_partitions", || {
+        prepare_partitions(std::mem::take(&mut plan.slices), table, opts)
+    });
 
-    let mut reachable_mut: Vec<JsName> = reachable.to_vec();
-    let mut defined: BTreeSet<JsName> = table.keys().cloned().collect();
-    let mut live: BTreeSet<JsName> = reachable_mut.iter().cloned().collect();
+    let (initial_live, mut extra_live) = crate::profile::time("thin_lto.defined_live", || {
+        let initial: HashSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        (initial, HashSet::<JsName>::new())
+    });
 
-    let bstr_const_items =
-        prepare_bstr_const_items(table, &mut defined, &mut live, opts, plan.fat_str);
+    let bstr_const_items = crate::profile::time("thin_lto.bstr_consts", || {
+        prepare_bstr_const_items_fast(table, &initial_live, &mut extra_live, opts, plan.fat_str)
+    });
 
     // Step 2: Parallel disk cache probe + hit splicing.
     let cache = active_cache_dir_for_thin_lto(opts).map(PartitionCache::new);
     let part_lookups = match &cache {
         Some(cache) => lookup_cached_partitions(cache, &partitions),
-        None => vec![None; partitions.len()],
+        None => (0..partitions.len()).map(|_| None).collect(),
     };
-    let mut spliced =
-        splice_hit_partitions(table, &mut defined, &mut live, &partitions, part_lookups);
-    let mut extra_miss_offered = collect_extra_hit_misses(
-        table,
-        &mut reachable_mut,
-        &mut live,
-        &spliced.outcomes,
-        std::mem::take(&mut spliced.hit_extra_refs),
-        opts,
-    );
+    let mut spliced = crate::profile::time("thin_lto.hit_splice", || {
+        splice_hit_partitions(
+            table,
+            &initial_live,
+            &mut extra_live,
+            &partitions,
+            part_lookups,
+        )
+    });
+    let mut extra_reachable: Vec<JsName> = Vec::new();
+    let extra_miss_offered = crate::profile::time("thin_lto.hit_extra", || {
+        collect_extra_hit_misses(
+            table,
+            &initial_live,
+            &mut extra_live,
+            &mut extra_reachable,
+            &spliced.outcomes,
+            std::mem::take(&mut spliced.hit_extra_refs),
+            opts,
+        )
+    });
 
-    let mut inline_stats = InlineStats::default();
-    let mut devirt_stats = DevirtStats::default();
-    let mut dce_items = BTreeSet::new();
-    let mut range_asserts = 0u64;
-    let mut range_comparisons = 0u64;
-    let mut witnesses_recorded = spliced.witnesses_recorded;
-    let mut witnesses_failed = 0u64;
+    let mut stats = ThinLtoAccumulatedStats {
+        witnesses_recorded: spliced.witnesses_recorded,
+        ..ThinLtoAccumulatedStats::default()
+    };
 
     let had_misses = !spliced.miss_indices.is_empty() || !extra_miss_offered.is_empty();
-    let bstr_const_items_pending = if had_misses {
-        // Step 3a: Minimal decode set for miss partitions + their imports/deps/CHA targets.
-        let (miss_offered, import_names, cha_target_methods) =
-            crate::profile::time("thin_lto.decode_miss", || {
-                decode_for_miss_partitions(
-                    dcx,
-                    table,
-                    &mut reachable_mut,
-                    &mut live,
-                    &partitions,
-                    &spliced.miss_indices,
-                    &mut extra_miss_offered,
-                    &plan,
-                    opts,
-                )
-            });
-
-        let (item_index, drop_glue_index, vtable_index) = runner.build_indexes(
-            table,
-            &plan.vtables_from_summary,
-            &plan.drop_glue_from_summary,
-        );
-
-        // Build `VerifiedFunc<PreAbi>` for miss items + inline imports + CHA devirt targets.
-        let mut build_names: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
-        build_names.extend(import_names.iter().cloned());
-        build_names.extend(cha_target_methods.iter().cloned());
-        let build_list: Vec<JsName> = build_names.into_iter().collect();
-
-        let env = ThinLtoLowerEnv {
-            opts,
-            items: &item_index,
-            drop_glue: &drop_glue_index,
-            vtables: &vtable_index,
-            byte_views: plan.byte_views,
-            heap: &plan.heap,
-            fat_str: plan.fat_str,
-            track_panic_unwind: plan.track_panic_unwind,
-        };
-        let built_funcs = crate::profile::time("thin_lto.build_funcs", || {
-            runner.build_funcs(table, &build_list, &env)
-        });
-
-        let has_custom_allocator = table.values().any(|item| {
-            matches!(
-                item.allocator_provider,
-                AllocatorProvider::Custom | AllocatorProvider::Conflict
-            )
-        });
-
-        // Step 3b: Partition-independent Phase O across miss partitions.
-        let phase_o_results = crate::profile::time("thin_lto.phase_o", || {
-            run_miss_partitions_phase_o(
-                table,
-                &built_funcs,
-                &partitions,
-                &spliced.miss_indices,
-                &plan,
-                &env,
-                has_custom_allocator,
-            )
-        });
-
-        // Apply each miss partition's Phase O metadata updates strictly to its own disjoint items,
-        // and collect the optimized `PreAbi` funcs.
-        let mut final_pre_abi_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
-            BTreeMap::new();
-        let mut part_o_witnesses: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
-        for res in phase_o_results {
-            part_o_witnesses.insert(res.part_idx, (res.witnesses_recorded, res.witnesses_failed));
-            witnesses_recorded += u64::from(res.witnesses_recorded);
-            witnesses_failed += u64::from(res.witnesses_failed);
-            inline_stats.merge(res.inline_stats);
-            devirt_stats.applied += res.devirt_stats.applied;
-            devirt_stats.items.extend(res.devirt_stats.items);
-            dce_items.extend(res.dce_items);
-
-            for (name, arc) in res.interns {
-                if let Some(item) = table.get_mut(&name) {
-                    item.jir.use_shared_interns(arc);
-                }
-            }
-            for (name, origins) in res.origins {
-                if let Some(item) = table.get_mut(&name) {
-                    let _ = item.jir.replace_origins(origins);
-                }
-            }
-            for (name, summary) in res.summaries {
-                if let Some(item) = table.get_mut(&name) {
-                    let _ = item.jir.replace_summary(summary);
-                }
-            }
-            final_pre_abi_funcs.extend(res.funcs);
-        }
-        // Include any uncached extra miss items (not owned by a regular miss partition).
-        for name in &extra_miss_offered {
-            if !final_pre_abi_funcs.contains_key(name) {
-                if let Some(built) = built_funcs.get(name) {
-                    final_pre_abi_funcs.insert(name.clone(), built.clone());
-                }
-            }
-        }
-        drop(built_funcs);
-
-        let rewritten_funcs = AbiPlan::default().rewrite_verified(final_pre_abi_funcs, table);
-
-        let mut miss_partition_groups: Vec<Vec<JsName>> = spliced
-            .miss_indices
-            .iter()
-            .map(|&idx| partitions[idx].offered_items.clone())
-            .collect();
-        if !extra_miss_offered.is_empty() {
-            miss_partition_groups.push(extra_miss_offered);
-        }
-
-        // Step 3c: Partition-independent Phase C (LPT-sorted across all cores) + Stage 6/7 commit.
-        let has_int_to_ptr = !plan.heap.typed_heap_enabled;
-        let miss_out = crate::profile::time("thin_lto.phase_c", || {
-            runner.lower_miss_batch(ThinLtoLowerBatchInput {
+    let (bstr_const_items_pending, miss_reachable) = if had_misses {
+        let reachable_mut = run_thin_lto_misses(
+            ThinLtoMissCtx {
                 dcx,
                 table,
-                defined: &mut defined,
-                live: &mut live,
-                miss_offered: &miss_offered,
-                miss_partition_groups: &miss_partition_groups,
-                funcs: rewritten_funcs,
-                env: ThinLtoLowerEnv {
-                    opts,
-                    items: &item_index,
-                    drop_glue: &drop_glue_index,
-                    vtables: &vtable_index,
-                    byte_views: plan.byte_views,
-                    heap: &plan.heap,
-                    fat_str: plan.fat_str,
-                    track_panic_unwind: plan.track_panic_unwind,
-                },
-                has_int_to_ptr,
+                reachable,
+                extra_reachable: &extra_reachable,
+                extra_live: &extra_live,
+                partitions: &partitions,
+                plan: &plan,
+                opts,
+                runner,
+                cache: cache.as_ref(),
                 bigint_names: bigint_names.as_ref(),
-                bstr_const_items,
-                all_bigints: &mut spliced.all_bigints,
-            })
-        });
-
-        for outcome in miss_out.outcomes.values() {
-            if let ThinLtoItemOutcome::Applied { stats, .. } = outcome {
-                range_asserts += u64::from(stats.asserts_removed);
-                range_comparisons += u64::from(stats.range_comparisons_folded);
-            }
-        }
-        for &(rec, fail) in miss_out.item_witnesses.values() {
-            witnesses_recorded += u64::from(rec);
-            witnesses_failed += u64::from(fail);
-        }
-
-        // Step 3d: Persist clean miss partitions atomically to disk cache.
-        if let Some(cache) = &cache {
-            let mut all_known_synth = spliced.hit_synth_names;
-            all_known_synth.extend(miss_out.synthesized_names.iter().cloned());
-            persist_clean_miss_partitions(
-                cache,
-                table,
-                &partitions,
-                &spliced.miss_indices,
-                &miss_out,
-                &part_o_witnesses,
-                &all_known_synth,
-            );
-        }
-
-        spliced.added_items |= miss_out.added_items;
-        spliced.outcomes.extend(miss_out.outcomes);
-        Vec::new()
+            },
+            bstr_const_items,
+            extra_miss_offered,
+            &mut spliced,
+            &mut stats,
+        );
+        (Vec::new(), Some(reachable_mut))
     } else {
-        bstr_const_items
+        (bstr_const_items, None)
     };
 
     // Step 4: Stage 3 splice (global ES2018 BigInts on 100%-hit runs, `bs$h*`, `i64_pair`, and
     // minimal `core` / `Location::caller` decode for export facades).
     crate::profile::time("thin_lto.splice", || {
+        let combined_reachable: Cow<'_, [JsName]> = match &miss_reachable {
+            Some(list) => Cow::Borrowed(list.as_slice()),
+            None if extra_reachable.is_empty() => Cow::Borrowed(reachable),
+            None => {
+                let mut combined = Vec::with_capacity(reachable.len() + extra_reachable.len());
+                combined.extend(reachable.iter().cloned());
+                combined.extend(extra_reachable.iter().cloned());
+                Cow::Owned(combined)
+            }
+        };
         splice_stage3(
             dcx,
             table,
-            &reachable_mut,
+            &combined_reachable,
             opts,
             had_misses,
             bigint_names.as_ref(),
@@ -450,19 +335,368 @@ pub(crate) fn run_thin_lto(
         );
     });
 
-    ThinLtoRunResult {
-        outcomes: spliced.outcomes,
-        inline_stats,
-        devirt_stats,
-        dce_items,
-        range_asserts,
-        range_comparisons,
-        witnesses_recorded,
-        witnesses_failed,
-        added_items: spliced.added_items,
+    crate::profile::time("thin_lto.finish", || {
+        if partitions.len() > 32 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut partitions, |work| {
+                work.offered_items.clear();
+                work.slice.items.clear();
+                work.slice.inline_imports.clear();
+                work.slice.external_deps.clear();
+                work.slice.relevant_cha.clear();
+                work.slice.local_only_callees.clear();
+            });
+        }
+        drop(partitions);
+        drop(initial_live);
+        drop(extra_live);
+        drop(extra_reachable);
+        drop(miss_reachable);
+        let byte_views = plan.byte_views;
+        let heap = std::mem::take(&mut plan.heap);
+        drop(plan);
+        ThinLtoRunResult {
+            outcomes: spliced.outcomes,
+            inline_stats: stats.inline_stats,
+            devirt_stats: stats.devirt_stats,
+            dce_items: stats.dce_items,
+            range_asserts: stats.range_asserts,
+            range_comparisons: stats.range_comparisons,
+            witnesses_recorded: stats.witnesses_recorded,
+            witnesses_failed: stats.witnesses_failed,
+            added_items: spliced.added_items,
+            byte_views,
+            heap,
+        }
+    })
+}
+
+#[derive(Default)]
+struct ThinLtoAccumulatedStats {
+    inline_stats: InlineStats,
+    devirt_stats: DevirtStats,
+    dce_items: BTreeSet<JsName>,
+    range_asserts: u64,
+    range_comparisons: u64,
+    witnesses_recorded: u64,
+    witnesses_failed: u64,
+}
+
+struct ThinLtoMissCtx<'a> {
+    dcx: &'a Sink,
+    table: &'a mut BTreeMap<JsName, LinkItem>,
+    reachable: &'a [JsName],
+    extra_reachable: &'a [JsName],
+    extra_live: &'a HashSet<JsName>,
+    partitions: &'a [PartitionWork],
+    plan: &'a ThinLtoPlan,
+    opts: &'a Opts,
+    runner: &'a dyn ThinLtoLowerer,
+    cache: Option<&'a PartitionCache>,
+    bigint_names: Option<&'a BigIntNames>,
+}
+
+fn run_thin_lto_misses(
+    ctx: ThinLtoMissCtx<'_>,
+    bstr_const_items: Vec<LinkItem>,
+    mut extra_miss_offered: Vec<JsName>,
+    spliced: &mut HitSpliceState,
+    stats: &mut ThinLtoAccumulatedStats,
+) -> Vec<JsName> {
+    let ThinLtoMissCtx {
+        dcx,
+        table,
+        reachable,
+        extra_reachable,
+        extra_live,
+        partitions,
+        plan,
+        opts,
+        runner,
+        cache,
+        bigint_names,
+    } = ctx;
+
+    let mut reachable_mut: Vec<JsName> =
+        Vec::with_capacity(reachable.len() + extra_reachable.len());
+    reachable_mut.extend(reachable.iter().cloned());
+    reachable_mut.extend(extra_reachable.iter().cloned());
+
+    let (mut defined, mut live) = crate::profile::time("thin_lto.defined_live", || {
+        materialize_defined_and_live(table, &reachable_mut, extra_live, &bstr_const_items)
+    });
+
+    // Step 3a: Minimal decode set for miss partitions + their imports/deps/CHA targets.
+    let (miss_offered, import_names, cha_target_methods) =
+        crate::profile::time("thin_lto.decode_miss", || {
+            decode_for_miss_partitions(
+                dcx,
+                table,
+                &mut reachable_mut,
+                &mut live,
+                partitions,
+                &spliced.miss_indices,
+                &mut extra_miss_offered,
+                plan,
+                opts,
+            )
+        });
+
+    let (item_index, drop_glue_index, vtable_index) =
+        crate::profile::time("thin_lto.build_indexes", || {
+            runner.build_indexes(
+                table,
+                &plan.vtables_from_summary,
+                &plan.drop_glue_from_summary,
+            )
+        });
+
+    // Build `VerifiedFunc<PreAbi>` for miss items + inline imports + CHA devirt targets.
+    let mut build_names: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
+    build_names.extend(import_names.iter().cloned());
+    build_names.extend(cha_target_methods.iter().cloned());
+    let build_list: Vec<JsName> = build_names.into_iter().collect();
+
+    let env = ThinLtoLowerEnv {
+        opts,
+        items: &item_index,
+        drop_glue: &drop_glue_index,
+        vtables: &vtable_index,
         byte_views: plan.byte_views,
-        heap: plan.heap,
+        heap: &plan.heap,
+        fat_str: plan.fat_str,
+        track_panic_unwind: plan.track_panic_unwind,
+    };
+    let built_funcs = crate::profile::time("thin_lto.build_funcs", || {
+        runner.build_funcs(table, &build_list, &env)
+    });
+
+    let has_custom_allocator = table.values().any(|item| {
+        matches!(
+            item.allocator_provider,
+            AllocatorProvider::Custom | AllocatorProvider::Conflict
+        )
+    });
+
+    // Step 3b: Partition-independent Phase O across miss partitions.
+    let phase_o_results = crate::profile::time("thin_lto.phase_o", || {
+        run_miss_partitions_phase_o(
+            table,
+            &built_funcs,
+            partitions,
+            &spliced.miss_indices,
+            plan,
+            &env,
+            has_custom_allocator,
+        )
+    });
+
+    // Apply each miss partition's Phase O metadata updates strictly to its own disjoint items,
+    // and collect the optimized `PreAbi` funcs.
+    let mut final_pre_abi_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+        BTreeMap::new();
+    let mut part_o_witnesses: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+    for res in phase_o_results {
+        part_o_witnesses.insert(res.part_idx, (res.witnesses_recorded, res.witnesses_failed));
+        stats.witnesses_recorded += u64::from(res.witnesses_recorded);
+        stats.witnesses_failed += u64::from(res.witnesses_failed);
+        stats.inline_stats.merge(res.inline_stats);
+        stats.devirt_stats.applied += res.devirt_stats.applied;
+        stats.devirt_stats.items.extend(res.devirt_stats.items);
+        stats.dce_items.extend(res.dce_items);
+
+        for (name, arc) in res.interns {
+            if let Some(item) = table.get_mut(&name) {
+                item.jir.use_shared_interns(arc);
+            }
+        }
+        for (name, origins) in res.origins {
+            if let Some(item) = table.get_mut(&name) {
+                let _ = item.jir.replace_origins(origins);
+            }
+        }
+        for (name, summary) in res.summaries {
+            if let Some(item) = table.get_mut(&name) {
+                let _ = item.jir.replace_summary(summary);
+            }
+        }
+        final_pre_abi_funcs.extend(res.funcs);
     }
+    // Include any uncached extra miss items (not owned by a regular miss partition).
+    for name in &extra_miss_offered {
+        if !final_pre_abi_funcs.contains_key(name) {
+            if let Some(built) = built_funcs.get(name) {
+                final_pre_abi_funcs.insert(name.clone(), built.clone());
+            }
+        }
+    }
+    drop(built_funcs);
+
+    let rewritten_funcs = AbiPlan::default().rewrite_verified(final_pre_abi_funcs, table);
+
+    let mut miss_partition_groups: Vec<Vec<JsName>> = spliced
+        .miss_indices
+        .iter()
+        .map(|&idx| partitions[idx].offered_items.clone())
+        .collect();
+    if !extra_miss_offered.is_empty() {
+        miss_partition_groups.push(extra_miss_offered);
+    }
+
+    // Step 3c: Partition-independent Phase C (LPT-sorted across all cores) + Stage 6/7 commit.
+    let has_int_to_ptr = !plan.heap.typed_heap_enabled;
+    let miss_out = crate::profile::time("thin_lto.phase_c", || {
+        runner.lower_miss_batch(ThinLtoLowerBatchInput {
+            dcx,
+            table,
+            defined: &mut defined,
+            live: &mut live,
+            miss_offered: &miss_offered,
+            miss_partition_groups: &miss_partition_groups,
+            funcs: rewritten_funcs,
+            env: ThinLtoLowerEnv {
+                opts,
+                items: &item_index,
+                drop_glue: &drop_glue_index,
+                vtables: &vtable_index,
+                byte_views: plan.byte_views,
+                heap: &plan.heap,
+                fat_str: plan.fat_str,
+                track_panic_unwind: plan.track_panic_unwind,
+            },
+            has_int_to_ptr,
+            bigint_names,
+            bstr_const_items,
+            all_bigints: &mut spliced.all_bigints,
+        })
+    });
+
+    for outcome in miss_out.outcomes.values() {
+        if let ThinLtoItemOutcome::Applied {
+            stats: item_stats, ..
+        } = outcome
+        {
+            stats.range_asserts += u64::from(item_stats.asserts_removed);
+            stats.range_comparisons += u64::from(item_stats.range_comparisons_folded);
+        }
+    }
+    for &(rec, fail) in miss_out.item_witnesses.values() {
+        stats.witnesses_recorded += u64::from(rec);
+        stats.witnesses_failed += u64::from(fail);
+    }
+
+    // Step 3d: Persist clean miss partitions atomically to disk cache.
+    if let Some(cache) = cache {
+        let mut all_known_synth = std::mem::take(&mut spliced.hit_synth_names);
+        all_known_synth.extend(miss_out.synthesized_names.iter().cloned());
+        persist_clean_miss_partitions(
+            cache,
+            table,
+            partitions,
+            &spliced.miss_indices,
+            &miss_out,
+            &part_o_witnesses,
+            &all_known_synth,
+        );
+    }
+
+    spliced.added_items |= miss_out.added_items;
+    spliced.outcomes.extend(miss_out.outcomes);
+    reachable_mut
+}
+
+fn prepare_partitions(
+    slices_map: BTreeMap<partition::PartitionId, ThinLtoPartitionSlice>,
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+) -> Vec<PartitionWork> {
+    let slices: Vec<ThinLtoPartitionSlice> = slices_map.into_values().collect();
+    let build_work = |slice: ThinLtoPartitionSlice| {
+        let offered_items: Vec<JsName> = slice
+            .items
+            .iter()
+            .filter(|name| {
+                table
+                    .get(*name)
+                    .is_some_and(|item| is_offered_item(item, opts))
+            })
+            .cloned()
+            .collect();
+        PartitionWork {
+            slice,
+            offered_items,
+        }
+    };
+    if slices.len() > 4 && crate::par::num_threads() > 1 {
+        crate::par::map_owned(slices, build_work)
+    } else {
+        slices.into_iter().map(build_work).collect()
+    }
+}
+
+fn prepare_bstr_const_items_fast(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    initial_live: &HashSet<&str>,
+    extra_live: &mut HashSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+) -> Vec<LinkItem> {
+    let mut bstr_const_items = Vec::new();
+    if fat_str || crate::lower::js::PassGroup::BstrOpt.is_disabled() {
+        return bstr_const_items;
+    }
+    for (name, item) in table
+        .range_mut::<str, _>(str_range_from("loc$h"))
+        .take_while(|(name, _)| name.as_str().starts_with("loc$h"))
+    {
+        if item.kind == ItemKind::Const
+            && (initial_live.contains(name.as_str()) || extra_live.contains(name))
+        {
+            if let Some(rewritten) =
+                crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
+            {
+                item.js = rewritten;
+            }
+        }
+    }
+    for (name, item) in table
+        .range::<str, _>(str_range_from("s$h"))
+        .take_while(|(name, _)| name.as_str().starts_with("s$h"))
+    {
+        if item.kind == ItemKind::Const
+            && (initial_live.contains(name.as_str()) || extra_live.contains(name))
+        {
+            if let Some(bs_item) =
+                crate::link::hoist_consts::synthesize_bstr_const_item(name.as_str(), &item.js, opts)
+            {
+                if !table.contains_key(&bs_item.name) {
+                    bstr_const_items.push(bs_item);
+                }
+            }
+        }
+    }
+    for bs_item in &bstr_const_items {
+        extra_live.insert(bs_item.name.clone());
+    }
+    bstr_const_items
+}
+
+fn materialize_defined_and_live(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    extra_live: &HashSet<JsName>,
+    bstr_const_items: &[LinkItem],
+) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
+    let mut defined: BTreeSet<JsName> = table.keys().cloned().collect();
+    for bs_item in bstr_const_items {
+        defined.insert(bs_item.name.clone());
+    }
+    let mut live_refs: Vec<&JsName> = Vec::with_capacity(reachable.len() + extra_live.len());
+    live_refs.extend(reachable.iter());
+    live_refs.extend(extra_live.iter());
+    live_refs.sort_unstable();
+    live_refs.dedup();
+    let live: BTreeSet<JsName> = live_refs.into_iter().cloned().collect();
+    (defined, live)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -472,7 +706,7 @@ pub(crate) fn run_thin_lto(
 fn lookup_cached_partitions(
     cache: &PartitionCache,
     partitions: &[PartitionWork],
-) -> Vec<Option<CachedPartition>> {
+) -> Vec<Option<PreparedCachedPartition>> {
     crate::profile::time("thin_lto.cache_read", || {
         crate::par::map(partitions, |work| {
             if work.offered_items.is_empty() {
@@ -490,17 +724,54 @@ fn lookup_cached_partitions(
                 .iter()
                 .zip(&work.offered_items)
                 .all(|(c, expected)| &c.name == expected);
-            names_match.then_some(cached)
+            if !names_match {
+                return None;
+            }
+            let mut bigints: BTreeSet<String> = BTreeSet::new();
+            let items: Vec<Option<PreparedCachedItem>> = cached
+                .items
+                .into_iter()
+                .map(|item_cache| {
+                    bigints.extend(item_cache.bigints);
+                    Some(PreparedCachedItem {
+                        name: item_cache.name,
+                        js: item_cache.js,
+                        refs: item_cache.refs.into_iter().collect(),
+                        map: item_cache.map,
+                        dts: item_cache.dts,
+                        zombies: item_cache.zombies.into_iter().map(Into::into).collect(),
+                        refs_changed: item_cache.refs_changed,
+                    })
+                })
+                .collect();
+            let hoisted_consts: Vec<PreparedCachedSynth> = cached
+                .hoisted_consts
+                .into_iter()
+                .map(|synth| PreparedCachedSynth {
+                    name: synth.name,
+                    kind: synth.kind,
+                    js: synth.js,
+                    refs: synth.refs.into_iter().collect(),
+                    map: synth.map,
+                    debug_path: synth.debug_path,
+                })
+                .collect();
+            Some(PreparedCachedPartition {
+                items,
+                hoisted_consts,
+                bigints,
+                witnesses_recorded: cached.witnesses_recorded,
+            })
         })
     })
 }
 
 fn splice_hit_partitions(
     table: &mut BTreeMap<JsName, LinkItem>,
-    defined: &mut BTreeSet<JsName>,
-    live: &mut BTreeSet<JsName>,
+    initial_live: &HashSet<&str>,
+    extra_live: &mut HashSet<JsName>,
     partitions: &[PartitionWork],
-    part_lookups: Vec<Option<CachedPartition>>,
+    mut part_lookups: Vec<Option<PreparedCachedPartition>>,
 ) -> HitSpliceState {
     let mut state = HitSpliceState {
         outcomes: BTreeMap::new(),
@@ -512,81 +783,159 @@ fn splice_hit_partitions(
         added_items: false,
     };
 
-    for (idx, (work, cached_opt)) in partitions.iter().zip(part_lookups).enumerate() {
+    let total_hits: usize = part_lookups
+        .iter()
+        .flatten()
+        .map(|part| part.items.len())
+        .sum();
+    let mut sorted_hits: Vec<(u32, u32)> = Vec::with_capacity(total_hits);
+
+    for (idx, (work, cached_opt)) in partitions.iter().zip(part_lookups.iter_mut()).enumerate() {
         if work.offered_items.is_empty() {
             continue;
         }
         match cached_opt {
             Some(cached) => {
                 state.witnesses_recorded += u64::from(cached.witnesses_recorded);
-                for item_cache in cached.items {
-                    let Some(item) = table.get_mut(&item_cache.name) else {
-                        continue;
-                    };
-                    let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-                    let bytes_jir = item_cache.js.len();
-                    let refs_set: BTreeSet<JsName> = item_cache.refs.into_iter().collect();
-                    for r in &refs_set {
-                        if !live.contains(r) {
-                            state.hit_extra_refs.push(r.clone());
-                        }
-                    }
-                    item.js = item_cache.js;
-                    item.refs = refs_set;
-                    item.map = item_cache.map;
-                    if item_cache.dts.is_some() {
-                        item.dts = item_cache.dts;
-                    }
-                    item.zombies = item_cache.zombies.into_iter().map(Into::into).collect();
-                    state.all_bigints.extend(item_cache.bigints);
-                    state.outcomes.insert(
-                        item_cache.name,
-                        ThinLtoItemOutcome::Applied {
-                            class,
-                            bytes_jir,
-                            bytes_min: 0,
-                            refs_changed: item_cache.refs_changed,
-                            stats: OptStats::default(),
-                            alloc_json: None,
-                            js_alloc_json: None,
-                        },
-                    );
-                }
-                for synth in cached.hoisted_consts {
-                    state.hit_synth_names.insert(synth.name.clone());
-                    defined.insert(synth.name.clone());
-                    live.insert(synth.name.clone());
-                    if !table.contains_key(&synth.name) {
-                        let refs_set: BTreeSet<JsName> = synth.refs.into_iter().collect();
-                        for r in &refs_set {
-                            if !live.contains(r) {
-                                state.hit_extra_refs.push(r.clone());
-                            }
-                        }
-                        table.insert(
-                            synth.name.clone(),
-                            LinkItem {
-                                name: synth.name,
-                                kind: synth.kind,
-                                js: synth.js,
-                                refs: refs_set,
-                                zombies: Vec::new(),
-                                linkage: Linkage::internal(),
-                                debug_path: synth.debug_path,
-                                crate_name: "generated".to_owned(),
-                                synthesized: None,
-                                map: synth.map,
-                                dts: None,
-                                optimization: Default::default(),
-                                allocator_provider: Default::default(),
-                                jir: Default::default(),
-                            },
-                        );
-                        state.added_items = true;
-                    }
+                state
+                    .all_bigints
+                    .extend(std::mem::take(&mut cached.bigints));
+                let part_u32 = u32::try_from(idx).expect("invariant: partition count fits in u32");
+                for item_idx in 0..cached.items.len() {
+                    let item_u32 =
+                        u32::try_from(item_idx).expect("invariant: partition items fit in u32");
+                    sorted_hits.push((part_u32, item_u32));
                 }
             }
             None => state.miss_indices.push(idx),
+        }
+    }
+
+    if !sorted_hits.is_empty() {
+        sorted_hits.sort_by(|&(pa, ia), &(pb, ib)| {
+            let a = &part_lookups[pa as usize]
+                .as_ref()
+                .expect("invariant: hit partition present")
+                .items[ia as usize]
+                .as_ref()
+                .expect("invariant: hit item populated")
+                .name;
+            let b = &part_lookups[pb as usize]
+                .as_ref()
+                .expect("invariant: hit partition present")
+                .items[ib as usize]
+                .as_ref()
+                .expect("invariant: hit item populated")
+                .name;
+            a.cmp(b)
+        });
+
+        let mut seen_non_live: HashSet<JsName> = HashSet::new();
+        let mut old_refs_to_drop: Vec<BTreeSet<JsName>> = Vec::with_capacity(sorted_hits.len());
+        let mut outcomes_vec: Vec<(JsName, ThinLtoItemOutcome)> =
+            Vec::with_capacity(sorted_hits.len());
+        let mut hit_cursor = 0usize;
+
+        for (table_key, item) in table.iter_mut() {
+            while hit_cursor < sorted_hits.len() {
+                let (p_idx, i_idx) = sorted_hits[hit_cursor];
+                let slot = &mut part_lookups[p_idx as usize]
+                    .as_mut()
+                    .expect("invariant: hit partition present")
+                    .items[i_idx as usize];
+                let hit_name = &slot.as_ref().expect("invariant: hit item populated").name;
+                match hit_name.cmp(table_key) {
+                    std::cmp::Ordering::Less => {
+                        hit_cursor += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let item_cache = slot.take().expect("invariant: hit item populated");
+                        let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
+                        let bytes_jir = item_cache.js.len();
+                        for r in &item_cache.refs {
+                            if !initial_live.contains(r.as_str())
+                                && !extra_live.contains(r)
+                                && !seen_non_live.contains(r)
+                            {
+                                seen_non_live.insert(r.clone());
+                                state.hit_extra_refs.push(r.clone());
+                            }
+                        }
+                        item.js = item_cache.js;
+                        let old_refs = std::mem::replace(&mut item.refs, item_cache.refs);
+                        if !old_refs.is_empty() {
+                            old_refs_to_drop.push(old_refs);
+                        }
+                        item.map = item_cache.map;
+                        if item_cache.dts.is_some() {
+                            item.dts = item_cache.dts;
+                        }
+                        item.zombies = item_cache.zombies;
+                        outcomes_vec.push((
+                            item_cache.name,
+                            ThinLtoItemOutcome::Applied {
+                                class,
+                                bytes_jir,
+                                bytes_min: 0,
+                                refs_changed: item_cache.refs_changed,
+                                stats: OptStats::default(),
+                                alloc_json: None,
+                                js_alloc_json: None,
+                            },
+                        ));
+                        hit_cursor += 1;
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            if hit_cursor >= sorted_hits.len() {
+                break;
+            }
+        }
+        state.outcomes = outcomes_vec.into_iter().collect();
+
+        if old_refs_to_drop.len() > 256 && crate::par::num_threads() > 1 {
+            crate::par::for_each_mut(&mut old_refs_to_drop, BTreeSet::clear);
+        }
+    }
+
+    let mut seen_synth_extra: HashSet<JsName> = HashSet::new();
+    for cached in part_lookups.into_iter().flatten() {
+        for synth in cached.hoisted_consts {
+            state.hit_synth_names.insert(synth.name.clone());
+            extra_live.insert(synth.name.clone());
+            if !table.contains_key(&synth.name) {
+                for r in &synth.refs {
+                    if !initial_live.contains(r.as_str())
+                        && !extra_live.contains(r)
+                        && !seen_synth_extra.contains(r)
+                    {
+                        seen_synth_extra.insert(r.clone());
+                        state.hit_extra_refs.push(r.clone());
+                    }
+                }
+                table.insert(
+                    synth.name.clone(),
+                    LinkItem {
+                        name: synth.name,
+                        kind: synth.kind,
+                        js: synth.js,
+                        refs: synth.refs,
+                        zombies: Vec::new(),
+                        linkage: Linkage::internal(),
+                        debug_path: synth.debug_path,
+                        crate_name: "generated".to_owned(),
+                        synthesized: None,
+                        map: synth.map,
+                        dts: None,
+                        optimization: Default::default(),
+                        allocator_provider: Default::default(),
+                        jir: Default::default(),
+                    },
+                );
+                state.added_items = true;
+            }
         }
     }
     state
@@ -594,8 +943,9 @@ fn splice_hit_partitions(
 
 fn collect_extra_hit_misses(
     table: &BTreeMap<JsName, LinkItem>,
-    reachable: &mut Vec<JsName>,
-    live: &mut BTreeSet<JsName>,
+    initial_live: &HashSet<&str>,
+    extra_live: &mut HashSet<JsName>,
+    extra_reachable: &mut Vec<JsName>,
     outcomes: &BTreeMap<JsName, ThinLtoItemOutcome>,
     hit_extra_refs: Vec<JsName>,
     opts: &Opts,
@@ -603,16 +953,25 @@ fn collect_extra_hit_misses(
     let mut extra_miss_offered: Vec<JsName> = Vec::new();
     let mut extra_queue: VecDeque<JsName> = hit_extra_refs
         .into_iter()
-        .filter(|r| table.contains_key(r) && live.insert(r.clone()))
+        .filter(|r| {
+            !initial_live.contains(r.as_str())
+                && !extra_live.contains(r)
+                && table.contains_key(r)
+                && extra_live.insert(r.clone())
+        })
         .collect();
     while let Some(name) = extra_queue.pop_front() {
-        reachable.push(name.clone());
+        extra_reachable.push(name.clone());
         if let Some(item) = table.get(&name) {
             if is_offered_item(item, opts) && !outcomes.contains_key(&name) {
                 extra_miss_offered.push(name.clone());
             }
             for dep in &item.refs {
-                if table.contains_key(dep) && live.insert(dep.clone()) {
+                if !initial_live.contains(dep.as_str())
+                    && !extra_live.contains(dep)
+                    && table.contains_key(dep)
+                    && extra_live.insert(dep.clone())
+                {
                     extra_queue.push_back(dep.clone());
                 }
             }
@@ -1828,24 +2187,53 @@ fn splice_stage3(
         }
     }
 
-    let referenced: BTreeSet<JsName> = table
-        .values()
-        .flat_map(|item| item.refs.iter().cloned())
-        .collect();
-    let existing: BTreeSet<JsName> = table.keys().cloned().collect();
-    let helper_items = crate::lower::js::i64_pair::needed_helper_items(&referenced, &existing);
-    if !helper_items.is_empty() {
-        *added_items = true;
-        for helper in helper_items {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                table.entry(helper.name.clone())
+    const I64_HELPER_PREFIX: &str = "$__mires_";
+    debug_assert!(crate::lower::js::i64_pair::HELPER_NAMES
+        .iter()
+        .all(|name| name.starts_with(I64_HELPER_PREFIX)));
+    let helper_count = crate::lower::js::i64_pair::HELPER_NAMES.len();
+    let mut referenced: BTreeSet<JsName> = BTreeSet::new();
+    for item in table.values() {
+        if item.refs.is_empty() {
+            continue;
+        }
+        for r in item
+            .refs
+            .range::<str, _>(str_range_from(I64_HELPER_PREFIX))
+            .take_while(|r| r.as_str().starts_with(I64_HELPER_PREFIX))
+        {
+            if !referenced.contains(r)
+                && crate::lower::js::i64_pair::HELPER_NAMES.contains(&r.as_str())
             {
-                slot.insert(helper);
+                referenced.insert(r.clone());
+            }
+        }
+        if referenced.len() == helper_count {
+            break;
+        }
+    }
+    if !referenced.is_empty() {
+        let existing: BTreeSet<JsName> = crate::lower::js::i64_pair::HELPER_NAMES
+            .iter()
+            .filter(|&&name| table.contains_key(name))
+            .map(|&name| JsName::new(name.to_owned()))
+            .collect();
+        let helper_items = crate::lower::js::i64_pair::needed_helper_items(&referenced, &existing);
+        if !helper_items.is_empty() {
+            *added_items = true;
+            for helper in helper_items {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    table.entry(helper.name.clone())
+                {
+                    slot.insert(helper);
+                }
             }
         }
     }
 
-    ensure_core_and_location_decoded(dcx, table, reachable, opts);
+    if !had_misses {
+        ensure_core_and_location_decoded(dcx, table, reachable, opts);
+    }
 }
 
 #[cfg(test)]

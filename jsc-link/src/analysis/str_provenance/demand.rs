@@ -93,6 +93,8 @@ fn same_single_str_bytes(a: DemandTaint, b: DemandTaint) -> bool {
 pub(super) struct DemandHit {
     pub(super) reason: String,
     pub(super) may_observe_string: bool,
+    pub(super) monotone: bool,
+    pub(super) sink_callee: Option<String>,
 }
 
 /// Lazily-evaluated per-value boolean flags queried by [`check_demand_op`] only when a demand hit
@@ -167,6 +169,54 @@ pub(super) fn detect_func_demands<'a>(
         LazyFlags::Fixed(_) => None,
     };
     (hits, from_string)
+}
+
+/// Runs demand detection treating absent summaries as empty (never triggering
+/// `on_unsummarized_direct_call`) and returns only strictly monotone hits.
+///
+/// Sound for verifying minimal witness subsets and cold probes because `DemandTaintPolicy` is
+/// monotone in callee summaries: adding more taint or observations from omitted callees cannot
+/// disable a monotone hit.
+pub(super) fn detect_func_monotone_demands<'a>(
+    af: &ActiveFunc<'a>,
+    std_crate_ids: &BTreeSet<u64>,
+    summaries: &SummaryTable<'a>,
+) -> Vec<DemandHit> {
+    let func = af.func;
+    let interns = af.interns;
+    let ty_table = &interns.types;
+    let facts = &af.facts;
+    let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
+    let mut flags = LazyFlags::FromString {
+        af,
+        summaries,
+        computed: None,
+    };
+    let mut hits = Vec::new();
+    for &b_idx in facts.flow.reached_blocks() {
+        let block = &func.blocks[b_idx];
+        for (o_idx, op) in block.all_ops().enumerate() {
+            if let Some(hit) = check_demand_op_with_policy(
+                func,
+                interns,
+                ty_table,
+                facts,
+                &val_taint,
+                &addr_taint,
+                &mut flags,
+                summaries,
+                b_idx,
+                o_idx,
+                op,
+                true,
+            ) {
+                if hit.monotone {
+                    hits.push(hit);
+                }
+            }
+        }
+    }
+    hits
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -647,12 +697,13 @@ struct DemandSink<'a, 'b, 'c> {
     flags: &'a mut LazyFlags<'b, 'c>,
     b_num: u32,
     o_idx: usize,
+    ignore_unsummarized_calls: bool,
 }
 
 impl DemandSink<'_, '_, '_> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "checks one demand pair with optional null-pointer guards and label"
+        reason = "checks one demand pair with optional null-pointer guards, label, and sink callee"
     )]
     fn check_pair(
         &mut self,
@@ -664,6 +715,7 @@ impl DemandSink<'_, '_, '_> {
         b_is_null: bool,
         force_str_obs: bool,
         label: &str,
+        sink_callee: Option<&str>,
     ) -> ControlFlow<DemandHit> {
         if a_is_null || b_is_null {
             return ControlFlow::Continue(());
@@ -674,12 +726,17 @@ impl DemandSink<'_, '_, '_> {
                 || b.is_str_raw_or_multi()
                 || self.flags.get(a_val)
                 || self.flags.get(b_val);
+            let monotone = a.is_str_raw_or_multi()
+                || b.is_str_raw_or_multi()
+                || (a.is_tainted() && b.is_tainted());
             return ControlFlow::Break(DemandHit {
                 reason: format!(
                     "bb{}#op{}: {label} ({a:?} vs {b:?})",
                     self.b_num, self.o_idx
                 ),
                 may_observe_string,
+                monotone,
+                sink_callee: sink_callee.map(str::to_owned),
             });
         }
         ControlFlow::Continue(())
@@ -692,11 +749,14 @@ impl DemandSink<'_, '_, '_> {
         use_out: &AddrUseOutcome,
         solo_prefix: &str,
         pair_label: &str,
+        sink_callee: Option<&str>,
     ) -> ControlFlow<DemandHit> {
         if use_out.escapes_or_solo || use_out.purely_returned {
             return ControlFlow::Break(DemandHit {
                 reason: format!("bb{}#op{}: {solo_prefix} on {vt:?}", self.b_num, self.o_idx),
                 may_observe_string: true,
+                monotone: true,
+                sink_callee: sink_callee.map(str::to_owned),
             });
         }
         for &partner in &use_out.pair_partners {
@@ -709,6 +769,7 @@ impl DemandSink<'_, '_, '_> {
                 self.facts.int_consts[partner.0 as usize] == Some(0),
                 false,
                 pair_label,
+                sink_callee,
             )?;
         }
         ControlFlow::Continue(())
@@ -734,6 +795,7 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
             &use_out,
             "PointerExposeProvenance",
             "exposed-address arithmetic/comparison",
+            None,
         )
     }
 
@@ -754,6 +816,7 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
             check_null && self.facts.null_ptrs[b.0 as usize],
             force_str_obs,
             label,
+            None,
         )
     }
 
@@ -762,6 +825,9 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
         callee_name: &str,
         args: &[ValueId],
     ) -> ControlFlow<DemandHit> {
+        if self.ignore_unsummarized_calls {
+            return ControlFlow::Continue(());
+        }
         // External/missing body: trigger if a direct `StrRaw` pointer escapes.
         if args
             .iter()
@@ -773,6 +839,8 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
                     self.b_num, self.o_idx
                 ),
                 may_observe_string: true,
+                monotone: false,
+                sink_callee: Some(callee_name.to_owned()),
             });
         }
         ControlFlow::Continue(())
@@ -792,6 +860,8 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
                     self.b_num, self.o_idx
                 ),
                 may_observe_string: true,
+                monotone: true,
+                sink_callee: Some(callee_name.to_owned()),
             });
         }
         ControlFlow::Continue(())
@@ -814,6 +884,7 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
             self.facts.null_ptrs[aj.0 as usize],
             false,
             &format!("call `{callee_name}` pair({i},{j})"),
+            Some(callee_name),
         )?;
         // Also catch direct `(&str, &str)` provenance helpers like `str::substr_range`.
         if is_const_str_ref(self.ty_table, self.func.values[ai].ty)
@@ -825,6 +896,8 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
                     self.b_num, self.o_idx
                 ),
                 may_observe_string: self.flags.get(ai) || self.flags.get(aj),
+                monotone: true,
+                sink_callee: Some(callee_name.to_owned()),
             });
         }
         ControlFlow::Continue(())
@@ -852,7 +925,14 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
             }
             let at = self.val_taint[a.0 as usize];
             if at.is_tainted() {
-                self.check_exposed_use(at, a, &use_out, &solo_prefix, &pair_label)?;
+                self.check_exposed_use(
+                    at,
+                    a,
+                    &use_out,
+                    &solo_prefix,
+                    &pair_label,
+                    Some(callee_name),
+                )?;
             }
         }
         ControlFlow::Continue(())
@@ -878,6 +958,8 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
                         self.b_num, self.o_idx
                     ),
                     may_observe_string: true,
+                    monotone: true,
+                    sink_callee: None,
                 });
             }
         }
@@ -902,6 +984,30 @@ pub(super) fn check_demand_op(
     o_idx: usize,
     op: &Op,
 ) -> Option<DemandHit> {
+    check_demand_op_with_policy(
+        func, interns, ty_table, facts, val_taint, addr_taint, flags, summaries, b_idx, o_idx, op,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-op demand sink check reads the enclosing function tables directly"
+)]
+fn check_demand_op_with_policy(
+    func: &Func,
+    interns: &Interns,
+    ty_table: &TypeTable,
+    facts: &FuncFacts,
+    val_taint: &[DemandTaint],
+    addr_taint: &[DemandTaint],
+    flags: &mut LazyFlags<'_, '_>,
+    summaries: &SummaryTable<'_>,
+    b_idx: RBlockId,
+    o_idx: usize,
+    op: &Op,
+    ignore_unsummarized_calls: bool,
+) -> Option<DemandHit> {
     let mut sink = DemandSink {
         func,
         ty_table,
@@ -911,6 +1017,7 @@ pub(super) fn check_demand_op(
         flags,
         b_num: b_idx.0,
         o_idx,
+        ignore_unsummarized_calls,
     };
     match dispatch_op_sinks(interns, ty_table, Some(summaries), op, &mut sink) {
         ControlFlow::Break(hit) => Some(hit),

@@ -6,6 +6,8 @@
 //! - `parts/<full_key>.part`: full lowered partition payload (items, synthesized const/clone
 //!   helpers, source maps, `.d.ts`, zombies, and ES2018 BigInt digits).
 //! - `strprov/<program_key>.hint`: cached exact whole-program `fat_str` verdict.
+//! - `strprov/<context_key>.witness`: bounded MRU list of minimal monotonic `fat_str = true`
+//!   partition witnesses reusable across unrelated edits.
 //!
 //! Every file carries a fixed 44-byte envelope (`magic | schema | key | Hash128(payload)`) and is
 //! written atomically through a staging file protected by an RAII rollback guard. Any truncation,
@@ -22,11 +24,14 @@ use rcgjs_object::jir::hash::{Hash128, Hasher128};
 
 use crate::item::{FlatZombie, ItemKind, ItemMap, JsName, ZombieKind};
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 2;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 3;
+
+pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
 const PART_MAGIC: [u8; 8] = *b"MRSPART\0";
 const META_MAGIC: [u8; 8] = *b"MRSMETA\0";
 const HINT_MAGIC: [u8; 8] = *b"MRSHINT\0";
+const WITNESS_MAGIC: [u8; 8] = *b"MRSWITN\0";
 const ENVELOPE_LEN: usize = 8 + 4 + 16 + 16;
 
 /// Stable process-cached digest tying cache entries to this exact `jsc-link` binary and wire
@@ -145,6 +150,15 @@ pub(crate) struct ProgramStrProvHint {
     pub(crate) fat_str: bool,
 }
 
+/// Monotonic `&str` provenance witness store (`strprov/<context_key>.witness`).
+///
+/// Each entry is a non-empty sorted list of `(crate_name, bucket, content_key)` pairs from a
+/// prior Stage 1 proof of `fat_str = true` under `context_key`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StrProvWitnessSet {
+    pub(crate) entries: Vec<Vec<(String, u8, Hash128)>>,
+}
+
 // Tuple wire shapes serialized via `postcard` without requiring `serde` directly in `jsc-link`.
 type WireZombie = (String, String, ZombieKind);
 type WireItem = (
@@ -173,6 +187,7 @@ type WirePartition = (
 );
 type WireMeta = (u32, Hash128, bool, bool, bool, bool, bool);
 type WireStrProvHint = (u32, Hash128, bool);
+type WireStrProvWitnessSet = (u32, Hash128, Vec<Vec<(String, u8, Hash128)>>);
 
 /// Content-addressed disk cache rooted at a single directory.
 #[derive(Clone, Debug)]
@@ -195,6 +210,12 @@ impl PartitionCache {
 
     pub(crate) fn strprov_path(&self, prog_key: Hash128) -> PathBuf {
         self.root.join("strprov").join(format!("{prog_key}.hint"))
+    }
+
+    pub(crate) fn strprov_witness_path(&self, context_key: Hash128) -> PathBuf {
+        self.root
+            .join("strprov")
+            .join(format!("{context_key}.witness"))
     }
 
     pub(crate) fn read_meta(&self, content_key: Hash128) -> Option<PartitionMeta> {
@@ -447,6 +468,54 @@ impl PartitionCache {
         let bytes = encode_envelope(HINT_MAGIC, hint.schema, hint.key, &payload);
         write_atomic(&self.strprov_path(hint.key), &bytes)
     }
+
+    pub(crate) fn read_strprov_witnesses(&self, context_key: Hash128) -> Option<StrProvWitnessSet> {
+        let bytes = fs::read(self.strprov_witness_path(context_key)).ok()?;
+        let payload = decode_envelope(&bytes, WITNESS_MAGIC, context_key)?;
+        let ((schema, key, mut entries), rest) =
+            postcard::take_from_bytes::<WireStrProvWitnessSet>(payload).ok()?;
+        if !rest.is_empty() || schema != PARTITION_CACHE_SCHEMA || key != context_key {
+            return None;
+        }
+        entries.retain(|entry| !entry.is_empty());
+        if entries.is_empty() {
+            return None;
+        }
+        entries.truncate(MAX_STRPROV_WITNESSES);
+        Some(StrProvWitnessSet { entries })
+    }
+
+    pub(crate) fn record_strprov_witnesses(
+        &self,
+        context_key: Hash128,
+        new_entries: Vec<Vec<(String, u8, Hash128)>>,
+    ) -> io::Result<()> {
+        let mut merged: Vec<Vec<(String, u8, Hash128)>> = Vec::new();
+        for entry in new_entries {
+            if !entry.is_empty() && !merged.contains(&entry) {
+                merged.push(entry);
+            }
+        }
+        if merged.is_empty() {
+            return Ok(());
+        }
+        if let Some(existing) = self.read_strprov_witnesses(context_key) {
+            for entry in existing.entries {
+                if merged.len() >= MAX_STRPROV_WITNESSES {
+                    break;
+                }
+                if !entry.is_empty() && !merged.contains(&entry) {
+                    merged.push(entry);
+                }
+            }
+        }
+        merged.truncate(MAX_STRPROV_WITNESSES);
+        let wire: WireStrProvWitnessSet = (PARTITION_CACHE_SCHEMA, context_key, merged);
+        let payload = postcard::to_allocvec(&wire)
+            .map_err(|err| io::Error::other(format!("encode str_prov witnesses: {err}")))?;
+        let bytes = encode_envelope(WITNESS_MAGIC, PARTITION_CACHE_SCHEMA, context_key, &payload);
+        write_atomic_replace(&self.strprov_witness_path(context_key), &bytes)
+    }
 }
 
 fn encode_envelope(magic: [u8; 8], schema: u32, key: Hash128, payload: &[u8]) -> Vec<u8> {
@@ -506,6 +575,14 @@ impl Drop for TempFileGuard {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_impl(dest, bytes, false)
+}
+
+fn write_atomic_replace(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_impl(dest, bytes, true)
+}
+
+fn write_atomic_impl(dest: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -525,8 +602,19 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
             Ok(())
         }
         Err(err) => {
-            // Concurrent writer race (particularly on Windows where rename onto an existing file
-            // may return AlreadyExists/PermissionDenied): accept the already-committed entry.
+            // On Windows, renaming onto an existing mutable file (`.witness`) fails with
+            // AlreadyExists/PermissionDenied; unlink and retry once when replacement is requested.
+            if replace && dest.exists() {
+                if fs::remove_file(dest).is_err() {
+                    // Best-effort unlink before Windows replacement rename.
+                }
+                if fs::rename(&tmp_path, dest).is_ok() {
+                    guard.disarm();
+                    return Ok(());
+                }
+            }
+            // Concurrent writer race on immutable content-addressed entries (or lost replacement
+            // race): accept the already-committed entry.
             if dest.exists() {
                 Ok(())
             } else {
@@ -678,6 +766,58 @@ mod tests {
         // Overwriting recovers cleanly.
         cache.write_partition(&valid).expect("overwrite valid");
         assert_eq!(cache.read_partition(key), Some(valid));
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn strprov_witness_store_round_trips_merges_bounds_and_fails_closed() {
+        let dir = temp_cache_dir("witness");
+        let cache = PartitionCache::new(dir.clone());
+        let ctx = Hash128::of(b"witness-ctx-1");
+
+        assert_eq!(cache.read_strprov_witnesses(ctx), None);
+
+        // Empty witness entries are never persisted.
+        cache
+            .record_strprov_witnesses(ctx, vec![Vec::new()])
+            .expect("skip empty");
+        assert_eq!(cache.read_strprov_witnesses(ctx), None);
+
+        let w1 = vec![
+            ("app".to_owned(), 1u8, Hash128::of(b"p1")),
+            ("core".to_owned(), 2u8, Hash128::of(b"p2")),
+        ];
+        cache
+            .record_strprov_witnesses(ctx, vec![w1.clone()])
+            .expect("write w1");
+        let got = cache.read_strprov_witnesses(ctx).expect("read w1");
+        assert_eq!(got.entries, vec![w1.clone()]);
+
+        // Recording more entries keeps newest first, deduplicates, and caps at MAX_STRPROV_WITNESSES.
+        let mut batch = Vec::new();
+        for i in 0..(MAX_STRPROV_WITNESSES + 4) {
+            batch.push(vec![(
+                format!("crate_{i}"),
+                (i % 16) as u8,
+                Hash128::of(&i.to_le_bytes()),
+            )]);
+        }
+        batch.push(w1);
+        cache
+            .record_strprov_witnesses(ctx, batch.clone())
+            .expect("write bounded batch");
+        let bounded = cache.read_strprov_witnesses(ctx).expect("read bounded");
+        assert_eq!(bounded.entries.len(), MAX_STRPROV_WITNESSES);
+        assert_eq!(bounded.entries[0], batch[0]);
+
+        // Corruption fails closed as a cache miss.
+        let path = cache.strprov_witness_path(ctx);
+        let mut bytes = fs::read(&path).expect("read witness file");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&path, &bytes).expect("write corrupt witness");
+        assert_eq!(cache.read_strprov_witnesses(ctx), None);
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
     }

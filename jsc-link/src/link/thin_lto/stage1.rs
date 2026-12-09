@@ -5,26 +5,31 @@
 //! and narrow per-partition cache keys solely from S2 [`ItemSummary`] + [`ThinSummary`] metadata
 //! in `O(|reachable| + |edges|)` with **zero** S3 body decoding or S1 `Interns` inflation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
 
-use rcgjs_object::item::AllocatorProvider;
+use rcgjs_object::artifact::EntryRole;
+use rcgjs_object::item::{AllocShimBody, AllocatorProvider, SynthesizedItem, ZombieKind};
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
-use rcgjs_object::jir::semantic::DefinitionId;
+use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId};
 use rcgjs_object::jir::types::TypeId;
-use rcgjs_object::object::{ItemKind, Object, SectionId};
+use rcgjs_object::object::{BlobRef, ItemKind, Linkage, Object, SectionId};
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::{HeapPlan, TypedHeapMode};
 use crate::analysis::str_provenance::{self, StrProvenanceMode};
 use crate::item::{JsName, LinkItem, LinkJir};
-use crate::jir::summary::{ItemSummary, ThinFlags, ThinSummary, THIN_SUMMARY_FORMAT};
+use crate::jir::summary::{
+    ItemSummary, PhysicalSummary, SemanticKey, ThinFlags, ThinSummary, PHYSICAL_SUMMARY_FORMAT,
+    THIN_SUMMARY_FORMAT,
+};
 use crate::link::partition::{
-    self, cache::exe_fingerprint, needs_origins, partition_items, PartitionId,
+    self, cache::exe_fingerprint, needs_origins, partition_id_for, PartitionId,
 };
 use crate::opts::Opts;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v1\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v2\0";
 
 /// Upper bound on cross-partition callee bodies imported read-only into any single partition.
 const MAX_IMPORTS_PER_PARTITION: usize = 256;
@@ -131,55 +136,94 @@ pub(crate) fn solve_stage1_with_str_prov_mode(
 ) -> ThinLtoPlan {
     let _scope = crate::profile::scope("thin_lto.stage1");
 
-    let partitions = partition_items(table, reachable);
-    let mut reachable_set: BTreeSet<JsName> = BTreeSet::new();
-    let mut item_partition: BTreeMap<JsName, PartitionId> = BTreeMap::new();
-    for (pid, names) in &partitions {
-        for name in names {
-            reachable_set.insert(name.clone());
-            item_partition.insert(name.clone(), pid.clone());
-        }
-    }
-    let has_missing_table_item = reachable.iter().any(|name| !table.contains_key(name));
+    let (entries, reach_index, has_missing_table_item) = build_reachable_index(table, reachable);
+    let (part_ids, part_items, item_part) = partition_dense_entries(&entries);
+    let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
 
-    let scan = scan_summaries(table, &reachable_set, has_missing_table_item);
-    let globals = solve_globals(table, opts, &scan, str_prov_mode);
+    let scan = scan_summaries_dense(
+        table,
+        &entries,
+        &reach_index,
+        &item_part,
+        &core_and_alloc_ids,
+        has_missing_table_item,
+    );
+    let globals = solve_globals(table, &entries, opts, &scan, str_prov_mode);
     let extra_roots: BTreeSet<&str> = opts.link.roots.iter().map(String::as_str).collect();
-    let sole_callers = if has_missing_table_item {
-        BTreeMap::new()
+    let sole_caller_of = if has_missing_table_item {
+        vec![NO_SOLE_CALLER; entries.len()]
     } else {
-        compute_sole_callers(table, &reachable_set, &extra_roots, &scan)
+        compute_sole_callers_dense(&entries, &extra_roots, &scan)
     };
 
     let opts_digest = thin_lto_opts_hash(opts);
+    let cha_digest = compute_cha_digest(&globals.cha_unique_vtables, &entries, &reach_index, table);
+    let load_origins = needs_origins(opts);
     let slice_ctx = SliceBuildCtx {
         table,
-        reachable_set: &reachable_set,
+        entries: &entries,
+        reach_index: &reach_index,
         opts,
         opts_digest,
         bigint_prefix,
         extra_roots: &extra_roots,
-        item_partition: &item_partition,
-        referrers: &scan.referrers,
+        core_and_alloc_ids: &core_and_alloc_ids,
+        item_part: &item_part,
+        callee_refs: &scan.callee_refs,
         self_recursive: &scan.self_recursive,
-        sole_callers: &sole_callers,
+        sole_caller_of: &sole_caller_of,
         has_missing_table_item,
         globals: &globals,
+        cha_digest,
+        load_origins,
     };
 
-    let part_entries: Vec<(&PartitionId, &Vec<JsName>)> = partitions.iter().collect();
+    let mut part_order: Vec<usize> = (0..part_ids.len()).collect();
     let built_slices: Vec<(PartitionId, ThinLtoPartitionSlice)> =
-        if part_entries.len() > 4 && crate::par::num_threads() > 1 {
-            crate::par::map(&part_entries, |&(pid, items)| {
-                (pid.clone(), build_partition_slice(&slice_ctx, pid, items))
+        if part_order.len() > 4 && crate::par::num_threads() > 1 {
+            // Schedule largest partitions first (LPT) so multi-thousand-item buckets never create
+            // tail-straggler stalls while preserving exact deterministic BTreeMap collection.
+            part_order.sort_unstable_by_key(|&p| (std::cmp::Reverse(part_items[p].len()), p));
+            crate::par::map(&part_order, |&p_idx| {
+                let pid = &part_ids[p_idx];
+                (
+                    pid.clone(),
+                    build_partition_slice(&slice_ctx, p_idx as u32, pid, &part_items[p_idx]),
+                )
             })
         } else {
-            part_entries
+            part_order
                 .into_iter()
-                .map(|(pid, items)| (pid.clone(), build_partition_slice(&slice_ctx, pid, items)))
+                .map(|p_idx| {
+                    let pid = &part_ids[p_idx];
+                    (
+                        pid.clone(),
+                        build_partition_slice(&slice_ctx, p_idx as u32, pid, &part_items[p_idx]),
+                    )
+                })
                 .collect()
         };
     let slices: BTreeMap<PartitionId, ThinLtoPartitionSlice> = built_slices.into_iter().collect();
+
+    #[cfg(test)]
+    let partitions: BTreeMap<PartitionId, Vec<JsName>> = part_ids
+        .into_iter()
+        .zip(part_items)
+        .map(|(pid, idxs)| {
+            let names = idxs
+                .into_iter()
+                .map(|idx| entries[idx as usize].0.clone())
+                .collect();
+            (pid, names)
+        })
+        .collect();
+    #[cfg(not(test))]
+    let partitions: BTreeMap<PartitionId, Vec<JsName>> = BTreeMap::new();
+
+    #[cfg(test)]
+    let sole_callers = build_sole_callers_map(&entries, &sole_caller_of);
+    #[cfg(not(test))]
+    let sole_callers = BTreeMap::new();
 
     ThinLtoPlan {
         partitions,
@@ -209,11 +253,237 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 }
 
 // -------------------------------------------------------------------------------------------
+// Dense indexing & fast lookup-only string index (never iterated)
+// -------------------------------------------------------------------------------------------
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Clone, Copy, Default)]
+struct FastStrBuildHasher;
+
+struct FastStrHasher(u64);
+
+impl BuildHasher for FastStrBuildHasher {
+    type Hasher = FastStrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastStrHasher(0)
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(FAST_HASH_K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FAST_HASH_K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+/// Lookup-only deterministic string hash map (never iterated, so hash layout cannot affect output).
+type FastStrMap<'a, V> = HashMap<&'a str, V, FastStrBuildHasher>;
+
+type ReachEntries<'a> = Vec<(&'a JsName, &'a LinkItem)>;
+
+fn build_reachable_index<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+) -> (ReachEntries<'a>, FastStrMap<'a, u32>, bool) {
+    let n_threads = crate::par::num_threads();
+    let (mut entries, has_missing_table_item) = if reachable.len() >= 1024 && n_threads > 1 {
+        let n_chunks = (n_threads * 4).clamp(1, reachable.len());
+        let chunk_size = reachable.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[JsName]> = reachable.chunks(chunk_size).collect();
+        let resolved: Vec<(ReachEntries<'a>, bool)> = crate::par::map(&chunks, |chunk| {
+            let mut local = Vec::with_capacity(chunk.len());
+            let mut missing = false;
+            for name in *chunk {
+                match table.get_key_value(name) {
+                    Some(pair) => local.push(pair),
+                    None => missing = true,
+                }
+            }
+            (local, missing)
+        });
+        let total: usize = resolved.iter().map(|(v, _)| v.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        let mut missing = false;
+        for (mut local, m) in resolved {
+            missing |= m;
+            flat.append(&mut local);
+        }
+        (flat, missing)
+    } else {
+        let mut flat = Vec::with_capacity(reachable.len());
+        let mut missing = false;
+        for name in reachable {
+            match table.get_key_value(name) {
+                Some(pair) => flat.push(pair),
+                None => missing = true,
+            }
+        }
+        (flat, missing)
+    };
+
+    entries.sort_unstable_by_key(|&(name, _)| name);
+    entries.dedup_by(|a, b| a.0 == b.0);
+    assert!(
+        entries.len() < (u32::MAX - 1) as usize,
+        "invariant: reachable item count fits in dense u32 index"
+    );
+
+    let mut reach_index = FastStrMap::with_capacity_and_hasher(entries.len(), FastStrBuildHasher);
+    for (idx, &(name, _)) in entries.iter().enumerate() {
+        reach_index.insert(name.as_str(), idx as u32);
+    }
+    (entries, reach_index, has_missing_table_item)
+}
+
+fn partition_dense_entries(
+    entries: &[(&JsName, &LinkItem)],
+) -> (Vec<PartitionId>, Vec<Vec<u32>>, Vec<u32>) {
+    let n = entries.len();
+    let n_threads = crate::par::num_threads();
+    let grouped: BTreeMap<PartitionId, Vec<u32>> = if n >= 1024 && n_threads > 1 {
+        let n_chunks = (n_threads * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let ranges: Vec<std::ops::Range<usize>> = (0..n)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(n))
+            .collect();
+        let locals: Vec<BTreeMap<PartitionId, Vec<u32>>> = crate::par::map(&ranges, |range| {
+            let mut local: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
+            for (offset, &(_, item)) in entries[range.clone()].iter().enumerate() {
+                let pid = partition_id_for(item);
+                local
+                    .entry(pid)
+                    .or_default()
+                    .push((range.start + offset) as u32);
+            }
+            local
+        });
+        let mut combined: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
+        for local in locals {
+            for (pid, mut idxs) in local {
+                match combined.entry(pid) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(idxs);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        slot.get_mut().append(&mut idxs);
+                    }
+                }
+            }
+        }
+        combined
+    } else {
+        let mut combined: BTreeMap<PartitionId, Vec<u32>> = BTreeMap::new();
+        for (idx, &(_, item)) in entries.iter().enumerate() {
+            let pid = partition_id_for(item);
+            combined.entry(pid).or_default().push(idx as u32);
+        }
+        combined
+    };
+
+    let mut part_ids = Vec::with_capacity(grouped.len());
+    let mut part_items = Vec::with_capacity(grouped.len());
+    let mut item_part = vec![0u32; n];
+    for (pid, idxs) in grouped {
+        let part_idx = part_ids.len() as u32;
+        for &item_idx in &idxs {
+            item_part[item_idx as usize] = part_idx;
+        }
+        part_ids.push(pid);
+        part_items.push(idxs);
+    }
+    (part_ids, part_items, item_part)
+}
+
+// -------------------------------------------------------------------------------------------
 // Summary-only whole-program scan
 // -------------------------------------------------------------------------------------------
 
+const NO_REFERRER: u32 = 0;
+const MULTI_REFERRER: u32 = u32::MAX;
+const NO_SOLE_CALLER: u32 = 0;
+
+/// Compact per-callee referrer summary replacing whole-program `referrers` and
+/// `direct_callees_by_caller` string maps with 8 bytes per reachable item.
+#[derive(Clone, Copy, Debug, Default)]
+struct CalleeRefInfo {
+    /// `NO_REFERRER` = none, `1..=n` = unique live referrer `(idx + 1)`, `MULTI_REFERRER` = 2+.
+    unique_referrer: u32,
+    /// Whether `unique_referrer` is an `ItemKind::Fn` with a direct `call_count > 0` edge.
+    unique_is_direct_fn: bool,
+    /// Whether any live referrer belongs to a partition other than this callee's partition.
+    has_external_referrer: bool,
+}
+
+impl CalleeRefInfo {
+    #[inline]
+    fn record(&mut self, caller_idx: u32, same_partition: bool, is_direct_fn: bool) {
+        if !same_partition {
+            self.has_external_referrer = true;
+        }
+        let encoded = caller_idx + 1;
+        if self.unique_referrer == NO_REFERRER {
+            self.unique_referrer = encoded;
+            self.unique_is_direct_fn = is_direct_fn;
+        } else if self.unique_referrer == encoded {
+            self.unique_is_direct_fn |= is_direct_fn;
+        } else {
+            self.unique_referrer = MULTI_REFERRER;
+            self.unique_is_direct_fn = false;
+        }
+    }
+
+    #[inline]
+    fn all_referrers_local(self) -> bool {
+        self.unique_referrer != NO_REFERRER && !self.has_external_referrer
+    }
+
+    #[inline]
+    fn sole_direct_fn_caller(self) -> Option<u32> {
+        if self.unique_referrer != NO_REFERRER
+            && self.unique_referrer != MULTI_REFERRER
+            && self.unique_is_direct_fn
+        {
+            Some(self.unique_referrer - 1)
+        } else {
+            None
+        }
+    }
+}
+
 enum ChaSlot {
-    Unique(JsName),
+    Unique(u32),
     Disqualified,
 }
 
@@ -236,9 +506,31 @@ struct SummaryScan {
     drop_glue_from_summary: BTreeMap<TypeId, JsName>,
     cha_slots: BTreeMap<DefinitionId, ChaSlot>,
     disqualified_traits: BTreeSet<DefinitionId>,
-    referrers: BTreeMap<JsName, BTreeSet<JsName>>,
-    direct_callees_by_caller: BTreeMap<JsName, BTreeSet<JsName>>,
-    self_recursive: BTreeSet<JsName>,
+    callee_refs: Vec<CalleeRefInfo>,
+    self_recursive: Vec<bool>,
+}
+
+#[derive(Default)]
+struct ChunkScan {
+    any_missing_summary: bool,
+    any_uses_js_panic_error: bool,
+    any_non_std_str_prov_sink: bool,
+    any_raw_byte_deref: bool,
+    any_host_or_zombie: bool,
+    any_global_alloc: bool,
+    any_non_rc_alloc: bool,
+    any_box_or_unsize: bool,
+    any_int_to_ptr: bool,
+    any_touches_vec_internals: bool,
+    any_touches_string_internals: bool,
+    any_js_boundary_export: bool,
+    any_vtable_missing_fact: bool,
+    self_rec: Vec<u32>,
+    ref_edges: Vec<(u32, u32, bool)>,
+    vtables: Vec<((TypeId, Option<DefinitionId>), u32)>,
+    drop_glues: Vec<(TypeId, u32)>,
+    cha_vtables: Vec<(DefinitionId, u32)>,
+    disqualified_traits: Vec<DefinitionId>,
 }
 
 struct GlobalDecisions {
@@ -257,6 +549,24 @@ fn valid_thin(item: &LinkItem) -> Option<&ThinSummary> {
         .filter(|thin| thin.format == THIN_SUMMARY_FORMAT)
 }
 
+fn valid_physical(summary: &ItemSummary) -> Option<&PhysicalSummary> {
+    summary.physical().filter(|phys| {
+        phys.format == PHYSICAL_SUMMARY_FORMAT
+            && Some(phys.semantic_hash) == summary.semantic_hash()
+    })
+}
+
+fn item_has_virtual_call(item: &LinkItem) -> bool {
+    let Some(summary) = item.jir.summary() else {
+        return false;
+    };
+    if let Some(phys) = valid_physical(summary) {
+        return phys.boundary.virtual_call;
+    }
+    valid_thin(item)
+        .is_some_and(|thin| thin.flags.contains(ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL))
+}
+
 fn requires_thin_summary(item: &LinkItem) -> bool {
     item.jir.has_body()
         || matches!(
@@ -265,67 +575,57 @@ fn requires_thin_summary(item: &LinkItem) -> bool {
         )
 }
 
-fn scan_summaries(
+fn scan_summary_chunk(
     table: &BTreeMap<JsName, LinkItem>,
-    reachable_set: &BTreeSet<JsName>,
-    has_missing_table_item: bool,
-) -> SummaryScan {
-    let core_and_alloc_ids = partition::discover_core_and_alloc_crate_ids(table);
-    let str_prov_debug =
-        std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    core_and_alloc_ids: &BTreeSet<u64>,
+    range: std::ops::Range<usize>,
+    str_prov_debug: bool,
+) -> ChunkScan {
+    let mut chunk = ChunkScan::default();
     let mut str_prov_debug_shown = 0usize;
-    if str_prov_debug {
-        eprintln!(
-            "[thin-str-prov] stage1 core_and_alloc_ids={core_and_alloc_ids:?} reachable={}",
-            reachable_set.len()
-        );
-    }
-    let mut scan = SummaryScan {
-        any_missing_summary: has_missing_table_item,
-        ..SummaryScan::default()
-    };
 
-    for name in reachable_set {
-        let Some(item) = table.get(name) else {
-            scan.any_missing_summary = true;
-            continue;
-        };
+    let start = range.start;
+    for (offset, &(name, item)) in entries[range].iter().enumerate() {
+        let idx_u32 = (start + offset) as u32;
 
         if item.kind == ItemKind::Import && item.name.as_str() != crate::link::SHIM_NAMESPACE {
-            scan.any_host_or_zombie = true;
+            chunk.any_host_or_zombie = true;
         }
         if !item.zombies.is_empty() {
-            scan.any_host_or_zombie = true;
+            chunk.any_host_or_zombie = true;
         }
         if (item.linkage.is_exported() && item.dts.is_some())
             || (item.kind == ItemKind::Static
                 && (item.linkage.is_exported() || item.linkage.is_root() || item.dts.is_some()))
         {
-            scan.any_js_boundary_export = true;
+            chunk.any_js_boundary_export = true;
         }
 
+        let mut is_self_rec = false;
         for dep in &item.refs {
             if dep == name {
-                scan.self_recursive.insert(name.clone());
-            } else if reachable_set.contains(dep) {
-                scan.referrers
-                    .entry(dep.clone())
-                    .or_default()
-                    .insert(name.clone());
+                is_self_rec = true;
+            } else if let Some(&dep_idx) = reach_index.get(dep.as_str()) {
+                chunk.ref_edges.push((dep_idx, idx_u32, false));
             }
         }
 
         let thin = valid_thin(item);
         if requires_thin_summary(item) && thin.is_none() {
-            scan.any_missing_summary = true;
+            chunk.any_missing_summary = true;
         }
         let Some(thin) = thin else {
+            if is_self_rec {
+                chunk.self_rec.push(idx_u32);
+            }
             continue;
         };
 
         let flags = thin.flags;
-        scan.any_uses_js_panic_error |= flags.contains(ThinFlags::USES_JS_PANIC_ERROR);
-        if !partition::is_core_or_alloc_item(item, &core_and_alloc_ids) {
+        chunk.any_uses_js_panic_error |= flags.contains(ThinFlags::USES_JS_PANIC_ERROR);
+        if !partition::is_core_or_alloc_item(item, core_and_alloc_ids) {
             let sink = flags.contains(ThinFlags::HAS_STR_PROV_SINK);
             if sink && str_prov_debug && str_prov_debug_shown < 25 {
                 str_prov_debug_shown += 1;
@@ -341,64 +641,49 @@ fn scan_summaries(
                     item.debug_path
                 );
             }
-            scan.any_non_std_str_prov_sink |= sink;
+            chunk.any_non_std_str_prov_sink |= sink;
         }
-        scan.any_raw_byte_deref |= flags.contains(ThinFlags::HAS_RAW_BYTE_DEREF);
-        scan.any_host_or_zombie |= flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE);
-        scan.any_global_alloc |= flags.contains(ThinFlags::HAS_GLOBAL_ALLOC);
-        scan.any_non_rc_alloc |= flags.contains(ThinFlags::HAS_NON_RC_ALLOC);
-        scan.any_box_or_unsize |= flags.contains(ThinFlags::HAS_BOX_OR_UNSIZE);
-        scan.any_int_to_ptr |= flags.contains(ThinFlags::HAS_INT_TO_PTR);
-        scan.any_touches_vec_internals |= flags.contains(ThinFlags::TOUCHES_VEC_INTERNALS);
-        scan.any_touches_string_internals |= flags.contains(ThinFlags::TOUCHES_STRING_INTERNALS);
+        chunk.any_raw_byte_deref |= flags.contains(ThinFlags::HAS_RAW_BYTE_DEREF);
+        chunk.any_host_or_zombie |= flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE);
+        chunk.any_global_alloc |= flags.contains(ThinFlags::HAS_GLOBAL_ALLOC);
+        chunk.any_non_rc_alloc |= flags.contains(ThinFlags::HAS_NON_RC_ALLOC);
+        chunk.any_box_or_unsize |= flags.contains(ThinFlags::HAS_BOX_OR_UNSIZE);
+        chunk.any_int_to_ptr |= flags.contains(ThinFlags::HAS_INT_TO_PTR);
+        chunk.any_touches_vec_internals |= flags.contains(ThinFlags::TOUCHES_VEC_INTERNALS);
+        chunk.any_touches_string_internals |= flags.contains(ThinFlags::TOUCHES_STRING_INTERNALS);
 
+        let caller_is_fn = item.kind == ItemKind::Fn;
         for edge in &thin.call_edges {
             if &edge.callee == name {
-                scan.self_recursive.insert(name.clone());
-            } else if reachable_set.contains(&edge.callee) {
-                scan.referrers
-                    .entry(edge.callee.clone())
-                    .or_default()
-                    .insert(name.clone());
-                if item.kind == ItemKind::Fn && edge.call_count > 0 {
-                    scan.direct_callees_by_caller
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(edge.callee.clone());
-                }
+                is_self_rec = true;
+            } else if let Some(&callee_idx) = reach_index.get(edge.callee.as_str()) {
+                chunk
+                    .ref_edges
+                    .push((callee_idx, idx_u32, caller_is_fn && edge.call_count > 0));
             }
         }
 
         if let Some(dropped_ty) = thin.drop_glue_ty {
-            scan.drop_glue_from_summary
-                .entry(dropped_ty)
-                .or_insert_with(|| name.clone());
+            chunk.drop_glues.push((dropped_ty, idx_u32));
         }
 
-        scan.disqualified_traits
+        chunk
+            .disqualified_traits
             .extend(thin.dyn_disqualified_traits.iter().copied());
 
         if let Some(vtable) = &thin.vtable_fact {
-            scan.vtables_from_summary
-                .entry((vtable.concrete, vtable.trait_ref))
-                .or_insert_with(|| name.clone());
+            chunk
+                .vtables
+                .push(((vtable.concrete, vtable.trait_ref), idx_u32));
             if let Some(principal) = vtable.trait_ref {
-                match scan.cha_slots.get_mut(&principal) {
-                    None => {
-                        scan.cha_slots
-                            .insert(principal, ChaSlot::Unique(name.clone()));
-                    }
-                    Some(slot) => {
-                        *slot = ChaSlot::Disqualified;
-                    }
-                }
+                chunk.cha_vtables.push((principal, idx_u32));
             }
             for method in vtable.methods.iter().flatten() {
-                if method != name && reachable_set.contains(method) {
-                    scan.referrers
-                        .entry(method.clone())
-                        .or_default()
-                        .insert(name.clone());
+                if method == name {
+                    continue;
+                }
+                if let Some(&method_idx) = reach_index.get(method.as_str()) {
+                    chunk.ref_edges.push((method_idx, idx_u32, false));
                 }
             }
             // A `VtableMethod::TraitVPtr` supertrait upcast entry is recorded in `item.refs`
@@ -408,19 +693,124 @@ fn scan_summaries(
                 if dep == name {
                     continue;
                 }
-                if let Some(sup_def) = table
-                    .get(dep)
+                let dep_item = reach_index
+                    .get(dep.as_str())
+                    .map(|&dep_idx| entries[dep_idx as usize].1)
+                    .or_else(|| table.get(dep));
+                if let Some(sup_def) = dep_item
                     .filter(|dep_item| dep_item.kind == ItemKind::Vtable)
                     .and_then(valid_thin)
                     .and_then(|dep_thin| dep_thin.vtable_fact.as_ref())
                     .and_then(|vf| vf.trait_ref)
                 {
-                    scan.disqualified_traits.insert(sup_def);
+                    chunk.disqualified_traits.push(sup_def);
                 }
             }
         } else if item.kind == ItemKind::Vtable {
-            scan.any_vtable_missing_fact = true;
+            chunk.any_vtable_missing_fact = true;
         }
+
+        if is_self_rec {
+            chunk.self_rec.push(idx_u32);
+        }
+    }
+
+    chunk
+}
+
+fn scan_summaries_dense(
+    table: &BTreeMap<JsName, LinkItem>,
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    item_part: &[u32],
+    core_and_alloc_ids: &BTreeSet<u64>,
+    has_missing_table_item: bool,
+) -> SummaryScan {
+    let str_prov_debug =
+        std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    if str_prov_debug {
+        eprintln!(
+            "[thin-str-prov] stage1 core_and_alloc_ids={core_and_alloc_ids:?} reachable={}",
+            entries.len()
+        );
+    }
+
+    let n = entries.len();
+    let n_threads = crate::par::num_threads();
+    let chunks: Vec<ChunkScan> = if n >= 1024 && n_threads > 1 && !str_prov_debug {
+        let n_chunks = (n_threads * 4).clamp(1, n);
+        let chunk_size = n.div_ceil(n_chunks).max(1);
+        let ranges: Vec<std::ops::Range<usize>> = (0..n)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(n))
+            .collect();
+        crate::par::map(&ranges, |range| {
+            scan_summary_chunk(
+                table,
+                entries,
+                reach_index,
+                core_and_alloc_ids,
+                range.clone(),
+                false,
+            )
+        })
+    } else {
+        vec![scan_summary_chunk(
+            table,
+            entries,
+            reach_index,
+            core_and_alloc_ids,
+            0..n,
+            str_prov_debug,
+        )]
+    };
+
+    let mut scan = SummaryScan {
+        any_missing_summary: has_missing_table_item,
+        callee_refs: vec![CalleeRefInfo::default(); n],
+        self_recursive: vec![false; n],
+        ..SummaryScan::default()
+    };
+
+    for chunk in chunks {
+        scan.any_missing_summary |= chunk.any_missing_summary;
+        scan.any_uses_js_panic_error |= chunk.any_uses_js_panic_error;
+        scan.any_non_std_str_prov_sink |= chunk.any_non_std_str_prov_sink;
+        scan.any_raw_byte_deref |= chunk.any_raw_byte_deref;
+        scan.any_host_or_zombie |= chunk.any_host_or_zombie;
+        scan.any_global_alloc |= chunk.any_global_alloc;
+        scan.any_non_rc_alloc |= chunk.any_non_rc_alloc;
+        scan.any_box_or_unsize |= chunk.any_box_or_unsize;
+        scan.any_int_to_ptr |= chunk.any_int_to_ptr;
+        scan.any_touches_vec_internals |= chunk.any_touches_vec_internals;
+        scan.any_touches_string_internals |= chunk.any_touches_string_internals;
+        scan.any_js_boundary_export |= chunk.any_js_boundary_export;
+        scan.any_vtable_missing_fact |= chunk.any_vtable_missing_fact;
+
+        for idx in chunk.self_rec {
+            scan.self_recursive[idx as usize] = true;
+        }
+        for (callee_idx, caller_idx, is_direct_fn) in chunk.ref_edges {
+            let same_partition = item_part[callee_idx as usize] == item_part[caller_idx as usize];
+            scan.callee_refs[callee_idx as usize].record(caller_idx, same_partition, is_direct_fn);
+        }
+        for (key, idx) in chunk.vtables {
+            scan.vtables_from_summary
+                .entry(key)
+                .or_insert_with(|| entries[idx as usize].0.clone());
+        }
+        for (ty, idx) in chunk.drop_glues {
+            scan.drop_glue_from_summary
+                .entry(ty)
+                .or_insert_with(|| entries[idx as usize].0.clone());
+        }
+        for (principal, idx) in chunk.cha_vtables {
+            scan.cha_slots
+                .entry(principal)
+                .and_modify(|slot| *slot = ChaSlot::Disqualified)
+                .or_insert(ChaSlot::Unique(idx));
+        }
+        scan.disqualified_traits.extend(chunk.disqualified_traits);
     }
 
     scan
@@ -428,6 +818,7 @@ fn scan_summaries(
 
 fn solve_globals(
     table: &BTreeMap<JsName, LinkItem>,
+    entries: &[(&JsName, &LinkItem)],
     opts: &Opts,
     scan: &SummaryScan,
     str_prov_mode: StrProvenanceMode,
@@ -495,8 +886,8 @@ fn solve_globals(
         scan.cha_slots
             .iter()
             .filter_map(|(&def, slot)| match slot {
-                ChaSlot::Unique(vtable) if !scan.disqualified_traits.contains(&def) => {
-                    Some((def, vtable.clone()))
+                ChaSlot::Unique(idx) if !scan.disqualified_traits.contains(&def) => {
+                    Some((def, entries[*idx as usize].0.clone()))
                 }
                 _ => None,
             })
@@ -517,45 +908,63 @@ fn is_externally_pinned(name: &JsName, item: &LinkItem, extra_roots: &BTreeSet<&
     !item.linkage.is_internal() || item.dts.is_some() || extra_roots.contains(name.as_str())
 }
 
-fn compute_sole_callers(
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable_set: &BTreeSet<JsName>,
+fn compute_sole_callers_dense(
+    entries: &[(&JsName, &LinkItem)],
     extra_roots: &BTreeSet<&str>,
     scan: &SummaryScan,
-) -> BTreeMap<JsName, JsName> {
-    let mut sole_callers: BTreeMap<JsName, JsName> = BTreeMap::new();
-    for callee in reachable_set {
-        let Some(callee_item) = table.get(callee) else {
-            continue;
-        };
+) -> Vec<u32> {
+    let mut sole_caller_of = vec![NO_SOLE_CALLER; entries.len()];
+    for (idx, &(callee, callee_item)) in entries.iter().enumerate() {
         if callee_item.kind != ItemKind::Fn
             || is_externally_pinned(callee, callee_item, extra_roots)
-            || scan.self_recursive.contains(callee)
+            || scan.self_recursive[idx]
         {
             continue;
         }
-        let Some(refs) = scan.referrers.get(callee) else {
-            continue;
-        };
-        if refs.len() != 1 {
-            continue;
-        }
-        let caller = refs
-            .iter()
-            .next()
-            .expect("invariant: referrer set length checked == 1");
-        let caller_is_direct_fn = table
-            .get(caller)
-            .is_some_and(|caller_item| caller_item.kind == ItemKind::Fn)
-            && scan
-                .direct_callees_by_caller
-                .get(caller)
-                .is_some_and(|callees| callees.contains(callee));
-        if caller_is_direct_fn {
-            sole_callers.insert(callee.clone(), caller.clone());
+        if let Some(caller_idx) = scan.callee_refs[idx].sole_direct_fn_caller() {
+            sole_caller_of[idx] = caller_idx + 1;
         }
     }
-    sole_callers
+    sole_caller_of
+}
+
+#[cfg(test)]
+fn build_sole_callers_map(
+    entries: &[(&JsName, &LinkItem)],
+    sole_caller_of: &[u32],
+) -> BTreeMap<JsName, JsName> {
+    let mut out = BTreeMap::new();
+    for (callee_idx, &encoded) in sole_caller_of.iter().enumerate() {
+        if encoded != NO_SOLE_CALLER {
+            let caller_idx = (encoded - 1) as usize;
+            out.insert(entries[callee_idx].0.clone(), entries[caller_idx].0.clone());
+        }
+    }
+    out
+}
+
+fn compute_cha_digest(
+    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(&(cha_unique_vtables.len() as u64).to_le_bytes());
+    for (def_id, vtable_name) in cha_unique_vtables {
+        hasher.write(&def_id.crate_id.to_le_bytes());
+        hasher.write(&def_id.local_hash.to_le_bytes());
+        hash_str(&mut hasher, vtable_name.as_str());
+        let item = reach_index
+            .get(vtable_name.as_str())
+            .map(|&idx| entries[idx as usize].1)
+            .or_else(|| table.get(vtable_name));
+        let vtable_sem_hash = item
+            .and_then(|it| it.jir.summary())
+            .and_then(ItemSummary::semantic_hash);
+        hash_opt_hash(&mut hasher, vtable_sem_hash);
+    }
+    hasher.finish()
 }
 
 // -------------------------------------------------------------------------------------------
@@ -564,24 +973,40 @@ fn compute_sole_callers(
 
 struct SliceBuildCtx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
-    reachable_set: &'a BTreeSet<JsName>,
+    entries: &'a [(&'a JsName, &'a LinkItem)],
+    reach_index: &'a FastStrMap<'a, u32>,
     opts: &'a Opts,
     opts_digest: Hash128,
     bigint_prefix: Option<&'a str>,
     extra_roots: &'a BTreeSet<&'a str>,
-    item_partition: &'a BTreeMap<JsName, PartitionId>,
-    referrers: &'a BTreeMap<JsName, BTreeSet<JsName>>,
-    self_recursive: &'a BTreeSet<JsName>,
-    sole_callers: &'a BTreeMap<JsName, JsName>,
+    core_and_alloc_ids: &'a BTreeSet<u64>,
+    item_part: &'a [u32],
+    callee_refs: &'a [CalleeRefInfo],
+    self_recursive: &'a [bool],
+    sole_caller_of: &'a [u32],
     has_missing_table_item: bool,
     globals: &'a GlobalDecisions,
+    cha_digest: Hash128,
+    load_origins: bool,
 }
 
-struct ImportCandidate {
-    callee: JsName,
+#[derive(Clone, Copy)]
+struct ImportCandidateIdx {
+    callee_idx: u32,
     in_loop: bool,
     inline_always: bool,
     est_bytes: u64,
+}
+
+struct SliceKeyParts<'a> {
+    part_idx: u32,
+    pid: &'a PartitionId,
+    part_items: &'a [u32],
+    import_indices: &'a [u32],
+    ext_reach: &'a [u32],
+    ext_non_reach: &'a [&'a JsName],
+    has_relevant_cha: bool,
+    local_only_indices: &'a [u32],
 }
 
 fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {
@@ -590,23 +1015,26 @@ fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {
 
 fn build_partition_slice(
     ctx: &SliceBuildCtx<'_>,
+    part_idx: u32,
     pid: &PartitionId,
-    items: &[JsName],
+    part_items: &[u32],
 ) -> ThinLtoPartitionSlice {
-    let own_set: BTreeSet<&JsName> = items.iter().collect();
+    let mut ext_reach: Vec<u32> = Vec::new();
+    let mut ext_non_reach: Vec<&JsName> = Vec::new();
+    let mut local_only_indices: Vec<u32> = Vec::new();
+    let mut import_candidates: Vec<ImportCandidateIdx> = Vec::new();
 
-    let mut external_deps: BTreeSet<JsName> = BTreeSet::new();
-    let mut local_only_callees: BTreeSet<JsName> = BTreeSet::new();
-    let mut import_candidates: BTreeMap<JsName, ImportCandidate> = BTreeMap::new();
-
-    for name in items {
-        let Some(item) = ctx.table.get(name) else {
-            continue;
-        };
+    for &idx_u32 in part_items {
+        let idx = idx_u32 as usize;
+        let (name, item) = ctx.entries[idx];
 
         for dep in &item.refs {
-            if !own_set.contains(dep) && ctx.table.contains_key(dep) {
-                external_deps.insert(dep.clone());
+            if let Some(&dep_idx) = ctx.reach_index.get(dep.as_str()) {
+                if ctx.item_part[dep_idx as usize] != part_idx {
+                    ext_reach.push(dep_idx);
+                }
+            } else if ctx.table.contains_key(dep) {
+                ext_non_reach.push(dep);
             }
         }
 
@@ -614,14 +1042,9 @@ fn build_partition_slice(
             && item.kind == ItemKind::Fn
             && is_offered_item(item, ctx.opts)
             && !is_externally_pinned(name, item, ctx.extra_roots)
-            && ctx.referrers.get(name).is_some_and(|refs| {
-                !refs.is_empty()
-                    && refs
-                        .iter()
-                        .all(|referrer| ctx.item_partition.get(referrer) == Some(pid))
-            })
+            && ctx.callee_refs[idx].all_referrers_local()
         {
-            local_only_callees.insert(name.clone());
+            local_only_indices.push(idx_u32);
         }
 
         let Some(thin) = valid_thin(item) else {
@@ -630,28 +1053,44 @@ fn build_partition_slice(
 
         if let Some(vtable) = &thin.vtable_fact {
             for method in vtable.methods.iter().flatten() {
-                if !own_set.contains(method) && ctx.table.contains_key(method) {
-                    external_deps.insert(method.clone());
+                if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
+                    if ctx.item_part[m_idx as usize] != part_idx {
+                        ext_reach.push(m_idx);
+                    }
+                } else if ctx.table.contains_key(method) {
+                    ext_non_reach.push(method);
                 }
             }
         }
 
         for edge in &thin.call_edges {
-            if !own_set.contains(&edge.callee) && ctx.table.contains_key(&edge.callee) {
-                external_deps.insert(edge.callee.clone());
+            if let Some(&callee_idx) = ctx.reach_index.get(edge.callee.as_str()) {
+                if ctx.item_part[callee_idx as usize] != part_idx {
+                    ext_reach.push(callee_idx);
+                    consider_import_edge(ctx, idx_u32, callee_idx, edge, &mut import_candidates);
+                }
+            } else if ctx.table.contains_key(&edge.callee) {
+                ext_non_reach.push(&edge.callee);
             }
-            consider_import_edge(ctx, pid, name, edge, &mut import_candidates);
         }
     }
 
-    let inline_imports = cap_inline_imports(import_candidates);
+    ext_reach.sort_unstable();
+    ext_reach.dedup();
+    if !ext_non_reach.is_empty() {
+        ext_non_reach.sort_unstable();
+        ext_non_reach.dedup();
+    }
 
-    let has_virtual_calls = items.iter().chain(inline_imports.iter()).any(|name| {
-        ctx.table
-            .get(name)
-            .and_then(valid_thin)
-            .is_some_and(|thin| thin.flags.contains(ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL))
-    });
+    let import_indices = cap_inline_imports(import_candidates);
+
+    let has_virtual_calls = !ctx.globals.cha_unique_vtables.is_empty()
+        && (part_items
+            .iter()
+            .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1))
+            || import_indices
+                .iter()
+                .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1)));
     let relevant_cha = if has_virtual_calls {
         ctx.globals.cha_unique_vtables.clone()
     } else {
@@ -660,18 +1099,39 @@ fn build_partition_slice(
 
     let full_key = compute_slice_full_key(
         ctx,
-        pid,
-        items,
-        &own_set,
-        &inline_imports,
-        &external_deps,
-        &relevant_cha,
-        &local_only_callees,
+        &SliceKeyParts {
+            part_idx,
+            pid,
+            part_items,
+            import_indices: &import_indices,
+            ext_reach: &ext_reach,
+            ext_non_reach: &ext_non_reach,
+            has_relevant_cha: has_virtual_calls,
+            local_only_indices: &local_only_indices,
+        },
     );
+
+    let items: Vec<JsName> = part_items
+        .iter()
+        .map(|&idx| ctx.entries[idx as usize].0.clone())
+        .collect();
+    let inline_imports: BTreeSet<JsName> = import_indices
+        .iter()
+        .map(|&idx| ctx.entries[idx as usize].0.clone())
+        .collect();
+    let external_deps: BTreeSet<JsName> = ext_reach
+        .iter()
+        .map(|&idx| ctx.entries[idx as usize].0.clone())
+        .chain(ext_non_reach.iter().copied().cloned())
+        .collect();
+    let local_only_callees: BTreeSet<JsName> = local_only_indices
+        .iter()
+        .map(|&idx| ctx.entries[idx as usize].0.clone())
+        .collect();
 
     ThinLtoPartitionSlice {
         partition: pid.clone(),
-        items: items.to_vec(),
+        items,
         inline_imports,
         external_deps,
         relevant_cha,
@@ -682,21 +1142,16 @@ fn build_partition_slice(
 
 fn consider_import_edge(
     ctx: &SliceBuildCtx<'_>,
-    caller_pid: &PartitionId,
-    caller: &JsName,
+    caller_idx: u32,
+    callee_idx: u32,
     edge: &crate::jir::summary::ThinCallEdge,
-    candidates: &mut BTreeMap<JsName, ImportCandidate>,
+    candidates: &mut Vec<ImportCandidateIdx>,
 ) {
-    let callee = &edge.callee;
-    if callee == caller || ctx.item_partition.get(callee) == Some(caller_pid) {
+    let callee_pos = callee_idx as usize;
+    if ctx.self_recursive[callee_pos] {
         return;
     }
-    if !ctx.reachable_set.contains(callee) || ctx.self_recursive.contains(callee) {
-        return;
-    }
-    let Some(callee_item) = ctx.table.get(callee) else {
-        return;
-    };
+    let callee_item = ctx.entries[callee_pos].1;
     if callee_item.kind != ItemKind::Fn
         || !is_offered_item(callee_item, ctx.opts)
         || !callee_item.zombies.is_empty()
@@ -725,7 +1180,7 @@ fn consider_import_edge(
     }
 
     let inline_always = callee_thin.inline_hint.is_always();
-    let is_sole_caller = ctx.sole_callers.get(callee) == Some(caller);
+    let is_sole_caller = ctx.sole_caller_of[callee_pos] == caller_idx + 1;
     let qualifies = (inline_always && est_bytes <= IMPORT_ALWAYS_MAX_BYTES)
         || (flags.contains(ThinFlags::IS_PURE_LEAF) && est_bytes <= IMPORT_PURE_LEAF_MAX_BYTES)
         || (edge.in_loop && est_bytes <= IMPORT_IN_LOOP_MAX_BYTES)
@@ -737,53 +1192,51 @@ fn consider_import_edge(
         return;
     }
 
-    candidates
-        .entry(callee.clone())
-        .and_modify(|existing| {
-            existing.in_loop |= edge.in_loop;
-        })
-        .or_insert_with(|| ImportCandidate {
-            callee: callee.clone(),
-            in_loop: edge.in_loop,
-            inline_always,
-            est_bytes,
-        });
+    candidates.push(ImportCandidateIdx {
+        callee_idx,
+        in_loop: edge.in_loop,
+        inline_always,
+        est_bytes,
+    });
 }
 
-fn cap_inline_imports(candidates: BTreeMap<JsName, ImportCandidate>) -> BTreeSet<JsName> {
-    if candidates.len() <= MAX_IMPORTS_PER_PARTITION {
-        return candidates.into_keys().collect();
+fn cap_inline_imports(mut candidates: Vec<ImportCandidateIdx>) -> Vec<u32> {
+    if candidates.is_empty() {
+        return Vec::new();
     }
-    let mut ranked: Vec<ImportCandidate> = candidates.into_values().collect();
-    ranked.sort_by(|a, b| {
+    candidates.sort_unstable_by_key(|c| c.callee_idx);
+    let mut write = 0usize;
+    for read in 0..candidates.len() {
+        let cand = candidates[read];
+        if write > 0 && candidates[write - 1].callee_idx == cand.callee_idx {
+            candidates[write - 1].in_loop |= cand.in_loop;
+        } else {
+            candidates[write] = cand;
+            write += 1;
+        }
+    }
+    candidates.truncate(write);
+
+    if candidates.len() <= MAX_IMPORTS_PER_PARTITION {
+        return candidates.into_iter().map(|c| c.callee_idx).collect();
+    }
+    candidates.sort_unstable_by(|a, b| {
         b.in_loop
             .cmp(&a.in_loop)
             .then_with(|| b.inline_always.cmp(&a.inline_always))
             .then_with(|| a.est_bytes.cmp(&b.est_bytes))
-            .then_with(|| a.callee.cmp(&b.callee))
+            .then_with(|| a.callee_idx.cmp(&b.callee_idx))
     });
-    ranked.truncate(MAX_IMPORTS_PER_PARTITION);
-    ranked.into_iter().map(|c| c.callee).collect()
+    candidates.truncate(MAX_IMPORTS_PER_PARTITION);
+    candidates.sort_unstable_by_key(|c| c.callee_idx);
+    candidates.into_iter().map(|c| c.callee_idx).collect()
 }
 
 // -------------------------------------------------------------------------------------------
 // Narrow per-partition cache key hashing (zero body decoding / zero S1 inflation)
 // -------------------------------------------------------------------------------------------
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hashes the exact narrow partition slice components into full_key"
-)]
-fn compute_slice_full_key(
-    ctx: &SliceBuildCtx<'_>,
-    pid: &PartitionId,
-    items: &[JsName],
-    own_set: &BTreeSet<&JsName>,
-    inline_imports: &BTreeSet<JsName>,
-    external_deps: &BTreeSet<JsName>,
-    relevant_cha: &BTreeMap<DefinitionId, JsName>,
-    local_only_callees: &BTreeSet<JsName>,
-) -> Hash128 {
+fn compute_slice_full_key(ctx: &SliceBuildCtx<'_>, parts: &SliceKeyParts<'_>) -> Hash128 {
     let mut hasher = Hasher128::new();
     hasher.write(THIN_LTO_CACHE_TAG);
     hasher.write(&exe_fingerprint().to_bytes());
@@ -799,72 +1252,101 @@ fn compute_slice_full_key(
 
     hash_global_flags(&mut hasher, ctx.globals);
 
-    hash_str(&mut hasher, &pid.crate_name);
-    hasher.write(&[pid.bucket]);
+    hash_str(&mut hasher, &parts.pid.crate_name);
+    hasher.write(&[parts.pid.bucket]);
 
-    let load_origins = needs_origins(ctx.opts);
-
-    // 1. Partition's own items.
-    hasher.write(&(items.len() as u64).to_le_bytes());
-    for name in items {
-        let Some(item) = ctx.table.get(name) else {
-            continue;
-        };
-        hash_own_item(&mut hasher, item, ctx.opts, load_origins);
+    // 1. Partition's own items (already sorted by `JsName`).
+    hasher.write(&(parts.part_items.len() as u64).to_le_bytes());
+    for &idx in parts.part_items {
+        hash_own_item(
+            &mut hasher,
+            ctx.entries[idx as usize].1,
+            ctx.opts,
+            ctx.load_origins,
+        );
     }
 
     // 2. Cross-partition inline imports (bodies decoded read-only into this partition).
-    let mut dep_sigs: BTreeSet<&JsName> = external_deps
-        .iter()
-        .filter(|dep| !inline_imports.contains(*dep))
-        .collect();
-    hasher.write(&(inline_imports.len() as u64).to_le_bytes());
-    for callee_name in inline_imports {
+    let mut dep_sig_reach: Vec<u32> = Vec::with_capacity(parts.ext_reach.len());
+    for &dep_idx in parts.ext_reach {
+        if parts.import_indices.binary_search(&dep_idx).is_err() {
+            dep_sig_reach.push(dep_idx);
+        }
+    }
+    let mut dep_sig_non_reach: Vec<&JsName> = parts.ext_non_reach.to_vec();
+
+    hasher.write(&(parts.import_indices.len() as u64).to_le_bytes());
+    for &callee_idx in parts.import_indices {
+        let (callee_name, callee) = ctx.entries[callee_idx as usize];
         hash_str(&mut hasher, callee_name.as_str());
-        if let Some(callee) = ctx.table.get(callee_name) {
-            hash_inline_import_item(&mut hasher, callee);
-            for dep in &callee.refs {
-                if !own_set.contains(dep)
-                    && !inline_imports.contains(dep)
-                    && ctx.table.contains_key(dep)
+        hash_inline_import_item(&mut hasher, callee);
+        for dep in &callee.refs {
+            if let Some(&dep_idx) = ctx.reach_index.get(dep.as_str()) {
+                if ctx.item_part[dep_idx as usize] != parts.part_idx
+                    && parts.import_indices.binary_search(&dep_idx).is_err()
                 {
-                    dep_sigs.insert(dep);
+                    dep_sig_reach.push(dep_idx);
                 }
+            } else if ctx.table.contains_key(dep) {
+                dep_sig_non_reach.push(dep);
             }
-        } else {
-            hasher.write(&[0]);
         }
     }
 
     // 3. Direct external deps (and direct refs of inline imports) excluding own items & imports.
-    hasher.write(&(dep_sigs.len() as u64).to_le_bytes());
-    for dep_name in dep_sigs {
-        hash_str(&mut hasher, dep_name.as_str());
-        if let Some(dep) = ctx.table.get(dep_name) {
-            hash_external_dep_item(&mut hasher, dep);
-        } else {
-            hasher.write(&[0]);
+    dep_sig_reach.sort_unstable();
+    dep_sig_reach.dedup();
+    if dep_sig_non_reach.is_empty() {
+        hasher.write(&(dep_sig_reach.len() as u64).to_le_bytes());
+        for &dep_idx in &dep_sig_reach {
+            let (dep_name, dep) = ctx.entries[dep_idx as usize];
+            hash_str(&mut hasher, dep_name.as_str());
+            hash_external_dep_item(&mut hasher, dep, ctx.core_and_alloc_ids);
+        }
+    } else {
+        dep_sig_non_reach.sort_unstable();
+        dep_sig_non_reach.dedup();
+        let total = dep_sig_reach.len() + dep_sig_non_reach.len();
+        hasher.write(&(total as u64).to_le_bytes());
+        let mut r_pos = 0usize;
+        let mut nr_pos = 0usize;
+        while r_pos < dep_sig_reach.len() || nr_pos < dep_sig_non_reach.len() {
+            let take_reach = match (dep_sig_reach.get(r_pos), dep_sig_non_reach.get(nr_pos)) {
+                (Some(&r_idx), Some(&nr_name)) => ctx.entries[r_idx as usize].0 <= nr_name,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_reach {
+                let (dep_name, dep) = ctx.entries[dep_sig_reach[r_pos] as usize];
+                hash_str(&mut hasher, dep_name.as_str());
+                hash_external_dep_item(&mut hasher, dep, ctx.core_and_alloc_ids);
+                r_pos += 1;
+            } else {
+                let dep_name = dep_sig_non_reach[nr_pos];
+                hash_str(&mut hasher, dep_name.as_str());
+                if let Some(dep) = ctx.table.get(dep_name) {
+                    hash_external_dep_item(&mut hasher, dep, ctx.core_and_alloc_ids);
+                } else {
+                    hasher.write(&[0]);
+                }
+                nr_pos += 1;
+            }
         }
     }
 
-    // 4. Relevant CHA unique vtables (only populated when partition has virtual/indirect calls).
-    hasher.write(&(relevant_cha.len() as u64).to_le_bytes());
-    for (def_id, vtable_name) in relevant_cha {
-        hasher.write(&def_id.crate_id.to_le_bytes());
-        hasher.write(&def_id.local_hash.to_le_bytes());
-        hash_str(&mut hasher, vtable_name.as_str());
-        let vtable_sem_hash = ctx
-            .table
-            .get(vtable_name)
-            .and_then(|it| it.jir.summary())
-            .and_then(ItemSummary::semantic_hash);
-        hash_opt_hash(&mut hasher, vtable_sem_hash);
+    // 4. Relevant CHA unique vtables (only populated when partition has `Callee::Virtual`).
+    if parts.has_relevant_cha {
+        hasher.write(&[1]);
+        hasher.write(&ctx.cha_digest.to_bytes());
+    } else {
+        hasher.write(&[0]);
     }
 
     // 5. Partition-local private callees.
-    hasher.write(&(local_only_callees.len() as u64).to_le_bytes());
-    for callee in local_only_callees {
-        hash_str(&mut hasher, callee.as_str());
+    hasher.write(&(parts.local_only_indices.len() as u64).to_le_bytes());
+    for &idx in parts.local_only_indices {
+        hash_str(&mut hasher, ctx.entries[idx as usize].0.as_str());
     }
 
     hasher.finish()
@@ -902,16 +1384,18 @@ fn hash_global_flags(hasher: &mut Hasher128, globals: &GlobalDecisions) {
 
 fn hash_own_item(hasher: &mut Hasher128, item: &LinkItem, opts: &Opts, load_origins: bool) {
     hash_str(hasher, item.name.as_str());
-    let kind_bytes =
-        postcard::to_allocvec(&item.kind).expect("ItemKind serialization is infallible");
-    hash_bytes(hasher, &kind_bytes);
+    hash_item_kind(hasher, item.kind);
     hash_str(hasher, &item.crate_name);
     hash_str(hasher, &item.debug_path);
-    let linkage_bytes =
-        postcard::to_allocvec(&item.linkage).expect("Linkage serialization is infallible");
-    hash_bytes(hasher, &linkage_bytes);
-    let dts_bytes = postcard::to_allocvec(&item.dts).expect("Dts serialization is infallible");
-    hash_bytes(hasher, &dts_bytes);
+    hash_linkage(hasher, &item.linkage);
+    match &item.dts {
+        Some(dts) => {
+            hasher.write(&[1]);
+            let dts_bytes = postcard::to_allocvec(dts).expect("Dts serialization is infallible");
+            hash_bytes(hasher, &dts_bytes);
+        }
+        None => hasher.write(&[0]),
+    }
 
     hasher.write(&(item.refs.len() as u64).to_le_bytes());
     for r in &item.refs {
@@ -922,68 +1406,66 @@ fn hash_own_item(hasher: &mut Hasher128, item: &LinkItem, opts: &Opts, load_orig
     for z in &item.zombies {
         hash_str(hasher, &z.loc);
         hash_str(hasher, &z.message);
-        let zkind_bytes =
-            postcard::to_allocvec(&z.kind).expect("ZombieKind serialization is infallible");
-        hash_bytes(hasher, &zkind_bytes);
+        hash_zombie_kind(hasher, z.kind);
     }
 
     let offered = is_offered_item(item, opts);
+    let has_body = item.jir.has_body();
     hasher.write(&[u8::from(offered)]);
     match item.jir.summary() {
         Some(summary) => {
             hasher.write(&[1]);
-            let key_bytes = postcard::to_allocvec(&summary.key)
-                .expect("SemanticKey serialization is infallible");
-            hash_bytes(hasher, &key_bytes);
+            hash_semantic_key(hasher, &summary.key);
             hash_opt_hash(hasher, summary.semantic_hash());
-            let abi_bytes = postcard::to_allocvec(&summary.abi())
-                .expect("AbiSignature serialization is infallible");
-            hash_bytes(hasher, &abi_bytes);
+            hash_opt_abi(hasher, summary.abi());
             hasher.write(&summary.class().0.to_le_bytes());
-            let decline_bytes = postcard::to_allocvec(&summary.decline())
-                .expect("Decline serialization is infallible");
-            hash_bytes(hasher, &decline_bytes);
-            if load_origins {
-                let origin_bytes = postcard::to_allocvec(&summary.origin_blob())
-                    .expect("BlobRef serialization is infallible");
-                hash_bytes(hasher, &origin_bytes);
+            match summary.decline() {
+                Some(decline) => {
+                    hasher.write(&[1]);
+                    let decline_bytes = postcard::to_allocvec(decline)
+                        .expect("Decline serialization is infallible");
+                    hash_bytes(hasher, &decline_bytes);
+                }
+                None => hasher.write(&[0]),
+            }
+            if load_origins && offered && has_body {
+                hash_opt_blob_ref(hasher, summary.origin_blob());
             }
             hash_opt_type_id(hasher, summary.thin().and_then(|thin| thin.drop_glue_ty));
         }
         None => hasher.write(&[0]),
     }
 
-    let obj = backing_object(&item.jir);
-    hash_opt_hash(
-        hasher,
-        obj.and_then(|o| section_checksum(o, SectionId::Interns)),
-    );
-    if load_origins {
+    // Non-offered items (`!has_body`, e.g. synthesized shims, consts, imports) are never decoded
+    // from JIR in Stage 2, so pin CGU S1/S5 checksums ONLY for offered JIR-body items.
+    if offered && has_body {
+        let obj = backing_object(&item.jir);
         hash_opt_hash(
             hasher,
-            obj.and_then(|o| section_checksum(o, SectionId::Origins)),
+            obj.and_then(|o| section_checksum(o, SectionId::Interns)),
         );
-    }
-    if !offered || !item.jir.has_body() {
+        if load_origins {
+            hash_opt_hash(
+                hasher,
+                obj.and_then(|o| section_checksum(o, SectionId::Origins)),
+            );
+        }
+    } else {
         hash_str(hasher, &item.js);
+        hash_opt_synthesized(hasher, item.synthesized.as_ref());
     }
 }
 
 fn hash_inline_import_item(hasher: &mut Hasher128, callee: &LinkItem) {
     hasher.write(&[1]);
-    let kind_bytes =
-        postcard::to_allocvec(&callee.kind).expect("ItemKind serialization is infallible");
-    hash_bytes(hasher, &kind_bytes);
-    let linkage_bytes =
-        postcard::to_allocvec(&callee.linkage).expect("Linkage serialization is infallible");
-    hash_bytes(hasher, &linkage_bytes);
+    hash_item_kind(hasher, callee.kind);
+    hash_linkage(hasher, &callee.linkage);
     match callee.jir.summary() {
         Some(summary) => {
             hasher.write(&[1]);
+            hash_semantic_key(hasher, &summary.key);
             hash_opt_hash(hasher, summary.semantic_hash());
-            let abi_bytes = postcard::to_allocvec(&summary.abi())
-                .expect("AbiSignature serialization is infallible");
-            hash_bytes(hasher, &abi_bytes);
+            hash_opt_abi(hasher, summary.abi());
             hash_opt_type_id(hasher, summary.thin().and_then(|thin| thin.drop_glue_ty));
         }
         None => hasher.write(&[0]),
@@ -995,27 +1477,54 @@ fn hash_inline_import_item(hasher: &mut Hasher128, callee: &LinkItem) {
     );
 }
 
-fn hash_external_dep_item(hasher: &mut Hasher128, dep: &LinkItem) {
+fn hash_external_dep_item(
+    hasher: &mut Hasher128,
+    dep: &LinkItem,
+    core_and_alloc_ids: &BTreeSet<u64>,
+) {
     hasher.write(&[1]);
-    let kind_bytes =
-        postcard::to_allocvec(&dep.kind).expect("ItemKind serialization is infallible");
-    hash_bytes(hasher, &kind_bytes);
-    let linkage_bytes =
-        postcard::to_allocvec(&dep.linkage).expect("Linkage serialization is infallible");
-    hash_bytes(hasher, &linkage_bytes);
+    hash_item_kind(hasher, dep.kind);
+    hash_str(hasher, &dep.crate_name);
+    hash_linkage(hasher, &dep.linkage);
     match dep.jir.summary() {
         Some(summary) => {
             hasher.write(&[1]);
-            hash_opt_hash(hasher, summary.semantic_hash());
-            let abi_bytes = postcard::to_allocvec(&summary.abi())
-                .expect("AbiSignature serialization is infallible");
-            hash_bytes(hasher, &abi_bytes);
+            hash_semantic_key(hasher, &summary.key);
+            let has_body = summary.has_body();
+            hasher.write(&[u8::from(has_body)]);
+            hash_opt_abi(hasher, summary.abi());
             hash_opt_type_id(hasher, summary.thin().and_then(|thin| thin.drop_glue_ty));
+
+            // For non-inlined, non-stdlib functions carrying a matching `PhysicalSummary`, Stage 2
+            // callers observe ONLY interface facts (`key`, `abi`, `arguments`, `result`,
+            // `drop_glue_ty`, `crate_name`), never the callee's body. Omitting `semantic_hash`
+            // stops body-only edits from cascading misses to non-inlining callers. Statics,
+            // vtables, stdlib items (`BodySemantic::Standard` / `caller_location_def`), and items
+            // lacking a matching `PhysicalSummary` fail closed via `semantic_hash`.
+            let is_stdlib = matches!(dep.crate_name.as_str(), "std" | "mires_std")
+                || partition::is_core_or_alloc_item(dep, core_and_alloc_ids);
+            if dep.kind == ItemKind::Fn && has_body && !is_stdlib {
+                if let Some(phys) = valid_physical(summary) {
+                    hasher.write(&[1]);
+                    hash_type_id(hasher, phys.result.ty);
+                    hasher.write(&(phys.parameters.len() as u64).to_le_bytes());
+                    for param in &phys.parameters {
+                        hash_type_id(hasher, param.ty);
+                    }
+                } else {
+                    hasher.write(&[2]);
+                    hash_opt_hash(hasher, summary.semantic_hash());
+                }
+            } else {
+                hasher.write(&[2]);
+                hash_opt_hash(hasher, summary.semantic_hash());
+            }
         }
         None => hasher.write(&[0]),
     }
     if dep.kind == ItemKind::Const || !dep.jir.has_body() {
         hash_str(hasher, &dep.js);
+        hash_opt_synthesized(hasher, dep.synthesized.as_ref());
     }
 }
 
@@ -1041,6 +1550,127 @@ fn backing_object(jir: &LinkJir) -> Option<&Object> {
     }
 }
 
+fn hash_item_kind(hasher: &mut Hasher128, kind: ItemKind) {
+    let tag: u8 = match kind {
+        ItemKind::Fn => 0,
+        ItemKind::Static => 1,
+        ItemKind::Vtable => 2,
+        ItemKind::Alloc => 3,
+        ItemKind::Const => 4,
+        ItemKind::Import => 5,
+    };
+    hasher.write(&[tag]);
+}
+
+fn hash_entry_role(hasher: &mut Hasher128, role: EntryRole) {
+    let tag: u8 = match role {
+        EntryRole::Main => 0,
+        EntryRole::Worker => 1,
+        EntryRole::Island => 2,
+        EntryRole::Procedure => 3,
+        EntryRole::Shared => 4,
+    };
+    hasher.write(&[tag]);
+}
+
+fn hash_linkage(hasher: &mut Hasher128, linkage: &Linkage) {
+    match linkage {
+        Linkage::Internal => hasher.write(&[0]),
+        Linkage::Fixed { name } => {
+            hasher.write(&[1]);
+            hash_str(hasher, name.as_str());
+        }
+        Linkage::Rooted { name } => {
+            hasher.write(&[2]);
+            hash_str(hasher, name.as_str());
+        }
+        Linkage::Exported { name, chunk } => {
+            hasher.write(&[3]);
+            hash_str(hasher, name.as_str());
+            match chunk {
+                Some(target) => {
+                    hasher.write(&[1]);
+                    hash_str(hasher, &target.name);
+                    hash_entry_role(hasher, target.role);
+                }
+                None => hasher.write(&[0]),
+            }
+        }
+    }
+}
+
+fn hash_zombie_kind(hasher: &mut Hasher128, kind: ZombieKind) {
+    let tag: u8 = match kind {
+        ZombieKind::Unsupported => 0,
+        ZombieKind::Constant => 1,
+        ZombieKind::Internal => 2,
+    };
+    hasher.write(&[tag]);
+}
+
+fn hash_item_id(hasher: &mut Hasher128, id: ItemId) {
+    hasher.write(&id.definition.crate_id.to_le_bytes());
+    hasher.write(&id.definition.local_hash.to_le_bytes());
+    hasher.write(&id.instantiation.to_le_bytes());
+}
+
+fn hash_semantic_key(hasher: &mut Hasher128, key: &SemanticKey) {
+    hash_str(hasher, key.link_name.as_str());
+    match key.item {
+        Some(id) => {
+            hasher.write(&[1]);
+            hash_item_id(hasher, id);
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_inline_hint(hasher: &mut Hasher128, hint: InlineHint) {
+    let tag: u8 = match hint {
+        InlineHint::None => 0,
+        InlineHint::Never => 1,
+        InlineHint::Hint => 2,
+        InlineHint::Always => 3,
+    };
+    hasher.write(&[tag]);
+}
+
+fn hash_opt_abi(hasher: &mut Hasher128, abi: Option<AbiSignature>) {
+    match abi {
+        Some(abi) => {
+            hasher.write(&[1]);
+            hasher.write(&abi.parameters.to_le_bytes());
+            match abi.spread {
+                Some(spread) => {
+                    hasher.write(&[1]);
+                    hasher.write(&spread.local.0.to_le_bytes());
+                    hasher.write(&spread.arity.to_le_bytes());
+                }
+                None => hasher.write(&[0]),
+            }
+            hasher.write(&[u8::from(abi.caller_location)]);
+            hash_inline_hint(hasher, abi.inline);
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_opt_blob_ref(hasher: &mut Hasher128, blob: Option<BlobRef>) {
+    match blob {
+        Some(b) => {
+            hasher.write(&[1]);
+            hasher.write(&b.offset.to_le_bytes());
+            hasher.write(&b.clen.to_le_bytes());
+            hasher.write(&b.ulen.to_le_bytes());
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_type_id(hasher: &mut Hasher128, id: TypeId) {
+    hasher.write(&id.0.to_le_bytes());
+}
+
 fn hash_bytes(hasher: &mut Hasher128, bytes: &[u8]) {
     hasher.write(&(bytes.len() as u64).to_le_bytes());
     hasher.write(bytes);
@@ -1064,7 +1694,45 @@ fn hash_opt_type_id(hasher: &mut Hasher128, ty: Option<TypeId>) {
     match ty {
         Some(id) => {
             hasher.write(&[1]);
-            hasher.write(&id.0.to_le_bytes());
+            hash_type_id(hasher, id);
+        }
+        None => hasher.write(&[0]),
+    }
+}
+
+fn hash_opt_synthesized(hasher: &mut Hasher128, synth: Option<&SynthesizedItem>) {
+    match synth {
+        Some(SynthesizedItem::AllocShim { params, body }) => {
+            hasher.write(&[1]);
+            hasher.write(&(params.len() as u64).to_le_bytes());
+            for param in params {
+                hash_str(hasher, param);
+            }
+            match body {
+                AllocShimBody::Empty => hasher.write(&[0]),
+                AllocShimBody::Runtime { member, returns } => {
+                    hasher.write(&[1]);
+                    hash_str(hasher, member);
+                    hasher.write(&[u8::from(*returns)]);
+                }
+                AllocShimBody::Forward { callee, returns } => {
+                    hasher.write(&[2]);
+                    hash_str(hasher, callee.as_str());
+                    hasher.write(&[u8::from(*returns)]);
+                }
+            }
+        }
+        Some(SynthesizedItem::ExternImport {
+            exported_name,
+            module,
+        }) => {
+            hasher.write(&[2]);
+            hash_str(hasher, exported_name);
+            hash_str(hasher, module);
+        }
+        Some(SynthesizedItem::GlobalAsmPoison { message }) => {
+            hasher.write(&[3]);
+            hash_str(hasher, message);
         }
         None => hasher.write(&[0]),
     }
@@ -2213,6 +2881,840 @@ mod tests {
         assert!(
             colliding_plan.fat_str,
             "colliding fake crate_id must not misclassify non-stdlib app as core/alloc"
+        );
+    }
+
+    fn test_type_unit(id: TypeId) -> rcgjs_object::jir::types::TypeDescriptor {
+        rcgjs_object::jir::types::TypeDescriptor {
+            id,
+            name: None,
+            kind: rcgjs_object::jir::types::TypeKind::Tuple(Vec::new()),
+            layout: rcgjs_object::jir::types::LayoutFacts::zst(),
+            js: rcgjs_object::jir::types::JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn test_type_int32(id: TypeId, signed: bool) -> rcgjs_object::jir::types::TypeDescriptor {
+        use rcgjs_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeKind};
+        let align = std::num::NonZeroU64::new(4).expect("non-zero");
+        rcgjs_object::jir::types::TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn encode_crate_items(
+        crate_name: &str,
+        items: &[rcgjs_object::item::JsItem],
+        interns: Interns,
+    ) -> Vec<LinkItem> {
+        let identity = rcgjs_object::item::ObjectIdentity::default();
+        let bytes = rcgjs_object::item::write_object(
+            items,
+            crate_name,
+            &identity,
+            interns,
+            &BTreeMap::new(),
+        );
+        read_object(&bytes)
+            .expect("valid object")
+            .expect("contains rcgjs object")
+            .items
+    }
+
+    fn encode_direct_caller_item(caller_id: ItemId, helper_id: ItemId, u32_ty: TypeId) -> LinkItem {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+        use rcgjs_object::jir::origin::CallerLocation;
+        use rcgjs_object::jir::semantic::{
+            BlockId, Call, CallSemantic, Callee, Constant, DirectItemRef, LocalId, Operand,
+            OperandKind, Place, Unwind,
+        };
+
+        let mut interns = Interns::default();
+        interns.types.insert(test_type_int32(u32_ty, false));
+        let caller_path = interns.strings.intern("crate_a::entry::run".to_owned());
+        let helper_sym = interns.strings.intern("helper_b".to_owned());
+
+        let mut locals = IndexVec::new();
+        locals.push(Local {
+            ty: u32_ty,
+            role: LocalRole::Return,
+        });
+        let mut blocks = IndexVec::new();
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee: Callee::Direct(DirectItemRef {
+                    item: helper_id,
+                    link_name: helper_sym,
+                }),
+                semantic: CallSemantic::Ordinary,
+                arguments: vec![Operand {
+                    ty: u32_ty,
+                    kind: OperandKind::Constant(Constant::Scalar { bits: 7, bytes: 4 }),
+                }],
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: u32_ty,
+                },
+                target: Some(BlockId(1)),
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::None,
+            }),
+        });
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        });
+
+        let caller_name = JsName::new("caller_a".to_owned());
+        let js_caller = JsItem::new_jir(
+            caller_name.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("helper_b".to_owned())]),
+            Vec::new(),
+            Linkage::exported(caller_name),
+            "crate_a::entry::run".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Function(FnBody {
+                    item: caller_id,
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: Vec::new(),
+                        result: u32_ty,
+                        abi: AbiSignature::default(),
+                    },
+                    locals,
+                    blocks,
+                }),
+                origins: OriginTable::empty(caller_path),
+            }),
+        );
+        encode_crate_items("crate_a", &[js_caller], interns)
+            .into_iter()
+            .next()
+            .expect("caller item")
+    }
+
+    fn encode_helper_fn_item(
+        helper_id: ItemId,
+        body_const: u128,
+        arg_ty: TypeId,
+        res_ty: TypeId,
+        caller_loc: bool,
+        inline: InlineHint,
+    ) -> LinkItem {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+        use rcgjs_object::jir::semantic::{
+            Constant, LocalId, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+        };
+
+        let mut interns = Interns::default();
+        interns.types.insert(test_type_int32(TypeId(1), false));
+        interns.types.insert(test_type_int32(TypeId(2), true));
+        let helper_path = interns.strings.intern("crate_b::lib::helper_b".to_owned());
+
+        let mut locals = IndexVec::new();
+        locals.push(Local {
+            ty: res_ty,
+            role: LocalRole::Return,
+        });
+        locals.push(Local {
+            ty: arg_ty,
+            role: LocalRole::Argument,
+        });
+        let mut blocks = IndexVec::new();
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: res_ty,
+                    },
+                    value: Rvalue::Use(Operand {
+                        ty: res_ty,
+                        kind: OperandKind::Constant(Constant::Scalar {
+                            bits: body_const,
+                            bytes: 4,
+                        }),
+                    }),
+                },
+            }],
+            terminator: Terminator::Return,
+        });
+
+        let js_helper = JsItem::new_jir(
+            JsName::new("helper_b".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_b::lib::helper_b".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Function(FnBody {
+                    item: helper_id,
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![arg_ty],
+                        result: res_ty,
+                        abi: AbiSignature {
+                            parameters: 1 + u16::from(caller_loc),
+                            spread: None,
+                            caller_location: caller_loc,
+                            inline,
+                        },
+                    },
+                    locals,
+                    blocks,
+                }),
+                origins: OriginTable::empty(helper_path),
+            }),
+        );
+        encode_crate_items("crate_b", &[js_helper], interns)
+            .into_iter()
+            .next()
+            .expect("helper item")
+    }
+
+    fn encode_indirect_caller_item() -> LinkItem {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+        use rcgjs_object::jir::origin::CallerLocation;
+        use rcgjs_object::jir::semantic::{
+            BlockId, Call, CallSemantic, Callee, LocalId, Operand, OperandKind, Place, Unwind,
+        };
+        use rcgjs_object::jir::types::{
+            JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeKind,
+        };
+
+        const UNIT_TY: TypeId = TypeId(1);
+        const FN_PTR_TY: TypeId = TypeId(3);
+
+        let mut interns = Interns::default();
+        interns.types.insert(test_type_unit(UNIT_TY));
+        let sig = interns.intern_sig(SigDescriptor {
+            inputs: Vec::new(),
+            output: UNIT_TY,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: true,
+        });
+        let align = std::num::NonZeroU64::new(4).expect("non-zero");
+        interns.types.insert(TypeDescriptor {
+            id: FN_PTR_TY,
+            name: None,
+            kind: TypeKind::FnPtr { sig },
+            layout: LayoutFacts::sized(4, align),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: FN_PTR_TY,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let path = interns.strings.intern("crate_ind::fp::call".to_owned());
+        let mut locals = IndexVec::new();
+        locals.push(Local {
+            ty: UNIT_TY,
+            role: LocalRole::Return,
+        });
+        locals.push(Local {
+            ty: FN_PTR_TY,
+            role: LocalRole::Argument,
+        });
+        let mut blocks = IndexVec::new();
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee: Callee::Indirect {
+                    function: Box::new(Operand {
+                        ty: FN_PTR_TY,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(1),
+                            projection: Vec::new(),
+                            ty: FN_PTR_TY,
+                        }),
+                    }),
+                    signature: FN_PTR_TY,
+                },
+                semantic: CallSemantic::Ordinary,
+                arguments: Vec::new(),
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: UNIT_TY,
+                },
+                target: Some(BlockId(1)),
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::None,
+            }),
+        });
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        });
+        let name = JsName::new("ind_caller".to_owned());
+        let js_item = JsItem::new_jir(
+            name.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(name),
+            "crate_ind::fp::call".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 1,
+                        },
+                        instantiation: 1,
+                    },
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: vec![FN_PTR_TY],
+                        result: UNIT_TY,
+                        abi: AbiSignature {
+                            parameters: 1,
+                            spread: None,
+                            caller_location: false,
+                            inline: InlineHint::None,
+                        },
+                    },
+                    locals,
+                    blocks,
+                }),
+                origins: OriginTable::empty(path),
+            }),
+        );
+        encode_crate_items("crate_ind", &[js_item], interns)
+            .into_iter()
+            .next()
+            .expect("ind_caller")
+    }
+
+    fn encode_virtual_caller_item(trait_def: DefinitionId) -> LinkItem {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+        use rcgjs_object::jir::origin::CallerLocation;
+        use rcgjs_object::jir::semantic::{
+            BlockId, Call, CallSemantic, Callee, LocalId, Place, Unwind,
+        };
+        use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+
+        const UNIT_TY: TypeId = TypeId(1);
+        const DYN_TY: TypeId = TypeId(4);
+
+        let mut interns = Interns::default();
+        interns.types.insert(test_type_unit(UNIT_TY));
+        interns.types.insert(TypeDescriptor {
+            id: DYN_TY,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: DYN_TY,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let path = interns.strings.intern("crate_virt::dyn::call".to_owned());
+        let mut locals = IndexVec::new();
+        locals.push(Local {
+            ty: UNIT_TY,
+            role: LocalRole::Return,
+        });
+        let mut blocks = IndexVec::new();
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee: Callee::Virtual {
+                    slot: 3,
+                    receiver: DYN_TY,
+                },
+                semantic: CallSemantic::Ordinary,
+                arguments: Vec::new(),
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: UNIT_TY,
+                },
+                target: Some(BlockId(1)),
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::None,
+            }),
+        });
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        });
+        let name = JsName::new("virt_caller".to_owned());
+        let js_item = JsItem::new_jir(
+            name.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::exported(name),
+            "crate_virt::dyn::call".to_owned(),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 2,
+                        },
+                        instantiation: 2,
+                    },
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: Vec::new(),
+                        result: UNIT_TY,
+                        abi: AbiSignature::default(),
+                    },
+                    locals,
+                    blocks,
+                }),
+                origins: OriginTable::empty(path),
+            }),
+        );
+        encode_crate_items("crate_virt", &[js_item], interns)
+            .into_iter()
+            .next()
+            .expect("virt_caller")
+    }
+
+    fn encode_vtable_item(
+        name: &str,
+        crate_name: &str,
+        trait_def: DefinitionId,
+        local_hash: u64,
+    ) -> LinkItem {
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+        use rcgjs_object::jir::semantic::VtableBody;
+
+        const U32_TY: TypeId = TypeId(2);
+        let mut interns = Interns::default();
+        interns.types.insert(test_type_int32(U32_TY, false));
+        let path = interns.strings.intern(format!("{crate_name}::{name}"));
+        let align = std::num::NonZeroU64::new(4).expect("non-zero");
+        let js_item = JsItem::new_jir(
+            JsName::new(name.to_owned()),
+            ItemKind::Vtable,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            format!("{crate_name}::{name}"),
+            JsItemPayload::encoded(JirItem {
+                body: Body::Vtable(VtableBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: trait_def.crate_id,
+                            local_hash,
+                        },
+                        instantiation: u128::from(local_hash),
+                    },
+                    concrete: U32_TY,
+                    trait_ref: Some(trait_def),
+                    drop_in_place: None,
+                    size: 4,
+                    align,
+                    methods: Vec::new(),
+                }),
+                origins: OriginTable::empty(path),
+            }),
+        );
+        encode_crate_items(crate_name, &[js_item], interns)
+            .into_iter()
+            .next()
+            .expect("vtable")
+    }
+
+    #[test]
+    fn non_inlined_external_fn_body_edit_preserves_caller_key_and_abi_edit_invalidates() {
+        const U32_TY: TypeId = TypeId(1);
+        const I32_TY: TypeId = TypeId(2);
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 20,
+                local_hash: 100,
+            },
+            instantiation: 100,
+        };
+        let caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 10,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+
+        let opts = Opts::for_profile(Profile::ReleaseFast);
+        let solve = |caller: &LinkItem, helper: &LinkItem| {
+            let mut table = BTreeMap::new();
+            table.insert(caller.name.clone(), caller.clone());
+            table.insert(helper.name.clone(), helper.clone());
+            let reachable: Vec<JsName> = table.keys().cloned().collect();
+            solve_stage1_with_str_prov_mode(
+                &table,
+                &reachable,
+                &opts,
+                None,
+                StrProvenanceMode::Auto,
+            )
+        };
+
+        let caller = encode_direct_caller_item(caller_id, helper_id, U32_TY);
+        let pid_a = partition_id_for(&caller);
+
+        let helper_v1 =
+            encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, false, InlineHint::Never);
+        let pid_b = partition_id_for(&helper_v1);
+        assert_ne!(pid_a, pid_b);
+        assert!(
+            valid_physical(helper_v1.jir.summary().expect("summary")).is_some(),
+            "encoded helper must carry a valid matching PhysicalSummary"
+        );
+        let plan_v1 = solve(&caller, &helper_v1);
+        let slice_a_v1 = &plan_v1.slices[&pid_a];
+        assert!(!slice_a_v1.inline_imports.contains(&helper_v1.name));
+        assert!(slice_a_v1.external_deps.contains(&helper_v1.name));
+        let key_a_v1 = slice_a_v1.full_key;
+        let key_b_v1 = plan_v1.slices[&pid_b].full_key;
+
+        // 1. Body-only edit inside non-inlined external Fn changes helper's own semantic_hash and
+        //    partition key, but MUST leave caller's partition key bit-identical.
+        let helper_v2 =
+            encode_helper_fn_item(helper_id, 42, U32_TY, U32_TY, false, InlineHint::Never);
+        assert_ne!(
+            helper_v1.jir.summary().and_then(ItemSummary::semantic_hash),
+            helper_v2.jir.summary().and_then(ItemSummary::semantic_hash)
+        );
+        let plan_v2 = solve(&caller, &helper_v2);
+        assert_ne!(plan_v2.slices[&pid_b].full_key, key_b_v1);
+        assert_eq!(
+            plan_v2.slices[&pid_a].full_key, key_a_v1,
+            "body-only edit to non-inlined external Fn must not invalidate caller partition"
+        );
+
+        // 2. ABI edit (`caller_location`) MUST invalidate caller's partition key.
+        let helper_loc =
+            encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, true, InlineHint::Never);
+        assert_ne!(
+            solve(&caller, &helper_loc).slices[&pid_a].full_key,
+            key_a_v1
+        );
+
+        // 3. Result type edit (`u32 -> i32`) MUST invalidate caller's partition key.
+        let helper_res_ty =
+            encode_helper_fn_item(helper_id, 11, U32_TY, I32_TY, false, InlineHint::Never);
+        assert_ne!(
+            solve(&caller, &helper_res_ty).slices[&pid_a].full_key,
+            key_a_v1
+        );
+
+        // 4. Parameter type edit (`u32 -> i32`) MUST invalidate caller's partition key.
+        let helper_arg_ty =
+            encode_helper_fn_item(helper_id, 11, I32_TY, U32_TY, false, InlineHint::Never);
+        assert_ne!(
+            solve(&caller, &helper_arg_ty).slices[&pid_a].full_key,
+            key_a_v1
+        );
+
+        // 5. Promoting helper to `InlineHint::Always` imports its body into caller's partition,
+        //    so both the promotion and subsequent body edits MUST invalidate caller's key.
+        let helper_always_v1 =
+            encode_helper_fn_item(helper_id, 11, U32_TY, U32_TY, false, InlineHint::Always);
+        let plan_always_v1 = solve(&caller, &helper_always_v1);
+        assert!(plan_always_v1.slices[&pid_a]
+            .inline_imports
+            .contains(&helper_always_v1.name));
+        let key_a_always_v1 = plan_always_v1.slices[&pid_a].full_key;
+        assert_ne!(key_a_always_v1, key_a_v1);
+
+        let helper_always_v2 =
+            encode_helper_fn_item(helper_id, 42, U32_TY, U32_TY, false, InlineHint::Always);
+        let plan_always_v2 = solve(&caller, &helper_always_v2);
+        assert_ne!(
+            plan_always_v2.slices[&pid_a].full_key, key_a_always_v1,
+            "body edit to an inline-imported callee must invalidate caller partition"
+        );
+    }
+
+    #[test]
+    fn indirect_only_partition_skips_relevant_cha_while_virtual_partition_keeps_it() {
+        let trait_a = DefinitionId {
+            crate_id: 30,
+            local_hash: 10,
+        };
+        let trait_b = DefinitionId {
+            crate_id: 31,
+            local_hash: 20,
+        };
+
+        let ind_caller = encode_indirect_caller_item();
+        let virt_caller = encode_virtual_caller_item(trait_a);
+
+        // Confirm `ind_caller` sets `HAS_INDIRECT_OR_VIRTUAL_CALL` in `ThinSummary` while its
+        // `PhysicalSummary` distinguishes `indirect == true && virtual_call == false`.
+        assert!(valid_thin(&ind_caller)
+            .expect("thin")
+            .flags
+            .contains(ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL));
+        let ind_phys = valid_physical(ind_caller.jir.summary().expect("summary")).expect("phys");
+        assert!(ind_phys.boundary.indirect);
+        assert!(!ind_phys.boundary.virtual_call);
+        let virt_phys = valid_physical(virt_caller.jir.summary().expect("summary")).expect("phys");
+        assert!(virt_phys.boundary.virtual_call);
+
+        let vt_a = encode_vtable_item("vt_a", "crate_vt", trait_a, 100);
+        let pid_ind = partition_id_for(&ind_caller);
+        let pid_virt = partition_id_for(&virt_caller);
+
+        let mut table = BTreeMap::new();
+        for it in [ind_caller, virt_caller, vt_a] {
+            table.insert(it.name.clone(), it);
+        }
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+        let opts = Opts::for_profile(Profile::ReleaseFast);
+
+        let plan1 = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable,
+            &opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(plan1.cha_unique_vtables.len(), 1);
+        assert!(
+            plan1.slices[&pid_ind].relevant_cha.is_empty(),
+            "indirect-only partition must not pull global CHA unique vtables"
+        );
+        assert_eq!(
+            plan1.slices[&pid_virt].relevant_cha,
+            plan1.cha_unique_vtables
+        );
+        let key_ind_1 = plan1.slices[&pid_ind].full_key;
+        let key_virt_1 = plan1.slices[&pid_virt].full_key;
+
+        // Adding an unrelated unique trait vtable MUST NOT invalidate the indirect-only partition,
+        // while the virtual-call partition updates its CHA slice and key.
+        let vt_b = encode_vtable_item("vt_b", "crate_vt2", trait_b, 200);
+        table.insert(vt_b.name.clone(), vt_b);
+        let reachable2: Vec<JsName> = table.keys().cloned().collect();
+        let plan2 = solve_stage1_with_str_prov_mode(
+            &table,
+            &reachable2,
+            &opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(plan2.cha_unique_vtables.len(), 2);
+        assert_eq!(plan2.slices[&pid_ind].full_key, key_ind_1);
+        assert_ne!(plan2.slices[&pid_virt].full_key, key_virt_1);
+        assert_eq!(plan2.slices[&pid_virt].relevant_cha.len(), 2);
+    }
+
+    #[test]
+    fn non_offered_item_ignores_unrelated_cgu_interns_and_origins_churn() {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::{JirItem, JsItem, JsItemPayload};
+
+        const UNIT_TY: TypeId = TypeId(1);
+        let mod_alloc = "crate_x::alloc_mod";
+        let mod_fn = distinct_module_in_crate("crate_x", mod_alloc);
+
+        let build_cgu = |extra_intern: &str, alloc_body: AllocShimBody| {
+            let mut interns = Interns::default();
+            interns.types.insert(test_type_unit(UNIT_TY));
+            let fn_path = interns.strings.intern(format!("{mod_fn}::sibling_fn"));
+            let _ = interns.strings.intern(extra_intern.to_owned());
+
+            let mut locals = IndexVec::new();
+            locals.push(Local {
+                ty: UNIT_TY,
+                role: LocalRole::Return,
+            });
+            let mut blocks = IndexVec::new();
+            blocks.push(BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            });
+            let sibling_name = JsName::new("sibling_fn".to_owned());
+            let js_fn = JsItem::new_jir(
+                sibling_name.clone(),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::exported(sibling_name),
+                format!("{mod_fn}::sibling_fn"),
+                JsItemPayload::encoded(JirItem {
+                    body: Body::Function(FnBody {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 50,
+                                local_hash: 1,
+                            },
+                            instantiation: 1,
+                        },
+                        semantic: BodySemantic::Ordinary,
+                        signature: Signature {
+                            arguments: Vec::new(),
+                            result: UNIT_TY,
+                            abi: AbiSignature::default(),
+                        },
+                        locals,
+                        blocks,
+                    }),
+                    origins: OriginTable::empty(fn_path),
+                }),
+            );
+            let alloc_name = JsName::new("alloc_shim".to_owned());
+            let js_alloc = JsItem::new_synthesized(
+                alloc_name.clone(),
+                ItemKind::Alloc,
+                SynthesizedItem::AllocShim {
+                    params: Vec::new(),
+                    body: alloc_body,
+                },
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::fixed(alloc_name),
+                format!("{mod_alloc}::alloc_shim"),
+            );
+            let items = encode_crate_items("crate_x", &[js_fn, js_alloc], interns);
+            let mut table = BTreeMap::new();
+            for item in items {
+                table.insert(item.name.clone(), item);
+            }
+            table
+        };
+
+        let opts = Opts::for_profile(Profile::ReleaseFast);
+        let table_v1 = build_cgu("cgu_intern_v1", AllocShimBody::Empty);
+        let table_v2 = build_cgu("cgu_intern_v2_unrelated_string_edit", AllocShimBody::Empty);
+        let alloc_name = JsName::new("alloc_shim".to_owned());
+        let fn_name = JsName::new("sibling_fn".to_owned());
+
+        let alloc_v1 = &table_v1[&alloc_name];
+        let alloc_v2 = &table_v2[&alloc_name];
+        assert!(!alloc_v1.jir.has_body());
+        assert_ne!(
+            backing_object(&alloc_v1.jir).and_then(|o| section_checksum(o, SectionId::Interns)),
+            backing_object(&alloc_v2.jir).and_then(|o| section_checksum(o, SectionId::Interns)),
+            "fixture must mutate CGU SectionId::Interns checksum"
+        );
+
+        let pid_alloc = partition_id_for(alloc_v1);
+        let pid_fn = partition_id_for(&table_v1[&fn_name]);
+        assert_ne!(pid_alloc, pid_fn);
+
+        let reach: Vec<JsName> = table_v1.keys().cloned().collect();
+        let plan_v1 = solve_stage1_with_str_prov_mode(
+            &table_v1,
+            &reach,
+            &opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        let plan_v2 = solve_stage1_with_str_prov_mode(
+            &table_v2,
+            &reach,
+            &opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert!(!plan_v1.any_missing_summary);
+        assert_eq!(
+            plan_v1.slices[&pid_alloc].full_key, plan_v2.slices[&pid_alloc].full_key,
+            "non-offered synthesized item must ignore unrelated CGU S1/S5 checksum churn"
+        );
+        assert_ne!(
+            plan_v1.slices[&pid_fn].full_key, plan_v2.slices[&pid_fn].full_key,
+            "offered JIR-body item must still track CGU S1 Interns checksum"
+        );
+
+        // Mutating the synthesized descriptor itself MUST invalidate its partition key even before
+        // `item.js` is rendered.
+        let table_v3 = build_cgu(
+            "cgu_intern_v1",
+            AllocShimBody::Runtime {
+                member: "alloc".to_owned(),
+                returns: true,
+            },
+        );
+        let plan_v3 = solve_stage1_with_str_prov_mode(
+            &table_v3,
+            &reach,
+            &opts,
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_ne!(
+            plan_v3.slices[&pid_alloc].full_key,
+            plan_v1.slices[&pid_alloc].full_key
         );
     }
 }

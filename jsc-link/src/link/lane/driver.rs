@@ -911,8 +911,9 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         offered_names: &[JsName],
         opts: &Opts,
     ) -> crate::link::partition::Stage1FullAnalysis {
-        let (items, drop_glue) = item_index(table);
-        let vtables = vtable_index(table);
+        let items = ItemIndex::new();
+        let drop_glue = DropGlueIndex::new();
+        let vtables = VtableIndex::new();
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts,
@@ -927,13 +928,13 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         let mut funcs = build_funcs(table, offered_names, &phase_a_ctx);
         crate::opt::type_id_fold::fold_const_type_id_branches(table, live, &mut funcs);
         let empty_native_bodies = BTreeMap::new();
-        let plan = crate::analysis::str_provenance::analyze_plan(
+        let result = crate::analysis::str_provenance::analyze_plan_with_witnesses(
             table,
             &funcs,
             &empty_native_bodies,
             &opts.link.roots,
         );
-        let (fat_str, trigger_funcs) = match plan {
+        let (fat_str, trigger_funcs) = match result.plan {
             StrProvenancePlan::Primitive => (false, BTreeSet::new()),
             StrProvenancePlan::FatDecoupled { trigger_funcs }
             | StrProvenancePlan::FatObserved { trigger_funcs } => (true, trigger_funcs),
@@ -944,8 +945,56 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
             funcs,
             fat_str,
             trigger_funcs,
+            str_prov_witnesses: result.witnesses,
             track_panic_unwind,
         }
+    }
+
+    fn probe_stage1_fat_str(
+        &self,
+        input: crate::link::partition::Stage1ProbeInput<'_>,
+    ) -> Option<Vec<BTreeSet<JsName>>> {
+        let items = ItemIndex::new();
+        let drop_glue = DropGlueIndex::new();
+        let vtables = VtableIndex::new();
+        let default_heap = HeapPlan::default();
+        let phase_a_ctx = Ctx {
+            opts: input.opts,
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &default_heap,
+            fat_str: false,
+            track_panic_unwind: false,
+        };
+        let mut funcs = build_funcs(input.table, input.probe_names, &phase_a_ctx);
+        if input.need_type_id_fold {
+            let any_probe_tid = funcs.iter().any(|(name, res)| {
+                res.as_ref()
+                    .ok()
+                    .zip(input.table.get(name).and_then(|it| it.jir.interns()))
+                    .is_some_and(|(func, interns)| {
+                        crate::link::partition::func_uses_type_id(func, interns)
+                    })
+            });
+            if !any_probe_tid && input.total_thin_type_id_fns > input.probe_thin_type_id_fns {
+                return None;
+            }
+            let probe_live: BTreeSet<JsName> = input.probe_names.iter().cloned().collect();
+            crate::opt::type_id_fold::fold_const_type_id_branches(
+                input.table,
+                &probe_live,
+                &mut funcs,
+            );
+        }
+        crate::analysis::str_provenance::probe_fat_str_witness(
+            input.table,
+            &funcs,
+            input.complete_candidates,
+            &input.opts.link.roots,
+            input.s2_core_and_alloc_ids,
+        )
     }
 
     fn probe_item_meta_facts(
@@ -954,8 +1003,9 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
         names: &[JsName],
         opts: &Opts,
     ) -> BTreeMap<JsName, Option<crate::link::partition::ItemMetaFacts>> {
-        let (items, drop_glue) = item_index(table);
-        let vtables = vtable_index(table);
+        let items = ItemIndex::new();
+        let drop_glue = DropGlueIndex::new();
+        let vtables = VtableIndex::new();
         let default_heap = HeapPlan::default();
         let ctx = Ctx {
             opts,
@@ -1141,7 +1191,8 @@ fn lower_partition_miss_batch(
                 .is_some_and(|(func, interns)| func_uses_type_id(func, interns))
         });
         if need_type_id_fold || any_miss_type_id {
-            let helper_names = collect_zero_arg_callees(table, &fallback_offered);
+            let helper_names =
+                crate::link::partition::collect_zero_arg_callees(table, &fallback_offered);
             let mut extra_to_decode = Vec::new();
             for h in &helper_names {
                 if !built.contains_key(h) && table.get(h).is_some_and(|it| it.jir.body().is_none())
@@ -1568,45 +1619,6 @@ fn lower_partition_miss_batch(
         meta_by_item,
         added_items,
     }
-}
-
-/// Collects reachable zero-argument callee functions up to 6 hops from `seeds` so `type_id_fold`
-/// on cache-miss partitions observes the exact same pure 0-arg `TypeId`/`bool` summaries as an
-/// uncached build.
-fn collect_zero_arg_callees(table: &BTreeMap<JsName, LinkItem>, seeds: &[JsName]) -> Vec<JsName> {
-    let mut frontier: Vec<JsName> = seeds.to_vec();
-    let mut visited: BTreeSet<JsName> = seeds.iter().cloned().collect();
-    let mut zero_arg: BTreeSet<JsName> = BTreeSet::new();
-    for _ in 0..6 {
-        let mut next_frontier = Vec::new();
-        for name in frontier {
-            let Some(item) = table.get(&name) else {
-                continue;
-            };
-            for dep in &item.refs {
-                if !visited.insert(dep.clone()) {
-                    continue;
-                }
-                let Some(dep_item) = table.get(dep) else {
-                    continue;
-                };
-                if dep_item.kind == ItemKind::Fn
-                    && dep_item
-                        .jir
-                        .summary()
-                        .is_some_and(|s| s.has_body() && s.abi().is_some_and(|a| a.parameters == 0))
-                {
-                    zero_arg.insert(dep.clone());
-                    next_frontier.push(dep.clone());
-                }
-            }
-        }
-        if next_frontier.is_empty() {
-            break;
-        }
-        frontier = next_frontier;
-    }
-    zero_arg.into_iter().collect()
 }
 
 pub(super) fn run_with_opts(

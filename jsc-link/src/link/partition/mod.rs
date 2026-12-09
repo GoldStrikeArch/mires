@@ -10,15 +10,15 @@ pub(crate) mod cache;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, VerifiedFunc};
+use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, RTerm, VerifiedFunc};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, HostPayload,
-    Terminator,
+    BinaryOp, Body, BodySemantic, BorrowKind, CallSemantic, CastKind, ConstTree, DropGlue,
+    GlobalReference, HostPayload, Terminator,
 };
-use rcgjs_object::jir::summary::{ItemClass, ItemSummary};
+use rcgjs_object::jir::summary::{ItemClass, ItemSummary, ThinFlags, THIN_SUMMARY_FORMAT};
 use rcgjs_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::{ItemKind, Object, SectionId};
 
@@ -39,6 +39,17 @@ use self::cache::{
 
 /// Number of edit-stable module hash buckets per crate.
 const PARTITION_BUCKETS: u8 = 16;
+
+/// Maximum number of partitions stored in one monotonic `fat_str = true` witness entry.
+const MAX_WITNESS_PARTITIONS: usize = 32;
+
+const MAX_PROBE_SINK_DISCOVERY: usize = 48;
+const MAX_PROBE_CANDIDATES: usize = 16;
+const MAX_PROBE_PATH_NODES: usize = 256;
+const MAX_PROBE_CALLEE_CLOSURE: usize = 48;
+const MAX_PROBE_COMPLETE_TOTAL: usize = 512;
+const MAX_PROBE_TOTAL_NAMES: usize = 1536;
+const MAX_PROBE_TYPE_ID_ANCHORS: usize = 4;
 
 /// Stable partition identity derived purely from `(crate_name, module_prefix(debug_path))`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -104,7 +115,21 @@ pub(crate) struct Stage1FullAnalysis {
     pub(crate) funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     pub(crate) fat_str: bool,
     pub(crate) trigger_funcs: BTreeSet<JsName>,
+    pub(crate) str_prov_witnesses: Vec<BTreeSet<JsName>>,
     pub(crate) track_panic_unwind: bool,
+}
+
+/// Inputs to [`BaselineLowerer::probe_stage1_fat_str`] for small cold-build `fat_str = true`
+/// proving without decoding or building SSA for the whole program.
+pub(crate) struct Stage1ProbeInput<'a> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) probe_names: &'a [JsName],
+    pub(crate) complete_candidates: &'a BTreeSet<JsName>,
+    pub(crate) s2_core_and_alloc_ids: &'a BTreeSet<u64>,
+    pub(crate) need_type_id_fold: bool,
+    pub(crate) total_thin_type_id_fns: usize,
+    pub(crate) probe_thin_type_id_fns: usize,
+    pub(crate) opts: &'a Opts,
 }
 
 /// Per-item metadata facts collected from built [`Func`]s to populate [`PartitionMeta`].
@@ -154,6 +179,10 @@ pub(crate) trait BaselineLowerer {
         offered_names: &[JsName],
         opts: &Opts,
     ) -> Stage1FullAnalysis;
+
+    fn probe_stage1_fat_str(&self, _input: Stage1ProbeInput<'_>) -> Option<Vec<BTreeSet<JsName>>> {
+        None
+    }
 
     fn probe_item_meta_facts(
         &self,
@@ -648,6 +677,121 @@ fn compute_program_strprov_key(partition_keys: &[(PartitionId, Hash128)], opts: 
     hasher.finish()
 }
 
+fn compute_strprov_witness_context_key(
+    opts_digest: Hash128,
+    opts: &Opts,
+    core_and_alloc_ids: &BTreeSet<u64>,
+    has_type_id: bool,
+) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.partition.strprov.witness_ctx.v1\0");
+    hasher.write(&exe_fingerprint().to_bytes());
+    hasher.write(&opts_digest.to_bytes());
+    let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_str(&mut hasher, root);
+    }
+    hasher.write(&(core_and_alloc_ids.len() as u64).to_le_bytes());
+    for &cid in core_and_alloc_ids {
+        hasher.write(&cid.to_le_bytes());
+    }
+    hasher.write(&[u8::from(has_type_id)]);
+    hasher.finish()
+}
+
+/// Collects reachable zero-argument callee functions up to 6 hops from `seeds` solely from S2
+/// `item.refs` and `ItemSummary::abi` metadata (zero body decoding), matching
+/// `opt::type_id_fold::MAX_WHOLE_PROGRAM_ROUNDS`.
+pub(crate) fn collect_zero_arg_callees(
+    table: &BTreeMap<JsName, LinkItem>,
+    seeds: &[JsName],
+) -> Vec<JsName> {
+    let mut frontier: Vec<JsName> = seeds.to_vec();
+    let mut visited: BTreeSet<JsName> = seeds.iter().cloned().collect();
+    let mut zero_arg: BTreeSet<JsName> = BTreeSet::new();
+    for _ in 0..6 {
+        let mut next_frontier = Vec::new();
+        for name in frontier {
+            let Some(item) = table.get(&name) else {
+                continue;
+            };
+            for dep in &item.refs {
+                if !visited.insert(dep.clone()) {
+                    continue;
+                }
+                let Some(dep_item) = table.get(dep) else {
+                    continue;
+                };
+                if dep_item.kind == ItemKind::Fn
+                    && dep_item
+                        .jir
+                        .summary()
+                        .is_some_and(|s| s.has_body() && s.abi().is_some_and(|a| a.parameters == 0))
+                {
+                    zero_arg.insert(dep.clone());
+                    next_frontier.push(dep.clone());
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+    zero_arg.into_iter().collect()
+}
+
+fn build_zero_arg_fn_index(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<&JsName> {
+    table
+        .iter()
+        .filter_map(|(name, item)| {
+            (item.kind == ItemKind::Fn
+                && item
+                    .jir
+                    .summary()
+                    .is_some_and(|s| s.has_body() && s.abi().is_some_and(|a| a.parameters == 0)))
+            .then_some(name)
+        })
+        .collect()
+}
+
+fn collect_zero_arg_callees_with_index<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    seeds: &[JsName],
+    zero_arg_fns: &BTreeSet<&'a JsName>,
+) -> Vec<&'a JsName> {
+    let mut frontier: Vec<&'a JsName> = seeds
+        .iter()
+        .filter_map(|name| table.get_key_value(name).map(|(k, _)| k))
+        .collect();
+    let mut visited: BTreeSet<&'a JsName> = frontier.iter().copied().collect();
+    let mut zero_arg: BTreeSet<&'a JsName> = BTreeSet::new();
+    for _ in 0..6 {
+        let mut next_frontier: Vec<&'a JsName> = Vec::new();
+        for name in frontier {
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            for dep in &item.refs {
+                let Some(&dep_key) = zero_arg_fns.get(dep) else {
+                    continue;
+                };
+                if visited.insert(dep_key) {
+                    zero_arg.insert(dep_key);
+                    next_frontier.push(dep_key);
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+    zero_arg.into_iter().collect()
+}
+
 // -------------------------------------------------------------------------------------------
 // Per-function metadata scanners (shared by Stage 1 & Stage 2)
 // -------------------------------------------------------------------------------------------
@@ -825,16 +969,80 @@ pub(crate) fn func_uses_type_id(func: &Func, interns: &Interns) -> bool {
 }
 
 /// Whether `func` is a 0-arg candidate that `opt::type_id_fold` can summarize to a constant
-/// `bool` or `TypeId`.
+/// `TypeId`, `bool` (dependent on `TypeId`), or pure scalar integer.
 pub(crate) fn func_is_zero_arg_bool_or_tid(func: &Func, interns: &Interns) -> bool {
-    if !func.params().is_empty() {
+    if !func.params().is_empty() || func.blocks.is_empty() {
         return false;
     }
     let peeled = interns.types.peeled(func.sig.result);
-    matches!(
+    let is_int = interns.types.int_info(peeled).is_some();
+    let is_bool_or_adt = matches!(
         interns.types.get(peeled).map(|d| &d.kind),
         Some(TypeKind::Bool | TypeKind::Adt { .. })
-    )
+    );
+    if !is_int && !is_bool_or_adt {
+        return false;
+    }
+    let mut mentions_tid_or_zero_arg_call = false;
+    let mut all_pure_ops = true;
+    let mut has_non_linear_term = false;
+    for block in &func.blocks {
+        if !matches!(block.term, RTerm::Goto(_) | RTerm::Return(Some(_))) {
+            has_non_linear_term = true;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Const(tree) if const_tree_has_type_id(tree) => {
+                    mentions_tid_or_zero_arg_call = true;
+                }
+                OpKind::Intrinsic { name, .. }
+                    if matches!(interns.str(*name), Some("type_id" | "type_id_eq")) =>
+                {
+                    mentions_tid_or_zero_arg_call = true;
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { .. },
+                    args,
+                    ..
+                } if args.is_empty() => {
+                    mentions_tid_or_zero_arg_call = true;
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if std_op.is_type_id_cmp() => {
+                    mentions_tid_or_zero_arg_call = true;
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::Deref(_)
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                _ => {
+                    all_pure_ops = false;
+                }
+            }
+        }
+    }
+    if is_bool_or_adt {
+        mentions_tid_or_zero_arg_call
+    } else {
+        (all_pure_ops && !has_non_linear_term) || mentions_tid_or_zero_arg_call
+    }
 }
 
 /// Computes [`ItemMetaFacts`] for one built function.
@@ -873,10 +1081,12 @@ pub(crate) fn compute_fn_body_meta_facts(
 
     let mut uses_js_panic_error = false;
     let mut uses_type_id = false;
+    let mut has_zero_arg_direct_call = false;
+    let mut all_pure_linear = true;
     for block in &body.blocks {
         for stmt in &block.statements {
-            if let StatementKind::Assign { value, .. } = &stmt.kind {
-                match value {
+            match &stmt.kind {
+                StatementKind::Assign { value, .. } => match value {
                     Rvalue::Use(op)
                     | Rvalue::Unary { value: op, .. }
                     | Rvalue::Cast { value: op, .. }
@@ -893,34 +1103,71 @@ pub(crate) fn compute_fn_body_meta_facts(
                             uses_type_id |= operand_uses_type_id(op);
                         }
                     }
-                    _ => {}
+                    Rvalue::Reference { kind, .. } => {
+                        if matches!(kind, BorrowKind::Mutable | BorrowKind::TwoPhase) {
+                            all_pure_linear = false;
+                        }
+                    }
+                    Rvalue::Reborrow { mutable: true, .. } | Rvalue::RawPointer { .. } => {
+                        all_pure_linear = false;
+                    }
+                    Rvalue::Discriminant(_)
+                    | Rvalue::CopyForDeref(_)
+                    | Rvalue::Reborrow { mutable: false, .. } => {}
+                },
+                StatementKind::CopyNonOverlapping { .. } => {
+                    all_pure_linear = false;
                 }
+                StatementKind::SetDiscriminant { .. }
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Assume(_)
+                | StatementKind::Nop => {}
             }
         }
-        if let Terminator::Call(call) = &block.terminator {
-            match &call.callee {
-                Callee::Runtime { member, .. } => {
-                    if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
-                        uses_js_panic_error = true;
+        match &block.terminator {
+            Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. }
+            | Terminator::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            Terminator::Call(call) => {
+                all_pure_linear = false;
+                match &call.callee {
+                    Callee::Direct(_) => {
+                        if call.arguments.is_empty() {
+                            has_zero_arg_direct_call = true;
+                        }
                     }
-                }
-                Callee::Foreign { symbol, .. } => {
-                    if interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name()) {
-                        uses_js_panic_error = true;
+                    Callee::Runtime { member, .. } => {
+                        if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
+                            uses_js_panic_error = true;
+                        }
                     }
-                }
-                Callee::Intrinsic { name, .. } => {
-                    if matches!(interns.str(*name), Some("type_id" | "type_id_eq")) {
-                        uses_type_id = true;
+                    Callee::Foreign { symbol, .. } => {
+                        if interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name()) {
+                            uses_js_panic_error = true;
+                        }
                     }
+                    Callee::Intrinsic { name, .. } => {
+                        if matches!(interns.str(*name), Some("type_id" | "type_id_eq")) {
+                            uses_type_id = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if let CallSemantic::Standard(std_op) = call.semantic {
+                    uses_type_id |= std_op.is_type_id_cmp();
+                }
+                for arg in &call.arguments {
+                    uses_type_id |= operand_uses_type_id(arg);
+                }
             }
-            if let CallSemantic::Standard(std_op) = call.semantic {
-                uses_type_id |= std_op.is_type_id_cmp();
-            }
-            for arg in &call.arguments {
-                uses_type_id |= operand_uses_type_id(arg);
+            _ => {
+                all_pure_linear = false;
             }
         }
     }
@@ -936,14 +1183,24 @@ pub(crate) fn compute_fn_body_meta_facts(
         })
     };
 
-    let has_zero_arg_bool_or_tid = body.signature.arguments.is_empty()
-        && matches!(
-            interns
-                .types
-                .get(interns.types.peeled(body.signature.result))
-                .map(|d| &d.kind),
+    let has_zero_arg_bool_or_tid = if body.signature.arguments.is_empty() && !body.blocks.is_empty()
+    {
+        let peeled = interns.types.peeled(body.signature.result);
+        let is_int = interns.types.int_info(peeled).is_some();
+        let is_bool_or_adt = matches!(
+            interns.types.get(peeled).map(|d| &d.kind),
             Some(TypeKind::Bool | TypeKind::Adt { .. })
         );
+        if is_bool_or_adt {
+            uses_type_id || has_zero_arg_direct_call
+        } else if is_int {
+            all_pure_linear || uses_type_id || has_zero_arg_direct_call
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     ItemMetaFacts {
         uses_js_panic_error,
@@ -999,6 +1256,15 @@ pub(crate) fn run_baseline(
         .splice_stage3()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PartitionTypeIdEpoch {
+    /// Exact per-partition S2 zero-arg callee dependency epoch already finalized in Stage 1.
+    Exact(Option<Hash128>),
+    /// Fallback for synthetic inputs missing `ThinSummary` or `AbiSignature`: Stage 2 recomputes
+    /// the legacy meta-based global epoch once cache-miss metas are known.
+    LegacyGlobal,
+}
+
 struct PartitionRecord {
     slice: GlobalPlanSlice,
     offered_items: Vec<JsName>,
@@ -1007,6 +1273,7 @@ struct PartitionRecord {
     /// S2-level `HAS_TYPE_ID` predicate without needing `PartitionMeta`. `None` falls back to
     /// `PartitionMeta::uses_type_id`.
     thin_uses_type_id: Option<bool>,
+    type_id_epoch: PartitionTypeIdEpoch,
 }
 
 struct PartitionedSession<'a> {
@@ -1061,8 +1328,9 @@ impl<'a> PartitionedSession<'a> {
         }
     }
 
-    /// Stage 1: partition reachable items, compute `content_key`s from S2 summaries, load
-    /// `PartitionMeta` and `ProgramStrProvHint`, and determine [`BaselinePlan`].
+    /// Stage 1: partition reachable items, compute `content_key`s from S2 summaries, check exact
+    /// hints and monotonic `fat_str = true` witnesses, run small cold probe if needed, and
+    /// determine [`BaselinePlan`] plus per-partition `full_key`s.
     fn plan_stage1(mut self, runner: &dyn BaselineLowerer) -> Stage1Planned<'a> {
         let _scope = crate::profile::scope("partition.stage1");
         let opts_digest = compute_opts_hash(self.opts);
@@ -1085,230 +1353,33 @@ impl<'a> PartitionedSession<'a> {
                 compute_content_key(pid, names, table, opts, opts_digest)
             })
         });
-        let mut metas = load_partition_metas(
-            &self.cache,
-            &raw_partitions,
-            &content_keys,
-            self.table,
-            self.opts,
+
+        let mut thin_scan = scan_stage1_thin_summaries(self.table, &self.reachable, true);
+        let resolved = resolve_stage1_str_prov_and_panic(
+            &mut self,
+            &mut raw_partitions,
+            &mut content_keys,
+            &mut thin_scan,
+            opts_digest,
+            runner,
         );
-
-        let str_prov_mode = str_provenance::env_mode();
-        let prog_key = compute_program_strprov_key(
-            &raw_partitions
-                .iter()
-                .zip(&content_keys)
-                .map(|((pid, _), &k)| (pid.clone(), k))
-                .collect::<Vec<_>>(),
-            self.opts,
-        );
-        let hint_fat_str = (str_prov_mode == StrProvenanceMode::Auto)
-            .then(|| self.cache.read_strprov_hint(prog_key))
-            .flatten()
-            .map(|h| h.fat_str);
-
-        // Fast S2 `ThinSummary` whole-program summary scan (zero body decoding / zero S1 inflation)
-        // resolves `fat_str = false`, `track_panic_unwind`, and `uses_type_id` in ~2 ms whenever
-        // every reachable item with a body carries a valid `ThinSummary`.
-        let core_and_alloc_ids = discover_core_and_alloc_crate_ids(self.table);
-        let str_prov_debug =
-            std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
-        let mut str_prov_debug_shown = 0usize;
-        let mut all_valid_thin = true;
-        let mut thin_any_panic_error = false;
-        let mut thin_any_non_std_str_prov_sink = false;
-        let mut thin_any_type_id = false;
-        for name in &self.reachable {
-            let Some(item) = self.table.get(name) else {
-                all_valid_thin = false;
-                break;
-            };
-            if !item.jir.has_body() {
-                continue;
-            }
-            let Some(thin) = item
-                .jir
-                .summary()
-                .and_then(rcgjs_object::jir::summary::ItemSummary::thin)
-                .filter(|t| t.format == rcgjs_object::jir::summary::THIN_SUMMARY_FORMAT)
-            else {
-                if str_prov_debug {
-                    eprintln!(
-                        "[part-str-prov] missing thin summary on crate={} name={} path={}",
-                        item.crate_name,
-                        name.as_str(),
-                        item.debug_path
-                    );
-                }
-                all_valid_thin = false;
-                break;
-            };
-            let flags = thin.flags;
-            thin_any_panic_error |=
-                flags.contains(rcgjs_object::jir::summary::ThinFlags::USES_JS_PANIC_ERROR);
-            if !is_core_or_alloc_item(item, &core_and_alloc_ids) {
-                let sink = flags.contains(rcgjs_object::jir::summary::ThinFlags::HAS_STR_PROV_SINK);
-                if sink && str_prov_debug && str_prov_debug_shown < 25 {
-                    str_prov_debug_shown += 1;
-                    let cid = item
-                        .jir
-                        .summary()
-                        .and_then(|s| s.key.item)
-                        .map(|id| id.definition.crate_id);
-                    eprintln!(
-                        "[part-str-prov] sink #{str_prov_debug_shown}: crate={} cid={cid:?} name={} path={}",
-                        item.crate_name,
-                        name.as_str(),
-                        item.debug_path
-                    );
-                }
-                thin_any_non_std_str_prov_sink |= sink;
-            }
-            thin_any_type_id |= flags.contains(rcgjs_object::jir::summary::ThinFlags::HAS_TYPE_ID);
-        }
-        if str_prov_debug {
-            eprintln!(
-                "[part-str-prov] summary: all_valid_thin={all_valid_thin} any_sink={thin_any_non_std_str_prov_sink} any_type_id={thin_any_type_id} core_and_alloc_ids={core_and_alloc_ids:?}"
-            );
-        }
-
-        // On incremental warm edits (some partitions cached, some edited), probe ONLY the edited
-        // partitions' metadata when S2 summaries cannot already answer Stage 1 directly.
-        let thin_resolves_stage1 = all_valid_thin
-            && !thin_any_type_id
-            && (str_prov_mode != StrProvenanceMode::Auto || !thin_any_non_std_str_prov_sink);
-        if !thin_resolves_stage1
-            && metas.iter().any(Option::is_some)
-            && metas.iter().any(Option::is_none)
-        {
-            probe_missing_metas_incremental(
-                &mut self,
-                &raw_partitions,
-                &content_keys,
-                &mut metas,
-                runner,
-            );
-        }
-
-        let all_have_meta = metas.iter().all(Option::is_some);
-        let any_meta_sink = metas
-            .iter()
-            .any(|m| m.is_some_and(|meta| meta.has_non_std_str_prov_sink));
-        let any_meta_direct_demand = metas
-            .iter()
-            .any(|m| m.is_some_and(|meta| meta.direct_str_prov_demand));
-
-        let fast_fat_str: Option<bool> = match str_prov_mode {
-            StrProvenanceMode::Fat => Some(true),
-            StrProvenanceMode::Off => Some(false),
-            StrProvenanceMode::Auto => {
-                if all_valid_thin && !thin_any_non_std_str_prov_sink {
-                    Some(false)
-                } else if let Some(fat) = hint_fat_str {
-                    Some(fat)
-                } else if all_have_meta && !any_meta_sink {
-                    Some(false)
-                } else if any_meta_direct_demand {
-                    Some(true)
-                } else {
-                    None
-                }
-            }
-        };
-
-        let (fat_str, track_panic_unwind, pre_built_funcs) = if let Some(fat_str) = fast_fat_str {
-            if str_prov_mode == StrProvenanceMode::Auto
-                && hint_fat_str.is_none()
-                && ((all_valid_thin && !thin_any_non_std_str_prov_sink)
-                    || (all_have_meta && !any_meta_sink))
-            {
-                write_strprov_hint_best_effort(&self.cache, prog_key, false);
-            }
-            let track_panic_unwind = if all_valid_thin {
-                thin_any_panic_error
-            } else {
-                resolve_track_panic_unwind_fast(&mut self, &raw_partitions, &metas, runner)
-            };
-            (fat_str, track_panic_unwind, None)
-        } else {
-            let full_outcome = run_stage1_full_analysis(
-                &mut self,
-                &mut raw_partitions,
-                &mut content_keys,
-                opts_digest,
-                str_prov_mode,
-                runner,
-            );
-            metas = full_outcome.metas;
-            (
-                full_outcome.fat_str,
-                full_outcome.track_panic_unwind,
-                Some(full_outcome.funcs),
-            )
-        };
-
-        let type_id_epoch = if all_valid_thin && !thin_any_type_id {
-            None
-        } else {
-            compute_type_id_epoch(&raw_partitions, &content_keys, &metas)
-        };
-        let need_type_id_fold = if all_valid_thin && !thin_any_type_id {
-            false
-        } else {
-            type_id_epoch.is_some() || metas.iter().any(Option::is_none)
-        };
 
         let baseline_plan = BaselinePlan {
-            fat_str,
-            track_panic_unwind,
+            fat_str: resolved.fat_str,
+            track_panic_unwind: resolved.track_panic_unwind,
             ecma_target: self.opts.link.ecma_target,
             bigint_prefix,
             bstr_bytes_enabled,
         };
-        let global_plan = GlobalPlan::Baseline(baseline_plan.clone());
-
-        let partitions: Vec<PartitionRecord> = raw_partitions
-            .into_iter()
-            .zip(content_keys)
-            .zip(metas)
-            .map(|(((pid, all_items), content_key), meta)| {
-                let offered_items: Vec<JsName> = all_items
-                    .iter()
-                    .filter(|name| {
-                        self.table
-                            .get(*name)
-                            .is_some_and(|item| is_offered_item(item, self.opts))
-                    })
-                    .cloned()
-                    .collect();
-                let thin_uses_type_id = all_valid_thin.then(|| {
-                    all_items.iter().any(|name| {
-                        self.table
-                            .get(name)
-                            .and_then(|item| item.jir.summary())
-                            .and_then(rcgjs_object::jir::summary::ItemSummary::thin)
-                            .is_some_and(|thin| {
-                                thin.flags
-                                    .contains(rcgjs_object::jir::summary::ThinFlags::HAS_TYPE_ID)
-                            })
-                    })
-                });
-                let part_uses_type_id =
-                    thin_uses_type_id.unwrap_or_else(|| meta.is_none_or(|m| m.uses_type_id));
-                let part_epoch = part_uses_type_id.then_some(type_id_epoch).flatten();
-                let full_key = compute_full_key(content_key, &global_plan, part_epoch);
-                PartitionRecord {
-                    slice: GlobalPlanSlice {
-                        partition: pid,
-                        content_key,
-                        full_key,
-                    },
-                    offered_items,
-                    meta,
-                    thin_uses_type_id,
-                }
-            })
-            .collect();
+        let (partitions, need_type_id_fold) = build_stage1_partition_records(
+            self.table,
+            self.opts,
+            &baseline_plan,
+            &thin_scan,
+            raw_partitions,
+            content_keys,
+            resolved.metas,
+        );
 
         Stage1Planned {
             dcx: self.dcx,
@@ -1319,10 +1390,787 @@ impl<'a> PartitionedSession<'a> {
             plan: baseline_plan,
             bigint_names,
             partitions,
-            pre_built_funcs,
+            pre_built_funcs: resolved.pre_built_funcs,
             need_type_id_fold,
         }
     }
+}
+
+struct Stage1Resolved {
+    fat_str: bool,
+    track_panic_unwind: bool,
+    metas: Vec<Option<PartitionMeta>>,
+    pre_built_funcs: Option<BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>>,
+}
+
+fn resolve_stage1_str_prov_and_panic(
+    session: &mut PartitionedSession<'_>,
+    raw_partitions: &mut Vec<(PartitionId, Vec<JsName>)>,
+    content_keys: &mut Vec<Hash128>,
+    thin_scan: &mut Stage1ThinScan,
+    opts_digest: Hash128,
+    runner: &dyn BaselineLowerer,
+) -> Stage1Resolved {
+    let str_prov_mode = str_provenance::env_mode();
+    let prog_key = compute_program_strprov_key(
+        &raw_partitions
+            .iter()
+            .zip(content_keys.iter())
+            .map(|((pid, _), &k)| (pid.clone(), k))
+            .collect::<Vec<_>>(),
+        session.opts,
+    );
+    let hint_fat_str = (str_prov_mode == StrProvenanceMode::Auto)
+        .then(|| session.cache.read_strprov_hint(prog_key))
+        .flatten()
+        .map(|h| h.fat_str);
+
+    let part_key_map: BTreeMap<(&str, u8), Hash128> = raw_partitions
+        .iter()
+        .zip(content_keys.iter())
+        .map(|((pid, _), &k)| ((pid.crate_name.as_str(), pid.bucket), k))
+        .collect();
+
+    let s2_witness_matched = str_prov_mode == StrProvenanceMode::Auto
+        && hint_fat_str.is_none()
+        && thin_scan.all_valid_thin
+        && thin_scan.any_non_std_str_prov_sink
+        && (!thin_scan.any_type_id || thin_scan.all_have_abi)
+        && {
+            let ctx_key = compute_strprov_witness_context_key(
+                opts_digest,
+                session.opts,
+                &thin_scan.core_and_alloc_ids,
+                thin_scan.any_type_id,
+            );
+            match_strprov_witness(&session.cache, ctx_key, &part_key_map)
+        };
+
+    let s2_fast_fat_str: Option<bool> = match str_prov_mode {
+        StrProvenanceMode::Fat => Some(true),
+        StrProvenanceMode::Off => Some(false),
+        StrProvenanceMode::Auto => {
+            if thin_scan.all_valid_thin && !thin_scan.any_non_std_str_prov_sink {
+                Some(false)
+            } else if let Some(fat) = hint_fat_str {
+                Some(fat)
+            } else if s2_witness_matched {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    };
+
+    // When S2 summaries + ABI metadata already resolve every Stage 1 fact (including exact
+    // per-partition `type_id_epoch`), skip reading/probing per-partition `.meta` sidecars.
+    let s2_resolves_all =
+        thin_scan.all_valid_thin && thin_scan.all_have_abi && s2_fast_fat_str.is_some();
+
+    let mut metas = if s2_resolves_all {
+        vec![None; raw_partitions.len()]
+    } else {
+        load_partition_metas(
+            &session.cache,
+            raw_partitions,
+            content_keys,
+            session.table,
+            session.opts,
+        )
+    };
+
+    // On incremental warm edits without complete S2 resolution, probe ONLY the edited
+    // partitions' metadata when some partitions already have cached `.meta` sidecars.
+    let thin_resolves_meta = thin_scan.all_valid_thin
+        && thin_scan.all_have_abi
+        && (str_prov_mode != StrProvenanceMode::Auto || !thin_scan.any_non_std_str_prov_sink);
+    if !s2_resolves_all
+        && !thin_resolves_meta
+        && metas.iter().any(Option::is_some)
+        && metas.iter().any(Option::is_none)
+    {
+        probe_missing_metas_incremental(session, raw_partitions, content_keys, &mut metas, runner);
+    }
+
+    let all_have_meta = !s2_resolves_all && metas.iter().all(Option::is_some);
+    let any_meta_sink = metas
+        .iter()
+        .any(|m| m.is_some_and(|meta| meta.has_non_std_str_prov_sink));
+    let any_meta_direct_demand = metas
+        .iter()
+        .any(|m| m.is_some_and(|meta| meta.direct_str_prov_demand));
+    let any_meta_type_id = metas
+        .iter()
+        .any(|m| m.is_some_and(|meta| meta.uses_type_id));
+
+    let meta_witness_matched = s2_fast_fat_str.is_none()
+        && str_prov_mode == StrProvenanceMode::Auto
+        && !thin_scan.all_valid_thin
+        && all_have_meta
+        && any_meta_sink
+        && (!any_meta_type_id || thin_scan.all_have_abi)
+        && {
+            let ctx_key = compute_strprov_witness_context_key(
+                opts_digest,
+                session.opts,
+                &thin_scan.core_and_alloc_ids,
+                any_meta_type_id,
+            );
+            match_strprov_witness(&session.cache, ctx_key, &part_key_map)
+        };
+
+    let mut fast_fat_str = s2_fast_fat_str.or_else(|| {
+        if str_prov_mode != StrProvenanceMode::Auto {
+            return None;
+        }
+        if all_have_meta && !any_meta_sink {
+            Some(false)
+        } else if any_meta_direct_demand || meta_witness_matched {
+            Some(true)
+        } else {
+            None
+        }
+    });
+
+    // Cold/invalidated fast probe: try proving `fat_str = true` from a small subset of
+    // `HAS_STR_PROV_SINK` candidates + shortest root paths + small complete-closure callees
+    // before falling back to whole-program SSA construction (`stage1_full`).
+    let mut resolved_by_probe = false;
+    if fast_fat_str.is_none()
+        && str_prov_mode == StrProvenanceMode::Auto
+        && thin_scan.all_valid_thin
+        && thin_scan.all_have_abi
+        && !thin_scan.sink_candidates.is_empty()
+        && try_stage1_fat_str_probe(
+            session,
+            thin_scan,
+            &part_key_map,
+            opts_digest,
+            prog_key,
+            runner,
+        )
+    {
+        fast_fat_str = Some(true);
+        resolved_by_probe = true;
+    }
+    drop(part_key_map);
+
+    if let Some(fat_str) = fast_fat_str {
+        if str_prov_mode == StrProvenanceMode::Auto
+            && hint_fat_str.is_none()
+            && !resolved_by_probe
+            && ((thin_scan.all_valid_thin && !thin_scan.any_non_std_str_prov_sink)
+                || (all_have_meta && !any_meta_sink))
+        {
+            write_strprov_hint_best_effort(&session.cache, prog_key, false);
+        }
+        let track_panic_unwind = if thin_scan.all_valid_thin {
+            thin_scan.any_panic_error
+        } else {
+            resolve_track_panic_unwind_fast(session, raw_partitions, &metas, runner)
+        };
+        Stage1Resolved {
+            fat_str,
+            track_panic_unwind,
+            metas,
+            pre_built_funcs: None,
+        }
+    } else {
+        let prev_len = session.reachable.len();
+        let full_outcome = run_stage1_full_analysis(
+            session,
+            raw_partitions,
+            content_keys,
+            opts_digest,
+            str_prov_mode,
+            runner,
+        );
+        if session.reachable.len() != prev_len {
+            *thin_scan = scan_stage1_thin_summaries(session.table, &session.reachable, false);
+        }
+        Stage1Resolved {
+            fat_str: full_outcome.fat_str,
+            track_panic_unwind: full_outcome.track_panic_unwind,
+            metas: full_outcome.metas,
+            pre_built_funcs: Some(full_outcome.funcs),
+        }
+    }
+}
+
+struct Stage1ThinScan {
+    core_and_alloc_ids: BTreeSet<u64>,
+    all_valid_thin: bool,
+    all_have_abi: bool,
+    any_panic_error: bool,
+    any_non_std_str_prov_sink: bool,
+    any_type_id: bool,
+    total_type_id_fns: usize,
+    sink_candidates: Vec<JsName>,
+}
+
+/// Fast S2 `ThinSummary` & `AbiSignature` whole-program summary scan (zero body decoding / zero S1
+/// inflation).
+fn scan_stage1_thin_summaries(
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    log_debug: bool,
+) -> Stage1ThinScan {
+    let core_and_alloc_ids = discover_core_and_alloc_crate_ids(table);
+    let str_prov_debug = log_debug
+        && std::env::var_os("RCGJS_STR_PROV_DEBUG").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut str_prov_debug_shown = 0usize;
+    let mut all_valid_thin = true;
+    let mut all_have_abi = true;
+    let mut any_panic_error = false;
+    let mut any_non_std_str_prov_sink = false;
+    let mut any_type_id = false;
+    let mut total_type_id_fns = 0usize;
+    let mut sink_candidates: Vec<JsName> = Vec::new();
+
+    for name in reachable {
+        let Some(item) = table.get(name) else {
+            all_valid_thin = false;
+            all_have_abi = false;
+            continue;
+        };
+        if !item.jir.has_body() {
+            continue;
+        }
+        let summary = item.jir.summary();
+        if item.kind == ItemKind::Fn && summary.and_then(ItemSummary::abi).is_none() {
+            all_have_abi = false;
+        }
+        if !all_valid_thin {
+            continue;
+        }
+        let Some(thin) = summary
+            .and_then(ItemSummary::thin)
+            .filter(|t| t.format == THIN_SUMMARY_FORMAT)
+        else {
+            if str_prov_debug {
+                eprintln!(
+                    "[part-str-prov] missing thin summary on crate={} name={} path={}",
+                    item.crate_name,
+                    name.as_str(),
+                    item.debug_path
+                );
+            }
+            all_valid_thin = false;
+            sink_candidates.clear();
+            continue;
+        };
+        let flags = thin.flags;
+        any_panic_error |= flags.contains(ThinFlags::USES_JS_PANIC_ERROR);
+        if !is_core_or_alloc_item(item, &core_and_alloc_ids) {
+            let sink = flags.contains(ThinFlags::HAS_STR_PROV_SINK);
+            if sink {
+                if str_prov_debug && str_prov_debug_shown < 25 {
+                    str_prov_debug_shown += 1;
+                    let cid = summary
+                        .and_then(|s| s.key.item)
+                        .map(|id| id.definition.crate_id);
+                    eprintln!(
+                        "[part-str-prov] sink #{str_prov_debug_shown}: crate={} cid={cid:?} name={} path={}",
+                        item.crate_name,
+                        name.as_str(),
+                        item.debug_path
+                    );
+                }
+                if item.kind == ItemKind::Fn {
+                    sink_candidates.push(name.clone());
+                }
+            }
+            any_non_std_str_prov_sink |= sink;
+        }
+        if flags.contains(ThinFlags::HAS_TYPE_ID) {
+            any_type_id = true;
+            if item.kind == ItemKind::Fn {
+                total_type_id_fns += 1;
+            }
+        }
+    }
+    if str_prov_debug {
+        eprintln!(
+            "[part-str-prov] summary: all_valid_thin={all_valid_thin} all_have_abi={all_have_abi} any_sink={any_non_std_str_prov_sink} any_type_id={any_type_id} core_and_alloc_ids={core_and_alloc_ids:?}"
+        );
+    }
+    Stage1ThinScan {
+        core_and_alloc_ids,
+        all_valid_thin,
+        all_have_abi,
+        any_panic_error,
+        any_non_std_str_prov_sink,
+        any_type_id,
+        total_type_id_fns,
+        sink_candidates,
+    }
+}
+
+fn build_stage1_partition_records(
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+    baseline_plan: &BaselinePlan,
+    thin_scan: &Stage1ThinScan,
+    raw_partitions: Vec<(PartitionId, Vec<JsName>)>,
+    content_keys: Vec<Hash128>,
+    metas: Vec<Option<PartitionMeta>>,
+) -> (Vec<PartitionRecord>, bool) {
+    let global_plan = GlobalPlan::Baseline(baseline_plan.clone());
+    let all_have_meta = metas.iter().all(Option::is_some);
+    let use_exact_s2_type_id =
+        thin_scan.all_have_abi && (thin_scan.all_valid_thin || all_have_meta);
+
+    if use_exact_s2_type_id {
+        let any_uses_type_id = if thin_scan.all_valid_thin {
+            thin_scan.any_type_id
+        } else {
+            metas
+                .iter()
+                .any(|m| m.is_some_and(|meta| meta.uses_type_id))
+        };
+        let zero_arg_fns = any_uses_type_id.then(|| build_zero_arg_fn_index(table));
+        let entries: Vec<(PartitionId, Vec<JsName>, Hash128, Option<PartitionMeta>)> =
+            raw_partitions
+                .into_iter()
+                .zip(content_keys)
+                .zip(metas)
+                .map(|(((pid, all_items), content_key), meta)| (pid, all_items, content_key, meta))
+                .collect();
+        let records = crate::par::map_owned(entries, |(pid, all_items, content_key, meta)| {
+            let offered_items: Vec<JsName> = all_items
+                .iter()
+                .filter(|name| {
+                    table
+                        .get(*name)
+                        .is_some_and(|item| is_offered_item(item, opts))
+                })
+                .cloned()
+                .collect();
+            let thin_uses_type_id = thin_scan.all_valid_thin.then(|| {
+                all_items.iter().any(|name| {
+                    table
+                        .get(name)
+                        .and_then(|item| item.jir.summary())
+                        .and_then(ItemSummary::thin)
+                        .is_some_and(|thin| thin.flags.contains(ThinFlags::HAS_TYPE_ID))
+                })
+            });
+            let part_uses_type_id =
+                thin_uses_type_id.unwrap_or_else(|| meta.is_none_or(|m| m.uses_type_id));
+            let epoch = if let Some(ref z_idx) = zero_arg_fns {
+                compute_partition_type_id_deps_epoch(
+                    table,
+                    &offered_items,
+                    part_uses_type_id,
+                    z_idx,
+                )
+            } else {
+                None
+            };
+            let full_key = compute_full_key(content_key, &global_plan, epoch);
+            PartitionRecord {
+                slice: GlobalPlanSlice {
+                    partition: pid,
+                    content_key,
+                    full_key,
+                },
+                offered_items,
+                meta,
+                thin_uses_type_id,
+                type_id_epoch: PartitionTypeIdEpoch::Exact(epoch),
+            }
+        });
+        return (records, any_uses_type_id);
+    }
+
+    let type_id_epoch = if thin_scan.all_valid_thin && !thin_scan.any_type_id {
+        None
+    } else {
+        compute_type_id_epoch(&raw_partitions, &content_keys, &metas)
+    };
+    let need_type_id_fold = if thin_scan.all_valid_thin && !thin_scan.any_type_id {
+        false
+    } else {
+        type_id_epoch.is_some() || metas.iter().any(Option::is_none)
+    };
+    let records = raw_partitions
+        .into_iter()
+        .zip(content_keys)
+        .zip(metas)
+        .map(|(((pid, all_items), content_key), meta)| {
+            let offered_items: Vec<JsName> = all_items
+                .iter()
+                .filter(|name| {
+                    table
+                        .get(*name)
+                        .is_some_and(|item| is_offered_item(item, opts))
+                })
+                .cloned()
+                .collect();
+            let thin_uses_type_id = thin_scan.all_valid_thin.then(|| {
+                all_items.iter().any(|name| {
+                    table
+                        .get(name)
+                        .and_then(|item| item.jir.summary())
+                        .and_then(ItemSummary::thin)
+                        .is_some_and(|thin| thin.flags.contains(ThinFlags::HAS_TYPE_ID))
+                })
+            });
+            let part_uses_type_id =
+                thin_uses_type_id.unwrap_or_else(|| meta.is_none_or(|m| m.uses_type_id));
+            let part_epoch = part_uses_type_id.then_some(type_id_epoch).flatten();
+            let full_key = compute_full_key(content_key, &global_plan, part_epoch);
+            PartitionRecord {
+                slice: GlobalPlanSlice {
+                    partition: pid,
+                    content_key,
+                    full_key,
+                },
+                offered_items,
+                meta,
+                thin_uses_type_id,
+                type_id_epoch: PartitionTypeIdEpoch::LegacyGlobal,
+            }
+        })
+        .collect();
+    (records, need_type_id_fold)
+}
+
+fn compute_partition_type_id_deps_epoch(
+    table: &BTreeMap<JsName, LinkItem>,
+    offered_items: &[JsName],
+    part_uses_type_id: bool,
+    zero_arg_fns: &BTreeSet<&JsName>,
+) -> Option<Hash128> {
+    let callees = collect_zero_arg_callees_with_index(table, offered_items, zero_arg_fns);
+    if !part_uses_type_id && callees.is_empty() {
+        return None;
+    }
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.partition.type_id_deps.v1\0");
+    hasher.write(&(callees.len() as u64).to_le_bytes());
+    for dep_name in callees {
+        hash_str(&mut hasher, dep_name.as_str());
+        if let Some(dep) = table.get(dep_name) {
+            hash_item_summary_and_sections(&mut hasher, dep, false, false);
+        }
+    }
+    Some(hasher.finish())
+}
+
+fn match_strprov_witness(
+    cache: &PartitionCache,
+    context_key: Hash128,
+    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+) -> bool {
+    let Some(set) = cache.read_strprov_witnesses(context_key) else {
+        return false;
+    };
+    set.entries.iter().any(|entry| {
+        !entry.is_empty()
+            && entry.iter().all(|(crate_name, bucket, expected_key)| {
+                part_key_map.get(&(crate_name.as_str(), *bucket)) == Some(expected_key)
+            })
+    })
+}
+
+fn witness_funcs_to_partitions(
+    witness_funcs: &BTreeSet<JsName>,
+    table: &BTreeMap<JsName, LinkItem>,
+    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+    has_type_id: bool,
+) -> Option<Vec<(String, u8, Hash128)>> {
+    if witness_funcs.is_empty() {
+        return None;
+    }
+    let mut expanded_funcs = witness_funcs.clone();
+    if has_type_id {
+        let seeds: Vec<JsName> = witness_funcs.iter().cloned().collect();
+        expanded_funcs.extend(collect_zero_arg_callees(table, &seeds));
+    }
+    let mut parts: BTreeMap<(String, u8), Hash128> = BTreeMap::new();
+    for name in &expanded_funcs {
+        let item = table.get(name)?;
+        let pid = partition_id_for(item);
+        let &content_key = part_key_map.get(&(pid.crate_name.as_str(), pid.bucket))?;
+        parts.insert((pid.crate_name, pid.bucket), content_key);
+    }
+    if parts.is_empty() || parts.len() > MAX_WITNESS_PARTITIONS {
+        return None;
+    }
+    Some(
+        parts
+            .into_iter()
+            .map(|((crate_name, bucket), key)| (crate_name, bucket, key))
+            .collect(),
+    )
+}
+
+fn write_strprov_witnesses_best_effort(
+    cache: &PartitionCache,
+    context_key: Hash128,
+    entries: Vec<Vec<(String, u8, Hash128)>>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    if cache
+        .record_strprov_witnesses(context_key, entries)
+        .is_err()
+    {
+        // Cache write failure is non-fatal; next link recomputes cleanly.
+    }
+}
+
+fn expand_s2_fn_closure(
+    table: &BTreeMap<JsName, LinkItem>,
+    seed: &JsName,
+    limit: usize,
+) -> Option<BTreeSet<JsName>> {
+    let mut visited: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue: VecDeque<JsName> = VecDeque::new();
+    visited.insert(seed.clone());
+    queue.push_back(seed.clone());
+    while let Some(name) = queue.pop_front() {
+        let Some(item) = table.get(&name) else {
+            continue;
+        };
+        for dep in &item.refs {
+            let Some(dep_item) = table.get(dep) else {
+                continue;
+            };
+            if dep_item.kind != ItemKind::Fn || !dep_item.jir.has_body() {
+                continue;
+            }
+            if visited.insert(dep.clone()) {
+                if visited.len() > limit {
+                    return None;
+                }
+                queue.push_back(dep.clone());
+            }
+        }
+    }
+    Some(visited)
+}
+
+fn try_stage1_fat_str_probe(
+    session: &mut PartitionedSession<'_>,
+    thin_scan: &Stage1ThinScan,
+    part_key_map: &BTreeMap<(&str, u8), Hash128>,
+    opts_digest: Hash128,
+    prog_key: Hash128,
+    runner: &dyn BaselineLowerer,
+) -> bool {
+    let _scope = crate::profile::scope("partition.stage1_probe");
+    let reachable_set: BTreeSet<&JsName> = session.reachable.iter().collect();
+    let sink_set: BTreeSet<&JsName> = thin_scan.sink_candidates.iter().collect();
+
+    // Shortest-path S2 BFS from root seeds to discover the closest non-stdlib sink candidates.
+    let seeds = crate::analysis::reach::root_seeds(session.table, &session.opts.link.roots, false);
+    let mut parent: BTreeMap<JsName, JsName> = BTreeMap::new();
+    let mut dist: BTreeMap<JsName, u32> = BTreeMap::new();
+    let mut queue: VecDeque<JsName> = VecDeque::new();
+    let mut discovered_sinks: Vec<(u32, u16, JsName)> = Vec::new();
+    let mut cutoff_dist: Option<u32> = None;
+
+    for seed in seeds {
+        if reachable_set.contains(&seed) && dist.insert(seed.clone(), 0).is_none() {
+            if sink_set.contains(&seed) {
+                let op_count = session
+                    .table
+                    .get(&seed)
+                    .and_then(|it| it.jir.summary())
+                    .and_then(ItemSummary::thin)
+                    .map_or(u16::MAX, |t| t.op_count);
+                discovered_sinks.push((0, op_count, seed.clone()));
+            }
+            queue.push_back(seed);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let cur_dist = dist[&cur];
+        if cutoff_dist.is_some_and(|cap| cur_dist > cap) {
+            break;
+        }
+        let Some(item) = session.table.get(&cur) else {
+            continue;
+        };
+        for dep in &item.refs {
+            if !reachable_set.contains(dep) || dist.contains_key(dep) {
+                continue;
+            }
+            let next_dist = cur_dist.saturating_add(1);
+            dist.insert(dep.clone(), next_dist);
+            parent.insert(dep.clone(), cur.clone());
+            if sink_set.contains(dep) {
+                let op_count = session
+                    .table
+                    .get(dep)
+                    .and_then(|it| it.jir.summary())
+                    .and_then(ItemSummary::thin)
+                    .map_or(u16::MAX, |t| t.op_count);
+                discovered_sinks.push((next_dist, op_count, dep.clone()));
+                if discovered_sinks.len() >= MAX_PROBE_SINK_DISCOVERY && cutoff_dist.is_none() {
+                    cutoff_dist = Some(next_dist);
+                }
+            }
+            queue.push_back(dep.clone());
+        }
+    }
+    if discovered_sinks.is_empty() {
+        return false;
+    }
+
+    discovered_sinks.sort();
+    let mut selected_cands: Vec<JsName> = Vec::new();
+    let mut used_pids: BTreeSet<PartitionId> = BTreeSet::new();
+    let mut deferred_cands: Vec<JsName> = Vec::new();
+    for (_, _, cand) in discovered_sinks {
+        let pid = session.table.get(&cand).map(partition_id_for);
+        if pid.is_none_or(|p| used_pids.insert(p)) {
+            selected_cands.push(cand);
+            if selected_cands.len() >= MAX_PROBE_CANDIDATES {
+                break;
+            }
+        } else {
+            deferred_cands.push(cand);
+        }
+    }
+    for cand in deferred_cands {
+        if selected_cands.len() >= MAX_PROBE_CANDIDATES {
+            break;
+        }
+        selected_cands.push(cand);
+    }
+
+    let mut path_nodes: BTreeSet<JsName> = BTreeSet::new();
+    let mut probe_set: BTreeSet<JsName> = BTreeSet::new();
+    let mut complete_candidates: BTreeSet<JsName> = BTreeSet::new();
+    for cand in &selected_cands {
+        let mut chain: Vec<JsName> = Vec::new();
+        let mut cur: &JsName = cand;
+        loop {
+            if session
+                .table
+                .get(cur)
+                .is_some_and(|it| it.kind == ItemKind::Fn && it.jir.has_body())
+            {
+                chain.push(cur.clone());
+            }
+            match parent.get(cur) {
+                Some(prev) => cur = prev,
+                None => break,
+            }
+        }
+        let new_path_count = chain.iter().filter(|n| !path_nodes.contains(*n)).count();
+        if !path_nodes.is_empty() && path_nodes.len() + new_path_count > MAX_PROBE_PATH_NODES {
+            continue;
+        }
+        for n in chain {
+            path_nodes.insert(n.clone());
+            probe_set.insert(n);
+        }
+        probe_set.insert(cand.clone());
+
+        if let Some(closure) = expand_s2_fn_closure(session.table, cand, MAX_PROBE_CALLEE_CLOSURE) {
+            if complete_candidates.len() + closure.len() <= MAX_PROBE_COMPLETE_TOTAL {
+                complete_candidates.extend(closure.iter().cloned());
+                probe_set.extend(closure);
+            }
+        }
+        if let Some(cand_item) = session.table.get(cand) {
+            for dep in &cand_item.refs {
+                if !session
+                    .table
+                    .get(dep)
+                    .is_some_and(|it| it.kind == ItemKind::Fn && it.jir.has_body())
+                {
+                    continue;
+                }
+                if complete_candidates.contains(dep) {
+                    continue;
+                }
+                if let Some(closure) =
+                    expand_s2_fn_closure(session.table, dep, MAX_PROBE_CALLEE_CLOSURE)
+                {
+                    if complete_candidates.len() + closure.len() <= MAX_PROBE_COMPLETE_TOTAL {
+                        complete_candidates.extend(closure.iter().cloned());
+                        probe_set.extend(closure);
+                    }
+                }
+            }
+        }
+    }
+
+    if thin_scan.any_type_id {
+        let mut anchors: Vec<(u16, JsName)> = session
+            .reachable
+            .iter()
+            .filter_map(|name| {
+                let item = session.table.get(name)?;
+                if item.kind != ItemKind::Fn || !item.jir.has_body() {
+                    return None;
+                }
+                let thin = item.jir.summary()?.thin()?;
+                thin.flags
+                    .contains(ThinFlags::HAS_TYPE_ID)
+                    .then_some((thin.op_count, name.clone()))
+            })
+            .collect();
+        anchors.sort();
+        for (_, anchor) in anchors.into_iter().take(MAX_PROBE_TYPE_ID_ANCHORS) {
+            probe_set.insert(anchor);
+        }
+        let seeds_vec: Vec<JsName> = probe_set.iter().cloned().collect();
+        probe_set.extend(collect_zero_arg_callees(session.table, &seeds_vec));
+    }
+
+    if probe_set.is_empty() || probe_set.len() > MAX_PROBE_TOTAL_NAMES {
+        return false;
+    }
+    let probe_names: Vec<JsName> = probe_set.into_iter().collect();
+    decode_name_set(session.dcx, session.table, &probe_names, session.opts);
+
+    let probe_thin_type_id_fns = probe_names
+        .iter()
+        .filter(|name| {
+            session
+                .table
+                .get(*name)
+                .and_then(|it| it.jir.summary())
+                .and_then(ItemSummary::thin)
+                .is_some_and(|t| t.flags.contains(ThinFlags::HAS_TYPE_ID))
+        })
+        .count();
+
+    let Some(witness_func_sets) = runner.probe_stage1_fat_str(Stage1ProbeInput {
+        table: session.table,
+        probe_names: &probe_names,
+        complete_candidates: &complete_candidates,
+        s2_core_and_alloc_ids: &thin_scan.core_and_alloc_ids,
+        need_type_id_fold: thin_scan.any_type_id,
+        total_thin_type_id_fns: thin_scan.total_type_id_fns,
+        probe_thin_type_id_fns,
+        opts: session.opts,
+    }) else {
+        return false;
+    };
+
+    let witness_entries: Vec<Vec<(String, u8, Hash128)>> = witness_func_sets
+        .iter()
+        .filter_map(|w| {
+            witness_funcs_to_partitions(w, session.table, part_key_map, thin_scan.any_type_id)
+        })
+        .collect();
+    let ctx_key = compute_strprov_witness_context_key(
+        opts_digest,
+        session.opts,
+        &thin_scan.core_and_alloc_ids,
+        thin_scan.any_type_id,
+    );
+    write_strprov_witnesses_best_effort(&session.cache, ctx_key, witness_entries);
+    write_strprov_hint_best_effort(&session.cache, prog_key, true);
+    true
 }
 
 fn load_partition_metas(
@@ -1560,6 +2408,43 @@ fn run_stage1_full_analysis(
             session.opts,
         );
         write_strprov_hint_best_effort(&session.cache, final_prog_key, full.fat_str);
+        if full.fat_str && !full.str_prov_witnesses.is_empty() {
+            let final_thin = scan_stage1_thin_summaries(session.table, &session.reachable, false);
+            let meta_any_type_id = computed_metas
+                .iter()
+                .any(|m| m.is_some_and(|meta| meta.uses_type_id));
+            let witness_has_type_id = if final_thin.all_valid_thin {
+                final_thin.any_type_id
+            } else {
+                meta_any_type_id
+            };
+            if !witness_has_type_id || final_thin.all_have_abi {
+                let final_part_key_map: BTreeMap<(&str, u8), Hash128> = raw_partitions
+                    .iter()
+                    .zip(content_keys.iter())
+                    .map(|((pid, _), &k)| ((pid.crate_name.as_str(), pid.bucket), k))
+                    .collect();
+                let witness_entries: Vec<Vec<(String, u8, Hash128)>> = full
+                    .str_prov_witnesses
+                    .iter()
+                    .filter_map(|w| {
+                        witness_funcs_to_partitions(
+                            w,
+                            session.table,
+                            &final_part_key_map,
+                            witness_has_type_id,
+                        )
+                    })
+                    .collect();
+                let ctx_key = compute_strprov_witness_context_key(
+                    opts_digest,
+                    session.opts,
+                    &final_thin.core_and_alloc_ids,
+                    witness_has_type_id,
+                );
+                write_strprov_witnesses_best_effort(&session.cache, ctx_key, witness_entries);
+            }
+        }
     }
     Stage1FullOutcome {
         fat_str: full.fat_str,
@@ -1581,9 +2466,9 @@ fn compute_type_id_epoch(
         return None;
     }
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.type_id_epoch.v1\0");
+    hasher.write(b"mires.partition.type_id_epoch.v2\0");
     for (((pid, _), &key), meta) in raw_partitions.iter().zip(content_keys).zip(metas) {
-        if meta.is_none_or(|m| m.uses_type_id || m.has_zero_arg_bool_or_tid) {
+        if meta.is_none_or(|m| m.has_zero_arg_bool_or_tid) {
             hash_str(&mut hasher, &pid.crate_name);
             hasher.write(&[pid.bucket]);
             hasher.write(&key.to_bytes());
@@ -1603,9 +2488,9 @@ fn compute_type_id_epoch_for_records(
         return None;
     }
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.type_id_epoch.v1\0");
+    hasher.write(b"mires.partition.type_id_epoch.v2\0");
     for (record, meta) in partitions.iter().zip(metas) {
-        if meta.is_none_or(|m| m.uses_type_id || m.has_zero_arg_bool_or_tid) {
+        if meta.is_none_or(|m| m.has_zero_arg_bool_or_tid) {
             hash_str(&mut hasher, &record.slice.partition.crate_name);
             hasher.write(&[record.slice.partition.bucket]);
             hasher.write(&record.slice.content_key.to_bytes());
@@ -1978,7 +2863,11 @@ fn persist_clean_miss_partitions(
         });
     }
 
-    let final_type_id_epoch = compute_type_id_epoch_for_records(partitions, &final_metas);
+    let final_type_id_epoch = partitions
+        .iter()
+        .any(|record| record.type_id_epoch == PartitionTypeIdEpoch::LegacyGlobal)
+        .then(|| compute_type_id_epoch_for_records(partitions, &final_metas))
+        .flatten();
     let global_plan = GlobalPlan::Baseline(plan.clone());
     let mut to_write: Vec<(CachedPartition, PartitionMeta)> = Vec::new();
     for &idx in miss_indices {
@@ -2040,8 +2929,13 @@ fn persist_clean_miss_partitions(
             );
         }
 
-        let part_uses_type_id = record.thin_uses_type_id.unwrap_or(meta.uses_type_id);
-        let part_epoch = part_uses_type_id.then_some(final_type_id_epoch).flatten();
+        let part_epoch = match record.type_id_epoch {
+            PartitionTypeIdEpoch::Exact(epoch) => epoch,
+            PartitionTypeIdEpoch::LegacyGlobal => {
+                let part_uses_type_id = record.thin_uses_type_id.unwrap_or(meta.uses_type_id);
+                part_uses_type_id.then_some(final_type_id_epoch).flatten()
+            }
+        };
         let full_key = compute_full_key(record.slice.content_key, &global_plan, part_epoch);
         let cached_part = CachedPartition {
             schema: PARTITION_CACHE_SCHEMA,
@@ -2655,6 +3549,7 @@ mod tests {
                     funcs: BTreeMap::new(),
                     fat_str: self.full_fat_str,
                     trigger_funcs: BTreeSet::new(),
+                    str_prov_witnesses: Vec::new(),
                     track_panic_unwind: false,
                 }
             }
@@ -2880,5 +3775,412 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    struct ThinTestFnSpec<'a> {
+        name: &'a str,
+        crate_name: &'a str,
+        crate_id: u64,
+        local_hash: u64,
+        debug_path: &'a str,
+        refs: &'a [&'a str],
+        sem_tag: &'a [u8],
+        flags: ThinFlags,
+        params: u16,
+    }
+
+    fn mk_thin_test_fn(spec: ThinTestFnSpec<'_>) -> LinkItem {
+        use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId};
+        use rcgjs_object::jir::summary::ThinSummary;
+
+        let js_name = JsName::new(spec.name.to_owned());
+        let h = Hash128::of(spec.sem_tag);
+        let thin = ThinSummary {
+            format: THIN_SUMMARY_FORMAT,
+            flags: spec.flags,
+            inline_hint: InlineHint::None,
+            block_count: 1,
+            op_count: 2,
+            est_bytes: 32,
+            param_count: spec.params as u8,
+            call_edges: Vec::new(),
+            dyn_disqualified_traits: Vec::new(),
+            vtable_fact: None,
+            enum_escape_types: Vec::new(),
+            drop_glue_ty: None,
+        };
+        let summary = ItemSummary::synthetic_available(
+            js_name.clone(),
+            Some(ItemId {
+                definition: DefinitionId {
+                    crate_id: spec.crate_id,
+                    local_hash: spec.local_hash,
+                },
+                instantiation: u128::from(spec.local_hash),
+            }),
+        )
+        .with_hashes(h, h)
+        .with_abi(Some(AbiSignature {
+            parameters: spec.params,
+            ..AbiSignature::default()
+        }))
+        .with_class(ItemClass::SCALAR_LEAF)
+        .with_thin(Some(thin));
+        LinkItem {
+            name: js_name,
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: spec
+                .refs
+                .iter()
+                .map(|r| JsName::new((*r).to_owned()))
+                .collect(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: spec.debug_path.to_owned(),
+            crate_name: spec.crate_name.to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_summary(summary),
+        }
+    }
+
+    struct StubWitnessLowerer {
+        full_calls: std::sync::atomic::AtomicUsize,
+        full_fat_str: std::sync::atomic::AtomicBool,
+        witness_funcs: Vec<BTreeSet<JsName>>,
+    }
+
+    impl BaselineLowerer for StubWitnessLowerer {
+        fn analyze_stage1_full(
+            &self,
+            _table: &BTreeMap<JsName, LinkItem>,
+            _live: &BTreeSet<JsName>,
+            _offered_names: &[JsName],
+            _opts: &Opts,
+        ) -> Stage1FullAnalysis {
+            use std::sync::atomic::Ordering;
+            self.full_calls.fetch_add(1, Ordering::Relaxed);
+            let fat_str = self.full_fat_str.load(Ordering::Relaxed);
+            Stage1FullAnalysis {
+                funcs: BTreeMap::new(),
+                fat_str,
+                trigger_funcs: BTreeSet::new(),
+                str_prov_witnesses: if fat_str {
+                    self.witness_funcs.clone()
+                } else {
+                    Vec::new()
+                },
+                track_panic_unwind: false,
+            }
+        }
+
+        fn probe_item_meta_facts(
+            &self,
+            _table: &BTreeMap<JsName, LinkItem>,
+            _names: &[JsName],
+            _opts: &Opts,
+        ) -> BTreeMap<JsName, Option<ItemMetaFacts>> {
+            BTreeMap::new()
+        }
+
+        fn lower_miss_batch(&self, _input: MissBatchInput<'_>) -> MissBatchOutput {
+            MissBatchOutput {
+                cached_items: BTreeMap::new(),
+                outcomes: BTreeMap::new(),
+                declined_items: BTreeSet::new(),
+                synthesized_names: BTreeSet::new(),
+                hoisted_consts_by_item: BTreeMap::new(),
+                meta_by_item: BTreeMap::new(),
+                added_items: false,
+            }
+        }
+    }
+
+    #[test]
+    fn stage1_monotonic_fat_str_witness_skips_full_on_unrelated_edit_and_invalidates_on_witness_edit(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const CORE_CRATE_ID: u64 = 0x1111_2222_3333_4444;
+        const APP_CRATE_ID: u64 = 0x9999_aaaa_bbbb_cccc;
+
+        let trigger_probe = mk_thin_test_fn(ThinTestFnSpec {
+            name: "app_trigger",
+            crate_name: "app",
+            crate_id: APP_CRATE_ID,
+            local_hash: 2,
+            debug_path: "app::locator::span_offset",
+            refs: &["core_as_ptr"],
+            sem_tag: b"trigger-v1",
+            flags: ThinFlags::HAS_STR_PROV_SINK,
+            params: 2,
+        });
+        let trigger_pid = partition_id_for(&trigger_probe);
+        let leaf_mod = (0..64)
+            .map(|i| format!("app::leaf_{i}"))
+            .find(|cand| {
+                let probe = mk_thin_test_fn(ThinTestFnSpec {
+                    name: "app_leaf",
+                    crate_name: "app",
+                    crate_id: APP_CRATE_ID,
+                    local_hash: 3,
+                    debug_path: &format!("{cand}::unrelated"),
+                    refs: &[],
+                    sem_tag: b"leaf-v1",
+                    flags: ThinFlags::EMPTY,
+                    params: 1,
+                });
+                partition_id_for(&probe) != trigger_pid
+            })
+            .expect("distinct partition bucket exists within 64 candidates");
+
+        let mut table = BTreeMap::new();
+        for it in [
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "core_as_ptr",
+                crate_name: "core",
+                crate_id: CORE_CRATE_ID,
+                local_hash: 1,
+                debug_path: "core::str::<impl str>::as_ptr",
+                refs: &[],
+                sem_tag: b"core-v1",
+                flags: ThinFlags::HAS_STR_PROV_SINK,
+                params: 1,
+            }),
+            trigger_probe,
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "app_leaf",
+                crate_name: "app",
+                crate_id: APP_CRATE_ID,
+                local_hash: 3,
+                debug_path: &format!("{leaf_mod}::unrelated"),
+                refs: &[],
+                sem_tag: b"leaf-v1",
+                flags: ThinFlags::EMPTY,
+                params: 1,
+            }),
+        ] {
+            table.insert(it.name.clone(), it);
+        }
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "mires_partition_monotonic_witness_test_{}",
+            std::process::id()
+        ));
+        if cache_dir.exists() {
+            std::fs::remove_dir_all(&cache_dir).expect("clean stale temp dir");
+        }
+        let opts = Opts::default();
+        let dcx = Sink::new();
+
+        let witness_set: BTreeSet<JsName> = [
+            JsName::new("app_trigger".to_owned()),
+            JsName::new("core_as_ptr".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let runner = StubWitnessLowerer {
+            full_calls: AtomicUsize::new(0),
+            full_fat_str: AtomicBool::new(true),
+            witness_funcs: vec![witness_set],
+        };
+
+        // 1. Cold run: no cached witness yet -> runs `stage1_full` once and persists witness.
+        let mut t1 = table.clone();
+        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        assert!(p1.plan.fat_str);
+        assert_eq!(runner.full_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Edit unrelated leaf partition: `prog_key` changes, yet witness partitions match ->
+        // skips `stage1_full` completely.
+        let mut t2 = table;
+        t2.insert(
+            JsName::new("app_leaf".to_owned()),
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "app_leaf",
+                crate_name: "app",
+                crate_id: APP_CRATE_ID,
+                local_hash: 3,
+                debug_path: &format!("{leaf_mod}::unrelated"),
+                refs: &[],
+                sem_tag: b"leaf-v2-edited",
+                flags: ThinFlags::EMPTY,
+                params: 1,
+            }),
+        );
+        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        assert!(p2.plan.fat_str);
+        assert_eq!(
+            runner.full_calls.load(Ordering::Relaxed),
+            1,
+            "unrelated leaf edit must hit monotonic fat_str witness and skip stage1_full"
+        );
+
+        // 3. Edit the witness partition itself: witness invalidates and `stage1_full` re-runs.
+        runner.full_fat_str.store(false, Ordering::Relaxed);
+        let mut t3 = t2;
+        t3.insert(
+            JsName::new("app_trigger".to_owned()),
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "app_trigger",
+                crate_name: "app",
+                crate_id: APP_CRATE_ID,
+                local_hash: 2,
+                debug_path: "app::locator::span_offset",
+                refs: &["core_as_ptr"],
+                sem_tag: b"trigger-v2-edited",
+                flags: ThinFlags::HAS_STR_PROV_SINK,
+                params: 2,
+            }),
+        );
+        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        assert!(!p3.plan.fat_str);
+        assert_eq!(
+            runner.full_calls.load(Ordering::Relaxed),
+            2,
+            "editing a witness partition must invalidate the witness and re-run stage1_full"
+        );
+
+        if cache_dir.exists() {
+            std::fs::remove_dir_all(&cache_dir).expect("clean temp dir");
+        }
+    }
+
+    #[test]
+    fn per_partition_type_id_epoch_isolates_unrelated_leaf_edits_from_type_id_partitions() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let mut base = BTreeMap::new();
+        let dep_check = mk_thin_test_fn(ThinTestFnSpec {
+            name: "dep_any_check",
+            crate_name: "dep_crate",
+            crate_id: 0x2001,
+            local_hash: 1,
+            debug_path: "dep_crate::any::check",
+            refs: &["core_tid_of"],
+            sem_tag: b"dep-v1",
+            flags: ThinFlags::HAS_TYPE_ID,
+            params: 1,
+        });
+        let dep_pid = partition_id_for(&dep_check);
+        let leaf_bench = mk_thin_test_fn(ThinTestFnSpec {
+            name: "app_leaf_bench",
+            crate_name: "app_crate",
+            crate_id: 0x3001,
+            local_hash: 2,
+            debug_path: "app_crate::bench::run",
+            refs: &[],
+            sem_tag: b"leaf-v1",
+            flags: ThinFlags::EMPTY,
+            params: 0,
+        });
+        let leaf_pid = partition_id_for(&leaf_bench);
+        let core_tid = mk_thin_test_fn(ThinTestFnSpec {
+            name: "core_tid_of",
+            crate_name: "core",
+            crate_id: 0x1001,
+            local_hash: 3,
+            debug_path: "core::any::type_id_of",
+            refs: &[],
+            sem_tag: b"tid-v1",
+            flags: ThinFlags::HAS_TYPE_ID,
+            params: 0,
+        });
+        for it in [dep_check, leaf_bench, core_tid] {
+            base.insert(it.name.clone(), it);
+        }
+        let reachable: Vec<JsName> = base.keys().cloned().collect();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "mires_partition_typeid_epoch_test_{}",
+            std::process::id()
+        ));
+        if cache_dir.exists() {
+            std::fs::remove_dir_all(&cache_dir).expect("clean stale temp dir");
+        }
+        let opts = Opts::default();
+        let dcx = Sink::new();
+        let runner = StubWitnessLowerer {
+            full_calls: AtomicUsize::new(0),
+            full_fat_str: AtomicBool::new(false),
+            witness_funcs: Vec::new(),
+        };
+
+        let full_key_of = |planned: &Stage1Planned<'_>, pid: &PartitionId| -> Hash128 {
+            planned
+                .partitions
+                .iter()
+                .find(|r| &r.slice.partition == pid)
+                .expect("partition present")
+                .slice
+                .full_key
+        };
+
+        let mut t1 = base.clone();
+        let p1 = PartitionedSession::new(&dcx, &mut t1, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        let dep_k1 = full_key_of(&p1, &dep_pid);
+        let leaf_k1 = full_key_of(&p1, &leaf_pid);
+
+        // Editing an unrelated 0-arg leaf function must NOT invalidate `dep_crate::any::check`.
+        let mut t2 = base.clone();
+        t2.insert(
+            JsName::new("app_leaf_bench".to_owned()),
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "app_leaf_bench",
+                crate_name: "app_crate",
+                crate_id: 0x3001,
+                local_hash: 2,
+                debug_path: "app_crate::bench::run",
+                refs: &[],
+                sem_tag: b"leaf-v2-edited",
+                flags: ThinFlags::EMPTY,
+                params: 0,
+            }),
+        );
+        let p2 = PartitionedSession::new(&dcx, &mut t2, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        assert_eq!(
+            full_key_of(&p2, &dep_pid),
+            dep_k1,
+            "unrelated 0-arg leaf edit must not invalidate TypeId-using upstream partitions"
+        );
+        assert_ne!(full_key_of(&p2, &leaf_pid), leaf_k1);
+
+        // Editing the 0-arg `TypeId` callee actually called by `dep_crate::any::check` MUST
+        // invalidate `dep_crate::any::check`.
+        let mut t3 = base;
+        t3.insert(
+            JsName::new("core_tid_of".to_owned()),
+            mk_thin_test_fn(ThinTestFnSpec {
+                name: "core_tid_of",
+                crate_name: "core",
+                crate_id: 0x1001,
+                local_hash: 3,
+                debug_path: "core::any::type_id_of",
+                refs: &[],
+                sem_tag: b"tid-v2-edited",
+                flags: ThinFlags::HAS_TYPE_ID,
+                params: 0,
+            }),
+        );
+        let p3 = PartitionedSession::new(&dcx, &mut t3, &reachable, &opts, &cache_dir)
+            .plan_stage1(&runner);
+        assert_ne!(
+            full_key_of(&p3, &dep_pid),
+            dep_k1,
+            "editing an actual 0-arg callee must invalidate dependent TypeId-using partitions"
+        );
+
+        if cache_dir.exists() {
+            std::fs::remove_dir_all(&cache_dir).expect("clean temp dir");
+        }
     }
 }

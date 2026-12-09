@@ -26,8 +26,9 @@
 //! the objects into an archive for a later program link (`--crate-type bin`/`cdylib`/`dylib`) to
 //! read back.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::ops::Bound;
 use std::path::Path;
 
 use crate::diag::Sink;
@@ -142,6 +143,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
                 Some(path),
                 test_main,
             );
+            let _write_scope = crate::profile::scope("link.write_out");
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
             }
@@ -781,6 +783,9 @@ struct DedupedTable<'a> {
     test_main: Option<&'a str>,
 }
 
+/// Sentinel stored in `parent_idx` for reachability roots (no parent in the BFS tree).
+const NO_PARENT: u32 = u32::MAX;
+
 /// Phase 2: reachability walked and reachable JIR bodies decoded.
 struct DecodedProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
@@ -788,7 +793,8 @@ struct DecodedProgram<'a> {
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
     reachable: Vec<JsName>,
-    parents: HashMap<JsName, JsName>,
+    /// Index into `reachable` of the item that first discovered each entry (`NO_PARENT` for roots).
+    parent_idx: Vec<u32>,
     initial_count: usize,
 }
 
@@ -800,9 +806,8 @@ struct LoweredProgram<'a> {
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
     reachable: Vec<JsName>,
-    parents: HashMap<JsName, JsName>,
+    parent_idx: Vec<u32>,
     lane_run: lane::LaneRun,
-    pre_changed: bool,
 }
 
 /// One step in the finalized main-unit print order, avoiding self-referential borrows against
@@ -820,7 +825,7 @@ struct FinalizedProgram<'a> {
     config: ResolvedLinkConfig<'a>,
     test_main: Option<&'a str>,
     reachable: Vec<JsName>,
-    parents: HashMap<JsName, JsName>,
+    parent_idx: Vec<u32>,
     dedup: crate::link_dedup::DedupSummary,
     lane_run: lane::LaneRun,
     layout: Vec<FinalizedStep>,
@@ -863,7 +868,7 @@ impl<'a> DedupedTable<'a> {
     }
 
     fn reach_and_decode(mut self, dcx: &Sink) -> DecodedProgram<'a> {
-        let (mut reachable, parents) = reach(dcx, &self.table, &self.config.opts);
+        let (mut reachable, mut parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         let initial_count = reachable.len();
         decode_reachable_bodies(
             dcx,
@@ -872,13 +877,14 @@ impl<'a> DedupedTable<'a> {
             true,
             &self.config.opts,
         );
+        parent_idx.resize(reachable.len(), NO_PARENT);
         DecodedProgram {
             table: self.table,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
             reachable,
-            parents,
+            parent_idx,
             initial_count,
         }
     }
@@ -886,58 +892,89 @@ impl<'a> DedupedTable<'a> {
     /// Walks S2 reachability without eagerly decoding non-exported JIR bodies so partitioned
     /// baseline and ThinLTO pipelines can splice cache-hit partitions straight from disk.
     fn reach_for_partitioned(mut self, dcx: &Sink) -> DecodedProgram<'a> {
-        let (mut reachable, parents) = reach(dcx, &self.table, &self.config.opts);
+        let (mut reachable, mut parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         let initial_count = reachable.len();
-        let mut prepared: BTreeSet<JsName> = reachable.iter().cloned().collect();
-        let shim_name = JsName::new(SHIM_NAMESPACE.to_owned());
-        if self.table.contains_key(&shim_name)
+        if self.table.contains_key(SHIM_NAMESPACE)
+            && !reachable.iter().any(|name| name.as_str() == SHIM_NAMESPACE)
             && reachable
                 .iter()
                 .any(|name| self.table.get(name).is_some_and(|it| it.jir.has_body()))
-            && prepared.insert(shim_name.clone())
         {
-            reachable.push(shim_name);
+            reachable.push(JsName::new(SHIM_NAMESPACE.to_owned()));
+            parent_idx.push(NO_PARENT);
         }
         // Decode only the handful of exported items so `#[js_export(default = "...")]` link
         // dependencies enter `reachable` and `link/facades.rs` has their decoded bodies/interns.
+        // Run in waves so we never clone the full `reachable` vector into a `BTreeSet` just to
+        // test membership while mutating `self.table`.
         let load_origins = partition::needs_origins(&self.config.opts);
         let mut cursor = 0usize;
         while cursor < reachable.len() {
-            let name = reachable[cursor].clone();
-            cursor += 1;
-            let should_decode = self
-                .table
-                .get(&name)
-                .is_some_and(|item| item.jir.has_body() && item.linkage.is_exported());
-            if !should_decode {
-                continue;
-            }
-            let Some(item) = self.table.get_mut(&name) else {
-                continue;
-            };
-            if let Err(err) = item.jir.decode_with_origins(load_origins) {
-                dcx.err(format!(
-                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
-                ));
-                continue;
-            }
-            let mut s2_queue: VecDeque<JsName> = VecDeque::new();
-            for dep in collect_jir_link_dependencies(&item.jir) {
-                if self.table.contains_key(&dep) && prepared.insert(dep.clone()) {
-                    reachable.push(dep.clone());
-                    s2_queue.push_back(dep);
-                }
-            }
-            while let Some(dep) = s2_queue.pop_front() {
-                if let Some(dep_item) = self.table.get(&dep) {
-                    for next in &dep_item.refs {
-                        if self.table.contains_key(next) && prepared.insert(next.clone()) {
-                            reachable.push(next.clone());
-                            s2_queue.push_back(next.clone());
+            let wave_end = reachable.len();
+            let mut newly_decoded_deps: Vec<Vec<JsName>> = Vec::new();
+            while cursor < wave_end {
+                let should_decode = self
+                    .table
+                    .get(&reachable[cursor])
+                    .is_some_and(|item| item.jir.has_body() && item.linkage.is_exported());
+                if should_decode {
+                    let name = &reachable[cursor];
+                    if let Some(item) = self.table.get_mut(name) {
+                        match item.jir.decode_with_origins(load_origins) {
+                            Ok(_) => {
+                                let deps = collect_jir_link_dependencies(&item.jir);
+                                if !deps.is_empty() {
+                                    newly_decoded_deps.push(deps);
+                                }
+                            }
+                            Err(err) => {
+                                dcx.err(format!(
+                                    "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
+                                     (`scripts/build_sysroot.sh --clean`)"
+                                ));
+                            }
                         }
                     }
                 }
+                cursor += 1;
+            }
+            if newly_decoded_deps.is_empty() {
+                break;
+            }
+            let mut to_add: Vec<JsName> = Vec::new();
+            {
+                let mut prepared: HashSet<&str> = HashSet::with_capacity(reachable.len());
+                for name in &reachable {
+                    prepared.insert(name.as_str());
+                }
+                let mut s2_queue: VecDeque<&LinkItem> = VecDeque::new();
+                for deps in newly_decoded_deps {
+                    for dep in deps {
+                        if prepared.contains(dep.as_str()) {
+                            continue;
+                        }
+                        if let Some((key, dep_item)) = self.table.get_key_value(&dep) {
+                            prepared.insert(key.as_str());
+                            to_add.push(key.clone());
+                            s2_queue.push_back(dep_item);
+                        }
+                    }
+                    while let Some(dep_item) = s2_queue.pop_front() {
+                        for next in &dep_item.refs {
+                            if !prepared.insert(next.as_str()) {
+                                continue;
+                            }
+                            if let Some((key, next_item)) = self.table.get_key_value(next) {
+                                to_add.push(key.clone());
+                                s2_queue.push_back(next_item);
+                            }
+                        }
+                    }
+                }
+            }
+            for name in to_add {
+                reachable.push(name);
+                parent_idx.push(NO_PARENT);
             }
         }
         DecodedProgram {
@@ -946,7 +983,7 @@ impl<'a> DedupedTable<'a> {
             config: self.config,
             test_main: self.test_main,
             reachable,
-            parents,
+            parent_idx,
             initial_count,
         }
     }
@@ -975,7 +1012,8 @@ impl<'a> DecodedProgram<'a> {
             || lane_run.added_items()
             || lane_run.references_changed();
         if pre_changed {
-            (self.reachable, self.parents) = reach(dcx, &self.table, &self.config.opts);
+            let _prof = crate::profile::scope("link.run_lane.rereach");
+            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
             materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
         }
         LoweredProgram {
@@ -984,9 +1022,8 @@ impl<'a> DecodedProgram<'a> {
             config: self.config,
             test_main: self.test_main,
             reachable: self.reachable,
-            parents: self.parents,
+            parent_idx: self.parent_idx,
             lane_run,
-            pre_changed,
         }
     }
 }
@@ -1136,27 +1173,103 @@ impl<'a> LoweredProgram<'a> {
 
     fn install_facades(&mut self, dcx: &Sink) -> bool {
         let fat_str = self.lane_run.fat_str();
-        let js_export_changed = self.apply_facade_pass(|table, reachable, opts, lane_run| {
-            js_export_facades(table, reachable, lane_run.heap(), opts, fat_str)
-        });
         let mode = crate::lower::StrWireRepr::from_fat(fat_str).host_mode();
-        let bstr_changed = self.apply_facade_pass(|table, reachable, opts, _| {
-            byte_string_facades(dcx, table, reachable, mode, opts)
-        });
-        let pre_synth = self.reachable.len();
-        let native_vec_enabled = self.lane_run.native_vec_enabled();
-        crate::lower::bstr::synthesize_converters_for(
-            &mut self.table,
-            &mut self.reachable,
-            native_vec_enabled,
-            mode,
-            &self.config.opts,
-        );
-        self.pre_changed || js_export_changed || bstr_changed || self.reachable.len() != pre_synth
+        let bstr_prefix = match mode {
+            crate::lower::bstr::StrHostMode::Bytes => "$bstr$",
+            crate::lower::bstr::StrHostMode::FatSlice => "$fstr$",
+        };
+
+        // Pre-scan `reachable` once so programs without eligible exported JIR functions or
+        // `$bstr$`/`$fstr$` refs skip full-table `MarshalRecorder` key cloning,
+        // `collect_panic_location_context` double scans, and `synthesize_converters_for`.
+        let mut has_js_export_candidate = false;
+        let mut has_bstr_facade_candidate = false;
+        let mut has_bstr_converter_ref = false;
+
+        for name in &self.reachable {
+            let Some(item) = self.table.get(name) else {
+                continue;
+            };
+            if !has_bstr_converter_ref {
+                for r in item
+                    .refs
+                    .range::<str, _>((Bound::Included(bstr_prefix), Bound::Unbounded))
+                    .take_while(|r| r.as_str().starts_with(bstr_prefix))
+                {
+                    if !self.table.contains_key(r) {
+                        has_bstr_converter_ref = true;
+                        break;
+                    }
+                }
+            }
+            if !item.linkage.is_exported() {
+                continue;
+            }
+            let (Some(fn_body), Some(interns)) = (
+                item.jir.body().and_then(crate::jir::Body::as_fn),
+                item.jir.interns(),
+            ) else {
+                continue;
+            };
+            if !has_js_export_candidate
+                && fn_body.semantic == crate::jir::semantic::BodySemantic::JsExport
+            {
+                has_js_export_candidate = true;
+            }
+            if !has_bstr_facade_candidate {
+                let s = name.as_str();
+                if s != "rust_begin_unwind" && !s.ends_with("17rust_begin_unwind") {
+                    let types = &interns.types;
+                    let sig = &fn_body.signature;
+                    if sig.abi.caller_location
+                        || sig
+                            .arguments
+                            .iter()
+                            .any(|ty| crate::lower::bstr::reaches_str(types, *ty))
+                        || crate::lower::bstr::reaches_str(types, sig.result)
+                    {
+                        has_bstr_facade_candidate = true;
+                    }
+                }
+            }
+        }
+
+        let pre_len = self.reachable.len();
+        let js_export_changed = if has_js_export_candidate {
+            self.apply_facade_pass(|table, reachable, opts, lane_run| {
+                js_export_facades(table, reachable, lane_run.heap(), opts, fat_str)
+            })
+        } else {
+            false
+        };
+        let bstr_changed = if has_bstr_facade_candidate {
+            self.apply_facade_pass(|table, reachable, opts, _| {
+                byte_string_facades(dcx, table, reachable, mode, opts)
+            })
+        } else {
+            false
+        };
+        if has_bstr_converter_ref
+            || js_export_changed
+            || bstr_changed
+            || self.reachable.len() != pre_len
+        {
+            let native_vec_enabled = self.lane_run.native_vec_enabled();
+            crate::lower::bstr::synthesize_converters_for(
+                &mut self.table,
+                &mut self.reachable,
+                native_vec_enabled,
+                mode,
+                &self.config.opts,
+            );
+        }
+        js_export_changed || bstr_changed || self.reachable.len() != pre_len
     }
 
     fn finalize(mut self, dcx: &Sink) -> FinalizedProgram<'a> {
-        let facades_changed = self.install_facades(dcx);
+        let _finalize_scope = crate::profile::scope("link.finalize");
+        let facades_changed =
+            crate::profile::time("link.finalize.facades", || self.install_facades(dcx));
         let mut dedup = crate::profile::time("link.dedup", || {
             crate::link_dedup::merge_duplicates(
                 &mut self.table,
@@ -1167,45 +1280,165 @@ impl<'a> LoweredProgram<'a> {
             )
         });
         if facades_changed || dedup.references_changed() {
-            (self.reachable, self.parents) = reach(dcx, &self.table, &self.config.opts);
+            let _prof = crate::profile::scope("link.finalize.rereach");
+            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         }
-        dedup.retain_reachable(&self.reachable);
-        self.lane_run.retain_reachable(&self.reachable);
+        if dedup.references_changed() {
+            dedup.retain_reachable(&self.reachable);
+        }
+        if self.config.opts.link.optimization_report.is_some()
+            || self.config.opts.needs_lane_telemetry()
+        {
+            self.lane_run.retain_reachable(&self.reachable);
+        }
         crate::report::warn_misses(dcx, &self.table, &self.reachable, &self.config.opts);
         // With chunks the same zombie would otherwise be reported twice, once here and once for
         // the chunk that reaches it. The per-chunk report is the more useful of the two: its chain
         // names the entry point that pulled the item in.
         if !self.config.is_split() {
-            report_zombies(
-                dcx,
-                &self.table,
-                &self.reachable,
-                &self.parents,
-                None,
-                &mut BTreeSet::new(),
-            );
+            let _prof = crate::profile::scope("link.finalize.zombies");
+            let has_zombies = self.reachable.iter().any(|name| {
+                self.table
+                    .get(name)
+                    .is_some_and(|item| !item.zombies.is_empty())
+            });
+            if has_zombies {
+                let parents = materialize_parents(&self.reachable, &self.parent_idx);
+                report_zombies(
+                    dcx,
+                    &self.table,
+                    &self.reachable,
+                    &parents,
+                    None,
+                    &mut BTreeSet::new(),
+                );
+            }
         }
-        let stubs = stub_missing_checked(dcx, &self.table, &self.reachable);
-        let placed = layout(&self.table, &self.reachable);
-        let layout = statics::initialize_all(dcx, placed)
-            .into_iter()
-            .map(|step| match step {
-                InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
-                InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
-            })
-            .collect();
+        let stubs = crate::profile::time("link.finalize.stubs", || {
+            stub_missing_checked(dcx, &self.table, &self.reachable)
+        });
+        let placed = crate::profile::time("link.finalize.layout", || {
+            layout(&self.table, &self.reachable)
+        });
+        let layout = crate::profile::time("link.finalize.statics", || {
+            statics::initialize_all(dcx, placed)
+                .into_iter()
+                .map(|step| match step {
+                    InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
+                    InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
+                })
+                .collect()
+        });
         FinalizedProgram {
             table: self.table,
             conflicts: self.conflicts,
             config: self.config,
             test_main: self.test_main,
             reachable: self.reachable,
-            parents: self.parents,
+            parent_idx: self.parent_idx,
             dedup,
             lane_run: self.lane_run,
             layout,
             stubs,
         }
+    }
+}
+
+fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [FinalizedStep]) {
+    if crate::par::num_threads() <= 1 {
+        for item in table.values_mut() {
+            strip_item_jir_bodies(item);
+        }
+        for step in layout {
+            if let FinalizedStep::Cycle(items) = step {
+                for item in items {
+                    strip_item_jir_bodies(item);
+                }
+            }
+        }
+        return;
+    }
+
+    let mut objects: Vec<rcgjs_object::object::Object> = Vec::new();
+    let mut interns: Vec<crate::jir::interns::Interns> = Vec::new();
+    let mut decoded: Vec<(
+        Box<crate::jir::Body>,
+        Option<Box<crate::jir::origin::OriginTable>>,
+    )> = Vec::new();
+
+    let mut strip_one = |item: &mut LinkItem| match std::mem::take(&mut item.jir) {
+        crate::item::LinkJir::Encoded {
+            summary,
+            object,
+            linked_interns,
+        } => {
+            item.jir = crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns: None,
+            };
+            if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
+                objects.push(owned);
+            }
+            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            {
+                interns.push(owned);
+            }
+        }
+        crate::item::LinkJir::Decoded {
+            summary,
+            object,
+            linked_interns,
+            body,
+            origins,
+        } => {
+            item.jir = crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns: None,
+            };
+            if let Some(owned) = object.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok()) {
+                objects.push(owned);
+            }
+            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            {
+                interns.push(owned);
+            }
+            decoded.push((body, origins));
+        }
+        crate::item::LinkJir::SummaryOnly {
+            summary,
+            linked_interns,
+        } => {
+            item.jir = crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns: None,
+            };
+            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            {
+                interns.push(owned);
+            }
+        }
+        crate::item::LinkJir::Synthesized => {}
+    };
+
+    for item in table.values_mut() {
+        strip_one(item);
+    }
+    for step in layout {
+        if let FinalizedStep::Cycle(items) = step {
+            for item in items {
+                strip_one(item);
+            }
+        }
+    }
+
+    if objects.len() > 1 {
+        drop(crate::par::map_owned(objects, drop));
+    }
+    if interns.len() > 1 {
+        drop(crate::par::map_owned(interns, drop));
+    }
+    if decoded.len() > 1 {
+        drop(crate::par::map_owned(decoded, drop));
     }
 }
 
@@ -1221,6 +1454,30 @@ fn strip_item_jir_bodies(item: &mut LinkItem) {
         }
         crate::item::LinkJir::Synthesized => {}
     }
+}
+
+fn parallel_drop_cleanup(
+    table: BTreeMap<JsName, LinkItem>,
+    lane_run: lane::LaneRun,
+    reachable: Vec<JsName>,
+    layout: Vec<FinalizedStep>,
+) {
+    if table.len() <= 2048 || crate::par::num_threads() <= 1 {
+        drop(table);
+        drop(lane_run);
+        drop(reachable);
+        drop(layout);
+        return;
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            drop(lane_run);
+            drop(reachable);
+            drop(layout);
+        });
+        let entries: Vec<(JsName, LinkItem)> = table.into_iter().collect();
+        drop(crate::par::map_owned(entries, drop));
+    });
 }
 
 impl FinalizedProgram<'_> {
@@ -1264,6 +1521,10 @@ impl FinalizedProgram<'_> {
                     )
                 });
                 write_reports_and_sidecars(dcx, label, &self, None);
+                {
+                    let _prof = crate::profile::scope("link.cleanup");
+                    parallel_drop_cleanup(self.table, self.lane_run, self.reachable, self.layout);
+                }
                 return out.entry_js;
             }
         }
@@ -1285,15 +1546,9 @@ impl FinalizedProgram<'_> {
                 // Free decoded JIR bodies, origin tables, backing `Object`s, and `Interns` before
                 // unit printing allocates the renamed corpus and final JS text, retaining only
                 // each item's `ItemSummary` for `.d.ts`/class/manifest/lane-report metadata.
-                for item in self.table.values_mut() {
-                    strip_item_jir_bodies(item);
-                }
-                for step in &mut self.layout {
-                    if let FinalizedStep::Cycle(items) = step {
-                        for item in items {
-                            strip_item_jir_bodies(item);
-                        }
-                    }
+                {
+                    let _prof = crate::profile::scope("link.strip_jir");
+                    strip_table_jir_bodies(&mut self.table, &mut self.layout);
                 }
                 Some(mode)
             } else if !self.config.is_split() && self.config.opts.use_thin_lto() {
@@ -1320,14 +1575,16 @@ impl FinalizedProgram<'_> {
                 precomputed_box_sym,
             )
         });
-        let mut deployment = build_deployment_manifest(
-            &self.config.opts,
-            &unit,
-            &printed,
-            label,
-            self.config.output(),
-            self.config.is_split(),
-        );
+        let mut deployment = crate::profile::time("link.manifest", || {
+            build_deployment_manifest(
+                &self.config.opts,
+                &unit,
+                &mut printed,
+                label,
+                self.config.output(),
+                self.config.is_split(),
+            )
+        });
 
         write_reports_and_sidecars(dcx, label, &self, printed.first());
 
@@ -1344,13 +1601,22 @@ impl FinalizedProgram<'_> {
         }
 
         if let Some(path) = self.config.output().filter(|_| dcx.errors() == 0) {
-            finalize_deployment_manifest(dcx, path, &mut deployment);
+            crate::profile::time("link.manifest", || {
+                finalize_deployment_manifest(dcx, path, deployment);
+            });
         }
 
-        printed
+        drop(unit);
+        let text = printed
             .pop()
             .map(|program| program.text)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        {
+            let _prof = crate::profile::scope("link.cleanup");
+            drop(printed);
+            parallel_drop_cleanup(self.table, self.lane_run, self.reachable, self.layout);
+        }
+        text
     }
 }
 
@@ -1396,17 +1662,20 @@ fn resolve_with_rlib_start(
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
-    let Some(deduped) = DedupedTable::from_items(dcx, opts, items, rlib_start, path, test_main)
-    else {
+    let Some(deduped) = crate::profile::time("link.dedup_items", || {
+        DedupedTable::from_items(dcx, opts, items, rlib_start, path, test_main)
+    }) else {
         return String::new();
     };
-    let decoded = if deduped.config.opts.use_thin_lto()
-        || partition::active_cache_dir(&deduped.config.opts).is_some()
-    {
-        deduped.reach_for_partitioned(dcx)
-    } else {
-        deduped.reach_and_decode(dcx)
-    };
+    let decoded = crate::profile::time("link.reach", || {
+        if deduped.config.opts.use_thin_lto()
+            || partition::active_cache_dir(&deduped.config.opts).is_some()
+        {
+            deduped.reach_for_partitioned(dcx)
+        } else {
+            deduped.reach_and_decode(dcx)
+        }
+    });
     decoded
         .run_lane(dcx)
         .finalize(dcx)
@@ -1422,6 +1691,7 @@ fn write_reports_and_sidecars(
     let opts = &program_state.config.opts;
     if !program_state.config.is_split() {
         if let (Some(report_path), Some(program)) = (&opts.link.optimization_report, printed) {
+            let parents = materialize_parents(&program_state.reachable, &program_state.parent_idx);
             crate::report::write(&crate::report::ReportInput {
                 dcx,
                 opts,
@@ -1432,7 +1702,7 @@ fn write_reports_and_sidecars(
                 synthesized_bytes: program.synthesized_bytes,
                 table: &program_state.table,
                 reachable: &program_state.reachable,
-                parents: &program_state.parents,
+                parents: &parents,
                 dedup: &program_state.dedup,
                 lane: Some(&program_state.lane_run),
             });
@@ -1618,13 +1888,14 @@ fn decode_reachable_bodies(
     }
 }
 
-/// Breadth-first search from the roots. Returns the reachable names and, for each, the item that
-/// first reached it.
-fn reach(
+/// Breadth-first search from the roots. Returns the reachable names and a compact parent-index
+/// vector (`NO_PARENT` for roots) so caller chains are only materialized into a `HashMap` when
+/// zombies or `--js-opt-report` actually inspect them.
+fn reach_indexed(
     dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
     opts: &Opts,
-) -> (Vec<JsName>, HashMap<JsName, JsName>) {
+) -> (Vec<JsName>, Vec<u32>) {
     let extra_roots = &opts.link.roots;
     for root in extra_roots {
         if !table.contains_key(root.as_str()) {
@@ -1634,15 +1905,75 @@ fn reach(
         }
     }
 
+    let extra_set: HashSet<&str> = extra_roots.iter().map(String::as_str).collect();
     let roots: Vec<JsName> = table
         .iter()
-        .filter(|(name, item)| {
-            item.linkage.is_root() || extra_roots.iter().any(|root| root == name.as_str())
-        })
+        .filter(|(name, item)| item.linkage.is_root() || extra_set.contains(name.as_str()))
         .map(|(name, _)| name.clone())
         .collect();
 
-    reach_from(table, &roots)
+    reach_from_indexed(table, &roots)
+}
+
+fn materialize_parents(reachable: &[JsName], parent_idx: &[u32]) -> HashMap<JsName, JsName> {
+    let mut parents = HashMap::with_capacity(parent_idx.len());
+    for (idx, &p_idx) in parent_idx.iter().enumerate() {
+        if p_idx != NO_PARENT {
+            parents.insert(reachable[idx].clone(), reachable[p_idx as usize].clone());
+        }
+    }
+    parents
+}
+
+/// Breadth-first search from `roots` returning compact parent indices (`NO_PARENT` for roots).
+///
+/// Tracks every seen identifier (both in-table items and non-table JS globals/locals) in a
+/// borrowed `HashSet<&str>` before probing `table`, cutting `BTreeMap` lookups and `JsName` clones
+/// by an order of magnitude on large programs.
+fn reach_from_indexed(
+    table: &BTreeMap<JsName, LinkItem>,
+    roots: &[JsName],
+) -> (Vec<JsName>, Vec<u32>) {
+    let mut queue: VecDeque<(&LinkItem, u32)> = VecDeque::new();
+    let mut seen: Vec<JsName> = Vec::new();
+    let mut parent_idx: Vec<u32> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+
+    for root in roots {
+        if let Some((key, item)) = table.get_key_value(root) {
+            if visited.insert(key.as_str()) {
+                let idx =
+                    u32::try_from(seen.len()).expect("invariant: reachable item count fits in u32");
+                seen.push(key.clone());
+                parent_idx.push(NO_PARENT);
+                queue.push_back((item, idx));
+            }
+        }
+    }
+
+    while let Some((item, cur_idx)) = queue.pop_front() {
+        for referenced in &item.refs {
+            // The intersection: an identifier that names no item is a local, a JS builtin or a
+            // property, and none of those keep anything alive. A namer-shaped name (its `$h` hash
+            // infix) that no item defines is a call the monomorphization collector proved
+            // unreachable and therefore never produced; `stub_missing` gives it a body that
+            // throws. Recording misses in `visited` avoids probing `table` repeatedly for
+            // ubiquitous JS globals like `Math` or `Object`.
+            if !visited.insert(referenced.as_str()) {
+                continue;
+            }
+            let Some((key, ref_item)) = table.get_key_value(referenced) else {
+                continue;
+            };
+            let next_idx =
+                u32::try_from(seen.len()).expect("invariant: reachable item count fits in u32");
+            seen.push(key.clone());
+            parent_idx.push(cur_idx);
+            queue.push_back((ref_item, next_idx));
+        }
+    }
+
+    (seen, parent_idx)
 }
 
 /// Breadth-first search from `roots`, which is what a chunk's contents are (see [`write_chunks`]).
@@ -1650,38 +1981,8 @@ fn reach_from(
     table: &BTreeMap<JsName, LinkItem>,
     roots: &[JsName],
 ) -> (Vec<JsName>, HashMap<JsName, JsName>) {
-    let mut queue: VecDeque<JsName> = VecDeque::new();
-    let mut seen: Vec<JsName> = Vec::new();
-    let mut in_set: std::collections::HashSet<JsName> = std::collections::HashSet::new();
-    let mut parents: HashMap<JsName, JsName> = HashMap::new();
-
-    for root in roots {
-        if table.contains_key(root) && in_set.insert(root.clone()) {
-            queue.push_back(root.clone());
-        }
-    }
-
-    while let Some(name) = queue.pop_front() {
-        seen.push(name.clone());
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        for referenced in &item.refs {
-            // The intersection: an identifier that names no item is a local, a JS builtin or a
-            // property, and none of those keep anything alive. A namer-shaped name (its `$h` hash
-            // infix) that no item defines is a call the monomorphization collector proved
-            // unreachable and therefore never produced; `stub_missing` gives it a body that
-            // throws. Either way there is nothing to walk into.
-            if !table.contains_key(referenced) {
-                continue;
-            }
-            if in_set.insert(referenced.clone()) {
-                parents.insert(referenced.clone(), name.clone());
-                queue.push_back(referenced.clone());
-            }
-        }
-    }
-
+    let (seen, parent_idx) = reach_from_indexed(table, roots);
+    let parents = materialize_parents(&seen, &parent_idx);
     (seen, parents)
 }
 
@@ -1698,16 +1999,22 @@ fn report_zombies(
     chunk: Option<&str>,
     reported: &mut BTreeSet<JsName>,
 ) {
-    // Deterministic order: `reachable` is discovery order, which depends on the BFS; sorting by
-    // name makes two runs of the same compilation report the same way.
-    let mut named: Vec<&JsName> = reachable.iter().collect();
-    named.sort();
+    // Filter to items carrying zombies before sorting so the common zero-zombie path skips
+    // sorting the entire reachable symbol table; sorting the survivors keeps reports deterministic.
+    let mut with_zombies: Vec<(&JsName, &LinkItem)> = reachable
+        .iter()
+        .filter_map(|name| {
+            let item = table.get(name)?;
+            (!item.zombies.is_empty()).then_some((name, item))
+        })
+        .collect();
+    if with_zombies.is_empty() {
+        return;
+    }
+    with_zombies.sort_by(|a, b| a.0.cmp(b.0));
 
-    for name in named {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if item.zombies.is_empty() || !reported.insert(name.clone()) {
+    for (name, item) in with_zombies {
+        if !reported.insert(name.clone()) {
             continue;
         }
         for zombie in &item.zombies {
@@ -1776,28 +2083,32 @@ pub(crate) fn order<'a>(
 
 /// [`order`], with each cycle among the bindings kept together as one [`Placed::Cycle`].
 fn layout<'a>(table: &'a BTreeMap<JsName, LinkItem>, reachable: &[JsName]) -> Vec<Placed<'a>> {
-    let members: std::collections::HashSet<&JsName> = reachable.iter().collect();
     let mut names: Vec<&JsName> = reachable.iter().collect();
-    names.sort();
+    names.sort_unstable();
 
-    let mut out: Vec<Placed<'a>> = Vec::with_capacity(names.len());
+    let mut imports: Vec<&'a LinkItem> = Vec::new();
+    let mut bindings: Vec<&'a LinkItem> = Vec::new();
+    let mut rest: Vec<&'a LinkItem> = Vec::with_capacity(names.len());
 
-    let mut imports: Vec<&LinkItem> = names
-        .iter()
-        .filter_map(|name| table.get(*name))
-        .filter(|item| item.kind == ItemKind::Import)
-        .collect();
-    imports.sort_by(|a, b| (&a.debug_path, &a.name).cmp(&(&b.debug_path, &b.name)));
-    out.extend(imports.into_iter().map(Placed::Item));
-
-    out.extend(statics::layout(table, &members, &names));
-    for name in &names {
-        if let Some(item) = table.get(*name) {
-            if !item.kind.is_binding() && item.kind != ItemKind::Import {
-                out.push(Placed::Item(item));
-            }
+    for name in names {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind == ItemKind::Import {
+            imports.push(item);
+        } else if item.kind.is_binding() {
+            bindings.push(item);
+        } else {
+            rest.push(item);
         }
     }
+
+    imports.sort_by(|a, b| (&a.debug_path, &a.name).cmp(&(&b.debug_path, &b.name)));
+
+    let mut out: Vec<Placed<'a>> = Vec::with_capacity(imports.len() + bindings.len() + rest.len());
+    out.extend(imports.into_iter().map(Placed::Item));
+    out.extend(statics::layout_bindings(&bindings));
+    out.extend(rest.into_iter().map(Placed::Item));
     out
 }
 

@@ -43,8 +43,11 @@ pub(super) enum JsPlace {
     FatSlice { ptr: String, elem_ty: TypeId },
     /// Dereferenced fat trait-object pointer `{ $p, $m }` (only valid for `&*d` / `&raw *d`).
     FatDyn(String),
-    /// Dereferenced shared `&str` (only valid for `&*s` / `&raw const *s`).
+    /// Dereferenced shared `&str` under `fat_str = false` (only valid for `&*s` / `&raw const *s`).
     ThinStr(String),
+    /// Dereferenced fat `{ $b, $o, $l }` `str` pointer (`&str` under `fat_str = true`, or
+    /// `*const str` / `*mut str` / `&mut str`).
+    FatStr { ptr: String, mutable: bool },
     /// Zero-sized place (`undefined`).
     Unit,
 }
@@ -157,7 +160,8 @@ fn walk_place_meta(
             }
             Projection::Deref => {
                 let ptr_expr = read_js_place(em, indent, &cur)?;
-                let peeled = table.peeled(cur_ty);
+                let ptr_ty = cur_ty;
+                let peeled = table.peeled(ptr_ty);
                 let (pointee, is_raw) = match table.get(peeled)?.kind {
                     TypeKind::Reference { pointee, .. } => (pointee, false),
                     TypeKind::RawPointer { pointee, .. } => (pointee, true),
@@ -169,7 +173,14 @@ fn walk_place_meta(
                 if table.is_zst(pointee) {
                     cur = JsPlace::Unit;
                 } else if value::is_str(table, pointee) {
-                    cur = JsPlace::ThinStr(ptr_expr);
+                    if super::is_fat_str_ptr(table, em.input.fat_str, ptr_ty) {
+                        cur = JsPlace::FatStr {
+                            ptr: ptr_expr,
+                            mutable: value::is_mutable_ptr(table, ptr_ty),
+                        };
+                    } else {
+                        cur = JsPlace::ThinStr(ptr_expr);
+                    }
                 } else if let Some(TypeKind::Slice(elem)) =
                     table.get(table.peeled(pointee)).map(|d| &d.kind)
                 {
@@ -405,9 +416,10 @@ pub(super) fn read_js_place(em: &mut Emitter<'_>, indent: &str, place: &JsPlace)
                 format!("__rt.read_byte({ptr})")
             }
         }
-        JsPlace::IndirectDeref(ptr) | JsPlace::FatSlice { ptr, .. } | JsPlace::ThinStr(ptr) => {
-            ptr.clone()
-        }
+        JsPlace::IndirectDeref(ptr)
+        | JsPlace::FatSlice { ptr, .. }
+        | JsPlace::ThinStr(ptr)
+        | JsPlace::FatStr { ptr, .. } => ptr.clone(),
         JsPlace::FatDyn(_) => return None,
         JsPlace::Unit => "undefined".to_owned(),
     })
@@ -479,7 +491,10 @@ pub(super) fn emit_write_js_place(
                 let _ = writeln!(em.out, "{indent}{rhs};");
             }
         }
-        JsPlace::FatSlice { .. } | JsPlace::FatDyn(_) | JsPlace::ThinStr(_) => return None,
+        JsPlace::FatSlice { .. }
+        | JsPlace::FatDyn(_)
+        | JsPlace::ThinStr(_)
+        | JsPlace::FatStr { .. } => return None,
     }
     Some(())
 }
@@ -489,6 +504,7 @@ pub(super) fn emit_borrow_place(
     em: &mut Emitter<'_>,
     indent: &str,
     place: &Place,
+    mutable: bool,
 ) -> Option<String> {
     let table = em.input.table;
     if table.is_zst(place.ty) {
@@ -496,7 +512,26 @@ pub(super) fn emit_borrow_place(
     }
     let js_place = walk_place(em, indent, place)?;
     match js_place {
-        JsPlace::ThinStr(expr) | JsPlace::FatDyn(expr) => Some(expr),
+        JsPlace::ThinStr(expr) => (!mutable).then_some(expr),
+        JsPlace::FatStr {
+            ptr,
+            mutable: src_mut,
+        } => {
+            if mutable {
+                em.record_rt();
+                if src_mut {
+                    Some(format!("__rt.byte_slice_ref({ptr})"))
+                } else {
+                    Some(format!("__rt.byte_slice_ref(__rt.detach_str_memo({ptr}))"))
+                }
+            } else if em.input.fat_str {
+                em.record_rt();
+                Some(format!("__rt.byte_slice_ref({ptr})"))
+            } else {
+                None
+            }
+        }
+        JsPlace::FatDyn(expr) => Some(expr),
         JsPlace::FatSlice { ptr, elem_ty } => {
             // In conservative `dev`, `needs_byte_slice_ref()` is always true: wrap `&[u8]`/`&[i8]`
             // slice reborrows/subslices in `__rt.byte_slice_ref`.
@@ -536,6 +571,7 @@ pub(super) fn emit_borrow_place(
                 JsPlace::FatSlice { .. }
                 | JsPlace::FatDyn(_)
                 | JsPlace::ThinStr(_)
+                | JsPlace::FatStr { .. }
                 | JsPlace::Unit => unreachable!(),
             }
         }
@@ -562,6 +598,17 @@ pub(super) fn emit_raw_ptr_place(
             }
             em.record_rt();
             Some(format!("__rt.bstr_bytes({expr})"))
+        }
+        JsPlace::FatStr {
+            ptr,
+            mutable: src_mut,
+        } => {
+            if mutable && !src_mut {
+                em.record_rt();
+                Some(format!("__rt.detach_str_memo({ptr})"))
+            } else {
+                Some(ptr)
+            }
         }
         JsPlace::FatSlice { ptr, .. }
         | JsPlace::FatDyn(ptr)
@@ -874,6 +921,15 @@ pub(super) fn emit_constant(
 }
 
 pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
+    if em.input.fat_str {
+        em.record_rt();
+        let encoded = crate::lower::bstr::byte_string(text);
+        let mut out = String::with_capacity(encoded.len() + 18);
+        out.push_str("__rt.bstr_bytes(");
+        write_quoted_bstr(&mut out, &encoded);
+        out.push(')');
+        return out;
+    }
     if text.len() >= HOIST_STRING_BYTES {
         let s_name = hoisted_name("s", text);
         if em.summary_deps().iter().any(|d| d.as_str() == s_name) {
@@ -1043,18 +1099,24 @@ fn emit_const_tree(
             }
             GlobalReference::Type(_) => Some(offset.to_string()),
         },
-        ConstTree::Reference(inner) => {
-            let TypeKind::Reference { pointee, .. } = desc.kind else {
-                return None;
-            };
-            if value::is_str(table, pointee) {
-                emit_const_tree(em, inner, ty, depth + 1)
-            } else if table.is_zst(pointee) {
-                Some("undefined".to_owned())
-            } else {
-                None
+        ConstTree::Reference(inner) => match desc.kind {
+            TypeKind::Reference { pointee, .. } => {
+                if value::is_str(table, pointee) {
+                    emit_const_tree(em, inner, ty, depth + 1)
+                } else if table.is_zst(pointee) {
+                    Some("undefined".to_owned())
+                } else {
+                    None
+                }
             }
-        }
+            TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            } if em.input.fat_str && value::is_str(table, pointee) => {
+                emit_const_tree(em, inner, ty, depth + 1)
+            }
+            _ => None,
+        },
         ConstTree::Slice(elems) if elems.is_empty() => Some("{ $b: [], $o: 0, $l: 0 }".to_owned()),
         _ => None,
     }
@@ -1351,10 +1413,10 @@ pub(super) fn emit_rvalue(
             }
         }
         Rvalue::Reference { kind, place } => {
-            let _ = matches!(kind, BorrowKind::Mutable | BorrowKind::TwoPhase);
-            emit_borrow_place(em, indent, place)
+            let mutable = matches!(kind, BorrowKind::Mutable | BorrowKind::TwoPhase);
+            emit_borrow_place(em, indent, place, mutable)
         }
-        Rvalue::Reborrow { place, .. } => emit_borrow_place(em, indent, place),
+        Rvalue::Reborrow { mutable, place } => emit_borrow_place(em, indent, place, *mutable),
         Rvalue::Cast {
             kind,
             value: op,
@@ -1379,14 +1441,17 @@ pub(super) fn emit_rvalue(
                     }
                 }
                 UnaryOp::PtrMetadata => {
-                    let peeled = table.peeled(operand.ty);
-                    let TypeKind::Reference { pointee, .. } = table.get(peeled)?.kind else {
-                        return None;
-                    };
+                    let pointee = value::pointee_of(table, operand.ty)?;
                     let pt = table.peeled(pointee);
                     match &table.get(pt)?.kind {
                         TypeKind::Slice(_) => Some(format!("({v}).$l")),
-                        TypeKind::Str => Some(format!("({v}).length")),
+                        TypeKind::Str => {
+                            if super::is_fat_str_ptr(table, em.input.fat_str, operand.ty) {
+                                Some(format!("({v}).$l"))
+                            } else {
+                                Some(format!("({v}).length"))
+                            }
+                        }
                         _ => Some("undefined".to_owned()),
                     }
                 }
@@ -1502,14 +1567,34 @@ fn scalar_view_kind(table: &TypeTable, ty: TypeId) -> Option<String> {
     }
 }
 
+fn emit_fat_str_cast(
+    em: &mut Emitter<'_>,
+    indent: &str,
+    from_ty: TypeId,
+    to_ty: TypeId,
+    v: String,
+) -> Option<String> {
+    match super::classify_fat_str_cast(em.input.table, em.input.fat_str, from_ty, to_ty)? {
+        super::FatStrCast::Identity => Some(v),
+        super::FatStrCast::DataSlot => {
+            let p = materialize_if_needed(em, indent, v);
+            Some(format!("{{ $b: {p}.$b, $o: {p}.$o }}"))
+        }
+    }
+}
+
 fn emit_ptr_to_ptr(
     em: &mut Emitter<'_>,
+    indent: &str,
     from_ty: TypeId,
     to_ty: TypeId,
     mut v: String,
     from_is_ref_in_transmute: bool,
 ) -> Option<String> {
     let table = em.input.table;
+    if super::is_any_str_ptr(table, from_ty) || super::is_any_str_ptr(table, to_ty) {
+        return emit_fat_str_cast(em, indent, from_ty, to_ty, v);
+    }
     let (Some(from_pt), Some(to_pt)) = (
         value::pointee_of(table, from_ty),
         value::pointee_of(table, to_ty),
@@ -1616,6 +1701,9 @@ fn emit_transmute(
         }
         return Some("undefined".to_owned());
     }
+    if super::is_any_str_ptr(table, from) || super::is_any_str_ptr(table, to) {
+        return emit_fat_str_cast(em, indent, from, to, v);
+    }
     if let (Some((_, fb)), Some((ts, tb))) = (table.int_info(from), table.int_info(to)) {
         if fb == tb {
             return Some(mask_expr(em, table.int_repr(to), ts, tb, v));
@@ -1708,7 +1796,7 @@ fn emit_transmute(
     if from_is_ref && to_is_ref && from_shape == to_shape {
         return Some(v);
     }
-    let out = emit_ptr_to_ptr(em, from, to, v, from_is_ref)?;
+    let out = emit_ptr_to_ptr(em, indent, from, to, v, from_is_ref)?;
     if to_is_ref {
         // Wrap raw byte slice -> `&[u8]`/`&[i8]` under conservative `dev` `needs_byte_slice_ref`.
         if let Some(TypeKind::Slice(elem)) = value::kind(table, to_shape) {
@@ -1795,7 +1883,7 @@ fn emit_cast(
         }
         CastKind::PtrToPtr => {
             let v = emit_operand(em, indent, operand)?;
-            emit_ptr_to_ptr(em, from_ty, to_ty, v, false)
+            emit_ptr_to_ptr(em, indent, from_ty, to_ty, v, false)
         }
         CastKind::Transmute => {
             let v = emit_operand(em, indent, operand)?;

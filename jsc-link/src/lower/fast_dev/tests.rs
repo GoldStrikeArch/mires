@@ -827,7 +827,21 @@ fn run_both_ex(
         let empty = BTreeSet::new();
         let _ = crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, &empty);
     }
-    let (ref_js, _) = jsast::render_item_mapped(
+    let mut ref_prefix = String::new();
+    for (const_name, expr) in &lowered.hoisted_consts {
+        let decl = jsast::const_(const_name.as_str(), expr.clone());
+        let (cjs, _) = jsast::render_item_mapped(
+            &decl,
+            ItemKind::Const,
+            const_name.as_str(),
+            None,
+            &[],
+            false,
+            opts,
+        );
+        ref_prefix.push_str(&cjs);
+    }
+    let (mut ref_js, _) = jsast::render_item_mapped(
         &lowered.decl,
         ItemKind::Fn,
         &format!("crate::{name}"),
@@ -836,6 +850,10 @@ fn run_both_ex(
         opts.link.comments,
         opts,
     );
+    if !ref_prefix.is_empty() {
+        ref_prefix.push_str(&ref_js);
+        ref_js = ref_prefix;
+    }
     (fast, ref_js)
 }
 
@@ -3075,21 +3093,205 @@ fn fail_closed_fallbacks() {
     );
     assert_fallback(&interns, &proto_fn, &opts, false, "__proto__ field");
 
-    // 11. fat_str = true with &str
-    let str_fn = make_fn(
-        vec![REF_STR],
-        REF_STR,
+    // 11. Unsupported str constructs under fat_str = true (and *const str -> *mut str under both):
+    //     &mut str, const->mut str casts (needing detach_str_memo), unsupported str pointer casts,
+    //     fat-pointer BinaryOp::Eq, and Callee::Runtime receiving &str (needing host::crossing).
+    let ref_mut_str = TypeId(504);
+    let raw_const_str = TypeId(505);
+    let raw_mut_str = TypeId(506);
+    let ref_mut_slice_u8 = TypeId(507);
+    let raw_u32 = TypeId(508);
+    interns
+        .types
+        .insert(ref_desc(ref_mut_str, STR, true, PointerForm::FatSlice));
+    let mut rcs = desc(
+        raw_const_str,
+        TypeKind::RawPointer {
+            pointee: STR,
+            mutable: false,
+        },
+        8,
+    );
+    rcs.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(rcs);
+    let mut rms = desc(
+        raw_mut_str,
+        TypeKind::RawPointer {
+            pointee: STR,
+            mutable: true,
+        },
+        8,
+    );
+    rms.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(rms);
+    interns.types.insert(ref_desc(
+        ref_mut_slice_u8,
+        SLICE_U8,
+        true,
+        PointerForm::FatSlice,
+    ));
+    let mut ru32 = desc(
+        raw_u32,
+        TypeKind::RawPointer {
+            pointee: U32,
+            mutable: false,
+        },
+        4,
+    );
+    ru32.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ru32);
+
+    let mut_str_fn = make_fn(
+        vec![ref_mut_str],
+        ref_mut_str,
         vec![],
         vec![BasicBlock {
             cleanup: false,
             statements: vec![stmt_assign(
-                pl(0, REF_STR),
-                Rvalue::Use(op_copy(1, REF_STR)),
+                pl(0, ref_mut_str),
+                Rvalue::Use(op_copy(1, ref_mut_str)),
             )],
             terminator: Terminator::Return,
         }],
     );
-    assert_fallback(&interns, &str_fn, &opts, true, "fat_str with &str");
+    assert_fallback(&interns, &mut_str_fn, &opts, true, "fat_str with &mut str");
+
+    let str_to_mut_raw = make_fn(
+        vec![raw_const_str],
+        raw_mut_str,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, raw_mut_str),
+                Rvalue::Cast {
+                    kind: CastKind::PtrToPtr,
+                    value: op_copy(1, raw_const_str),
+                    result: raw_mut_str,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &str_to_mut_raw,
+        &opts,
+        true,
+        "fat_str *const str -> *mut str PtrToPtr",
+    );
+    assert_fallback(
+        &interns,
+        &str_to_mut_raw,
+        &opts,
+        false,
+        "bstr *const str -> *mut str PtrToPtr",
+    );
+
+    let str_to_mut_bytes = make_fn(
+        vec![REF_STR],
+        ref_mut_slice_u8,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, ref_mut_slice_u8),
+                Rvalue::Cast {
+                    kind: CastKind::Transmute,
+                    value: op_copy(1, REF_STR),
+                    result: ref_mut_slice_u8,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &str_to_mut_bytes,
+        &opts,
+        true,
+        "fat_str &str -> &mut [u8] Transmute",
+    );
+
+    let str_to_u32_ptr = make_fn(
+        vec![REF_STR],
+        raw_u32,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, raw_u32),
+                Rvalue::Cast {
+                    kind: CastKind::PtrToPtr,
+                    value: op_copy(1, REF_STR),
+                    result: raw_u32,
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &str_to_u32_ptr,
+        &opts,
+        true,
+        "fat_str &str -> *const u32 PtrToPtr",
+    );
+
+    let str_ptr_eq = make_fn(
+        vec![raw_const_str, raw_const_str],
+        BOOL,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![stmt_assign(
+                pl(0, BOOL),
+                Rvalue::Binary {
+                    op: BinaryOp::Eq,
+                    left: op_copy(1, raw_const_str),
+                    right: op_copy(2, raw_const_str),
+                },
+            )],
+            terminator: Terminator::Return,
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &str_ptr_eq,
+        &opts,
+        true,
+        "fat_str *const str BinaryOp::Eq",
+    );
+
+    let rt_log = interns.intern_str("js_abort");
+    let rt_with_str = make_fn(
+        vec![REF_STR],
+        UNIT,
+        vec![],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![],
+            terminator: Terminator::Call(Call {
+                callee: Callee::Runtime {
+                    member: rt_log,
+                    sysroot: false,
+                },
+                semantic: CallSemantic::Ordinary,
+                arguments: vec![op_copy(1, REF_STR)],
+                destination: pl(0, UNIT),
+                target: None,
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::NotTracked,
+            }),
+        }],
+    );
+    assert_fallback(
+        &interns,
+        &rt_with_str,
+        &opts,
+        true,
+        "fat_str Callee::Runtime with &str",
+    );
 
     // 12. Unsupported Callee::Intrinsic and non-dyn Callee::Virtual
     let intr_name = interns.intern_str("copy_nonoverlapping");
@@ -5984,5 +6186,1023 @@ if (cloned._0._0.x !== 10) {
   throw new Error("deep clone aliased inner struct field");
 }
 "#,
+    );
+}
+
+#[test]
+fn diff_fat_str_parity() {
+    let mut interns = build_world();
+    let opts = dev_opts();
+    let bb = rcgjs_object::jir::semantic::BlockId;
+
+    let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
+        let size = if form == PointerForm::FatSlice { 8 } else { 4 };
+        let mut d = desc(id, TypeKind::RawPointer { pointee, mutable }, size);
+        d.js.pointer_form = Some(form);
+        d
+    };
+
+    let ref_ref_str = TypeId(710);
+    let raw_str = TypeId(711);
+    let raw_mut_str = TypeId(712);
+    let raw_slice_u8 = TypeId(713);
+    let raw_u8 = TypeId(714);
+    let raw_unit = TypeId(715);
+    let str_holder = TypeId(716);
+    let opt_str = TypeId(717);
+    let res_str_i32 = TypeId(718);
+    let tuple_pair_str = TypeId(719);
+
+    interns
+        .types
+        .insert(ref_desc(ref_ref_str, REF_STR, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_str, STR, false, PointerForm::FatSlice));
+    interns
+        .types
+        .insert(raw_desc(raw_mut_str, STR, true, PointerForm::FatSlice));
+    interns.types.insert(raw_desc(
+        raw_slice_u8,
+        SLICE_U8,
+        false,
+        PointerForm::FatSlice,
+    ));
+    interns
+        .types
+        .insert(raw_desc(raw_u8, U8, false, PointerForm::Slot));
+    interns
+        .types
+        .insert(raw_desc(raw_unit, UNIT, false, PointerForm::Thin));
+
+    // Struct StrHolder { text: &str, count: u32 }
+    let s_holder = interns.intern_str("StrHolder");
+    let s_text = interns.intern_str("text");
+    let s_count = interns.intern_str("count");
+    let holder_fields = vec![
+        fd(FieldKey::Name(s_text), REF_STR),
+        FieldDescriptor {
+            key: FieldKey::Name(s_count),
+            ty: U32,
+            offset: 4,
+        },
+    ];
+    let mut holder_desc = desc(
+        str_holder,
+        TypeKind::Adt {
+            def: dummy_def(716),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_holder,
+                fields: holder_fields.clone(),
+            },
+        },
+        8,
+    );
+    holder_desc.name = Some(s_holder);
+    holder_desc.js.is_indirect = true;
+    holder_desc.js.needs_clone = true;
+    holder_desc.js.fields = holder_fields;
+    interns.types.insert(holder_desc);
+
+    // Option<&str> (Tag { fieldless: false } in dev)
+    let s_opt = interns.intern_str("Option");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let mut opt_str_desc = desc(
+        opt_str,
+        TypeKind::Adt {
+            def: dummy_def(717),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_none, vec![], 0),
+                    vd(s_some, vec![fd(FieldKey::Name(s_f0), REF_STR)], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        8,
+    );
+    opt_str_desc.name = Some(s_opt);
+    opt_str_desc.js.is_indirect = true;
+    opt_str_desc.js.needs_clone = true;
+    opt_str_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_str_desc);
+
+    // Result<&str, i32>
+    let s_res = interns.intern_str("Result");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let mut res_str_desc = desc(
+        res_str_i32,
+        TypeKind::Adt {
+            def: dummy_def(718),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    vd(s_ok, vec![fd(FieldKey::Name(s_f0), REF_STR)], 0),
+                    vd(s_err, vec![fd(FieldKey::Name(s_f0), I32)], 1),
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+        },
+        8,
+    );
+    res_str_desc.name = Some(s_res);
+    res_str_desc.js.is_indirect = true;
+    res_str_desc.js.needs_clone = true;
+    res_str_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res_str_desc);
+
+    let mut tup_desc = desc(tuple_pair_str, TypeKind::Tuple(vec![REF_STR, USIZE]), 8);
+    tup_desc.js.is_indirect = true;
+    tup_desc.js.needs_clone = true;
+    interns.types.insert(tup_desc);
+
+    // 1. &str param/return, bare-borrowed &&str boxing, CopyForDeref, PtrMetadata (.$l)
+    let param_box_len = make_fn(
+        vec![REF_STR],
+        tuple_pair_str,
+        vec![ref_ref_str, REF_STR, USIZE],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(2, ref_ref_str),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared,
+                        place: pl(1, REF_STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(3, REF_STR),
+                    Rvalue::CopyForDeref(pl_proj(2, vec![Projection::Deref], REF_STR)),
+                ),
+                stmt_assign(
+                    pl(4, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(3, REF_STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, tuple_pair_str),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        result: tuple_pair_str,
+                        operands: vec![op_copy(3, REF_STR), op_copy(4, USIZE)],
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_param_box_len",
+        &param_box_len,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![],
+    );
+    assert!(
+        fast.js.contains(".$l") && !fast.js.contains(".length"),
+        "fat_str PtrMetadata must read .$l, not .length:\n{}",
+        fast.js
+    );
+    run_node_diff(
+        "fat_param_box_len",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_bytes("hello"));
+check({ $b: new Uint8Array([97, 98, 99, 100, 101]), $o: 1, $l: 3 });
+const out = fast_fn({ $b: new Uint8Array([104, 105, 33]), $o: 1, $l: 2 });
+if (out[1] !== 2) throw new Error("expected slice len 2, got " + out[1]);
+"#,
+    );
+
+    // 2. String literals (empty, ASCII, non-ASCII UTF-8, long >= 32 bytes with s$h* in deps,
+    //    ConstTree::Reference(ConstTree::Str) at &str and *const str)
+    let empty_id = interns.intern_str("");
+    let utf8_id = interns.intern_str("hi🦀");
+    let long_ascii = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let long_utf8 = "héllo_world_with_non_ascii_🦀_padding_12345";
+    let long_ascii_id = interns.intern_str(long_ascii);
+    let long_utf8_id = interns.intern_str(long_utf8);
+    let s_ascii_hoist = JsName::new(crate::lower::js::constant::hoisted_name("s", long_ascii));
+    let s_utf8_hoist = JsName::new(crate::lower::js::constant::hoisted_name("s", long_utf8));
+
+    let lit_fn = make_fn(
+        vec![I32],
+        REF_STR,
+        vec![raw_str],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![(0, bb(1)), (1, bb(2)), (2, bb(3)), (3, bb(4))],
+                    otherwise: bb(5),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(empty_id)),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::Memory(ConstTree::Reference(
+                            Box::new(ConstTree::Str(utf8_id)),
+                        ))),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(long_ascii_id)),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(long_utf8_id)),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(2, raw_str),
+                        Rvalue::Use(Operand {
+                            ty: raw_str,
+                            kind: OperandKind::Constant(Constant::Memory(ConstTree::Reference(
+                                Box::new(ConstTree::Str(utf8_id)),
+                            ))),
+                        }),
+                    ),
+                    stmt_assign(
+                        pl(0, REF_STR),
+                        Rvalue::Cast {
+                            kind: CastKind::Transmute,
+                            value: op_copy(2, raw_str),
+                            result: REF_STR,
+                        },
+                    ),
+                ],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_str_literals",
+        &lit_fn,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![s_ascii_hoist.clone(), s_utf8_hoist.clone()],
+    );
+    assert!(fast.refs.contains("__rt"));
+    assert!(
+        !fast.refs.contains(s_ascii_hoist.as_str()) && !fast.refs.contains(s_utf8_hoist.as_str()),
+        "fat_str must never reference s$h* string constants:\n{}",
+        fast.js
+    );
+    run_node_diff(
+        "fat_str_literals",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+for (const m of [0, 1, 2, 3, 4]) {
+  check(m);
+}
+const crab = fast_fn(1);
+if (!(crab.$b instanceof Uint8Array) || crab.$o !== 0 || crab.$l !== 6) {
+  throw new Error("expected 6-byte UTF-8 Uint8Array fat slice for hi🦀");
+}
+if (crab.$b[2] !== 0xf0 || crab.$b[3] !== 0x9f || crab.$b[4] !== 0xa6 || crab.$b[5] !== 0x80) {
+  throw new Error("wrong UTF-8 bytes for 🦀");
+}
+"#,
+    );
+
+    // 3. Reborrows (&*s, &raw const *s, &*raw_str, &raw const *raw_str) + PtrMetadata on *const str
+    let reborrow_fn = make_fn(
+        vec![REF_STR, raw_str],
+        tuple_pair_str,
+        vec![REF_STR, raw_str, REF_STR, raw_str, USIZE, USIZE, USIZE],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(3, REF_STR),
+                    Rvalue::Reborrow {
+                        mutable: false,
+                        place: pl_proj(1, vec![Projection::Deref], STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(4, raw_str),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(3, vec![Projection::Deref], STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(5, REF_STR),
+                    Rvalue::Reference {
+                        kind: BorrowKind::Shared,
+                        place: pl_proj(2, vec![Projection::Deref], STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(6, raw_str),
+                    Rvalue::RawPointer {
+                        kind: RawPointerKind::Const,
+                        place: pl_proj(2, vec![Projection::Deref], STR),
+                    },
+                ),
+                stmt_assign(
+                    pl(7, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(4, raw_str),
+                    },
+                ),
+                stmt_assign(
+                    pl(8, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(6, raw_str),
+                    },
+                ),
+                stmt_assign(
+                    pl(9, USIZE),
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: op_copy(7, USIZE),
+                        right: op_copy(8, USIZE),
+                    },
+                ),
+                stmt_assign(
+                    pl(0, tuple_pair_str),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        result: tuple_pair_str,
+                        operands: vec![op_copy(5, REF_STR), op_copy(9, USIZE)],
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_str_reborrows",
+        &reborrow_fn,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![],
+    );
+    assert!(
+        !fast.js.contains("__rt.bstr_bytes("),
+        "&raw const *s under fat_str must be identity, not __rt.bstr_bytes:\n{}",
+        fast.js
+    );
+    assert!(
+        fast.js.contains("__rt.byte_slice_ref("),
+        "&*s under fat_str must call __rt.byte_slice_ref in conservative dev:\n{}",
+        fast.js
+    );
+    run_node_diff(
+        "fat_str_reborrows",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(__rt.bstr_bytes("abc"), __rt.bstr_bytes("hello"));
+check({ $b: [65, 66, 67, 68], $o: 1, $l: 2 }, { $b: [88, 89], $o: 0, $l: 2 });
+"#,
+    );
+
+    // 4. Struct containing &str, Option<&str> (None scalar, Some(s), Some("lit") const variant,
+    //    copy/clone), and Result<&str, i32>
+    let adt_fn = make_fn(
+        vec![I32, REF_STR],
+        opt_str,
+        vec![str_holder, str_holder, opt_str, res_str_i32, U8],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    stmt_assign(
+                        pl(3, str_holder),
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: dummy_def(716),
+                                variant: 0,
+                                active_field: None,
+                            },
+                            result: str_holder,
+                            operands: vec![op_copy(2, REF_STR), op_scalar(7, U32)],
+                        },
+                    ),
+                    stmt_assign(pl(4, str_holder), Rvalue::Use(op_copy(3, str_holder))),
+                    stmt_assign(
+                        pl(5, opt_str),
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: dummy_def(717),
+                                variant: 1,
+                                active_field: None,
+                            },
+                            result: opt_str,
+                            operands: vec![Operand {
+                                ty: REF_STR,
+                                kind: OperandKind::Copy(pl_proj(
+                                    4,
+                                    vec![Projection::Field {
+                                        field: 0,
+                                        ty: REF_STR,
+                                    }],
+                                    REF_STR,
+                                )),
+                            }],
+                        },
+                    ),
+                    stmt_assign(
+                        pl(6, res_str_i32),
+                        Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: dummy_def(718),
+                                variant: 0,
+                                active_field: None,
+                            },
+                            result: res_str_i32,
+                            operands: vec![Operand {
+                                ty: REF_STR,
+                                kind: OperandKind::Copy(pl_proj(
+                                    5,
+                                    vec![
+                                        Projection::Downcast { variant: 1 },
+                                        Projection::Field {
+                                            field: 0,
+                                            ty: REF_STR,
+                                        },
+                                    ],
+                                    REF_STR,
+                                )),
+                            }],
+                        },
+                    ),
+                    stmt_assign(pl(7, U8), Rvalue::Discriminant(pl(6, res_str_i32))),
+                ],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![(0, bb(1)), (1, bb(2))],
+                    otherwise: bb(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, opt_str),
+                    Rvalue::Use(Operand {
+                        ty: opt_str,
+                        kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 1 }),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, opt_str),
+                    Rvalue::Use(op_copy(5, opt_str)),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, opt_str),
+                    Rvalue::Use(Operand {
+                        ty: opt_str,
+                        kind: OperandKind::Constant(Constant::Memory(ConstTree::Variant {
+                            variant: 1,
+                            fields: vec![ConstTree::Str(utf8_id)],
+                        })),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both("fat_str_adts", &adt_fn, &interns, None, &opts, true, vec![]);
+    run_node_diff(
+        "fat_str_adts",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+check(0, __rt.bstr_bytes("abc"));
+check(1, __rt.bstr_bytes("hi\xf0\x9f\xa6\x80"));
+check(2, __rt.bstr_bytes("ignored"));
+"#,
+    );
+
+    // 5. Casts & Transmutes under fat_str = true:
+    //    &str -> &[u8] -> &str, &str -> *const str -> *const [u8], *const str -> *const u8
+    //    (both simple ident and non-ident field access), &str -> *const (), Subtype &str -> &str,
+    //    PointerCoercion *mut str -> *const str.
+    let casts_ret = TypeId(720);
+    let mut casts_ret_desc = desc(
+        casts_ret,
+        TypeKind::Tuple(vec![REF_STR, raw_u8, raw_u8, raw_unit, raw_str]),
+        28,
+    );
+    casts_ret_desc.js.is_indirect = true;
+    casts_ret_desc.js.needs_clone = true;
+    interns.types.insert(casts_ret_desc);
+
+    let casts_fn = make_fn(
+        vec![REF_STR, raw_mut_str, str_holder],
+        casts_ret,
+        vec![
+            REF_SLICE_U8,
+            REF_STR,
+            raw_str,
+            raw_slice_u8,
+            raw_u8,
+            raw_u8,
+            raw_unit,
+            raw_str,
+            REF_STR,
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(4, REF_SLICE_U8),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(1, REF_STR),
+                        result: REF_SLICE_U8,
+                    },
+                ),
+                stmt_assign(
+                    pl(5, REF_STR),
+                    Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: op_copy(4, REF_SLICE_U8),
+                        result: REF_STR,
+                    },
+                ),
+                stmt_assign(
+                    pl(12, REF_STR),
+                    Rvalue::Cast {
+                        kind: CastKind::Subtype,
+                        value: op_copy(5, REF_STR),
+                        result: REF_STR,
+                    },
+                ),
+                stmt_assign(
+                    pl(6, raw_str),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(12, REF_STR),
+                        result: raw_str,
+                    },
+                ),
+                stmt_assign(
+                    pl(7, raw_slice_u8),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(6, raw_str),
+                        result: raw_slice_u8,
+                    },
+                ),
+                stmt_assign(
+                    pl(8, raw_u8),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(6, raw_str),
+                        result: raw_u8,
+                    },
+                ),
+                stmt_assign(
+                    pl(9, raw_u8),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: Operand {
+                            ty: REF_STR,
+                            kind: OperandKind::Copy(pl_proj(
+                                3,
+                                vec![Projection::Field {
+                                    field: 0,
+                                    ty: REF_STR,
+                                }],
+                                REF_STR,
+                            )),
+                        },
+                        result: raw_u8,
+                    },
+                ),
+                stmt_assign(
+                    pl(10, raw_unit),
+                    Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: op_copy(12, REF_STR),
+                        result: raw_unit,
+                    },
+                ),
+                stmt_assign(
+                    pl(11, raw_str),
+                    Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: op_copy(2, raw_mut_str),
+                        result: raw_str,
+                    },
+                ),
+                stmt_assign(
+                    pl(0, casts_ret),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        result: casts_ret,
+                        operands: vec![
+                            op_copy(12, REF_STR),
+                            op_copy(8, raw_u8),
+                            op_copy(9, raw_u8),
+                            op_copy(10, raw_unit),
+                            op_copy(11, raw_str),
+                        ],
+                    },
+                ),
+            ],
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_str_casts",
+        &casts_fn,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![],
+    );
+    run_node_diff(
+        "fat_str_casts",
+        &fast.js,
+        &ref_js,
+        "",
+        r#"
+const s1 = { $b: new Uint8Array([104, 105, 33]), $o: 1, $l: 2 };
+const s2 = __rt.bstr_bytes("world");
+const h = { text: { $b: new Uint8Array([65, 66, 67]), $o: 2, $l: 1 }, count: 3 };
+check(s1, s2, h);
+"#,
+    );
+
+    // 6a. Location { file: &str, line, col } in Assert + caller_location under fat_str = true
+    //     (ASCII & non-ASCII; even with loc$h* in summary.deps, must NOT reference loc$h*!).
+    let ascii_file = interns.intern_str("src/fat.rs");
+    let utf8_file = interns.intern_str("src/🦀.rs");
+    let f_ascii = interns.intern_source_fact(SourceFact {
+        file: ascii_file,
+        line: 42,
+        col: 6,
+    });
+    let f_utf8 = interns.intern_source_fact(SourceFact {
+        file: utf8_file,
+        line: 7,
+        col: 0,
+    });
+    let loc_hoisted = JsName::new(crate::lower::js::constant::hoisted_name(
+        "loc",
+        "loc\u{1}src/fat.rs\u{1}42\u{1}7",
+    ));
+    let panic_div =
+        JsName::new("core$panicking$panic_const_div_by_zero$h2222222222222222".to_owned());
+    let intr_caller_loc = interns.intern_str("caller_location");
+
+    let loc_assert_fn = make_fn(
+        vec![BOOL],
+        LOCATION,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Assert {
+                    condition: op_copy(1, BOOL),
+                    expected: true,
+                    message: AssertMessage::DivisionByZero(op_scalar(0, I32)),
+                    target: bb(1),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(f_ascii),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: intr_caller_loc,
+                        types: vec![],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, LOCATION),
+                    target: Some(bb(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(f_utf8),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_str_location",
+        &loc_assert_fn,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![panic_div.clone(), loc_hoisted.clone()],
+    );
+    assert!(
+        !fast.refs.contains(loc_hoisted.as_str()),
+        "fat_str with &str Location must NOT reference loc$h*:\n{}",
+        fast.js
+    );
+    assert!(fast.refs.contains("__rt"));
+    assert!(fast.refs.contains(panic_div.as_str()));
+    run_node_diff(
+        "fat_str_location",
+        &fast.js,
+        &ref_js,
+        r#"
+function core$panicking$panic_const_div_by_zero$h2222222222222222(loc) { throw { kind: "div0", loc }; }
+"#,
+        r#"
+check(true);
+let fe, re;
+try { fast_fn(false); } catch (e) { fe = e; }
+try { ref_fn(false); } catch (e) { re = e; }
+if (!deepEq(fe, re)) {
+  throw new Error(`fat_str Location panic mismatch: ${JSON.stringify(fe)} vs ${JSON.stringify(re)}`);
+}
+const okLoc = fast_fn(true);
+if (!(okLoc.file.$b instanceof Uint8Array) || okLoc.line !== 7 || okLoc.col !== 1) {
+  throw new Error("expected fat slice file in Location");
+}
+"#,
+    );
+
+    // 6b. Location { filename: *const str, line, col } (`file_is_mut_str = true`, real core shape):
+    //     uses hoisted loc$h* when in summary.deps, and inline __rt.bstr_bytes when not.
+    let mut loc_mut_interns = Interns::default();
+    let mut str_d2 = desc(STR, TypeKind::Str, 0);
+    str_d2.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
+    loc_mut_interns.types.insert(str_d2);
+    loc_mut_interns.types.insert(desc(BOOL, TypeKind::Bool, 1));
+    loc_mut_interns
+        .types
+        .insert(int_desc(U32, false, IntWidth::W32));
+    loc_mut_interns
+        .types
+        .insert(raw_desc(raw_str, STR, false, PointerForm::FatSlice));
+    let s_loc2 = loc_mut_interns.intern_str("core::panic::Location");
+    let s_loc2_short = loc_mut_interns.intern_str("Location");
+    let s_filename = loc_mut_interns.intern_str("filename");
+    let s_line2 = loc_mut_interns.intern_str("line");
+    let s_col2 = loc_mut_interns.intern_str("col");
+    let loc2_fields = vec![
+        fd(FieldKey::Name(s_filename), raw_str),
+        FieldDescriptor {
+            key: FieldKey::Name(s_line2),
+            ty: U32,
+            offset: 8,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(s_col2),
+            ty: U32,
+            offset: 12,
+        },
+    ];
+    let mut loc2 = desc(
+        LOCATION,
+        TypeKind::Adt {
+            def: dummy_def(730),
+            args: vec![],
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: s_loc2_short,
+                fields: loc2_fields.clone(),
+            },
+        },
+        16,
+    );
+    loc2.name = Some(s_loc2);
+    loc2.js.is_indirect = true;
+    loc2.js.fields = loc2_fields;
+    loc_mut_interns.types.insert(loc2);
+    let f2_file = loc_mut_interns.intern_str("src/core_loc.rs");
+    let f2_fact = loc_mut_interns.intern_source_fact(SourceFact {
+        file: f2_file,
+        line: 99,
+        col: 4,
+    });
+    let intr_cl2 = loc_mut_interns.intern_str("caller_location");
+    let loc2_hoisted = JsName::new(crate::lower::js::constant::hoisted_name(
+        "loc",
+        "loc\u{1}src/core_loc.rs\u{1}99\u{1}5",
+    ));
+    let loc2_fn = make_fn(
+        vec![],
+        LOCATION,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: intr_cl2,
+                        types: vec![],
+                        fallback: None,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, LOCATION),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(f2_fact),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast_hoist, ref_hoist) = run_both(
+        "fat_loc_mut_hoisted",
+        &loc2_fn,
+        &loc_mut_interns,
+        None,
+        &opts,
+        true,
+        vec![loc2_hoisted.clone()],
+    );
+    assert!(
+        fast_hoist.refs.contains(loc2_hoisted.as_str()),
+        "file_is_mut_str Location should reuse hoisted loc$h*:\n{}",
+        fast_hoist.js
+    );
+    run_node_diff(
+        "fat_loc_mut_hoisted",
+        &fast_hoist.js,
+        &ref_hoist,
+        &format!(
+            "const {} = {{ filename: __rt.bstr_bytes(\"src/core_loc.rs\"), line: 99, col: 5 }};",
+            loc2_hoisted.as_str()
+        ),
+        "check();",
+    );
+    let (fast_inline, ref_inline) = run_both(
+        "fat_loc_mut_inline",
+        &loc2_fn,
+        &loc_mut_interns,
+        None,
+        &opts,
+        true,
+        vec![],
+    );
+    assert!(fast_inline.refs.contains("__rt"));
+    run_node_diff(
+        "fat_loc_mut_inline",
+        &fast_inline.js,
+        &ref_inline,
+        "",
+        "check();",
+    );
+
+    // 7. Direct call with CallSemantic::Standard(StandardOperation::StrLen) lowers directly under
+    //    fat_str = true (matching lower/js when !bstr_enabled), while falling back under fat_str = false.
+    let str_len_sym = interns.intern_str("core$str$len_fat");
+    let call_std_str = make_fn(
+        vec![REF_STR],
+        USIZE,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: dummy_item(725),
+                        link_name: str_len_sym,
+                    }),
+                    semantic: CallSemantic::Standard(StandardOperation::StrLen),
+                    arguments: vec![op_copy(1, REF_STR)],
+                    destination: pl(0, USIZE),
+                    target: Some(bb(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let (fast, ref_js) = run_both(
+        "fat_str_std_call",
+        &call_std_str,
+        &interns,
+        None,
+        &opts,
+        true,
+        vec![],
+    );
+    assert!(fast.refs.contains("core$str$len_fat"));
+    run_node_diff(
+        "fat_str_std_call",
+        &fast.js,
+        &ref_js,
+        "function core$str$len_fat(s) { return s.$l; }",
+        r#"
+check(__rt.bstr_bytes("abcdef"));
+check({ $b: new Uint8Array([1, 2, 3]), $o: 1, $l: 2 });
+"#,
+    );
+
+    let empty_items = ItemIndex::new();
+    let empty_dg = DropGlueIndex::new();
+    let empty_lt = BTreeMap::new();
+    let bstr_std_str = try_lower_fn(&FastDevInput {
+        name: &JsName::new("bstr_std_str_fallback".to_owned()),
+        body: &call_std_str,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &empty_items,
+        drop_glue: &empty_dg,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &empty_lt,
+    });
+    assert!(
+        matches!(bstr_std_str, FastDevOutcome::Fallback),
+        "StandardOperation::StrLen must still fall back when fat_str = false"
     );
 }

@@ -523,7 +523,6 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         }
     }
 
-    let bstr_enabled = !input.fat_str;
     let (reachable, has_self_loop, has_unwind_cleanup) = cfg::compute_reachable(body)?;
 
     // Block-major statement base offsets for OriginTable::statements indexing.
@@ -557,7 +556,6 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         screen_block(
             input,
             bb,
-            bstr_enabled,
             has_unwind_cleanup,
             &mut screened_types,
             &mut usage,
@@ -649,7 +647,6 @@ enum PlaceAccess {
 fn screen_block(
     input: &FastDevInput<'_>,
     bb: rcgjs_object::jir::semantic::BlockId,
-    bstr_enabled: bool,
     has_unwind_cleanup: bool,
     screened_types: &mut BTreeSet<TypeId>,
     usage: &mut IndexVec<LocalId, LocalUsage>,
@@ -758,7 +755,6 @@ fn screen_block(
                 input,
                 bb,
                 call,
-                bstr_enabled,
                 screened_types,
                 usage,
                 referenced_globals,
@@ -845,7 +841,6 @@ fn screen_block(
                 bb,
                 message,
                 *track_caller,
-                bstr_enabled,
                 location_keys,
                 location_keys_computed,
                 referenced_globals,
@@ -929,16 +924,12 @@ fn screen_type(
                 FloatWidth::F32 | FloatWidth::F64 => {}
                 FloatWidth::F16 | FloatWidth::F128 => return None,
             },
-            TypeKind::Str => {
-                if input.fat_str {
-                    return None;
-                }
-            }
+            TypeKind::Str => {}
             TypeKind::Pattern(base) => {
                 stack.push((*base, depth + 1));
             }
             TypeKind::Reference { pointee, mutable } => {
-                if value::is_str(table, *pointee) && (*mutable || input.fat_str) {
+                if value::is_str(table, *pointee) && *mutable {
                     return None;
                 }
                 stack.push((*pointee, depth + 1));
@@ -1077,6 +1068,118 @@ fn can_inline_clone(table: &TypeTable, root_ty: TypeId) -> bool {
     true
 }
 
+fn screen_deref_projection(
+    input: &FastDevInput<'_>,
+    cur_ty: TypeId,
+    is_last: bool,
+    access: PlaceAccess,
+) -> Option<TypeId> {
+    let table = input.table;
+    let peeled = table.peeled(cur_ty);
+    match table.get(peeled)?.kind {
+        TypeKind::Reference { pointee, mutable } => {
+            if value::is_str(table, pointee) {
+                // Allow `&*s` (shared reborrow) or `&raw const *s` on shared `&str`.
+                let ok = !mutable
+                    && is_last
+                    && matches!(
+                        access,
+                        PlaceAccess::Borrow { mutable: false }
+                            | PlaceAccess::RawPtr { mutable: false }
+                    );
+                if !ok {
+                    return None;
+                }
+            } else if matches!(
+                table.get(table.peeled(pointee)).map(|d| &d.kind),
+                Some(TypeKind::Dynamic { .. })
+            ) {
+                // Allow reborrowing `&*d` / `&mut *d` or `&raw *d` on trait-object refs.
+                if !is_last
+                    || !matches!(
+                        access,
+                        PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
+                    )
+                {
+                    return None;
+                }
+            }
+            Some(pointee)
+        }
+        TypeKind::RawPointer { pointee, .. } => {
+            if table.unsized_tail(pointee).is_some() || table.crosses_transparent_union(pointee) {
+                return None;
+            }
+            let pt_peeled = table.peeled(pointee);
+            match table.get(pt_peeled)?.kind {
+                TypeKind::Str => {
+                    if !input.fat_str
+                        || !is_last
+                        || !matches!(
+                            access,
+                            PlaceAccess::Borrow { mutable: false }
+                                | PlaceAccess::RawPtr { mutable: false }
+                        )
+                    {
+                        return None;
+                    }
+                }
+                TypeKind::Dynamic { .. } => {
+                    if !is_last
+                        || !matches!(
+                            access,
+                            PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
+                        )
+                    {
+                        return None;
+                    }
+                }
+                TypeKind::Slice(elem) => {
+                    // Raw byte slices (`*const [u8]`/`*const [i8]`) use `JsPlace::ByteAt`
+                    // (`__rt.read_byte_at`) under conservative `dev` `raw_byte_derefs`;
+                    // allow `&raw *slice` / `&*slice`, fall back on indexing into raw byte slices.
+                    let is_byte_elem = matches!(
+                        table.get(table.peeled(elem)).map(|d| &d.kind),
+                        Some(TypeKind::Integer {
+                            width: IntWidth::W8,
+                            ..
+                        })
+                    );
+                    if is_byte_elem
+                        && (!is_last
+                            || !matches!(
+                                access,
+                                PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
+                            ))
+                    {
+                        return None;
+                    }
+                }
+                TypeKind::Array { .. } => {
+                    // Raw array derefs use `JsPlace::Array` (`__rt.read_array`/`write_array`).
+                    return None;
+                }
+                _ => {
+                    if !table.get(pt_peeled)?.layout.is_sized() {
+                        return None;
+                    }
+                    if table.is_zst(pointee)
+                        && matches!(
+                            access,
+                            PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
+                        )
+                    {
+                        // ZST raw pointer deref preserves address (`JsPlace::Unit(value)`).
+                        return None;
+                    }
+                }
+            }
+            Some(pointee)
+        }
+        _ => None,
+    }
+}
+
 fn screen_place(
     input: &FastDevInput<'_>,
     place: &Place,
@@ -1101,100 +1204,7 @@ fn screen_place(
             Projection::Deref => {
                 saw_deref = true;
                 only_transparent_or_downcast = false;
-                let peeled = table.peeled(cur_ty);
-                match table.get(peeled)?.kind {
-                    TypeKind::Reference { pointee, mutable } => {
-                        if value::is_str(table, pointee) {
-                            // Allow `&*s` (shared reborrow) or `&raw const *s` on shared `&str`.
-                            let ok = !mutable
-                                && is_last
-                                && matches!(
-                                    access,
-                                    PlaceAccess::Borrow { mutable: false }
-                                        | PlaceAccess::RawPtr { mutable: false }
-                                );
-                            if !ok {
-                                return None;
-                            }
-                        } else if matches!(
-                            table.get(table.peeled(pointee)).map(|d| &d.kind),
-                            Some(TypeKind::Dynamic { .. })
-                        ) {
-                            // Allow reborrowing `&*d` / `&mut *d` or `&raw *d` on trait-object refs.
-                            if !is_last
-                                || !matches!(
-                                    access,
-                                    PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
-                                )
-                            {
-                                return None;
-                            }
-                        }
-                        cur_ty = pointee;
-                    }
-                    TypeKind::RawPointer { pointee, .. } => {
-                        if value::is_str(table, pointee)
-                            || table.unsized_tail(pointee).is_some()
-                            || table.crosses_transparent_union(pointee)
-                        {
-                            return None;
-                        }
-                        let pt_peeled = table.peeled(pointee);
-                        match table.get(pt_peeled)?.kind {
-                            TypeKind::Dynamic { .. } => {
-                                if !is_last
-                                    || !matches!(
-                                        access,
-                                        PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
-                                    )
-                                {
-                                    return None;
-                                }
-                            }
-                            TypeKind::Slice(elem) => {
-                                // Raw byte slices (`*const [u8]`/`*const [i8]`) use `JsPlace::ByteAt`
-                                // (`__rt.read_byte_at`) under conservative `dev` `raw_byte_derefs`;
-                                // allow `&raw *slice` / `&*slice`, fall back on indexing into raw byte slices.
-                                let is_byte_elem = matches!(
-                                    table.get(table.peeled(elem)).map(|d| &d.kind),
-                                    Some(TypeKind::Integer {
-                                        width: IntWidth::W8,
-                                        ..
-                                    })
-                                );
-                                if is_byte_elem
-                                    && (!is_last
-                                        || !matches!(
-                                            access,
-                                            PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
-                                        ))
-                                {
-                                    return None;
-                                }
-                            }
-                            TypeKind::Array { .. } => {
-                                // Raw array derefs use `JsPlace::Array` (`__rt.read_array`/`write_array`).
-                                return None;
-                            }
-                            _ => {
-                                if !table.get(pt_peeled)?.layout.is_sized() {
-                                    return None;
-                                }
-                                if table.is_zst(pointee)
-                                    && matches!(
-                                        access,
-                                        PlaceAccess::Borrow { .. } | PlaceAccess::RawPtr { .. }
-                                    )
-                                {
-                                    // ZST raw pointer deref preserves address (`JsPlace::Unit(value)`).
-                                    return None;
-                                }
-                            }
-                        }
-                        cur_ty = pointee;
-                    }
-                    _ => return None,
-                }
+                cur_ty = screen_deref_projection(input, cur_ty, is_last, access)?;
                 cur_variant = None;
                 screen_type(input, cur_ty, screened_types)?;
             }
@@ -1450,7 +1460,6 @@ fn screen_const_tree(
     let table = input.table;
     let interns = input.interns;
     let deps = summary_deps(input);
-    let bstr_enabled = !input.fat_str;
     let mut stack: Vec<(&ConstTree, TypeId, usize)> = vec![(root_tree, root_ty, 0)];
 
     while let Some((tree, ty, depth)) = stack.pop() {
@@ -1506,14 +1515,18 @@ fn screen_const_tree(
                 screen_scalar_const(table, interns, *bits, ty, depth)?;
             }
             ConstTree::Str(id) => {
-                if input.fat_str || value::is_str(table, ty) || value::is_mut_str_ptr(table, ty) {
+                let ok = value::is_const_str_ptr(table, ty)
+                    || (input.fat_str
+                        && value::is_mut_str_ptr(table, ty)
+                        && !value::is_mutable_ptr(table, ty));
+                if !ok {
                     return None;
                 }
                 let text = interns.str(*id)?;
-                if text.len() >= HOIST_STRING_BYTES {
+                if !input.fat_str && text.len() >= HOIST_STRING_BYTES {
                     let s_name = hoisted_name("s", text);
                     if deps.iter().any(|d| d.as_str() == s_name) {
-                        if !bstr_enabled || text.is_ascii() {
+                        if text.is_ascii() {
                             referenced_globals.insert(s_name);
                         } else {
                             referenced_globals.insert(hoisted_name("bs", text));
@@ -1606,25 +1619,35 @@ fn screen_const_tree(
                 }
                 GlobalReference::Type(_) => {}
             },
-            // Only handle `Reference(Str)` (for `&str` constants) and ZST pointees without hoisting;
-            // non-ZST anonymous memory refs/slices may hoist `$cr$h*`/`$ms$h*` in full lowering.
-            ConstTree::Reference(inner) => {
-                let TypeKind::Reference { pointee, mutable } = desc.kind else {
-                    return None;
-                };
-                if value::is_str(table, pointee) && !mutable && !input.fat_str {
-                    if let ConstTree::Str(id) = inner.as_ref() {
-                        stack.push((inner.as_ref(), ty, depth + 1));
-                        let _ = id;
+            // Only handle `Reference(Str)` (for `&str`, or `*const str` under `fat_str`) and ZST
+            // pointees without hoisting; non-ZST anonymous memory refs/slices may hoist
+            // `$cr$h*`/`$ms$h*` in full lowering.
+            ConstTree::Reference(inner) => match desc.kind {
+                TypeKind::Reference { pointee, mutable } => {
+                    if value::is_str(table, pointee) && !mutable {
+                        if let ConstTree::Str(_) = inner.as_ref() {
+                            stack.push((inner.as_ref(), ty, depth + 1));
+                        } else {
+                            return None;
+                        }
+                    } else if table.is_zst(pointee) {
+                        // ZST reference constant (`&()` etc.) lowers to `undefined`.
                     } else {
                         return None;
                     }
-                } else if table.is_zst(pointee) {
-                    // ZST reference constant (`&()` etc.) lowers to `undefined`.
-                } else {
-                    return None;
                 }
-            }
+                TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                } if input.fat_str && value::is_str(table, pointee) => {
+                    if let ConstTree::Str(_) = inner.as_ref() {
+                        stack.push((inner.as_ref(), ty, depth + 1));
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
             // Empty slice `&[]` never hoists `$ms$h*`.
             ConstTree::Slice(elems) if elems.is_empty() => {
                 let TypeKind::Reference { pointee, .. } = desc.kind else {
@@ -1929,14 +1952,10 @@ fn screen_rvalue(
                     }
                 }
                 UnaryOp::PtrMetadata => {
-                    let peeled = table.peeled(operand.ty);
-                    let TypeKind::Reference { pointee, mutable } = table.get(peeled)?.kind else {
-                        return None;
-                    };
+                    let pointee = value::pointee_of(table, operand.ty)?;
                     let pt_peeled = table.peeled(pointee);
                     match &table.get(pt_peeled)?.kind {
-                        TypeKind::Slice(_) => Some(()),
-                        TypeKind::Str if !mutable && !input.fat_str => Some(()),
+                        TypeKind::Slice(_) | TypeKind::Str => Some(()),
                         _ if table.get(pt_peeled)?.layout.is_sized() => Some(()),
                         _ => None,
                     }
@@ -2039,11 +2058,10 @@ fn screen_cast(
             && table.int_info(to_ty).is_some())
         .then_some(()),
         CastKind::Subtype => {
-            // Avoid any str-pointer conversion in Subtype.
-            if crate::lower::bstr::is_str_pointer(table, from_ty)
-                || crate::lower::bstr::is_str_pointer(table, to_ty)
-            {
-                return None;
+            if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
+                return (classify_fat_str_cast(table, input.fat_str, from_ty, to_ty)
+                    == Some(FatStrCast::Identity))
+                .then_some(());
             }
             Some(())
         }
@@ -2094,10 +2112,11 @@ fn screen_cast(
                         pointee: dst_pt, ..
                     },
                 ) => {
-                    if crate::lower::bstr::is_str_pointer(table, from_ty)
-                        || crate::lower::bstr::is_str_pointer(table, to_ty)
-                    {
-                        return None;
+                    if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
+                        return (*src_pt == *dst_pt
+                            && classify_fat_str_cast(table, input.fat_str, from_ty, to_ty)
+                                == Some(FatStrCast::Identity))
+                        .then_some(());
                     }
                     if *src_pt == *dst_pt {
                         return Some(());
@@ -2112,8 +2131,8 @@ fn screen_cast(
                 _ => None,
             }
         }
-        CastKind::PtrToPtr => screen_ptr_to_ptr(table, from_ty, to_ty),
-        CastKind::Transmute => screen_transmute(table, from_ty, to_ty),
+        CastKind::PtrToPtr => screen_ptr_to_ptr(table, input.fat_str, from_ty, to_ty),
+        CastKind::Transmute => screen_transmute(table, input.fat_str, from_ty, to_ty),
         CastKind::PointerExposeProvenance
         | CastKind::PointerWithExposedProvenance
         | CastKind::FnPtrToPtr
@@ -2306,13 +2325,69 @@ pub(super) fn ptr_addr_stride(table: &TypeTable, pointee: TypeId) -> u64 {
         .max(1)
 }
 
+pub(super) fn is_fat_str_ptr(table: &TypeTable, fat_str: bool, ty: TypeId) -> bool {
+    value::is_mut_str_ptr(table, ty) || (fat_str && value::is_const_str_ptr(table, ty))
+}
+
+pub(super) fn is_any_str_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    value::pointee_of(table, ty).is_some_and(|pt| value::is_str(table, pt))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FatStrCast {
+    Identity,
+    DataSlot,
+}
+
+pub(super) fn classify_fat_str_cast(
+    table: &TypeTable,
+    fat_str: bool,
+    from_ty: TypeId,
+    to_ty: TypeId,
+) -> Option<FatStrCast> {
+    if !fat_str {
+        return None;
+    }
+    let from_pt = value::pointee_of(table, from_ty)?;
+    let to_pt = value::pointee_of(table, to_ty)?;
+    let from_str = value::is_str(table, from_pt);
+    let to_str = value::is_str(table, to_pt);
+    if !from_str && !to_str {
+        return None;
+    }
+    // Fall back on any mutable target (`FatConst -> FatMut` requires `__rt.detach_str_memo`).
+    if value::is_mutable_ptr(table, to_ty) {
+        return None;
+    }
+    match (from_str, to_str) {
+        (true, true) => Some(FatStrCast::Identity),
+        (true, false) => match value::kind(table, to_pt) {
+            Some(TypeKind::Slice(elem)) if value::is_u8(table, *elem) => Some(FatStrCast::Identity),
+            _ if value::is_raw(table, to_ty)
+                && (value::is_u8(table, to_pt) || table.is_zst(to_pt)) =>
+            {
+                Some(FatStrCast::DataSlot)
+            }
+            _ => None,
+        },
+        (false, true) => match value::kind(table, from_pt) {
+            Some(TypeKind::Slice(elem)) if table.byte_element(*elem) => Some(FatStrCast::Identity),
+            _ => None,
+        },
+        (false, false) => None,
+    }
+}
+
 /// Screens `CastKind::PtrToPtr` against exact safe fast-path cases matching `lower/js/rvalue/cast.rs`
 /// and `lower/js/ptr/cast.rs`.
-fn screen_ptr_to_ptr(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> Option<()> {
-    if crate::lower::bstr::is_str_pointer(table, from_ty)
-        || crate::lower::bstr::is_str_pointer(table, to_ty)
-    {
-        return None;
+fn screen_ptr_to_ptr(
+    table: &TypeTable,
+    fat_str: bool,
+    from_ty: TypeId,
+    to_ty: TypeId,
+) -> Option<()> {
+    if is_any_str_ptr(table, from_ty) || is_any_str_ptr(table, to_ty) {
+        return classify_fat_str_cast(table, fat_str, from_ty, to_ty).map(|_| ());
     }
     let (Some(from_pt), Some(to_pt)) = (
         value::pointee_of(table, from_ty),
@@ -2379,7 +2454,12 @@ fn screen_ptr_to_ptr(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> Optio
 }
 
 /// Screens `CastKind::Transmute` against exact safe fast-path cases matching `lower/js/unsize.rs`.
-fn screen_transmute(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> Option<()> {
+fn screen_transmute(
+    table: &TypeTable,
+    fat_str: bool,
+    from_ty: TypeId,
+    to_ty: TypeId,
+) -> Option<()> {
     if table.crosses_transparent_union(from_ty) || table.crosses_transparent_union(to_ty) {
         return None;
     }
@@ -2391,10 +2471,8 @@ fn screen_transmute(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> Option
     if table.is_zst(to_ty) {
         return Some(());
     }
-    if crate::lower::bstr::is_str_pointer(table, from)
-        || crate::lower::bstr::is_str_pointer(table, to)
-    {
-        return None;
+    if is_any_str_ptr(table, from) || is_any_str_ptr(table, to) {
+        return classify_fat_str_cast(table, fat_str, from, to).map(|_| ());
     }
     // Reject single-field indirect struct wrapper transmutes handled by `unwrap_wrappers` /
     // `target_wrappers` (they have `peeled != inner` when not `repr(transparent)`).
@@ -2501,7 +2579,7 @@ fn screen_transmute(table: &TypeTable, from_ty: TypeId, to_ty: TypeId) -> Option
         {
             return None;
         }
-        return screen_ptr_to_ptr(table, from, to);
+        return screen_ptr_to_ptr(table, fat_str, from, to);
     }
     None
 }
@@ -2592,7 +2670,6 @@ fn screen_call(
     input: &FastDevInput<'_>,
     bb: rcgjs_object::jir::semantic::BlockId,
     call: &Call,
-    bstr_enabled: bool,
     screened_types: &mut BTreeSet<TypeId>,
     usage: &mut IndexVec<LocalId, LocalUsage>,
     referenced_globals: &mut BTreeSet<String>,
@@ -2604,7 +2681,7 @@ fn screen_call(
     if call.semantic.is_host() {
         return None;
     }
-    if bstr_enabled && call.semantic.standard().is_some_and(|op| op.is_str()) {
+    if !input.fat_str && call.semantic.standard().is_some_and(|op| op.is_str()) {
         return None;
     }
 
@@ -2659,19 +2736,18 @@ fn screen_call(
             {
                 return None;
             }
-            if bstr_enabled {
-                if call
-                    .arguments
-                    .iter()
-                    .any(|a| crate::lower::bstr::reaches_str(table, a.ty))
-                {
-                    return None;
-                }
-                if call.target.is_some()
-                    && crate::lower::bstr::reaches_str(table, call.destination.ty)
-                {
-                    return None;
-                }
+            // `emit_runtime_call` applies host-boundary string conversions (`bstr_in`/`bstr_out`
+            // or `bstr_utf8_bytes`/`fstr_out`) in both `fat_str = false` and `fat_str = true`.
+            if call
+                .arguments
+                .iter()
+                .any(|a| crate::lower::bstr::reaches_str(table, a.ty))
+            {
+                return None;
+            }
+            if call.target.is_some() && crate::lower::bstr::reaches_str(table, call.destination.ty)
+            {
+                return None;
             }
         }
         Callee::Intrinsic { name, types, .. } => {
@@ -2682,7 +2758,6 @@ fn screen_call(
                 iname,
                 types,
                 call,
-                bstr_enabled,
                 location_keys,
                 location_keys_computed,
                 referenced_globals,
@@ -2697,7 +2772,6 @@ fn screen_call(
         _ => resolve_call_loc_arg(
             input,
             call,
-            bstr_enabled,
             location_keys,
             location_keys_computed,
             referenced_globals,
@@ -2738,7 +2812,6 @@ fn screen_intrinsic(
     name: &str,
     types: &[TypeId],
     call: &Call,
-    bstr_enabled: bool,
     location_keys: &mut Option<LocationKeys>,
     location_keys_computed: &mut bool,
     referenced_globals: &mut BTreeSet<String>,
@@ -2793,7 +2866,6 @@ fn screen_intrinsic(
                     ensure_location_site(
                         input,
                         fact,
-                        bstr_enabled,
                         location_keys,
                         location_keys_computed,
                         referenced_globals,
@@ -2814,7 +2886,6 @@ fn screen_intrinsic(
                         ensure_location_site(
                             input,
                             fact,
-                            bstr_enabled,
                             location_keys,
                             location_keys_computed,
                             referenced_globals,
@@ -2831,7 +2902,6 @@ fn screen_intrinsic(
 fn ensure_location_site(
     input: &FastDevInput<'_>,
     fact: SourceFact,
-    bstr_enabled: bool,
     location_keys: &mut Option<LocationKeys>,
     location_keys_computed: &mut bool,
     referenced_globals: &mut BTreeSet<String>,
@@ -2841,15 +2911,11 @@ fn ensure_location_site(
         *location_keys_computed = true;
     }
     let keys = location_keys.as_ref()?;
-    if input.fat_str && !keys.file_is_mut_str {
-        return None;
-    }
     let file = input.interns.str(fact.file).unwrap_or("");
     let line = fact.line;
     let column = fact.col + 1;
     let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
-    if (!input.fat_str || keys.file_is_mut_str)
-        && (!bstr_enabled || keys.file_is_mut_str || file.is_ascii())
+    if (keys.file_is_mut_str || (!input.fat_str && file.is_ascii()))
         && summary_deps(input).iter().any(|d| d.as_str() == hoisted)
     {
         referenced_globals.insert(hoisted);
@@ -2862,7 +2928,6 @@ fn ensure_location_site(
 fn resolve_call_loc_arg(
     input: &FastDevInput<'_>,
     call: &Call,
-    bstr_enabled: bool,
     location_keys: &mut Option<LocationKeys>,
     location_keys_computed: &mut bool,
     referenced_globals: &mut BTreeSet<String>,
@@ -2880,7 +2945,6 @@ fn resolve_call_loc_arg(
             let loc = ensure_location_site(
                 input,
                 fact,
-                bstr_enabled,
                 location_keys,
                 location_keys_computed,
                 referenced_globals,
@@ -2910,16 +2974,11 @@ fn resolve_call_loc_arg(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal pre-screen helper threading cached LocationKeys and referenced globals"
-)]
 fn resolve_assert_plan(
     input: &FastDevInput<'_>,
     bb: rcgjs_object::jir::semantic::BlockId,
     msg: &AssertMessage,
     track_caller: CallerLocation,
-    bstr_enabled: bool,
     location_keys: &mut Option<LocationKeys>,
     location_keys_computed: &mut bool,
     referenced_globals: &mut BTreeSet<String>,
@@ -2939,7 +2998,6 @@ fn resolve_assert_plan(
                     ensure_location_site(
                         input,
                         fact,
-                        bstr_enabled,
                         location_keys,
                         location_keys_computed,
                         referenced_globals,
@@ -2960,7 +3018,6 @@ fn resolve_assert_plan(
                         ensure_location_site(
                             input,
                             fact,
-                            bstr_enabled,
                             location_keys,
                             location_keys_computed,
                             referenced_globals,

@@ -88,6 +88,9 @@ dependencies = [
 [[package]]
 name = "mires-config"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mires-standalone-consumer"

@@ -172,7 +172,8 @@ pub(crate) fn layout<'a>(
     names: &[&JsName],
 ) -> Vec<Placed<'a>> {
     let mut items: Vec<&'a LinkItem> = Vec::new();
-    let mut index_of: HashMap<&'a JsName, usize> = HashMap::new();
+    let mut index_of: HashMap<&'a JsName, usize> =
+        HashMap::with_capacity(names.len().min(members.len()));
     for name in names {
         let Some((key, item)) = table.get_key_value(*name) else {
             continue;
@@ -188,16 +189,40 @@ pub(crate) fn layout<'a>(
         let item = items[cursor];
         cursor += 1;
         for referenced in &item.refs {
+            if index_of.contains_key(referenced) || !members.contains(referenced) {
+                continue;
+            }
             let Some((key, target)) = table.get_key_value(referenced) else {
                 continue;
             };
-            if target.kind.is_binding() && members.contains(key) && !index_of.contains_key(key) {
+            if target.kind.is_binding() {
                 index_of.insert(key, items.len());
                 items.push(target);
             }
         }
     }
 
+    order_bindings(&items, &index_of)
+}
+
+/// Orders a complete slice of member bindings (already filtered to `kind.is_binding()` in
+/// deterministic `names` order) without re-querying `table` for non-binding items or edges.
+pub(crate) fn layout_bindings<'a>(bindings: &[&'a LinkItem]) -> Vec<Placed<'a>> {
+    let mut items: Vec<&'a LinkItem> = Vec::with_capacity(bindings.len());
+    let mut index_of: HashMap<&'a JsName, usize> = HashMap::with_capacity(bindings.len());
+    for &item in bindings {
+        if !index_of.contains_key(&item.name) {
+            index_of.insert(&item.name, items.len());
+            items.push(item);
+        }
+    }
+    order_bindings(&items, &index_of)
+}
+
+fn order_bindings<'a>(
+    items: &[&'a LinkItem],
+    index_of: &HashMap<&'a JsName, usize>,
+) -> Vec<Placed<'a>> {
     let sccs = crate::analysis::graph::tarjan_scc(items.len(), |idx| {
         items[idx]
             .refs

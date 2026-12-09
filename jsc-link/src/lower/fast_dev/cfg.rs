@@ -318,12 +318,12 @@ fn emit_terminator(
                     if let Some(cleanup_bb) = cleanup_bb {
                         let _ = writeln!(em.out, "{indent}try {{");
                         let op_indent = format!("{indent}  ");
-                        let arg = expr::emit_borrow_place(em, &op_indent, place)?;
+                        let arg = expr::emit_borrow_place(em, &op_indent, place, true)?;
                         let _ = writeln!(em.out, "{op_indent}{name}({arg});");
                         let _ = writeln!(em.out, "{op_indent}$bb = {};", target.0);
                         emit_cleanup_catch(em, indent, cleanup_bb);
                     } else {
-                        let arg = expr::emit_borrow_place(em, indent, place)?;
+                        let arg = expr::emit_borrow_place(em, indent, place, true)?;
                         let _ = writeln!(em.out, "{indent}{name}({arg});");
                         emit_jump(em, indent, *target);
                     }
@@ -694,7 +694,7 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     let mut file_lit = String::new();
     let encoded = crate::lower::bstr::byte_string(file);
     write_quoted_bstr(&mut file_lit, &encoded);
-    let file_expr = if keys.file_is_mut_str {
+    let file_expr = if keys.file_is_mut_str || em.input.fat_str {
         em.record_rt();
         format!("__rt.bstr_bytes({file_lit})")
     } else {
