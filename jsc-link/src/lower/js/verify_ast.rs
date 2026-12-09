@@ -93,6 +93,9 @@ pub struct VerifyConfig<'a> {
     /// default `$r1..$rN` identifiers outside `spills` (such as user-exported statics or
     /// functions colliding with `$r1`) are not treated as spill registers.
     pub spills_exact: bool,
+    /// Optional flat-ABI error-sentinel global name (e.g. `$se`) whose unique `Symbol` identity
+    /// proves that `v === sentinel_err` can only hold on branches that may produce it.
+    pub sentinel_err: Option<&'a str>,
     /// Known module-level global bindings (e.g. hoisted consts or `defined` items).
     pub known_globals: BTreeSet<&'a str>,
 }
@@ -347,11 +350,109 @@ impl SpillState {
     }
 }
 
+/// Path-sensitive spill provenance attached to a local holding a flat-ABI sentinel return (e.g.
+/// `f = is_ascii ? __rt.bstr_of(...) : run_utf8_validation(...)`), refining spill validity on the
+/// `f === sentinel_err` arm while still clobbering whenever an intervening call occurs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SentinelSpillState {
+    /// Value is provably distinct from the unique `sentinel_err` symbol (`f === sentinel_err` is
+    /// unreachable).
+    NeverSentinel,
+    /// Value can only equal `sentinel_err` along the branch whose spill register map is recorded
+    /// here. Any subsequent clobbering call degrades every entry in this map in lockstep with
+    /// `LiveScratch::spills`.
+    OnlyOnCallSpills(BTreeMap<String, SpillState>),
+}
+
+fn join_spill_maps(
+    a_map: &BTreeMap<String, SpillState>,
+    b_map: &BTreeMap<String, SpillState>,
+) -> BTreeMap<String, SpillState> {
+    let mut spills = BTreeMap::new();
+    for name in a_map.keys().chain(b_map.keys()) {
+        if spills.contains_key(name) {
+            continue;
+        }
+        let a = a_map.get(name).copied().unwrap_or(SpillState::Unavailable);
+        let b = b_map.get(name).copied().unwrap_or(SpillState::Unavailable);
+        let joined = a.join(b);
+        if joined != SpillState::Unavailable {
+            spills.insert(name.clone(), joined);
+        }
+    }
+    spills
+}
+
+fn clobber_spill_map_for_catch(map: &BTreeMap<String, SpillState>) -> BTreeMap<String, SpillState> {
+    let mut out = BTreeMap::new();
+    for (name, st) in map {
+        let next = match st {
+            SpillState::Unavailable => SpillState::Unavailable,
+            SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
+                SpillState::ClobberedAfterSelfWrite
+            }
+            SpillState::FromCall(_) | SpillState::Clobbered => SpillState::Clobbered,
+        };
+        if next != SpillState::Unavailable {
+            out.insert(name.clone(), next);
+        }
+    }
+    out
+}
+
+fn clobber_spill_map_for_call(
+    map: &mut BTreeMap<String, SpillState>,
+    all_spill_names: &BTreeSet<String>,
+    producer: Option<u32>,
+) {
+    let tracked: Vec<String> = map
+        .keys()
+        .chain(all_spill_names.iter())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for name in tracked {
+        let cur = map.get(&name).copied().unwrap_or(SpillState::Unavailable);
+        let next = match cur {
+            SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
+                SpillState::ClobberedAfterSelfWrite
+            }
+            _ => match producer {
+                Some(id) => SpillState::FromCall(id),
+                None => match cur {
+                    SpillState::Unavailable => SpillState::Unavailable,
+                    _ => SpillState::Clobbered,
+                },
+            },
+        };
+        if next == SpillState::Unavailable {
+            map.remove(&name);
+        } else {
+            map.insert(name, next);
+        }
+    }
+}
+
+impl SentinelSpillState {
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::NeverSentinel, Self::NeverSentinel) => Self::NeverSentinel,
+            (Self::NeverSentinel, Self::OnlyOnCallSpills(m))
+            | (Self::OnlyOnCallSpills(m), Self::NeverSentinel) => Self::OnlyOnCallSpills(m.clone()),
+            (Self::OnlyOnCallSpills(a), Self::OnlyOnCallSpills(b)) => {
+                Self::OnlyOnCallSpills(join_spill_maps(a, b))
+            }
+        }
+    }
+}
+
 /// Live scratch-global dataflow state along a reachable control-flow path.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct LiveScratch {
     i64: [I64State; I64Scratch::COUNT],
     spills: BTreeMap<String, SpillState>,
+    sentinel_proof: BTreeMap<String, SentinelSpillState>,
 }
 
 impl LiveScratch {
@@ -368,27 +469,18 @@ impl LiveScratch {
         for (idx, slot) in i64.iter_mut().enumerate() {
             *slot = self.i64[idx].join(other.i64[idx]);
         }
-        let mut spills = BTreeMap::new();
-        for name in self.spills.keys().chain(other.spills.keys()) {
-            if spills.contains_key(name) {
-                continue;
-            }
-            let a = self
-                .spills
-                .get(name)
-                .copied()
-                .unwrap_or(SpillState::Unavailable);
-            let b = other
-                .spills
-                .get(name)
-                .copied()
-                .unwrap_or(SpillState::Unavailable);
-            let joined = a.join(b);
-            if joined != SpillState::Unavailable {
-                spills.insert(name.clone(), joined);
+        let spills = join_spill_maps(&self.spills, &other.spills);
+        let mut sentinel_proof = BTreeMap::new();
+        for (name, a) in &self.sentinel_proof {
+            if let Some(b) = other.sentinel_proof.get(name) {
+                sentinel_proof.insert(name.clone(), a.join(b));
             }
         }
-        Self { i64, spills }
+        Self {
+            i64,
+            spills,
+            sentinel_proof,
+        }
     }
 
     fn clobber_for_catch(&self) -> Self {
@@ -399,17 +491,15 @@ impl LiveScratch {
                 I64State::Valid | I64State::Clobbered => I64State::Clobbered,
             };
         }
-        for (name, st) in &self.spills {
-            let next = match st {
-                SpillState::Unavailable => SpillState::Unavailable,
-                SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
-                    SpillState::ClobberedAfterSelfWrite
+        out.spills = clobber_spill_map_for_catch(&self.spills);
+        for (name, proof) in &self.sentinel_proof {
+            let next = match proof {
+                SentinelSpillState::NeverSentinel => SentinelSpillState::NeverSentinel,
+                SentinelSpillState::OnlyOnCallSpills(m) => {
+                    SentinelSpillState::OnlyOnCallSpills(clobber_spill_map_for_catch(m))
                 }
-                SpillState::FromCall(_) | SpillState::Clobbered => SpillState::Clobbered,
             };
-            if next != SpillState::Unavailable {
-                out.spills.insert(name.clone(), next);
-            }
+            out.sentinel_proof.insert(name.clone(), next);
         }
         out
     }
@@ -439,37 +529,12 @@ impl LiveScratch {
         all_spill_names: &BTreeSet<String>,
         producer: Option<u32>,
     ) {
-        // First degrade any existing tracked spill registers.
-        let tracked: Vec<String> = self
-            .spills
-            .keys()
-            .chain(all_spill_names.iter())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for name in tracked {
-            let cur = self
-                .spills
-                .get(&name)
-                .copied()
-                .unwrap_or(SpillState::Unavailable);
-            let next = match cur {
-                SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
-                    SpillState::ClobberedAfterSelfWrite
-                }
-                _ => match producer {
-                    Some(id) => SpillState::FromCall(id),
-                    None => match cur {
-                        SpillState::Unavailable => SpillState::Unavailable,
-                        _ => SpillState::Clobbered,
-                    },
-                },
-            };
-            if next == SpillState::Unavailable {
-                self.spills.remove(&name);
-            } else {
-                self.spills.insert(name, next);
+        clobber_spill_map_for_call(&mut self.spills, all_spill_names, producer);
+        // Any intervening call clobbers spills stored under `OnlyOnCallSpills` too (never
+        // upgrading them to the new call's producer id, since the local still holds the OLD result!).
+        for proof in self.sentinel_proof.values_mut() {
+            if let SentinelSpillState::OnlyOnCallSpills(map) = proof {
+                clobber_spill_map_for_call(map, all_spill_names, None);
             }
         }
     }
@@ -514,6 +579,7 @@ struct AstVerifier<'a> {
     known_globals: BTreeSet<&'a str>,
     spill_names: BTreeSet<String>,
     spills_exact: bool,
+    sentinel_err: Option<&'a str>,
     scopes: Vec<BTreeMap<String, BindingKind>>,
     controls: Vec<ControlFrame>,
     errors: Vec<AstVerifyError>,
@@ -531,6 +597,7 @@ impl<'a> AstVerifier<'a> {
             known_globals: cfg.known_globals.clone(),
             spill_names,
             spills_exact: cfg.spills_exact,
+            sentinel_err: cfg.sentinel_err,
             scopes: Vec::new(),
             controls: Vec::new(),
             errors: Vec::new(),
@@ -641,22 +708,25 @@ impl<'a> AstVerifier<'a> {
                 self.check_expr(expr, state);
             }
             Stmt::Let(name, init) => {
-                if let Some(expr) = init {
-                    self.check_expr(expr, state);
-                }
+                let proof = init
+                    .as_ref()
+                    .and_then(|expr| self.check_rhs_for_sentinel(expr, state));
                 self.declare(name, BindingKind::Let, "block");
+                self.update_local_sentinel_proof(name, proof, state);
             }
             Stmt::Lets(decls) => {
                 for (name, init) in decls {
-                    if let Some(expr) = init {
-                        self.check_expr(expr, state);
-                    }
+                    let proof = init
+                        .as_ref()
+                        .and_then(|expr| self.check_rhs_for_sentinel(expr, state));
                     self.declare(name, BindingKind::Let, "block");
+                    self.update_local_sentinel_proof(name, proof, state);
                 }
             }
             Stmt::Const(name, init) => {
-                self.check_expr(init, state);
+                let proof = self.check_rhs_for_sentinel(init, state);
                 self.declare(name, BindingKind::Const, "block");
+                self.update_local_sentinel_proof(name, proof, state);
             }
             Stmt::Return(expr) => {
                 if let Some(expr) = expr {
@@ -680,9 +750,8 @@ impl<'a> AstVerifier<'a> {
             }
             Stmt::If(test, then_body, else_body) => {
                 self.check_expr(test, state);
-                let mut then_state = state.clone();
+                let (mut then_state, mut else_state) = self.refine_branch_for_sentinel(test, state);
                 self.check_scoped_block(then_body, &mut then_state);
-                let mut else_state = state.clone();
                 if let Some(eb) = else_body {
                     self.check_scoped_block(eb, &mut else_state);
                 }
@@ -1009,10 +1078,22 @@ impl<'a> AstVerifier<'a> {
             self.spill_names.insert(name.to_owned());
             if rhs_is_undefined {
                 live.spills.remove(name);
+                for proof in live.sentinel_proof.values_mut() {
+                    if let SentinelSpillState::OnlyOnCallSpills(map) = proof {
+                        map.remove(name);
+                    }
+                }
             } else {
                 live.spills
                     .insert(name.to_owned(), SpillState::WrittenBySelf);
+                for proof in live.sentinel_proof.values_mut() {
+                    if let SentinelSpillState::OnlyOnCallSpills(map) = proof {
+                        map.insert(name.to_owned(), SpillState::WrittenBySelf);
+                    }
+                }
             }
+        } else {
+            live.sentinel_proof.remove(name);
         }
     }
 
@@ -1061,16 +1142,16 @@ impl<'a> AstVerifier<'a> {
             }
             Expr::Cond(test, cons, alt) => {
                 self.check_expr(test, state);
-                let mut cons_state = state.clone();
+                let (mut cons_state, mut alt_state) = self.refine_branch_for_sentinel(test, state);
                 self.check_expr(cons, &mut cons_state);
-                let mut alt_state = state.clone();
                 self.check_expr(alt, &mut alt_state);
                 *state = cons_state.join(&alt_state);
             }
             Expr::Assign(lhs, rhs) => {
                 if let AssignTarget::Ident(name) = lhs {
-                    self.check_expr(rhs, state);
+                    let proof = self.check_rhs_for_sentinel(rhs, state);
                     self.check_ident_write(name, matches!(rhs.as_ref(), Expr::Undefined), state);
+                    self.update_local_sentinel_proof(name, proof, state);
                 } else {
                     self.check_assign_target_subexprs(lhs, state);
                     self.check_expr(rhs, state);
@@ -1162,6 +1243,170 @@ impl<'a> AstVerifier<'a> {
             Some(id)
         };
         live.clobber_spills_for_call(&self.spill_names, spill_producer);
+    }
+
+    fn update_local_sentinel_proof(
+        &self,
+        name: &str,
+        proof: Option<SentinelSpillState>,
+        state: &mut FlowScratch,
+    ) {
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
+        if self.is_spill_register(name) || self.is_i64_scratch(name).is_some() {
+            return;
+        }
+        match proof {
+            Some(p) => {
+                live.sentinel_proof.insert(name.to_owned(), p);
+            }
+            None => {
+                live.sentinel_proof.remove(name);
+            }
+        }
+    }
+
+    fn is_provably_non_sentinel(&self, expr: &Expr, state: &FlowScratch) -> bool {
+        match expr {
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Object(_)
+            | Expr::Array(_)
+            | Expr::Arrow(..) => true,
+            Expr::Unary(..) => true,
+            Expr::Binary(op, _, _) => !matches!(op, BinOp::And | BinOp::Or),
+            Expr::Ident(name) => {
+                matches!(
+                    state,
+                    FlowScratch::Reachable(live)
+                        if matches!(
+                            live.sentinel_proof.get(name),
+                            Some(SentinelSpillState::NeverSentinel)
+                        )
+                )
+            }
+            Expr::Call(callee, _) => {
+                if let Expr::Member(obj, prop) = callee.as_ref() {
+                    if matches!(obj.as_ref(), Expr::Ident(base) if base == "__rt")
+                        && !self.is_lexically_bound("__rt")
+                    {
+                        return matches!(
+                            prop.as_str(),
+                            "bstr_of" | "bstr_char" | "bstr_bytes" | "bstr_from_bytes"
+                        );
+                    }
+                    if prop == "slice" {
+                        return true;
+                    }
+                }
+                false
+            }
+            Expr::Seq(items) => items
+                .last()
+                .is_some_and(|e| self.is_provably_non_sentinel(e, state)),
+            _ => false,
+        }
+    }
+
+    fn check_rhs_for_sentinel(
+        &mut self,
+        rhs: &Expr,
+        state: &mut FlowScratch,
+    ) -> Option<SentinelSpillState> {
+        if self.sentinel_err.is_none() {
+            self.check_expr(rhs, state);
+            return None;
+        }
+        if let Expr::Cond(test, cons, alt) = rhs {
+            self.check_expr(test, state);
+            let (mut cons_state, mut alt_state) = self.refine_branch_for_sentinel(test, state);
+            let cons_non_sent = self.is_provably_non_sentinel(cons, &cons_state);
+            self.check_expr(cons, &mut cons_state);
+            let alt_non_sent = self.is_provably_non_sentinel(alt, &alt_state);
+            self.check_expr(alt, &mut alt_state);
+            let proof = match (cons_non_sent, alt_non_sent) {
+                (true, true) => Some(SentinelSpillState::NeverSentinel),
+                (true, false) => match &alt_state {
+                    FlowScratch::Unreachable => Some(SentinelSpillState::NeverSentinel),
+                    FlowScratch::Reachable(live) => {
+                        Some(SentinelSpillState::OnlyOnCallSpills(live.spills.clone()))
+                    }
+                },
+                (false, true) => match &cons_state {
+                    FlowScratch::Unreachable => Some(SentinelSpillState::NeverSentinel),
+                    FlowScratch::Reachable(live) => {
+                        Some(SentinelSpillState::OnlyOnCallSpills(live.spills.clone()))
+                    }
+                },
+                (false, false) => None,
+            };
+            *state = cons_state.join(&alt_state);
+            return proof;
+        }
+        let non_sent = self.is_provably_non_sentinel(rhs, state);
+        self.check_expr(rhs, state);
+        non_sent.then_some(SentinelSpillState::NeverSentinel)
+    }
+
+    fn match_sentinel_cmp<'b>(&self, test: &'b Expr) -> Option<(&'b str, bool)> {
+        let sentinel = self.sentinel_err?;
+        if self.is_lexically_bound(sentinel) {
+            return None;
+        }
+        let Expr::Binary(op, lhs, rhs) = test else {
+            return None;
+        };
+        let is_eq = match op {
+            BinOp::StrictEq => true,
+            BinOp::StrictNe => false,
+            _ => return None,
+        };
+        match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::Ident(var), Expr::Ident(s)) if s == sentinel && var != sentinel => {
+                Some((var.as_str(), is_eq))
+            }
+            (Expr::Ident(s), Expr::Ident(var)) if s == sentinel && var != sentinel => {
+                Some((var.as_str(), is_eq))
+            }
+            _ => None,
+        }
+    }
+
+    fn refine_branch_for_sentinel(
+        &self,
+        test: &Expr,
+        state: &FlowScratch,
+    ) -> (FlowScratch, FlowScratch) {
+        let mut then_state = state.clone();
+        let mut else_state = state.clone();
+        let Some((var, is_eq)) = self.match_sentinel_cmp(test) else {
+            return (then_state, else_state);
+        };
+        let FlowScratch::Reachable(live) = state else {
+            return (then_state, else_state);
+        };
+        let Some(proof) = live.sentinel_proof.get(var) else {
+            return (then_state, else_state);
+        };
+        let refined_eq = match proof {
+            SentinelSpillState::NeverSentinel => FlowScratch::Unreachable,
+            SentinelSpillState::OnlyOnCallSpills(call_spills) => {
+                let mut refined = live.clone();
+                refined.spills = call_spills.clone();
+                FlowScratch::Reachable(refined)
+            }
+        };
+        if is_eq {
+            then_state = refined_eq;
+        } else {
+            else_state = refined_eq;
+        }
+        (then_state, else_state)
     }
 }
 
@@ -1789,6 +2034,7 @@ mod tests {
         let cfg = VerifyConfig {
             spills: &spills,
             spills_exact: true,
+            sentinel_err: None,
             known_globals: BTreeSet::new(),
         };
         // Matches ES2018 hoisted-BigInt unpacking of a primary `u64` return before reading
@@ -1930,6 +2176,7 @@ mod tests {
         let cfg = VerifyConfig {
             spills: &spills,
             spills_exact: true,
+            sentinel_err: None,
             known_globals: BTreeSet::from(["$r1", "$r2", "$r1_1"]),
         };
         let ok_decl = jsast::function(
@@ -2005,5 +2252,85 @@ mod tests {
         assert!(lp.accepts_unlabeled_break());
         assert_eq!(lp.label(), Some("LP"));
         assert!(lp.continue_states_mut().is_some());
+    }
+
+    #[test]
+    fn sentinel_err_fast_path_refines_spill_reads_while_catching_intervening_clobbers() {
+        let spills = [JsName::new("$r1".to_owned())];
+        let cfg = VerifyConfig {
+            spills: &spills,
+            spills_exact: true,
+            sentinel_err: Some("$se"),
+            known_globals: BTreeSet::from(["$se", "$r1", "run_utf8", "other_call"]),
+        };
+
+        // 1. ASCII fast-path ternary into sentinel-err check: `f === $se` can only execute when
+        //    `run_utf8(x)` ran (since `__rt.bstr_of` never returns the `$se` symbol), both from
+        //    fresh entry (`Unavailable`) and after a prior call (`Clobbered`).
+        let ok_decl = jsast::function(
+            "from_utf8_caller",
+            vec!["x".to_owned(), "is_ascii".to_owned()],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None), ("err".to_owned(), None)]),
+                jsast::expr_stmt(jsast::call(jsast::id("other_call"), vec![])),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::cond(
+                        jsast::id("is_ascii"),
+                        jsast::call(
+                            jsast::member(jsast::id("__rt"), "bstr_of"),
+                            vec![jsast::id("x")],
+                        ),
+                        jsast::call(jsast::id("run_utf8"), vec![jsast::id("x")]),
+                    ),
+                ),
+                jsast::if_(
+                    jsast::binary(BinOp::StrictEq, jsast::id("f"), jsast::id("$se")),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("err"), jsast::id("$r1")),
+                        jsast::assign_stmt(AssignTarget::ident("$r1"), Expr::Undefined),
+                    ],
+                ),
+                jsast::ret(jsast::id("err")),
+            ],
+        );
+        verify_decl(&ok_decl, &cfg)
+            .expect("sentinel-guarded spill read after ASCII fast-path ternary must pass");
+
+        // 2. An intervening clobbering call between the ternary and `if (f === $se)` MUST still
+        //    fail verification!
+        let bad_decl = jsast::function(
+            "from_utf8_clobbered",
+            vec!["x".to_owned(), "is_ascii".to_owned()],
+            vec![
+                jsast::lets(vec![("f".to_owned(), None), ("err".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("f"),
+                    jsast::cond(
+                        jsast::id("is_ascii"),
+                        jsast::call(
+                            jsast::member(jsast::id("__rt"), "bstr_of"),
+                            vec![jsast::id("x")],
+                        ),
+                        jsast::call(jsast::id("run_utf8"), vec![jsast::id("x")]),
+                    ),
+                ),
+                jsast::expr_stmt(jsast::call(jsast::id("other_call"), vec![])),
+                jsast::if_(
+                    jsast::binary(BinOp::StrictEq, jsast::id("f"), jsast::id("$se")),
+                    vec![jsast::assign_stmt(
+                        AssignTarget::ident("err"),
+                        jsast::id("$r1"),
+                    )],
+                ),
+                jsast::ret(jsast::id("err")),
+            ],
+        );
+        let errs = verify_decl(&bad_decl, &cfg)
+            .expect_err("intervening call before sentinel check must still clobber $r1");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
     }
 }

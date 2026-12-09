@@ -1,14 +1,16 @@
 //! Place, field, SoA projection, union punning, deref, slice-view, pointer-to-int,
 //! physical lane, `SetField`, and `StoreThrough` lowering helpers.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use jsc_runtime::rt_helper::ShimHelper;
-use mires_jir_ssa::repr::{CellId, Op, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{Carrier, CellId, Func, Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
-use rcgjs_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind};
+use rcgjs_object::jir::semantic::{BinaryOp, DropGlue, TypeId};
+use rcgjs_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind, TypeTable};
 
 use super::super::call::Lowered;
 use super::super::place::JsPlace;
@@ -490,15 +492,33 @@ impl<'a> JsCx<'a> {
                         format!("PodFlat field {field} out of bounds"),
                     ));
                 };
+                let (root_base, base_offset, root_len) =
+                    self.peel_inline_pod_flat_field(base, layout.len);
                 return Ok(match field_kind {
                     crate::plan::pod_flat::PodFlatFieldKind::Zst => jsast::undefined(),
                     crate::plan::pod_flat::PodFlatFieldKind::ByteLeaf { offset } => {
-                        let base_expr = self.expr_of(base)?;
-                        jsast::index(base_expr, jsast::num(offset as f64))
+                        let base_expr = self.expr_of(root_base)?;
+                        jsast::index(base_expr, jsast::num((base_offset + offset) as f64))
                     }
                     crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, ty } => {
-                        let base_expr = self.expr_of(base)?;
-                        self.read_flat_sub(base_expr, jsast::num(offset as f64), len, ty)
+                        let total_off = base_offset + offset;
+                        let base_expr = self.expr_of(root_base)?;
+                        if self.is_pod_flat_alias_field(result) {
+                            if total_off == 0 && len == root_len {
+                                base_expr
+                            } else {
+                                jsast::method_call(
+                                    base_expr,
+                                    "subarray",
+                                    vec![
+                                        jsast::num(total_off as f64),
+                                        jsast::num((total_off + len) as f64),
+                                    ],
+                                )
+                            }
+                        } else {
+                            self.read_flat_sub(base_expr, jsast::num(total_off as f64), len, ty)
+                        }
                     }
                 });
             }
@@ -1258,4 +1278,393 @@ impl<'a> JsCx<'a> {
         }
         self.walk_place(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
     }
+
+    /// True when `value` is a `PodFlat` `SubBytes` `OpKind::Field` result whose uses are all
+    /// read-only (or immediately cloned via `OpKind::Copy`) within a same-block write-free window,
+    /// so aliasing its parent buffer directly (or via `.subarray`) cannot observe or cause mutation.
+    pub(in super::super) fn is_pod_flat_alias_field(&mut self, value: ValueId) -> bool {
+        if self.env.byte_views.raw_byte_derefs()
+            || self
+                .env
+                .pod_flat
+                .is_none_or(crate::plan::pod_flat::PodFlatPlan::is_empty)
+        {
+            return false;
+        }
+        let env = &self.env;
+        self.state
+            .pod_flat_alias_fields
+            .get_or_insert_with(|| {
+                compute_pod_flat_alias_fields(
+                    env.func,
+                    env.table,
+                    env.pod_flat.expect("checked non-empty"),
+                )
+            })
+            .contains(&value)
+    }
+
+    /// Peels an inline chain of `OpKind::Field` steps across nested `PodFlat` `SubBytes` fields,
+    /// returning `(root_base, accumulated_byte_offset, root_layout_len)`.
+    pub(super) fn peel_inline_pod_flat_field(
+        &self,
+        base: ValueId,
+        base_len: u64,
+    ) -> (ValueId, u64, u64) {
+        if self.env.byte_views.raw_byte_derefs() {
+            return (base, 0, base_len);
+        }
+        let mut cur = base;
+        let mut total_off = 0u64;
+        let mut root_len = base_len;
+        for _ in 0..16 {
+            if !self.is_inline(cur) {
+                break;
+            }
+            let Some(Op {
+                kind:
+                    OpKind::Field {
+                        base: prev,
+                        variant: None,
+                        field: prev_field,
+                    },
+                ..
+            }) = self.def_of(cur)
+            else {
+                break;
+            };
+            let Ok(prev_ty) = self.ty_of(*prev) else {
+                break;
+            };
+            let Some(desc) = self.table.field(prev_ty, None, *prev_field) else {
+                break;
+            };
+            if matches!(desc.key, FieldKey::Transparent) {
+                break;
+            }
+            let Some(prev_layout) = self.pod_flat_layout(prev_ty) else {
+                break;
+            };
+            let Some(crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, .. }) =
+                prev_layout.fields.get(*prev_field as usize)
+            else {
+                break;
+            };
+            total_off += *offset;
+            root_len = prev_layout.len;
+            cur = *prev;
+        }
+        (cur, total_off, root_len)
+    }
+
+    /// Resolves an inline `PodFlat` `SubBytes` `OpKind::Field` value `v` to
+    /// `(root_base, byte_offset, width, sub_ty)` so `walk_place` can start directly at
+    /// `JsPlace::FlatSub` without allocating an intermediate `.subarray`/`.slice`.
+    pub(in super::super) fn peel_inline_pod_flat_sub_value(
+        &self,
+        v: ValueId,
+    ) -> Option<(ValueId, u64, u64, TypeId)> {
+        if self.env.byte_views.raw_byte_derefs() || !self.is_inline(v) {
+            return None;
+        }
+        let Op {
+            kind:
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                },
+            ..
+        } = self.def_of(v)?
+        else {
+            return None;
+        };
+        let base_ty = self.ty_of(*base).ok()?;
+        let desc = self.table.field(base_ty, None, *field)?;
+        if matches!(desc.key, FieldKey::Transparent) {
+            return None;
+        }
+        let layout = self.pod_flat_layout(base_ty)?;
+        let crate::plan::pod_flat::PodFlatFieldKind::SubBytes { offset, len, ty } =
+            *layout.fields.get(*field as usize)?
+        else {
+            return None;
+        };
+        let (root_base, base_off, _) = self.peel_inline_pod_flat_field(*base, layout.len);
+        Some((root_base, base_off + offset, len, ty))
+    }
+}
+
+fn op_cannot_write_memory(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellLoad(_)
+        | OpKind::BorrowView { mutable: false, .. }
+        | OpKind::RawView { mutable: false, .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_) => true,
+        OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+        OpKind::SetField { .. }
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { mutable: true, .. }
+        | OpKind::RawView { mutable: true, .. }
+        | OpKind::StoreThrough { .. }
+        | OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Zombie(_)
+        | OpKind::SpillWrite { .. } => false,
+    }
+}
+
+fn proj_path_uses_value(path: &[Proj], target: ValueId) -> bool {
+    path.iter()
+        .any(|step| matches!(step, Proj::Index(v) if *v == target))
+}
+
+fn compute_pod_flat_alias_fields(
+    func: &Func,
+    table: &TypeTable,
+    pod_flat: &crate::plan::pod_flat::PodFlatPlan,
+) -> BTreeSet<ValueId> {
+    struct Cand {
+        block: u32,
+        def_idx: usize,
+        parent: Option<ValueId>,
+        max_use_idx: usize,
+        valid: bool,
+    }
+
+    let mut cands: BTreeMap<ValueId, Cand> = BTreeMap::new();
+    let mut block_write_prefix: Vec<Vec<u32>> = Vec::with_capacity(func.blocks.len());
+
+    // Pass 1: collect PodFlat SubBytes `OpKind::Field` candidates and per-block write prefix sums.
+    for (bb_id, block) in func.blocks.iter_enumerated() {
+        let mut prefix = Vec::with_capacity(block.plain_ops.len() + 1);
+        prefix.push(0);
+        let mut writes = 0u32;
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if !op_cannot_write_memory(&op.kind) {
+                writes += 1;
+            }
+            prefix.push(writes);
+            let (
+                Some(res),
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                },
+            ) = (op.result, &op.kind)
+            else {
+                continue;
+            };
+            let (Some(base_ty), Some(res_ty)) = (func.ty(*base), func.ty(res)) else {
+                continue;
+            };
+            if table.is_zst(res_ty) {
+                continue;
+            }
+            let Some(desc) = table.field(base_ty, None, *field) else {
+                continue;
+            };
+            if matches!(desc.key, FieldKey::Transparent) {
+                continue;
+            }
+            let Some(layout) = pod_flat.get(table, base_ty) else {
+                continue;
+            };
+            if matches!(
+                layout.fields.get(*field as usize),
+                Some(crate::plan::pod_flat::PodFlatFieldKind::SubBytes { .. })
+            ) {
+                let parent = cands
+                    .get(base)
+                    .filter(|p| p.block == bb_id.0)
+                    .map(|_| *base);
+                cands.insert(
+                    res,
+                    Cand {
+                        block: bb_id.0,
+                        def_idx: op_idx,
+                        parent,
+                        max_use_idx: op_idx,
+                        valid: true,
+                    },
+                );
+            }
+        }
+        block_write_prefix.push(prefix);
+    }
+
+    if cands.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Pass 2a: register same-block immutable `BorrowView`s rooted directly at a candidate.
+    let mut bv_owner: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for (bb_id, block) in func.blocks.iter_enumerated() {
+        for op in &block.plain_ops {
+            let (
+                Some(bv),
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    mutable: false,
+                },
+            ) = (op.result, &op.kind)
+            else {
+                continue;
+            };
+            if cands.get(r).is_some_and(|c| c.block == bb_id.0) && !proj_path_uses_value(path, *r) {
+                bv_owner.insert(bv, *r);
+            }
+        }
+    }
+
+    // Pass 2b: validate every use of every candidate and registered `BorrowView` across the CFG.
+    for (bb_id, block) in func.blocks.iter_enumerated() {
+        block.term.for_each_use(|u| {
+            if let Some(c) = cands.get_mut(&u) {
+                c.valid = false;
+            }
+            if let Some(&owner) = bv_owner.get(&u) {
+                if let Some(c) = cands.get_mut(&owner) {
+                    c.valid = false;
+                }
+            }
+        });
+        if let Some(inv) = block.invoke_op() {
+            inv.kind.for_each_use(|u| {
+                if let Some(c) = cands.get_mut(&u) {
+                    c.valid = false;
+                }
+                if let Some(&owner) = bv_owner.get(&u) {
+                    if let Some(c) = cands.get_mut(&owner) {
+                        c.valid = false;
+                    }
+                }
+            });
+        }
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            let res_is_cand = op.result.is_some_and(|r| cands.contains_key(&r));
+            op.kind.for_each_use(|u| {
+                if let Some(c) = cands.get_mut(&u) {
+                    if c.block != bb_id.0 || op_idx <= c.def_idx {
+                        c.valid = false;
+                    } else {
+                        let allowed = match &op.kind {
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => true,
+                            OpKind::Copy(src) if *src == u => op.result.is_some_and(|r| {
+                                func.values[r].carrier == Carrier::Baseline
+                                    && func.ty(u).is_some_and(|t| table.needs_clone(t))
+                            }),
+                            OpKind::Field {
+                                base,
+                                variant: None,
+                                ..
+                            } if *base == u => {
+                                res_is_cand
+                                    || op.result.is_some_and(|r| {
+                                        func.ty(r).is_some_and(|t| {
+                                            table.is_zst(t) || !table.is_indirect(t)
+                                        })
+                                    })
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(r),
+                                mutable: false,
+                                ..
+                            } if *r == u => {
+                                op.result.is_some_and(|bv| bv_owner.get(&bv) == Some(&u))
+                            }
+                            _ => false,
+                        };
+                        if !allowed {
+                            c.valid = false;
+                        } else if op_idx > c.max_use_idx {
+                            c.max_use_idx = op_idx;
+                        }
+                    }
+                }
+                if let Some(&owner) = bv_owner.get(&u) {
+                    if let Some(c) = cands.get_mut(&owner) {
+                        if c.block != bb_id.0 || op_idx <= c.def_idx {
+                            c.valid = false;
+                        } else {
+                            let allowed = match &op.kind {
+                                OpKind::Deref(p) if *p == u => op.result.is_some_and(|r| {
+                                    func.ty(r)
+                                        .is_some_and(|t| table.is_zst(t) || !table.is_indirect(t))
+                                }),
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                } => true,
+                                _ => false,
+                            };
+                            if !allowed {
+                                c.valid = false;
+                            } else if op_idx > c.max_use_idx {
+                                c.max_use_idx = op_idx;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Pass 3: check write-free windows and propagate child status / span upward to parent chains.
+    let mut order: Vec<(u32, usize, ValueId)> = cands
+        .iter()
+        .map(|(&v, c)| (c.block, c.def_idx, v))
+        .collect();
+    order.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+
+    for (_, _, v) in order {
+        let (block, def_idx, max_use_idx, parent, mut valid) = {
+            let c = &cands[&v];
+            (c.block, c.def_idx, c.max_use_idx, c.parent, c.valid)
+        };
+        if valid {
+            let prefix = &block_write_prefix[block as usize];
+            if prefix[max_use_idx + 1] != prefix[def_idx + 1] {
+                valid = false;
+            }
+        }
+        if let Some(c) = cands.get_mut(&v) {
+            c.valid = valid;
+        }
+        if let Some(p) = parent {
+            if let Some(pc) = cands.get_mut(&p) {
+                if !valid {
+                    pc.valid = false;
+                } else if max_use_idx > pc.max_use_idx {
+                    pc.max_use_idx = max_use_idx;
+                }
+            }
+        }
+    }
+
+    cands
+        .into_iter()
+        .filter_map(|(v, c)| c.valid.then_some(v))
+        .collect()
 }

@@ -1760,7 +1760,8 @@ fn finish(
         for spill in spills {
             known_globals.insert(spill.as_str());
         }
-        if let Some(sentinel) = input.phase.abi().and_then(ActiveAbi::sentinel_err_name) {
+        let sentinel_err = input.phase.abi().and_then(ActiveAbi::sentinel_err_name);
+        if let Some(sentinel) = sentinel_err {
             known_globals.insert(sentinel.as_str());
         }
         // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
@@ -1777,6 +1778,7 @@ fn finish(
         let cfg = super::verify_ast::VerifyConfig {
             spills,
             spills_exact: input.phase.abi().is_some(),
+            sentinel_err: sentinel_err.map(JsName::as_str),
             known_globals,
         };
         if let Err(errors) = super::verify_ast::verify_decl(&decl, &cfg) {

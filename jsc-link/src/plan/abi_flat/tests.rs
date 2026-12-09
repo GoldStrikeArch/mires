@@ -5469,3 +5469,486 @@ fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
         "special-repr BTreeMap must never expand baseline fields in product_node"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies bstr_abi consistency fixpoint prunes parameters whose byte-view survival depends on an unmatched call to a cloned ByteStr callee"
+)]
+fn bstr_abi_prunes_param_dependent_on_unmatched_cloned_callee_site() {
+    use crate::jir::semantic::{BasicBlock, BinaryOp, CallSemantic, Terminator};
+    use crate::jir::types::{IntFacts, IntWidth};
+    use crate::jir::{Body, FnBody, ItemSummary, PhysicalSummary};
+    use crate::plan::bstr_abi::{self, BstrAugmentCx};
+    use crate::plan::names::NamePool;
+
+    let mut interns = Interns::default();
+    let s_two_arg = interns.intern_str("two_arg");
+    let s_wrapper = interns.intern_str("wrapper");
+    let s_lit = interns.intern_str("note");
+
+    let t_u8 = TypeId(10);
+    let t_usize = TypeId(11);
+    let t_slice_u8 = TypeId(12);
+    let t_ref_slice_u8 = TypeId(13);
+    let t_str = TypeId(14);
+    let t_ref_str = TypeId(15);
+    let t_ref_u8 = TypeId(16);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_usize,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_usize,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_slice_u8,
+        name: None,
+        kind: TypeKind::Slice(t_u8),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_slice_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_slice_u8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice_u8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_slice_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::FatSlice),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_str,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_str,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_u8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_ref_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let id_two_arg = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 901,
+        },
+        instantiation: 0,
+    };
+    let id_wrapper = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 902,
+        },
+        instantiation: 0,
+    };
+    let id_entry = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 903,
+        },
+        instantiation: 0,
+    };
+
+    // `two_arg(a: &[u8], b: &[u8]) -> u8`: reads `a[0] + b[0]` (both params ByteStr-safe).
+    let f_two_arg = {
+        let mut b = FuncBuilder::new(
+            id_two_arg,
+            Signature {
+                arguments: vec![t_ref_slice_u8, t_ref_slice_u8],
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+        );
+        let a = b.param(t_ref_slice_u8, OriginId(0));
+        let b_arg = b.param(t_ref_slice_u8, OriginId(0));
+        let ra = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(a),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_u8,
+            OriginId(0),
+        );
+        let va = b.op(FuncBuilder::ENTRY, OpKind::Deref(ra), t_u8, OriginId(0));
+        let rb = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(b_arg),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_u8,
+            OriginId(0),
+        );
+        let vb = b.op(FuncBuilder::ENTRY, OpKind::Deref(rb), t_u8, OriginId(0));
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: va,
+                r: vb,
+                ty: t_u8,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+
+    // `wrapper(raw: &[u8], tag: &[u8]) -> u8`: calls `two_arg(raw, tag)`.
+    let f_wrapper = {
+        let mut b = FuncBuilder::new(
+            id_wrapper,
+            Signature {
+                arguments: vec![t_ref_slice_u8, t_ref_slice_u8],
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+        );
+        let raw = b.param(t_ref_slice_u8, OriginId(0));
+        let tag = b.param(t_ref_slice_u8, OriginId(0));
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_two_arg,
+                    link_name: s_two_arg,
+                },
+                args: vec![raw, tag],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // `entry(raw: &[u8]) -> u8`: calls `two_arg("note".as_bytes(), "note".as_bytes())` (matched)
+    // and `wrapper(raw, "note".as_bytes())` (feeds ByteStr demand into `wrapper`'s param 1).
+    let f_entry = {
+        let mut b = FuncBuilder::new(
+            id_entry,
+            Signature {
+                arguments: vec![t_ref_slice_u8],
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+        );
+        let raw = b.param(t_ref_slice_u8, OriginId(0));
+        let s1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(s_lit)))),
+            t_ref_str,
+            OriginId(0),
+        );
+        let bs1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s1,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let r1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_two_arg,
+                    link_name: s_two_arg,
+                },
+                args: vec![bs1, bs1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        let s2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(s_lit)))),
+            t_ref_str,
+            OriginId(0),
+        );
+        let bs2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s2,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        let r2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_wrapper,
+                    link_name: s_wrapper,
+                },
+                args: vec![raw, bs2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        let out = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: r1,
+                r: r2,
+                ty: t_u8,
+            },
+            t_u8,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let shared = std::sync::Arc::new(interns);
+    let mk_item = |name: &str, id: ItemId, sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = crate::item::LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            shared.clone(),
+        );
+        it
+    };
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::new("two_arg".to_owned()),
+        mk_item("two_arg", id_two_arg, f_two_arg.sig.clone(), false, &[]),
+    );
+    table.insert(
+        JsName::new("wrapper".to_owned()),
+        mk_item(
+            "wrapper",
+            id_wrapper,
+            f_wrapper.sig.clone(),
+            false,
+            &["two_arg"],
+        ),
+    );
+    table.insert(
+        JsName::new("entry".to_owned()),
+        mk_item(
+            "entry",
+            id_entry,
+            f_entry.sig.clone(),
+            true,
+            &["two_arg", "wrapper"],
+        ),
+    );
+
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::new("two_arg".to_owned()), Ok(f_two_arg));
+    funcs.insert(JsName::new("wrapper".to_owned()), Ok(f_wrapper));
+    funcs.insert(JsName::new("entry".to_owned()), Ok(f_entry));
+
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let empty_ids = BTreeSet::new();
+    let mut pool = NamePool::from_table(&table);
+    let mut planned = PlannedAbi::default();
+    bstr_abi::augment_plan(
+        BstrAugmentCx {
+            table: &table,
+            funcs: &funcs,
+            opts: &opts,
+            excluded: &empty_ids,
+            ineligible: &empty_ids,
+            pinned_by_tracked_caller: &empty_ids,
+            fat_str: false,
+        },
+        &mut pool,
+        &mut planned,
+    );
+
+    assert!(
+        planned.flat_map().get(&id_wrapper).is_none(),
+        "wrapper must not keep ByteStrParam when its call to cloned two_arg is unmatched"
+    );
+    assert!(
+        planned
+            .flat_map()
+            .values()
+            .any(|sig| sig.byte_str_jir_positions().len() == 2),
+        "two_arg should still receive a ByteStr clone for entry's matched site"
+    );
+}

@@ -757,6 +757,9 @@ pub(super) struct EmitState {
     /// Lazily-built table of whether each `CellId` preserves object identity across stores
     /// (`emit/places.rs::cell_preserves_identity`).
     pub(super) cell_preserves_identity: Option<IndexVec<CellId, bool>>,
+    /// Lazily-built set of `PodFlat` `SubBytes` `OpKind::Field` results whose uses are all
+    /// read-only/cloned within a same-block write-free window, allowing zero-copy projection.
+    pub(super) pod_flat_alias_fields: Option<BTreeSet<ValueId>>,
 }
 
 impl EmitState {
@@ -2651,6 +2654,7 @@ impl<'a> JsCx<'a> {
     ) -> Self {
         self.env.pod_flat = pod_flat;
         self.state.direct_ref_copy_casts = None;
+        self.state.pod_flat_alias_fields = None;
         self
     }
 

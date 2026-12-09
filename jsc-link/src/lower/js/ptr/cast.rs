@@ -538,6 +538,8 @@ impl<'a> JsCx<'a> {
                 && table.crosses_transparent_union(from_pointee)
                 && to_size == 1
                 && !table.is_indirect(to)
+                && !(self.opts.is_optimized()
+                    && self.all_scale_casts_flow_only_to_dealloc(from, to))
                 && !matches!(
                     self.classify_pod_byte_dag(from),
                     Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))

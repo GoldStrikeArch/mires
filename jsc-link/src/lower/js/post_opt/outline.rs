@@ -1729,13 +1729,94 @@ fn compute_run_strict_i32_vars(
     i32_vars
 }
 
+/// Minimum estimated compact JS size for a pure constant container literal inside a statement
+/// to be excluded from straight-line outlining so link-time `hoist_consts::tables` can hoist and
+/// deduplicate it cleanly at module scope.
+const STRAIGHT_LINE_CONST_TABLE_BYTES: usize = 1_024;
+
+fn is_pure_const_literal_tree<F: Fn(&str) -> bool>(expr: &Expr, is_local: &F, depth: u8) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    match expr {
+        Expr::Num(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined
+        | Expr::BigInt(_) => true,
+        Expr::Ident(id) => !is_local(id),
+        Expr::Unary(op, inner) => {
+            matches!(op, UnOp::Neg | UnOp::Pos | UnOp::Not | UnOp::BitNot)
+                && is_pure_const_literal_tree(inner, is_local, depth + 1)
+        }
+        Expr::Array(elems) => elems.iter().all(|elem| {
+            elem.as_value()
+                .is_some_and(|e| is_pure_const_literal_tree(e, is_local, depth + 1))
+        }),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|(_, v)| is_pure_const_literal_tree(v, is_local, depth + 1)),
+        _ => false,
+    }
+}
+
+fn expr_contains_large_const_table<F: Fn(&str) -> bool>(expr: &Expr, is_local: &F) -> bool {
+    struct Scan<'a, F> {
+        is_local: &'a F,
+        found: bool,
+    }
+    impl<F: Fn(&str) -> bool> Visit for Scan<'_, F> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            let is_candidate_container = match expr {
+                Expr::Array(elems) => elems.len() >= 8,
+                Expr::Object(entries) => {
+                    entries.len() >= 16
+                        || (entries.len() == 3
+                            && entries[0].0 == mires_jsast::ptr::BUF
+                            && entries[1].0 == mires_jsast::ptr::OFF
+                            && entries[2].0 == mires_jsast::ptr::LEN
+                            && matches!(&entries[0].1, Expr::Array(elems) if elems.len() >= 4))
+                }
+                _ => false,
+            };
+            if is_candidate_container
+                && estimate_expr_bytes(expr) >= STRAIGHT_LINE_CONST_TABLE_BYTES
+                && is_pure_const_literal_tree(expr, self.is_local, 0)
+            {
+                self.found = true;
+                return;
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        is_local,
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
 /// Returns `true` iff `stmt` is eligible for inclusion in a straight-line outlined run (purely
 /// sequential expression/comment/loc statement with no control-flow exits, declarations, raw JS,
-/// nested closures, `this`/`arguments`, or disqualified locals).
-fn is_straight_line_stmt(stmt: &Stmt, disqualified_locals: &HashSet<String>) -> bool {
+/// nested closures, `this`/`arguments`, disqualified locals, or large hoistable constant tables).
+fn is_straight_line_stmt<F: Fn(&str) -> bool>(
+    stmt: &Stmt,
+    disqualified_locals: &HashSet<String>,
+    is_local: &F,
+) -> bool {
     let Stmt::ExprStmt(expr) = stmt else {
         return matches!(stmt, Stmt::Comment(_) | Stmt::Loc(_));
     };
+    if estimate_expr_bytes(expr) >= STRAIGHT_LINE_CONST_TABLE_BYTES
+        && expr_contains_large_const_table(expr, is_local)
+    {
+        return false;
+    }
     struct Check<'a> {
         disqualified: &'a HashSet<String>,
         bad: bool,
@@ -2046,17 +2127,24 @@ fn block_has_candidate_straight_line_run(
         }
     }
 
+    let is_local = |id: &str| short_local_lens.contains_key(id);
     let mut hi = stmts.len();
     while hi > 0 {
-        if !is_straight_line_stmt(&stmts[hi - 1], disqualified_locals) {
+        if !is_straight_line_stmt(&stmts[hi - 1], disqualified_locals, &is_local) {
             hi -= 1;
             continue;
         }
         let mut lo = hi - 1;
-        while lo > 0 && is_straight_line_stmt(&stmts[lo - 1], disqualified_locals) {
+        while lo > 0 && is_straight_line_stmt(&stmts[lo - 1], disqualified_locals, &is_local) {
             lo -= 1;
         }
-        if hi - lo >= 2 && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+        let exec_stmts = stmts[lo..hi]
+            .iter()
+            .filter(|s| matches!(s, Stmt::ExprStmt(_)))
+            .count();
+        if exec_stmts >= 2
+            && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2
+        {
             let run_bytes: usize = stmts[lo..hi]
                 .iter()
                 .map(|s| shortened_compact_stmt_bytes(s, short_local_lens))
@@ -2380,15 +2468,27 @@ fn outline_straight_line_in_block(
     //    indices and `live_after_stmt` for all earlier runs.
     let mut hi = n;
     while hi > 0 {
-        if !is_straight_line_stmt(&stmts[hi - 1], ctx.disqualified_locals) {
+        if !is_straight_line_stmt(&stmts[hi - 1], ctx.disqualified_locals, &|id| {
+            ctx.local_names.contains(id)
+        }) {
             hi -= 1;
             continue;
         }
         let mut lo = hi - 1;
-        while lo > 0 && is_straight_line_stmt(&stmts[lo - 1], ctx.disqualified_locals) {
+        while lo > 0
+            && is_straight_line_stmt(&stmts[lo - 1], ctx.disqualified_locals, &|id| {
+                ctx.local_names.contains(id)
+            })
+        {
             lo -= 1;
         }
-        if hi - lo >= 2 && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+        let exec_stmts = stmts[lo..hi]
+            .iter()
+            .filter(|s| matches!(s, Stmt::ExprStmt(_)))
+            .count();
+        if exec_stmts >= 2
+            && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2
+        {
             let live_out = live_after_stmt.row(hi - 1);
             let scratch_out = scratch_after_stmt.row(hi - 1);
             if let Some(replacement) =
@@ -2414,13 +2514,30 @@ fn try_outline_straight_line_run(
 ) -> Option<Vec<Stmt>> {
     let len = run.len();
     let mut prefix_bytes: Vec<usize> = Vec::with_capacity(len + 1);
+    let mut prefix_exec: Vec<usize> = Vec::with_capacity(len + 1);
     prefix_bytes.push(0);
+    prefix_exec.push(0);
     let mut run_bytes = 0usize;
+    let mut max_stmt_bytes = 0usize;
+    let mut exec_count = 0usize;
     for stmt in run {
-        run_bytes += shortened_compact_stmt_bytes(stmt, ctx.short_local_lens);
+        let sb = shortened_compact_stmt_bytes(stmt, ctx.short_local_lens);
+        run_bytes += sb;
+        max_stmt_bytes = max_stmt_bytes.max(sb);
+        if matches!(stmt, Stmt::ExprStmt(_)) {
+            exec_count += 1;
+        }
         prefix_bytes.push(run_bytes);
+        prefix_exec.push(exec_count);
     }
-    if run_bytes <= STRAIGHT_LINE_TRIGGER_BYTES {
+    if run_bytes <= STRAIGHT_LINE_TRIGGER_BYTES || exec_count < STRAIGHT_LINE_MIN_CHUNKS {
+        return None;
+    }
+    // Reject runs dominated by one giant statement with only tiny neighbors: splitting off a tiny
+    // prefix/suffix neither shrinks the dominant statement nor helps V8 bytecode limits.
+    if max_stmt_bytes * 5 >= run_bytes * 4
+        && run_bytes.saturating_sub(max_stmt_bytes) < STRAIGHT_LINE_TRIGGER_BYTES / 4
+    {
         return None;
     }
 
@@ -2458,7 +2575,10 @@ fn try_outline_straight_line_run(
 
         let mut best: Option<(usize, usize, usize)> = None; // (live_count, byte_dist, idx)
         for t in (prev + 1)..len {
-            if scratch_live_before[t] {
+            if scratch_live_before[t]
+                || prefix_exec[t] == prefix_exec[prev]
+                || prefix_exec[len] == prefix_exec[t]
+            {
                 continue;
             }
             let b = prefix_bytes[t];
@@ -2479,7 +2599,10 @@ fn try_outline_straight_line_run(
             // stays strictly before the next target cut.
             let max_b = (run_bytes * (c + 1)) / k;
             for t in (prev + 1)..len {
-                if scratch_live_before[t] {
+                if scratch_live_before[t]
+                    || prefix_exec[t] == prefix_exec[prev]
+                    || prefix_exec[len] == prefix_exec[t]
+                {
                     continue;
                 }
                 let b = prefix_bytes[t];
@@ -2502,7 +2625,11 @@ fn try_outline_straight_line_run(
     }
     cuts.push(len);
     let num_chunks = cuts.len() - 1;
-    if num_chunks < STRAIGHT_LINE_MIN_CHUNKS {
+    if num_chunks < STRAIGHT_LINE_MIN_CHUNKS
+        || cuts
+            .windows(2)
+            .any(|w| prefix_exec[w[1]] == prefix_exec[w[0]])
+    {
         return None;
     }
 
@@ -3193,5 +3320,50 @@ mod tests {
             "run with > 8 non-i32 live-across-cut values must use function-local scratch array:\n{many_js}"
         );
         verify_outlined(&many_vals, &hoisted_many);
+    }
+
+    #[test]
+    fn straight_line_outliner_skips_large_const_tables_and_never_emits_empty_chunks() {
+        // Mirrors `pulldown_cmark::entities::get_entity`: a huge pure constant lookup table
+        // surrounded by a couple tiny statements and `Stmt::Loc` must NOT be outlined into empty
+        // `() => {}` helpers or arrow-wrapped tables that hide it from `hoist_consts::tables`.
+        let entries: Vec<Expr> = (0..1_200)
+            .map(|i| {
+                jsast::array(vec![
+                    jsast::object(vec![
+                        ("$b".to_owned(), jsast::id("$tbl_bytes")),
+                        ("$o".to_owned(), jsast::num((i * 4) as f64)),
+                        ("$l".to_owned(), jsast::num(4.0)),
+                    ]),
+                    jsast::string("entity"),
+                ])
+            })
+            .collect();
+        let mut decl = Stmt::FunctionDecl {
+            name: "get_entity".to_owned(),
+            params: vec!["a".to_owned()],
+            body: vec![
+                jsast::lets(vec![("b".to_owned(), None), ("e".to_owned(), None)]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("b"),
+                    jsast::member(jsast::id("a"), "_0"),
+                ),
+                jsast::loc("entities.rs", 1, 1),
+                jsast::assign_stmt(AssignTarget::ident("e"), jsast::array(entries)),
+                Stmt::Return(Some(jsast::array(vec![jsast::id("b"), jsast::id("e")]))),
+            ],
+        };
+        let orig_bytes = jsast::stmt_to_string_styled(&decl, jsast::Style::Compact).len();
+        assert!(
+            orig_bytes > STRAIGHT_LINE_TRIGGER_BYTES,
+            "fixture must exceed 24 KB (got {orig_bytes} B)"
+        );
+        let mut hoisted = BTreeMap::new();
+        outline_large_switch_arms(&mut decl, "get_entity", &mut hoisted);
+        assert!(
+            hoisted.is_empty(),
+            "large pure constant table run must not be outlined (got {} helpers)",
+            hoisted.len()
+        );
     }
 }

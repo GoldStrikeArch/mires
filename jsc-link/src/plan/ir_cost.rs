@@ -18,7 +18,9 @@ use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp,
 };
-use crate::jir::types::{AdtKind, EnumRepr, FieldKey, IntRepr, PointerForm, TypeKind, TypeTable};
+use crate::jir::types::{
+    AdtKind, EnumRepr, FieldKey, IntRepr, IntWidth, PointerForm, TypeKind, TypeTable,
+};
 use crate::jir::Interns;
 use crate::lower::fuse::{op_purity, Purity};
 use crate::opts::{EcmaTarget, Opts};
@@ -67,16 +69,17 @@ pub(crate) fn estimate_inline_cost(
     if func.blocks.is_empty() {
         return (15, BTreeSet::new());
     }
-    let reachable = reachable_blocks(func);
-    let uses = ValueUseSummary::analyze(func, &reachable);
+    let reach = ConstReachability::analyze(func, &interns.types);
+    let escape = LocalEscapeSummary::analyze(func, &interns.types, &reach.reachable);
+    let uses = ValueUseSummary::analyze(func, &interns.types, &reach, Some(&escape.eliminated));
     let cx = EstimateCx {
         func,
         interns,
         renames,
         opts,
-        reachable: &reachable,
+        reach: &reach,
         uses: &uses,
-        eliminated: None,
+        eliminated: Some(&escape.eliminated),
     };
     let mut refs = BTreeSet::new();
     let bytes = cx.estimate(&mut Some(&mut refs), &mut None);
@@ -94,16 +97,16 @@ pub(crate) fn estimate_abi_cost(
     if func.blocks.is_empty() {
         return AbiIrEstimate::default();
     }
-    let reachable = reachable_blocks(func);
-    let uses = ValueUseSummary::analyze(func, &reachable);
-    let escape = LocalEscapeSummary::analyze(func, &interns.types, &reachable);
+    let reach = ConstReachability::analyze(func, &interns.types);
+    let escape = LocalEscapeSummary::analyze(func, &interns.types, &reach.reachable);
+    let uses = ValueUseSummary::analyze(func, &interns.types, &reach, Some(&escape.eliminated));
     let empty_renames = BTreeMap::new();
     let cx = EstimateCx {
         func,
         interns,
         renames: &empty_renames,
         opts,
-        reachable: &reachable,
+        reach: &reach,
         uses: &uses,
         eliminated: Some(&escape.eliminated),
     };
@@ -156,31 +159,500 @@ pub(crate) fn estimate_abi_cost(
     }
 }
 
-/// Iterative reachability walk from entry block `RBlockId(0)`.
-fn reachable_blocks(func: &Func) -> Vec<bool> {
-    let n = func.blocks.len();
-    let mut visited = vec![false; n];
-    if n == 0 {
-        return visited;
-    }
-    let mut stack = Vec::with_capacity(n.min(64));
-    visited[0] = true;
-    stack.push(RBlockId(0));
-    while let Some(block_id) = stack.pop() {
-        func.blocks[block_id].term.for_each_succ(|succ| {
-            let idx = succ.0 as usize;
-            if let Some(slot) = visited.get_mut(idx) {
-                if !*slot {
-                    *slot = true;
-                    stack.push(succ);
-                }
-            }
-        });
-    }
-    visited
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConstVal {
+    Unvisited,
+    Known(u128),
+    Overdefined,
 }
 
-/// Dense O(|values| + |ops|) use-count and same-block fusion summary over reachable blocks.
+impl ConstVal {
+    fn meet(self, incoming: Self) -> Self {
+        match (self, incoming) {
+            (Self::Unvisited, other) | (other, Self::Unvisited) => other,
+            (Self::Known(a), Self::Known(b)) if a == b => Self::Known(a),
+            _ => Self::Overdefined,
+        }
+    }
+
+    fn known(self) -> Option<u128> {
+        match self {
+            Self::Known(v) => Some(v),
+            Self::Unvisited | Self::Overdefined => None,
+        }
+    }
+}
+
+/// Fast O(|blocks| + |ops|) forward constant-branch reachability, satisfied-assert summary, and
+/// reachable-predecessor counts (mirroring `dce`/const-prop folding of monomorphized `const N`,
+/// `size_of::<T>()`, and `align_of::<T>()` guards).
+struct ConstReachability {
+    reachable: Vec<bool>,
+    consts: Vec<ConstVal>,
+    pred_count: Vec<u32>,
+    single_pred: Vec<Option<RBlockId>>,
+}
+
+impl ConstReachability {
+    fn analyze(func: &Func, table: &TypeTable) -> Self {
+        let nb = func.blocks.len();
+        let nv = func.values.len();
+        let mut reachable = vec![false; nb];
+        let mut consts = vec![ConstVal::Unvisited; nv];
+        let mut pred_count = vec![0u32; nb];
+        let mut single_pred = vec![None; nb];
+        if nb == 0 {
+            return Self {
+                reachable,
+                consts,
+                pred_count,
+                single_pred,
+            };
+        }
+
+        // Entry parameters are runtime-varying inputs.
+        for &p in &func.blocks[RBlockId(0)].params {
+            if let Some(slot) = consts.get_mut(p.0 as usize) {
+                *slot = ConstVal::Overdefined;
+            }
+        }
+
+        let mut work = Vec::with_capacity(nb.min(64));
+        let mut in_work = vec![false; nb];
+        let mut visits = vec![0u8; nb];
+        reachable[0] = true;
+        in_work[0] = true;
+        work.push(RBlockId(0));
+
+        let push_edge = |target_block: RBlockId,
+                         args: &[ValueId],
+                         consts: &mut [ConstVal],
+                         reachable: &mut [bool],
+                         in_work: &mut [bool],
+                         visits: &[u8],
+                         work: &mut Vec<RBlockId>| {
+            let tidx = target_block.0 as usize;
+            if tidx >= nb {
+                return;
+            }
+            let mut param_changed = false;
+            if let Some(tb) = func.blocks.get(target_block) {
+                for (&param, &arg) in tb.params.iter().zip(args.iter()) {
+                    let incoming = consts
+                        .get(arg.0 as usize)
+                        .copied()
+                        .unwrap_or(ConstVal::Overdefined);
+                    let incoming = if incoming == ConstVal::Unvisited {
+                        ConstVal::Overdefined
+                    } else {
+                        incoming
+                    };
+                    if let Some(slot) = consts.get_mut(param.0 as usize) {
+                        let merged = slot.meet(incoming);
+                        if merged != *slot {
+                            *slot = merged;
+                            param_changed = true;
+                        }
+                    }
+                }
+            }
+            if !reachable[tidx] || (param_changed && visits[tidx] < 3) {
+                reachable[tidx] = true;
+                if !in_work[tidx] {
+                    in_work[tidx] = true;
+                    work.push(target_block);
+                }
+            }
+        };
+
+        while let Some(block_id) = work.pop() {
+            let bidx = block_id.0 as usize;
+            in_work[bidx] = false;
+            visits[bidx] = visits[bidx].saturating_add(1);
+            let block = &func.blocks[block_id];
+            for op in block.all_ops() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                let ridx = res.0 as usize;
+                if ridx >= nv {
+                    continue;
+                }
+                let next = eval_const_op(&op.kind, res, func, table, &consts);
+                let merged = consts[ridx].meet(next);
+                consts[ridx] = merged;
+            }
+            match &block.term {
+                RTerm::Goto(target) => {
+                    push_edge(
+                        target.block,
+                        &target.args,
+                        &mut consts,
+                        &mut reachable,
+                        &mut in_work,
+                        &visits,
+                        &mut work,
+                    );
+                }
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    if let Some(val) = consts
+                        .get(scrut.0 as usize)
+                        .copied()
+                        .and_then(ConstVal::known)
+                    {
+                        let taken = cases
+                            .iter()
+                            .find(|c| c.value == val)
+                            .map_or(default, |c| &c.target);
+                        push_edge(
+                            taken.block,
+                            &taken.args,
+                            &mut consts,
+                            &mut reachable,
+                            &mut in_work,
+                            &visits,
+                            &mut work,
+                        );
+                    } else {
+                        for c in cases {
+                            push_edge(
+                                c.target.block,
+                                &c.target.args,
+                                &mut consts,
+                                &mut reachable,
+                                &mut in_work,
+                                &visits,
+                                &mut work,
+                            );
+                        }
+                        push_edge(
+                            default.block,
+                            &default.args,
+                            &mut consts,
+                            &mut reachable,
+                            &mut in_work,
+                            &visits,
+                            &mut work,
+                        );
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    push_edge(
+                        normal.block,
+                        &normal.args,
+                        &mut consts,
+                        &mut reachable,
+                        &mut in_work,
+                        &visits,
+                        &mut work,
+                    );
+                    push_edge(
+                        unwind.block,
+                        &unwind.args,
+                        &mut consts,
+                        &mut reachable,
+                        &mut in_work,
+                        &visits,
+                        &mut work,
+                    );
+                }
+                RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
+            }
+        }
+
+        // Compute reachable predecessor counts over the folded CFG.
+        let mut record_edge = |from: RBlockId, to: RBlockId| {
+            let tidx = to.0 as usize;
+            if tidx < nb && reachable[tidx] {
+                pred_count[tidx] = pred_count[tidx].saturating_add(1);
+                if pred_count[tidx] == 1 {
+                    single_pred[tidx] = Some(from);
+                } else {
+                    single_pred[tidx] = None;
+                }
+            }
+        };
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if !reachable[block_id.0 as usize] {
+                continue;
+            }
+            match &block.term {
+                RTerm::Goto(target) => record_edge(block_id, target.block),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    if let Some(val) = consts
+                        .get(scrut.0 as usize)
+                        .copied()
+                        .and_then(ConstVal::known)
+                    {
+                        let taken = cases
+                            .iter()
+                            .find(|c| c.value == val)
+                            .map_or(default, |c| &c.target);
+                        record_edge(block_id, taken.block);
+                    } else {
+                        for c in cases {
+                            record_edge(block_id, c.target.block);
+                        }
+                        record_edge(block_id, default.block);
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    record_edge(block_id, normal.block);
+                    record_edge(block_id, unwind.block);
+                }
+                RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
+            }
+        }
+
+        Self {
+            reachable,
+            consts,
+            pred_count,
+            single_pred,
+        }
+    }
+
+    #[inline]
+    fn is_reachable(&self, block: RBlockId) -> bool {
+        self.reachable
+            .get(block.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn known(&self, v: ValueId) -> Option<u128> {
+        self.consts
+            .get(v.0 as usize)
+            .copied()
+            .and_then(ConstVal::known)
+    }
+
+    #[inline]
+    fn is_satisfied_assert(&self, op: &Op) -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Assert { cond, expected, .. }
+                if self.known(*cond).is_some_and(|val| (val != 0) == *expected)
+        )
+    }
+
+    /// True iff `def_block` reaches `use_block` through a linear chain of single-predecessor
+    /// non-branching `Goto`s (which the structurizer merges into a single JS basic block).
+    #[inline]
+    fn in_same_linear_chain(&self, def_block: RBlockId, use_block: RBlockId) -> bool {
+        if def_block == use_block {
+            return true;
+        }
+        let mut cur = use_block;
+        for _ in 0..16 {
+            let Some(pred) = self.single_pred.get(cur.0 as usize).copied().flatten() else {
+                return false;
+            };
+            if pred == def_block {
+                return true;
+            }
+            if pred == cur {
+                return false;
+            }
+            cur = pred;
+        }
+        false
+    }
+}
+
+fn int_width_and_signed(table: &TypeTable, ty: TypeId) -> Option<(u32, bool)> {
+    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Bool) => Some((1, false)),
+        Some(TypeKind::Char) => Some((32, false)),
+        Some(TypeKind::Integer { signed, width }) => {
+            let bits = match width {
+                IntWidth::W8 => 8,
+                IntWidth::W16 => 16,
+                IntWidth::W32 => 32,
+                IntWidth::W64 => 64,
+                IntWidth::W128 => 128,
+            };
+            Some((bits, *signed))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn mask_bits(val: u128, bits: u32) -> u128 {
+    if bits >= 128 {
+        val
+    } else {
+        val & ((1u128 << bits) - 1)
+    }
+}
+
+#[inline]
+fn sign_extend(val: u128, bits: u32) -> i128 {
+    let shift = 128u32.saturating_sub(bits);
+    ((val << shift) as i128) >> shift
+}
+
+fn eval_const_op(
+    kind: &OpKind,
+    res: ValueId,
+    func: &Func,
+    table: &TypeTable,
+    consts: &[ConstVal],
+) -> ConstVal {
+    let get = |v: ValueId| consts.get(v.0 as usize).copied().and_then(ConstVal::known);
+    match kind {
+        OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+            let val = func
+                .values
+                .get(res)
+                .and_then(|d| int_width_and_signed(table, d.ty))
+                .map_or(*bits, |(w, _)| mask_bits(*bits, w));
+            ConstVal::Known(val)
+        }
+        OpKind::Move(src) | OpKind::Copy(src) => {
+            get(*src).map_or(ConstVal::Overdefined, ConstVal::Known)
+        }
+        OpKind::Cast {
+            kind: CastKind::Subtype | CastKind::IntToInt,
+            v,
+            from,
+            to,
+        } => {
+            let Some(raw) = get(*v) else {
+                return ConstVal::Overdefined;
+            };
+            let Some((from_w, from_signed)) = int_width_and_signed(table, *from) else {
+                return ConstVal::Overdefined;
+            };
+            let Some((to_w, _)) = int_width_and_signed(table, *to) else {
+                return ConstVal::Overdefined;
+            };
+            let extended = if from_signed {
+                sign_extend(mask_bits(raw, from_w), from_w) as u128
+            } else {
+                mask_bits(raw, from_w)
+            };
+            ConstVal::Known(mask_bits(extended, to_w))
+        }
+        OpKind::Unary { op, v, ty } => {
+            let Some(raw) = get(*v) else {
+                return ConstVal::Overdefined;
+            };
+            let Some((w, _)) = int_width_and_signed(table, *ty) else {
+                return ConstVal::Overdefined;
+            };
+            let val = mask_bits(raw, w);
+            match op {
+                UnaryOp::Not => ConstVal::Known(mask_bits(!val, w)),
+                UnaryOp::Neg => ConstVal::Known(mask_bits(val.wrapping_neg(), w)),
+                UnaryOp::PtrMetadata => ConstVal::Overdefined,
+            }
+        }
+        OpKind::Binary { op, l, r, ty } => {
+            let (Some(lv), Some(rv)) = (get(*l), get(*r)) else {
+                return ConstVal::Overdefined;
+            };
+            let Some((w, signed)) = int_width_and_signed(table, *ty) else {
+                return ConstVal::Overdefined;
+            };
+            let lu = mask_bits(lv, w);
+            let ru = mask_bits(rv, w);
+            let out = match op {
+                BinaryOp::Eq => u128::from(lu == ru),
+                BinaryOp::Ne => u128::from(lu != ru),
+                BinaryOp::Lt => u128::from(if signed {
+                    sign_extend(lu, w) < sign_extend(ru, w)
+                } else {
+                    lu < ru
+                }),
+                BinaryOp::Le => u128::from(if signed {
+                    sign_extend(lu, w) <= sign_extend(ru, w)
+                } else {
+                    lu <= ru
+                }),
+                BinaryOp::Gt => u128::from(if signed {
+                    sign_extend(lu, w) > sign_extend(ru, w)
+                } else {
+                    lu > ru
+                }),
+                BinaryOp::Ge => u128::from(if signed {
+                    sign_extend(lu, w) >= sign_extend(ru, w)
+                } else {
+                    lu >= ru
+                }),
+                BinaryOp::Add | BinaryOp::AddUnchecked => mask_bits(lu.wrapping_add(ru), w),
+                BinaryOp::Sub | BinaryOp::SubUnchecked => mask_bits(lu.wrapping_sub(ru), w),
+                BinaryOp::Mul | BinaryOp::MulUnchecked => mask_bits(lu.wrapping_mul(ru), w),
+                BinaryOp::BitAnd => mask_bits(lu & ru, w),
+                BinaryOp::BitOr => mask_bits(lu | ru, w),
+                BinaryOp::BitXor => mask_bits(lu ^ ru, w),
+                BinaryOp::Shl | BinaryOp::ShlUnchecked => {
+                    mask_bits(lu.wrapping_shl((ru as u32) & (w - 1)), w)
+                }
+                BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                    let sh = (ru as u32) & (w - 1);
+                    if signed {
+                        mask_bits((sign_extend(lu, w).wrapping_shr(sh)) as u128, w)
+                    } else {
+                        mask_bits(lu.wrapping_shr(sh), w)
+                    }
+                }
+                BinaryOp::Div => {
+                    if ru == 0 {
+                        return ConstVal::Overdefined;
+                    }
+                    if signed {
+                        let ls = sign_extend(lu, w);
+                        let rs = sign_extend(ru, w);
+                        if rs == -1 && ls == (i128::MIN >> (128 - w)) {
+                            return ConstVal::Overdefined;
+                        }
+                        mask_bits((ls / rs) as u128, w)
+                    } else {
+                        mask_bits(lu / ru, w)
+                    }
+                }
+                BinaryOp::Rem => {
+                    if ru == 0 {
+                        return ConstVal::Overdefined;
+                    }
+                    if signed {
+                        let ls = sign_extend(lu, w);
+                        let rs = sign_extend(ru, w);
+                        if rs == -1 && ls == (i128::MIN >> (128 - w)) {
+                            return ConstVal::Overdefined;
+                        }
+                        mask_bits((ls % rs) as u128, w)
+                    } else {
+                        mask_bits(lu % ru, w)
+                    }
+                }
+                BinaryOp::Offset
+                | BinaryOp::Cmp
+                | BinaryOp::AddWithOverflow
+                | BinaryOp::SubWithOverflow
+                | BinaryOp::MulWithOverflow => return ConstVal::Overdefined,
+            };
+            ConstVal::Known(out)
+        }
+        _ => ConstVal::Overdefined,
+    }
+}
+
+/// Dense O(|values| + |ops|) use-count and same-block/linear-chain fusion summary over reachable
+/// blocks.
 struct ValueUseSummary {
     use_count: Vec<u16>,
     cross_block_use: Vec<bool>,
@@ -188,11 +660,16 @@ struct ValueUseSummary {
 }
 
 impl ValueUseSummary {
-    fn analyze(func: &Func, reachable: &[bool]) -> Self {
+    fn analyze(
+        func: &Func,
+        table: &TypeTable,
+        reach: &ConstReachability,
+        eliminated: Option<&[bool]>,
+    ) -> Self {
         let n = func.values.len();
         let mut def_block = vec![u32::MAX; n];
         for (block_id, block) in func.blocks.iter_enumerated() {
-            if !reachable.get(block_id.0 as usize).copied().unwrap_or(false) {
+            if !reach.is_reachable(block_id) {
                 continue;
             }
             for &param in &block.params {
@@ -219,7 +696,10 @@ impl ValueUseSummary {
                 return;
             }
             use_count[idx] = use_count[idx].saturating_add(1);
-            if def_block[idx] != block_id.0 {
+            let dblk = def_block[idx];
+            if dblk != block_id.0
+                && (dblk == u32::MAX || !reach.in_same_linear_chain(RBlockId(dblk), block_id))
+            {
                 cross_block_use[idx] = true;
             }
             if use_count[idx] == 1 {
@@ -227,18 +707,76 @@ impl ValueUseSummary {
             }
         };
 
+        let is_elim = |v: ValueId| -> bool {
+            eliminated
+                .and_then(|bits| bits.get(v.0 as usize).copied())
+                .unwrap_or(false)
+        };
+
         for (block_id, block) in func.blocks.iter_enumerated() {
-            if !reachable.get(block_id.0 as usize).copied().unwrap_or(false) {
+            if !reach.is_reachable(block_id) {
                 continue;
             }
             for (op_idx, op) in block.all_ops().enumerate() {
+                if reach.is_satisfied_assert(op) {
+                    continue;
+                }
+                if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if let Some(res) = op.result {
+                    if is_elim(res) {
+                        continue;
+                    }
+                    let call_like = matches!(
+                        op.kind,
+                        OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+                    );
+                    if !call_like && func.values.get(res).is_some_and(|d| table.is_zst(d.ty)) {
+                        continue;
+                    }
+                    // Pure ops folded to a scalar constant by `const_prop` do not consume their
+                    // operands at runtime (letting dead `const N` / `size_of::<T>()` guard inputs
+                    // drop to `use_count == 0`).
+                    if op_purity(&op.kind) != Purity::Effect
+                        && !matches!(op.kind, OpKind::Const(_))
+                        && reach.known(res).is_some()
+                    {
+                        continue;
+                    }
+                }
                 let pos = op_idx as u32;
                 op.kind.for_each_use(|v| record_use(v, block_id, pos));
             }
             let term_pos = block.op_count() as u32;
-            block
-                .term
-                .for_each_use(|v| record_use(v, block_id, term_pos));
+            match &block.term {
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } if reach.known(*scrut).is_some() => {
+                    let val = reach.known(*scrut).expect("checked Some");
+                    let taken = cases
+                        .iter()
+                        .find(|c| c.value == val)
+                        .map_or(default, |c| &c.target);
+                    for &arg in &taken.args {
+                        record_use(arg, block_id, term_pos);
+                    }
+                }
+                _ => {
+                    block
+                        .term
+                        .for_each_use(|v| record_use(v, block_id, term_pos));
+                }
+            }
         }
 
         Self {
@@ -505,7 +1043,7 @@ struct EstimateCx<'a> {
     interns: &'a Interns,
     renames: &'a BTreeMap<String, String>,
     opts: &'a Opts,
-    reachable: &'a [bool],
+    reach: &'a ConstReachability,
     uses: &'a ValueUseSummary,
     eliminated: Option<&'a [bool]>,
 }
@@ -556,12 +1094,7 @@ impl EstimateCx<'_> {
         let mut used_cells = vec![false; self.func.cells.len()];
 
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            if !self
-                .reachable
-                .get(block_id.0 as usize)
-                .copied()
-                .unwrap_or(false)
-            {
+            if !self.reach.is_reachable(block_id) {
                 continue;
             }
             reachable_count += 1;
@@ -581,6 +1114,9 @@ impl EstimateCx<'_> {
 
             let plain_len = block.plain_ops.len();
             for (op_idx, op) in block.all_ops().enumerate() {
+                if self.reach.is_satisfied_assert(op) {
+                    continue;
+                }
                 if let OpKind::CellAlloc(cell) = op.kind {
                     if let Some(slot) = used_cells.get_mut(cell.0 as usize) {
                         *slot = true;
@@ -606,13 +1142,23 @@ impl EstimateCx<'_> {
                     if use_cnt == 0 && op_purity(&op.kind) != Purity::Effect {
                         continue;
                     }
-                    let op_bytes = self.op_bytes(op, res_ty);
+                    let op_bytes = if op_purity(&op.kind) != Purity::Effect
+                        && !matches!(op.kind, OpKind::Const(_))
+                    {
+                        if let Some(val) = self.reach.known(res) {
+                            decimal_digits_u128(val).min(10)
+                        } else {
+                            self.op_bytes(op, res_ty)
+                        }
+                    } else {
+                        self.op_bytes(op, res_ty)
+                    };
                     bytes += op_bytes;
                     if use_cnt == 0 {
                         if op_bytes > 0 {
                             bytes += 1; // statement `;`
                         }
-                    } else if !self.uses.is_fused(op, op_idx, plain_len, res) {
+                    } else if op_bytes > 0 && !self.uses.is_fused(op, op_idx, plain_len, res) {
                         // Materialized local: `a,` in `let` + `a=...;`.
                         named_locals += 1;
                         bytes += 5;
@@ -767,7 +1313,38 @@ impl EstimateCx<'_> {
             OpKind::Assert { .. } | OpKind::Zombie(_) => {
                 *needs_rt = true;
             }
-            OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. } => {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                if let (Root::Value(src), [Proj::Deref]) = (root, path.as_slice()) {
+                    let src_form = self
+                        .func
+                        .values
+                        .get(*src)
+                        .and_then(|d| table.pointer_form(d.ty));
+                    let dst_form = op
+                        .result
+                        .and_then(|r| self.func.values.get(r))
+                        .and_then(|d| table.pointer_form(d.ty));
+                    if src_form.is_some() && src_form == dst_form {
+                        return;
+                    }
+                }
+                if let Some(res) = op.result {
+                    if let Some(def) = self.func.values.get(res) {
+                        if matches!(
+                            table.pointer_form(def.ty),
+                            Some(
+                                PointerForm::Slot
+                                    | PointerForm::FatSlice
+                                    | PointerForm::FatDyn
+                                    | PointerForm::FatTail
+                            )
+                        ) {
+                            *needs_rt = true;
+                        }
+                    }
+                }
+            }
+            OpKind::SliceView { .. } => {
                 if let Some(res) = op.result {
                     if let Some(def) = self.func.values.get(res) {
                         if matches!(
@@ -1011,7 +1588,25 @@ impl EstimateCx<'_> {
                 Some(def) if def.boxed => 7,
                 _ => 4,
             },
-            OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                // Reborrowing an existing pointer via `[Proj::Deref]` with matching JS pointer
+                // form (`&*r`, `&raw const *r`) lowers to the source value directly (0 B).
+                if let (Root::Value(src), [Proj::Deref]) = (root, path.as_slice()) {
+                    let src_form = self
+                        .func
+                        .values
+                        .get(*src)
+                        .and_then(|d| table.pointer_form(d.ty));
+                    let dst_form = res_ty.and_then(|ty| table.pointer_form(ty));
+                    if src_form.is_some() && src_form == dst_form {
+                        return 0;
+                    }
+                    if src_form == Some(PointerForm::FatSlice)
+                        && dst_form == Some(PointerForm::Slot)
+                    {
+                        return 4;
+                    }
+                }
                 let path_bytes = 3 * path.len() as u64;
                 match res_ty.and_then(|ty| table.pointer_form(ty)) {
                     Some(PointerForm::Thin | PointerForm::Str) => 2 + path_bytes,
@@ -1330,10 +1925,8 @@ impl EstimateCx<'_> {
                     stack.push((inner.as_ref(), None));
                 }
                 ConstTree::Aggregate(items) => {
-                    if items.len() > 32
-                        && items
-                            .iter()
-                            .all(|el| matches!(el, ConstTree::Scalar { .. }))
+                    if items.len() >= 16
+                        && items.iter().all(|el| is_pure_hoistable_const_tree(el, 5))
                     {
                         total += 22;
                     } else {
@@ -1353,10 +1946,8 @@ impl EstimateCx<'_> {
                 | ConstTree::ConstSlot {
                     elements: items, ..
                 } => {
-                    if items.len() > 32
-                        && items
-                            .iter()
-                            .all(|el| matches!(el, ConstTree::Scalar { .. }))
+                    if items.len() >= 16
+                        && items.iter().all(|el| is_pure_hoistable_const_tree(el, 5))
                     {
                         total += 22;
                     } else {
@@ -1381,14 +1972,27 @@ impl EstimateCx<'_> {
         let table = self.table();
         match term {
             RTerm::Goto(target) => {
-                let jump = if target.block.0 == block_id.0 + 1 {
-                    0
-                } else {
-                    4
-                };
+                let linear_fallthrough = target.block.0 == block_id.0 + 1
+                    || self.reach.pred_count.get(target.block.0 as usize).copied() == Some(1);
+                let jump = if linear_fallthrough { 0 } else { 4 };
                 jump + 4 * target.args.len() as u64
             }
-            RTerm::Switch { cases, default, .. } => {
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                if let Some(val) = self.reach.known(*scrut) {
+                    let taken = cases
+                        .iter()
+                        .find(|c| c.value == val)
+                        .map_or(default, |c| &c.target);
+                    let linear_fallthrough = taken.block.0 == block_id.0 + 1
+                        || self.reach.pred_count.get(taken.block.0 as usize).copied() == Some(1);
+                    let jump = if linear_fallthrough { 0 } else { 4 };
+                    return jump + 4 * taken.args.len() as u64;
+                }
                 let mut edge_args = default.args.len() as u64;
                 for case in cases {
                     edge_args += case.target.args.len() as u64;
@@ -1423,6 +2027,48 @@ impl EstimateCx<'_> {
             }
         }
     }
+}
+
+/// Whether `tree` is a pure immutable constant eligible for container hoisting in
+/// `constant.rs::maybe_hoist_const_container` or `hoist_consts::tables` (scalars, strings,
+/// slices, references, static refs, and nested constant aggregates/variants up to `max_depth`).
+fn is_pure_hoistable_const_tree(tree: &ConstTree, max_depth: u8) -> bool {
+    let mut stack = vec![(tree, 0u8)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return false;
+        }
+        match node {
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::Global { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. } => {}
+            ConstTree::Reference(inner) => stack.push((inner.as_ref(), depth + 1)),
+            ConstTree::Aggregate(items)
+            | ConstTree::Variant { fields: items, .. }
+            | ConstTree::Slice(items)
+            | ConstTree::ConstSlot {
+                elements: items, ..
+            } => {
+                if items.len() > 64 && depth > 0 {
+                    // Nested large tables hoist recursively too.
+                    for item in items.iter().take(4) {
+                        stack.push((item, depth + 1));
+                    }
+                } else {
+                    for item in items {
+                        stack.push((item, depth + 1));
+                    }
+                }
+            }
+            ConstTree::Dyn { .. } => return false,
+        }
+    }
+    true
 }
 
 #[inline]
@@ -2255,5 +2901,155 @@ mod tests {
         assert_eq!(pre_est.alloc, (1, 0, weight));
         assert_eq!(flat_callee_est.alloc, (0, 0, 0));
         assert_eq!(flat_caller_est.alloc, (0, 0, 0));
+    }
+
+    #[test]
+    fn inline_cost_folds_const_branches_satisfied_asserts_deref_reborrows_and_hoisted_tables() {
+        let (mut interns, long_callee, _, _, _) = test_interns();
+        let bool_ty = TypeId(7);
+        let mut bool_desc = int_desc(bool_ty);
+        bool_desc.kind = TypeKind::Bool;
+        bool_desc.js.int = None;
+        interns.types.insert(bool_desc);
+        let msg_str = interns.intern_str("entity_value");
+        let opts = Opts::default();
+        let empty = BTreeMap::new();
+
+        // Baseline: simple identity returning `p0`.
+        let mut b_base = fn_builder(vec![SLOT_REF], SLOT_REF);
+        let p0 = b_base.param(SLOT_REF, NO_ORIGIN);
+        b_base.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
+        let f_base = b_base.finish();
+        let (base_b, base_refs) = estimate_inline_cost(&f_base, &interns, &empty, &opts);
+
+        // Const-folded `16 != 0` Switch + dead panic block calling `long_callee` + satisfied
+        // `16 == 0` Assert + zero-cost `[Proj::Deref]` same-form reborrow.
+        let mut b_const = fn_builder(vec![SLOT_REF], SLOT_REF);
+        let e = FuncBuilder::ENTRY;
+        let dead_panic = b_const.block();
+        let live_bb = b_const.block();
+        let p = b_const.param(SLOT_REF, NO_ORIGIN);
+        let c16 = b_const.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let c0 = b_const.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let ne = b_const.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l: c16,
+                r: c0,
+                ty: U32,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        b_const.terminate(
+            e,
+            RTerm::Switch {
+                scrut: ne,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::bare(0, dead_panic)],
+                default: BlockTarget::bare(live_bb),
+            },
+        );
+        let _panic_call = b_const.op(
+            dead_panic,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: long_callee,
+                },
+                args: vec![c16],
+                track_caller: CallerLocation::Forward,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b_const.terminate(dead_panic, RTerm::Unreachable);
+        let eq0 = b_const.op(
+            live_bb,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: c16,
+                r: c0,
+                ty: U32,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        b_const.effect(
+            live_bb,
+            OpKind::Assert {
+                cond: eq0,
+                expected: false,
+                msg: crate::jir::repr::RAssertMessage::DivisionByZero(c16),
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        let reborrow = b_const.op(
+            live_bb,
+            OpKind::BorrowView {
+                root: Root::Value(p),
+                path: vec![Proj::Deref],
+                mutable: true,
+            },
+            SLOT_REF,
+            NO_ORIGIN,
+        );
+        b_const.terminate(live_bb, RTerm::Return(Some(reborrow)));
+        let f_const = b_const.finish();
+        let (const_b, const_refs) = estimate_inline_cost(&f_const, &interns, &empty, &opts);
+
+        assert_eq!(
+            const_b, base_b,
+            "const-folded branch, satisfied assert, and identity [Deref] reborrow must match baseline"
+        );
+        assert_eq!(
+            const_refs, base_refs,
+            "dead const-folded branch must not leak callee refs or __rt"
+        );
+
+        // Large pure nested constant table (e.g. `ENTITIES: &[(&[u8], &str); N]`) must cap at
+        // hoisted-reference cost rather than scaling linearly with element count.
+        let mk_table_fn = |count: usize| -> Func {
+            let mut b = fn_builder(vec![], PAIR);
+            let entries: Vec<ConstTree> = (0..count)
+                .map(|i| {
+                    ConstTree::Aggregate(vec![
+                        ConstTree::Slice(vec![ConstTree::Scalar {
+                            bits: (i as u128) & 0xff,
+                            bytes: 1,
+                        }]),
+                        ConstTree::Str(msg_str),
+                    ])
+                })
+                .collect();
+            let tbl = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Slice(entries)))),
+                PAIR,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(tbl)));
+            b.finish()
+        };
+        let (b_64, _) = estimate_inline_cost(&mk_table_fn(64), &interns, &empty, &opts);
+        let (b_2048, _) = estimate_inline_cost(&mk_table_fn(2048), &interns, &empty, &opts);
+        assert_eq!(
+            b_64, b_2048,
+            "hoistable pure nested constant tables must have O(1) hoisted inline cost"
+        );
+        assert!(b_2048 < 128, "hoisted table cost must stay tiny: {b_2048}");
     }
 }

@@ -331,6 +331,36 @@ impl<'a> JsCx<'a> {
                 };
                 (inner.place, inner.ty, meta, 1usize)
             }
+            (Root::Value(v), Some(_))
+                if !self.byte_views.raw_byte_derefs()
+                    && self.is_inline(*v)
+                    && self.is_pod_flat_alias_field(*v) =>
+            {
+                if let Some((root_base, total_off, width, sub_ty)) =
+                    self.peel_inline_pod_flat_sub_value(*v)
+                {
+                    let buf = self.expr_of(root_base)?;
+                    (
+                        JsPlace::FlatSub {
+                            buf,
+                            off: jsast::num(total_off as f64),
+                            width,
+                            ty: sub_ty,
+                        },
+                        sub_ty,
+                        PlaceMeta::Plain,
+                        0usize,
+                    )
+                } else {
+                    let (current, ty) = self.root_place(root)?;
+                    let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
+                        PlaceMeta::ObjectValue
+                    } else {
+                        PlaceMeta::Plain
+                    };
+                    (current, ty, meta, 0usize)
+                }
+            }
             _ => {
                 let (current, ty) = self.root_place(root)?;
                 // An SSA value has no storage of its own: an aggregate one is held as the object.

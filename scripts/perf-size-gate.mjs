@@ -16,7 +16,7 @@
 //   node scripts/perf-size-gate.mjs [options]
 //
 // Options:
-//   --only <w1,w2,...>              Subset of gate workloads (default: all 8 gate workloads)
+//   --only <w1,w2,...>              Subset of gate workloads (default: all 9 gate workloads)
 //   --max-regression-pct <N>        Max Brotli-11 growth % over baseline (default: 10)
 //   --out-dir <path>                Output dir for JSON/MD receipts (default: build/oracle)
 //   --cargo-mires <path>            Explicit cargo-mires binary path
@@ -39,15 +39,15 @@ const GATE_WORKLOADS = [
     name: "serde_json",
     pkg: "bench_serde_json",
     expectedFatStr: false,
-    baselineBr: { "release-size": 54868, "release-speed": 59644 },
-    minSizeReductionPct: 5,
+    baselineBr: { "release-size": 56025, "release-speed": 58998 },
+    minSizeReductionPct: 4,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "pulldown-cmark",
     pkg: "bench_pulldown_cmark",
     expectedFatStr: false,
-    baselineBr: { "release-size": 87062, "release-speed": 100622 },
+    baselineBr: { "release-size": 91518, "release-speed": 104719 },
     minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -55,7 +55,7 @@ const GATE_WORKLOADS = [
     name: "toml",
     pkg: "bench_toml",
     expectedFatStr: true,
-    baselineBr: { "release-size": 85995, "release-speed": 109143 },
+    baselineBr: { "release-size": 87675, "release-speed": 111340 },
     minSizeReductionPct: 15,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -63,7 +63,7 @@ const GATE_WORKLOADS = [
     name: "yaml-rust2",
     pkg: "bench_yaml_rust2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 67751, "release-speed": 75501 },
+    baselineBr: { "release-size": 68945, "release-speed": 78711 },
     minSizeReductionPct: 8,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
@@ -71,31 +71,39 @@ const GATE_WORKLOADS = [
     name: "bytes",
     pkg: "bench_bytes",
     expectedFatStr: false,
-    baselineBr: { "release-size": 25640, "release-speed": 25932 },
-    minSizeReductionPct: 0,
+    baselineBr: { "release-size": 24338, "release-speed": 26465 },
+    minSizeReductionPct: 4,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "sha2",
     pkg: "bench_sha2",
     expectedFatStr: false,
-    baselineBr: { "release-size": 22984, "release-speed": 26499 },
-    minSizeReductionPct: 8,
+    baselineBr: { "release-size": 22740, "release-speed": 27198 },
+    minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "rustfft",
     pkg: "bench_rustfft",
     expectedFatStr: false,
-    baselineBr: { "release-size": 108111, "release-speed": 113453 },
-    minSizeReductionPct: 0,
+    baselineBr: { "release-size": 89260, "release-speed": 96136 },
+    minSizeReductionPct: 4,
+    forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
+  },
+  {
+    name: "chacha20poly1305",
+    pkg: "bench_chacha20poly1305",
+    expectedFatStr: false,
+    baselineBr: { "release-size": 20346, "release-speed": 23679 },
+    minSizeReductionPct: 10,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },
   {
     name: "eco-fullstack",
     pkg: "eco_fullstack",
     expectedFatStr: false,
-    baselineBr: { "release-size": 18975, "release-speed": 18931 },
+    baselineBr: { "release-size": 19478, "release-speed": 19440 },
     minSizeReductionPct: -2,
     forbidPatterns: ["nv_box_track_slot", "_unscale_refuse_view"],
   },

@@ -616,6 +616,7 @@ fn lower_thin_lto_batch(
         crate::lower::js::verify_ast::VerifyConfig {
             spills: &[],
             spills_exact: true,
+            sentinel_err: None,
             known_globals,
         }
     });
@@ -6746,6 +6747,7 @@ fn prepare_commits(
         crate::lower::js::verify_ast::VerifyConfig {
             spills: plan.spill_names(),
             spills_exact: true,
+            sentinel_err: plan.sentinel_err_name().map(JsName::as_str),
             known_globals,
         }
     });
@@ -6988,6 +6990,7 @@ pub(super) fn apply(
         crate::opt::witness::enabled().then(|| crate::lower::js::verify_ast::VerifyConfig {
             spills: &[],
             spills_exact: true,
+            sentinel_err: None,
             known_globals: defined.iter().map(JsName::as_str).collect(),
         });
     let ctx = ApplyCtx {

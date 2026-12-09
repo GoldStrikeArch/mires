@@ -780,6 +780,73 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 }
                 continue;
             }
+
+            // 4e. Re-verify every selected callee under the exact sites Phase C will retarget
+            // (`in_place_set` or `clone_matches`), pruning any parameter whose byte-view
+            // survival depended on an unmatched call to a cloned callee.
+            let mut drop_params: Vec<(ItemId, usize)> = Vec::new();
+            for (&item, params) in &selected {
+                let cand = &self.cands[&item];
+                let cand_probed = &self.probed[&cand.name];
+                let cand_scratch = &cand_probed.scratch;
+                let accepts_actual = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+                    let OpKind::Call {
+                        callee: RCallee::Direct { item: callee, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
+                    else {
+                        return None;
+                    };
+                    if semantic.is_host() {
+                        return None;
+                    }
+                    let sidx = op.origin.0 as usize;
+                    let retargeted = in_place_set.contains(callee)
+                        || cand_probed
+                            .orig_sites
+                            .get(sidx)
+                            .is_some_and(|&(site, orig_callee)| {
+                                orig_callee == *callee && clone_matches.contains_key(&(item, site))
+                            });
+                    if !retargeted {
+                        return None;
+                    }
+                    selected.get(callee)?.get(&arg_idx).copied()
+                };
+                let seeds: Vec<(usize, ByteStrParam)> =
+                    params.iter().map(|(&p, &m)| (p, m)).collect();
+                let views = analyze_with(
+                    cand_scratch,
+                    Some(&cand_probed.probe_plan),
+                    &cand.interns.types,
+                    cand.interns,
+                    &seeds,
+                    false,
+                    &accepts_actual,
+                );
+                for &(pos, mode) in &seeds {
+                    let param = cand_scratch.params()[pos];
+                    let expected = match mode {
+                        ByteStrParam::Full => ByteViewMode::FullSlice,
+                        ByteStrParam::Sub => ByteViewMode::VarSlice,
+                    };
+                    if views.get(&param).map(|v| v.mode()) != Some(expected) {
+                        drop_params.push((item, pos));
+                    }
+                }
+            }
+            if !drop_params.is_empty() {
+                for (item, pos) in drop_params {
+                    if let Some(map) = selected.get_mut(&item) {
+                        map.remove(&pos);
+                        if map.is_empty() {
+                            selected.remove(&item);
+                        }
+                    }
+                }
+                continue;
+            }
             break;
         }
 

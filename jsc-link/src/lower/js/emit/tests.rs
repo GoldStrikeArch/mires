@@ -1126,13 +1126,15 @@ fn render_and_verify_func(
     for spill in spills {
         known_globals.insert(spill.as_str());
     }
-    if let Some(se) = active_abi.and_then(crate::lower::ActiveAbi::sentinel_err_name) {
+    let sentinel_err = active_abi.and_then(crate::lower::ActiveAbi::sentinel_err_name);
+    if let Some(se) = sentinel_err {
         known_globals.insert(se.as_str());
     }
     known_globals.insert("$sn");
     let cfg = crate::lower::js::verify_ast::VerifyConfig {
         spills,
         spills_exact: true,
+        sentinel_err: sentinel_err.map(JsName::as_str),
         known_globals,
     };
     if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&decl, &cfg) {

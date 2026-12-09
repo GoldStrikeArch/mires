@@ -549,6 +549,9 @@ impl<'a> JsCx<'a> {
             }
         }
         if to_size == 1 && !table.is_indirect(to) {
+            if self.opts.is_optimized() && self.all_scale_casts_flow_only_to_dealloc(from, to) {
+                return Some(value);
+            }
             if let Some(TypeKind::Integer {
                 signed,
                 width: IntWidth::W8,
@@ -583,12 +586,6 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 }
-            }
-            if self.opts.is_optimized()
-                && !table.crosses_transparent_union(from_pointee)
-                && self.all_scale_casts_flow_only_to_dealloc(from, to)
-            {
-                return Some(value);
             }
             let clone_arg = self.non_scalar_clone_arg(from_pointee);
             let field_map = if !self.byte_views.elide_scale_scalar() {
