@@ -859,17 +859,14 @@ impl JsCx<'_> {
         }
         // Inside a `#[track_caller]` body. Only a resolved Rust item can itself be
         // `#[track_caller]`: a foreign symbol, a `__rt` member, and a function pointer never are.
-        let item =
-            match callee {
-                RCallee::Direct { item, .. } => *item,
-                RCallee::Foreign { .. } | RCallee::Runtime { .. } | RCallee::Indirect { .. } => {
-                    return Ok(None)
-                }
-                _ => return Err(decline(
-                    OpClass::Call,
-                    "a call inside a `#[track_caller]` body whose callee ABI is not in the index",
-                )),
-            };
+        let item = match callee {
+            RCallee::Direct { item, .. } => *item,
+            RCallee::Foreign { .. }
+            | RCallee::Runtime { .. }
+            | RCallee::Indirect { .. }
+            | RCallee::Virtual { .. }
+            | RCallee::Nop => return Ok(None),
+        };
         match self.callee_takes_caller_location(item, args)? {
             true => Ok(Some(jsast::id(CALLER_LOCATION_PARAM))),
             false => Ok(None),

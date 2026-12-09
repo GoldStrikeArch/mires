@@ -2740,11 +2740,24 @@ impl CallerWorker<'_, '_, '_> {
             }
             strip_unused_last_param(&mut callee_func);
         } else {
-            for block in &callee_func.blocks {
-                for op in block.all_ops() {
+            let mark_untracked = !callee_func.sig.abi.caller_location;
+            for block in &mut callee_func.blocks {
+                for mut op in block.all_ops_mut() {
                     if let OpKind::Assert { msg, .. } = &op.kind {
                         if !is_optional_assert(&op.kind) {
                             let _ = try_import_assert_panic_dep(imported, provider, msg);
+                        }
+                    }
+                    // Inside a non-`#[track_caller]` callee, `CallerLocation::None` means the call
+                    // does NOT track its caller. Mark it `NotTracked` explicitly so splicing into a
+                    // `#[track_caller]` caller never misinterprets it as forwarding `$loc`.
+                    if mark_untracked {
+                        if let Some(mires_jir_ssa::repr::ThrowingOpMut::Call {
+                            track_caller: tc @ crate::jir::origin::CallerLocation::None,
+                            ..
+                        }) = op.as_throwing_mut()
+                        {
+                            *tc = crate::jir::origin::CallerLocation::NotTracked;
                         }
                     }
                 }

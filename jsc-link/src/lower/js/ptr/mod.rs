@@ -14,7 +14,7 @@
 
 mod carriers;
 mod cast;
-mod cast_aggregate;
+pub(crate) mod cast_aggregate;
 mod offset;
 mod ptr_to_int;
 mod read_write;

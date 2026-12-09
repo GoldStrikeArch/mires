@@ -79,6 +79,37 @@ globalThis.__rt._heap_block = (buf) => {
 // fail-closed refusal on ordinary retypes (`guard_heap_retype`, `367`, `370`).
 globalThis.__rt._split_of = null;
 globalThis.__rt._split_init = (raw, block, off, size, cl, minSpan) => {
+  // Header + typed tail split (e.g. `thin_vec::ThinVec<T>`):
+  // `raw[0]` holds a single `block.es`-byte header at `[0 .. block.es)`, and
+  // `[off .. end)` (`off >= block.es`, all `raw[1..]` unwritten) holds `size`-byte elements.
+  if (block.es > 1) {
+    if (
+      block.fresh ||
+      block.zeroed ||
+      block.uninit ||
+      block.hdr !== undefined ||
+      block.split !== undefined ||
+      !Array.isArray(raw) ||
+      typeof off !== "number" ||
+      off < block.es ||
+      off > block.bytes ||
+      size < 1
+    ) {
+      return undefined;
+    }
+    for (let i = 1; i < raw.length; i++) {
+      if (raw[i] !== undefined) return undefined;
+    }
+    const pad = size === 1 ? block.es : off;
+    const count = Math.floor((block.bytes - pad) / size);
+    const buf = _tag_view(new Array(count));
+    const rawBuf = block.raw !== undefined ? block.raw : raw;
+    const sp = { buf, es: size, pad, end: pad + count * size, raw: rawBuf, block, cl, tail: true };
+    block.split = sp;
+    if (globalThis.__rt._split_of === null) globalThis.__rt._split_of = new WeakMap();
+    globalThis.__rt._split_of.set(buf, sp);
+    return sp;
+  }
   if (
     block.fresh ||
     block.es !== 1 ||
@@ -112,6 +143,30 @@ globalThis.__rt._split_init = (raw, block, off, size, cl, minSpan) => {
   if (globalThis.__rt._split_of === null) globalThis.__rt._split_of = new WeakMap();
   globalThis.__rt._split_of.set(buf, sp);
   return sp;
+};
+
+globalThis.__rt._split_tail_byte = (block, off, len, create) => {
+  if (
+    block.es <= 1 ||
+    block.fresh ||
+    block.zeroed ||
+    block.uninit ||
+    block.hdr !== undefined ||
+    typeof off !== "number" ||
+    off < block.es ||
+    off + len > block.bytes
+  ) {
+    return undefined;
+  }
+  if (block.split !== undefined) {
+    const sp = block.split;
+    if (sp.tail === true && sp.es === 1 && off >= sp.pad && off + len <= sp.end) return sp;
+    return undefined;
+  }
+  if (!create) return undefined;
+  const active = block.typed !== undefined ? block.typed : block.raw;
+  if (active === undefined) return undefined;
+  return globalThis.__rt._split_init(active, block, block.es, 1, undefined, 0);
 };
 
 globalThis.__rt._split_copy_pair = (dst, src, count) => {
@@ -191,6 +246,21 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
           const sp = globalThis.__rt._split_init(raw, block, p.$o, size, cl, 0);
           if (sp !== undefined) {
             return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+          }
+        }
+      }
+      if (block.es > 1 && size >= 1 && typeof p.$o === "number") {
+        const byteOff = (fromBv || isRaw || p.$s !== undefined) ? p.$o : p.$o * block.es;
+        if (block.split !== undefined && block.split.tail === true) {
+          const sp = block.split;
+          if (sp.es === size && byteOff >= sp.pad && byteOff <= sp.end && (byteOff - sp.pad) % size === 0) {
+            if (cl !== undefined && sp.cl === undefined) sp.cl = cl;
+            return { $b: sp.buf, $o: (byteOff - sp.pad) / size };
+          }
+        } else if (block.split === undefined && byteOff >= block.es) {
+          const sp = globalThis.__rt._split_init(active, block, byteOff, size, cl, 0);
+          if (sp !== undefined) {
+            return { $b: sp.buf, $o: (byteOff - sp.pad) / size };
           }
         }
       }
@@ -719,7 +789,13 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
   if (block === undefined) {
     throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be reallocated"));
   }
-  if (new_size % block.es !== 0) {
+  const isTail = block.split !== undefined && block.split.tail === true;
+  if (isTail) {
+    const sp = block.split;
+    if (new_size < sp.pad || (new_size - sp.pad) % sp.es !== 0) {
+      throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + sp.es + "-byte elements"));
+    }
+  } else if (new_size % block.es !== 0) {
     throw __rt.abort_error(new Error("rustc_codegen_js: a heap block of " + new_size + " bytes is not a whole number of " + block.es + "-byte elements"));
   }
   const active = block.typed !== undefined ? block.typed : buf;
@@ -763,7 +839,15 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     return { $b: nextActive, $o: p.$o };
   }
   block.bytes = new_size;
-  active.length = new_size / block.es;
+  if (isTail) {
+    const sp = block.split;
+    const newCount = Math.floor((new_size - sp.pad) / sp.es);
+    sp.buf.length = newCount;
+    sp.end = sp.pad + newCount * sp.es;
+    active.length = Math.max(1, Math.floor(new_size / block.es));
+  } else {
+    active.length = new_size / block.es;
+  }
   if (_has_minted_addrs) globalThis.__rt._addr_release(active, new_size);
   if (wasScaled || p.$s !== undefined) {
     if (globalThis.__rt._bv === null && p.$o === 0) return { $b: active, $o: 0 };

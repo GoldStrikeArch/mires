@@ -507,6 +507,42 @@ impl<'a> InternsView<'a> {
         }
     }
 
+    pub(super) fn location_type_ids(self) -> Vec<TypeId> {
+        use rcgjs_object::jir::types::{AdtKind, TypeKind};
+        let is_location = |desc: &TypeDescriptor| -> bool {
+            matches!(
+                &desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { name, fields },
+                    ..
+                } if fields.len() >= 3 && self.str(*name) == Some("Location")
+            )
+        };
+        let mut out = Vec::new();
+        match self {
+            Self::Full(interns) => {
+                for desc in interns.types.descriptors() {
+                    if is_location(desc) {
+                        out.push(desc.id);
+                    }
+                }
+            }
+            Self::Delta { base, delta } => {
+                for desc in base.types.descriptors() {
+                    if is_location(desc) {
+                        out.push(desc.id);
+                    }
+                }
+                for desc in &delta.extra_types {
+                    if is_location(desc) {
+                        out.push(desc.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[inline]
     pub(super) fn specialized_enum_repr(self, id: TypeId) -> Option<SpecializedEnumRepr> {
         match self {
@@ -1932,6 +1968,8 @@ trait IdRemapper {
     fn map_fact(&mut self, id: SourceFactId) -> Res<SourceFactId>;
     fn map_sig(&mut self, id: SigId) -> Res<SigId>;
     fn need_type(&mut self, id: TypeId);
+    fn need_location_type(&mut self) {}
+    fn need_location_if_caller_location_intrinsic(&mut self, _orig_name: StrId) {}
 }
 
 struct DeltaIdMapper<'a> {
@@ -2056,6 +2094,7 @@ struct Remap<'a> {
     new_types: Vec<TypeDescriptor>,
     new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
+    copied_location: bool,
 }
 
 impl<'a> Remap<'a> {
@@ -2072,6 +2111,7 @@ impl<'a> Remap<'a> {
             new_types: Vec::new(),
             new_specialized_enum_reprs: Vec::new(),
             new_export_schemas: Vec::new(),
+            copied_location: false,
         }
     }
 
@@ -2196,6 +2236,24 @@ impl IdRemapper for Remap<'_> {
             .clone();
         fact.file = self.map_str(fact.file)?;
         Ok(self.target.intern_source_fact(fact))
+    }
+
+    fn need_location_type(&mut self) {
+        if self.copied_location {
+            return;
+        }
+        self.copied_location = true;
+        for id in self.source.location_type_ids() {
+            if self.target.ty(id).is_none() {
+                self.need_type(id);
+            }
+        }
+    }
+
+    fn need_location_if_caller_location_intrinsic(&mut self, orig_name: StrId) {
+        if self.source.str(orig_name) == Some("caller_location") {
+            self.need_location_type();
+        }
     }
 
     fn map_sig(&mut self, id: SigId) -> Res<SigId> {
@@ -2386,6 +2444,13 @@ fn remap_throwing<M: IdRemapper>(m: &mut M, throwing: ThrowingOpMut<'_>) -> Res<
                 remap_host(m, payload)?;
             }
             remap_callee(m, callee)?;
+            if matches!(
+                track_caller,
+                crate::jir::origin::CallerLocation::Site(_)
+                    | crate::jir::origin::CallerLocation::Forward
+            ) {
+                m.need_location_type();
+            }
             *track_caller = track_caller.try_map_site(|id| m.map_fact(id))?;
         }
         ThrowingOpMut::Intrinsic {
@@ -2395,6 +2460,7 @@ fn remap_throwing<M: IdRemapper>(m: &mut M, throwing: ThrowingOpMut<'_>) -> Res<
             track_caller,
             ..
         } => {
+            m.need_location_if_caller_location_intrinsic(*name);
             *name = m.map_str(*name)?;
             for ty in types {
                 m.need_type(*ty);
@@ -2402,9 +2468,17 @@ fn remap_throwing<M: IdRemapper>(m: &mut M, throwing: ThrowingOpMut<'_>) -> Res<
             if let Some(item) = fallback {
                 remap_direct(m, item)?;
             }
+            if matches!(
+                track_caller,
+                crate::jir::origin::CallerLocation::Site(_)
+                    | crate::jir::origin::CallerLocation::Forward
+            ) {
+                m.need_location_type();
+            }
             *track_caller = track_caller.try_map_site(|id| m.map_fact(id))?;
         }
         ThrowingOpMut::Assert { track_caller, .. } => {
+            m.need_location_type();
             *track_caller = track_caller.try_map_site(|id| m.map_fact(id))?;
         }
         ThrowingOpMut::Host { payload, .. } => remap_host(m, payload)?,

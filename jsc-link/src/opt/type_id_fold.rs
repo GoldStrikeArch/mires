@@ -240,11 +240,64 @@ struct LocalFacts {
     val_int: BTreeMap<ValueId, (u128, u8)>,
 }
 
+fn func_mentions_foldable(
+    func: &Func,
+    table: &BTreeMap<JsName, LinkItem>,
+    interns: &Interns,
+    const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
+    const_bool_fns: &BTreeMap<JsName, bool>,
+    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+) -> (bool, bool) {
+    let mut mentions_tid = false;
+    let mut has_switch = false;
+    let mut calls_const_int = false;
+    for block in &func.blocks {
+        if matches!(block.term, RTerm::Switch { .. }) {
+            has_switch = true;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Const(tree) if const_tree_has_type_id(tree) => {
+                    mentions_tid = true;
+                }
+                OpKind::Intrinsic { name, .. }
+                    if matches!(interns.str(*name), Some("type_id" | "type_id_eq")) =>
+                {
+                    mentions_tid = true;
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic,
+                    args,
+                    ..
+                } => {
+                    if let Some(callee_name) = interns.str(*link_name) {
+                        if const_type_id_fns.contains_key(callee_name)
+                            || const_bool_fns.contains_key(callee_name)
+                            || classify_core_type_id_cmp(semantic, table, callee_name).is_some()
+                        {
+                            mentions_tid = true;
+                        } else if args.is_empty() && const_int_fns.contains_key(callee_name) {
+                            calls_const_int = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if mentions_tid {
+                return (true, true);
+            }
+        }
+    }
+    (false, has_switch && calls_const_int)
+}
+
 fn collect_local_facts(
     func: &Func,
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
+    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
 ) -> LocalFacts {
     let table = &interns.types;
     let immut_cells = collect_immutable_single_write_cells(func);
@@ -475,6 +528,8 @@ fn collect_local_facts(
                                     val_tid.insert(result, t);
                                 } else if let Some(&b) = const_bool_fns.get(callee_name) {
                                     val_int.insert(result, (u128::from(b), 1));
+                                } else if let Some(&c) = const_int_fns.get(callee_name) {
+                                    val_int.insert(result, c);
                                 }
                             }
                         }
@@ -514,15 +569,20 @@ fn eval_const_binary(
         }
     };
     let is_bool = matches!(table.get(ty).map(|d| &d.kind), Some(TypeKind::Bool));
-    let is_int = table.int_info(ty).is_some();
-    if !is_bool && !is_int {
+    let int_info = table.int_info(ty);
+    if !is_bool && int_info.is_none() {
         return None;
     }
+    let is_unsigned = int_info.is_some_and(|(signed, _)| !signed);
     let lv = mask_bytes(lb, lbytes);
     let rv = mask_bytes(rb, rbytes);
     match op {
         BinaryOp::Eq => Some((u128::from(lv == rv), 1)),
         BinaryOp::Ne => Some((u128::from(lv != rv), 1)),
+        BinaryOp::Lt if is_unsigned => Some((u128::from(lv < rv), 1)),
+        BinaryOp::Le if is_unsigned => Some((u128::from(lv <= rv), 1)),
+        BinaryOp::Gt if is_unsigned => Some((u128::from(lv > rv), 1)),
+        BinaryOp::Ge if is_unsigned => Some((u128::from(lv >= rv), 1)),
         BinaryOp::BitAnd if is_bool => Some((u128::from((lv != 0) && (rv != 0)), 1)),
         BinaryOp::BitOr if is_bool => Some((u128::from((lv != 0) || (rv != 0)), 1)),
         _ => None,
@@ -531,12 +591,13 @@ fn eval_const_binary(
 
 /// Checks whether an op is strictly effect-free (cannot panic, throw, mutate external memory, or
 /// invoke an arbitrary callee) so a 0-arg function containing only such ops can be safely
-/// summarized to a compile-time `TypeId` or `bool`.
+/// summarized to a compile-time `TypeId`, `bool`, or scalar integer.
 fn is_pure_summary_op(
     op: &Op,
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
+    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
 ) -> bool {
     match &op.kind {
         OpKind::Const(_)
@@ -563,19 +624,22 @@ fn is_pure_summary_op(
             args,
             ..
         } if args.is_empty() => interns.str(*link_name).is_some_and(|callee| {
-            const_type_id_fns.contains_key(callee) || const_bool_fns.contains_key(callee)
+            const_type_id_fns.contains_key(callee)
+                || const_bool_fns.contains_key(callee)
+                || const_int_fns.contains_key(callee)
         }),
         _ => false,
     }
 }
 
 /// Summarizes a strictly pure 0-arg function whose entry block reaches a `Return(Some(v))` along
-/// an acyclic chain of unconditional `Goto`s to either a constant `TypeId` or constant `bool`.
+/// an acyclic chain of unconditional `Goto`s to a constant `TypeId`, `bool`, or scalar integer.
 fn summarize_pure_zero_arg(
     func: &Func,
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
+    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
 ) -> Option<PureSummary> {
     if !func.params().is_empty() || func.blocks.is_empty() {
         return None;
@@ -589,7 +653,13 @@ fn summarize_pure_zero_arg(
         }
         let block = func.blocks.get(cur)?;
         for op in &block.plain_ops {
-            if !is_pure_summary_op(op, interns, const_type_id_fns, const_bool_fns) {
+            if !is_pure_summary_op(
+                op,
+                interns,
+                const_type_id_fns,
+                const_bool_fns,
+                const_int_fns,
+            ) {
                 return None;
             }
         }
@@ -599,7 +669,13 @@ fn summarize_pure_zero_arg(
             _ => return None,
         }
     };
-    let facts = collect_local_facts(func, interns, const_type_id_fns, const_bool_fns);
+    let facts = collect_local_facts(
+        func,
+        interns,
+        const_type_id_fns,
+        const_bool_fns,
+        const_int_fns,
+    );
     if let Some(&tid) = facts.val_tid.get(&ret_val) {
         return Some(PureSummary::TypeId(tid));
     }
@@ -611,12 +687,18 @@ fn summarize_pure_zero_arg(
             return Some(PureSummary::Bool(bits != 0));
         }
     }
+    if table.int_info(func.sig.result).is_some() {
+        if let Some(&(bits, bytes)) = facts.val_int.get(&ret_val) {
+            return Some(PureSummary::Int(bits, bytes));
+        }
+    }
     None
 }
 
 enum PureSummary {
     TypeId((TypeId, u128)),
     Bool(bool),
+    Int(u128, u8),
 }
 
 /// Evaluates whether a single op can be folded to a `ConstTree::Scalar` using `facts` and pure
@@ -727,13 +809,19 @@ fn fold_function(
     interns: &Interns,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
+    const_int_fns: &BTreeMap<JsName, (u128, u8)>,
+    mentions_tid: bool,
 ) -> bool {
-    if !func_mentions_type_id(func, table, interns, const_type_id_fns, const_bool_fns) {
-        return false;
-    }
     let mut any_changed = false;
+    let mut pruned_cfg = false;
     for _ in 0..4 {
-        let facts = collect_local_facts(func, interns, const_type_id_fns, const_bool_fns);
+        let facts = collect_local_facts(
+            func,
+            interns,
+            const_type_id_fns,
+            const_bool_fns,
+            const_int_fns,
+        );
         let mut round_changed = false;
         for block in &mut func.blocks {
             for op in &mut block.plain_ops {
@@ -745,7 +833,13 @@ fn fold_function(
             let invoke_action = if let RTerm::Invoke { op, .. } = &block.term {
                 if let Some(const_tree) = try_fold_op(op, table, interns, &facts, const_bool_fns) {
                     Some(Some(const_tree))
-                } else if is_pure_summary_op(op, interns, const_type_id_fns, const_bool_fns) {
+                } else if is_pure_summary_op(
+                    op,
+                    interns,
+                    const_type_id_fns,
+                    const_bool_fns,
+                    const_int_fns,
+                ) {
                     Some(None)
                 } else {
                     None
@@ -767,16 +861,21 @@ fn fold_function(
             }
         }
         if round_changed {
-            dce::prune_constant_cfg(func, &interns.types);
+            pruned_cfg |= dce::prune_constant_cfg(func, &interns.types);
             any_changed = true;
         } else {
             break;
         }
     }
-    any_changed
+    if mentions_tid {
+        any_changed
+    } else {
+        pruned_cfg
+    }
 }
 
-/// Always-on Stage A pass folding compile-time `TypeId::of` comparisons and pruning dead branches.
+/// Always-on Stage A pass folding compile-time `TypeId::of` and pure 0-arg scalar metadata
+/// (`size_of`, `align_of`, etc.) comparisons and pruning dead branches.
 pub(crate) fn fold_const_type_id_branches<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -788,25 +887,36 @@ pub(crate) fn fold_const_type_id_branches<S>(
     let debug = std::env::var_os("RCGJS_TYPEID_DEBUG").is_some();
     let mut const_type_id_fns: BTreeMap<JsName, (TypeId, u128)> = BTreeMap::new();
     let mut const_bool_fns: BTreeMap<JsName, bool> = BTreeMap::new();
+    let mut const_int_fns: BTreeMap<JsName, (u128, u8)> = BTreeMap::new();
     let mut touched_fns: BTreeSet<JsName> = BTreeSet::new();
 
     for round in 0..MAX_WHOLE_PROGRAM_ROUNDS {
-        let prev_summaries = const_type_id_fns.len() + const_bool_fns.len();
+        let prev_summaries = const_type_id_fns.len() + const_bool_fns.len() + const_int_fns.len();
         for name in live {
-            if const_type_id_fns.contains_key(name) || const_bool_fns.contains_key(name) {
+            if const_type_id_fns.contains_key(name)
+                || const_bool_fns.contains_key(name)
+                || const_int_fns.contains_key(name)
+            {
                 continue;
             }
             let Some(Ok(func)) = funcs.get(name) else {
                 continue;
             };
+            if !func.params().is_empty() {
+                continue;
+            }
             let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
                 continue;
             };
             let allow_bool = touched_fns.contains(name)
                 || func_mentions_type_id(func, table, interns, &const_type_id_fns, &const_bool_fns);
-            if let Some(summary) =
-                summarize_pure_zero_arg(func, interns, &const_type_id_fns, &const_bool_fns)
-            {
+            if let Some(summary) = summarize_pure_zero_arg(
+                func,
+                interns,
+                &const_type_id_fns,
+                &const_bool_fns,
+                &const_int_fns,
+            ) {
                 match summary {
                     PureSummary::TypeId(tid) => {
                         if debug {
@@ -823,6 +933,13 @@ pub(crate) fn fold_const_type_id_branches<S>(
                         const_bool_fns.insert(name.clone(), b);
                     }
                     PureSummary::Bool(_) => {}
+                    PureSummary::Int(bits, bytes) => {
+                        if debug {
+                            let path = table.get(name).map_or("", |it| it.debug_path.as_str());
+                            eprintln!("[type_id_fold] r{round} Int fn {path} => {bits} ({bytes}B)");
+                        }
+                        const_int_fns.insert(name.clone(), (bits, bytes));
+                    }
                 }
             }
         }
@@ -835,6 +952,17 @@ pub(crate) fn fold_const_type_id_branches<S>(
             let Some(Ok(cur)) = funcs.get(name) else {
                 continue;
             };
+            let (mentions_tid, foldable) = func_mentions_foldable(
+                cur,
+                table,
+                interns,
+                &const_type_id_fns,
+                &const_bool_fns,
+                &const_int_fns,
+            );
+            if !foldable {
+                continue;
+            }
             if let Ok((verified, ())) = cur.clone().try_pass_with_interns(
                 interns,
                 crate::opt::observed_carriers,
@@ -845,6 +973,8 @@ pub(crate) fn fold_const_type_id_branches<S>(
                         interns,
                         &const_type_id_fns,
                         &const_bool_fns,
+                        &const_int_fns,
+                        mentions_tid,
                     ) {
                         PassResult::Changed(())
                     } else {
@@ -863,7 +993,7 @@ pub(crate) fn fold_const_type_id_branches<S>(
             }
         }
 
-        let cur_summaries = const_type_id_fns.len() + const_bool_fns.len();
+        let cur_summaries = const_type_id_fns.len() + const_bool_fns.len() + const_int_fns.len();
         if !any_fn_changed && cur_summaries == prev_summaries {
             break;
         }

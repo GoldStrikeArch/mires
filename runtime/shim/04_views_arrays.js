@@ -743,6 +743,9 @@ globalThis.__rt.scale = (p, size, cl, fm) => {
   if (globalThis.__rt._split_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
     const sp = globalThis.__rt._split_of.get(p.$b);
     if (sp !== undefined && sp.es === size) {
+      if (sp.tail && sp.block.raw === undefined) {
+        return { $b: sp.raw, $o: sp.pad + p.$o * sp.es, $s: sp.block.es };
+      }
       return { $b: sp.raw, $o: sp.pad + p.$o * sp.es };
     }
   }
@@ -1195,6 +1198,10 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
     const block = globalThis.__rt._heap_block(p.$b);
     if (block !== undefined) {
       if (block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
+        const tail = globalThis.__rt._split_tail_byte(block, p.$o, count, false);
+        if (tail !== undefined) {
+          return { p: { $b: tail.buf, $o: p.$o - tail.pad }, cl: undefined, ns: false };
+        }
         if (block.sk !== undefined) {
           return {
             p: { $b: globalThis.__rt._byte_view(block.typed, block.es, block.sk, false), $o: p.$o },
@@ -1264,6 +1271,14 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
         if (b === undefined) return undefined;
         return signed ? (b << 24) >> 24 : (b & 255);
       }
+      if (block.typed !== undefined && buf !== block.typed) {
+        const tail = globalThis.__rt._split_tail_byte(block, off, 1, false);
+        if (tail !== undefined) {
+          const b = tail.buf[off - tail.pad];
+          if (b === undefined) return undefined;
+          return signed ? (b << 24) >> 24 : (b & 255);
+        }
+      }
       if (block.sk === undefined) {
         throw __rt.abort_error(new Error(
           "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
@@ -1298,6 +1313,13 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
       if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
         storage[off] = value;
         return;
+      }
+      if (block.typed !== undefined && buf !== block.typed) {
+        const tail = globalThis.__rt._split_tail_byte(block, off, 1, true);
+        if (tail !== undefined) {
+          tail.buf[off - tail.pad] = value;
+          return;
+        }
       }
       if (block.sk === undefined) {
         throw __rt.abort_error(new Error(
@@ -1483,6 +1505,11 @@ globalThis.__rt._bv_enable = (() => {
         if (block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
           if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(p.$b) && block.cl === undefined))) {
             const slice = { $b: block.typed, $o: p.$o, $l: p.$l };
+            return signed ? globalThis.__rt.byte_sign(slice, true) : slice;
+          }
+          const tail = globalThis.__rt._split_tail_byte(block, p.$o, p.$l, p.$l > 0);
+          if (tail !== undefined) {
+            const slice = { $b: tail.buf, $o: p.$o - tail.pad, $l: p.$l };
             return signed ? globalThis.__rt.byte_sign(slice, true) : slice;
           }
           if (block.sk === undefined) {
@@ -1698,9 +1725,29 @@ globalThis.__rt._bv_enable = (() => {
       return ((lu.off * lStep) >>> 0) === (ru.off >>> 0);
     },
     prep_copy_pair(dst, src, count) {
+      const origDst = dst, origSrc = src;
       let sp = globalThis.__rt._prep_copy(src, undefined, undefined, count);
-      const dp = globalThis.__rt._prep_copy(dst, sp.ns ? sp.p.$s : undefined, sp.cl, count);
+      let dp = globalThis.__rt._prep_copy(dst, sp.ns ? sp.p.$s : undefined, sp.cl, count);
       if (!sp.ns && dp.ns) sp = globalThis.__rt._prep_copy(src, dp.p.$s, dp.cl, count);
+      if (dp.p.$s !== sp.p.$s) {
+        if (dp.p.$s !== undefined && sp.p.$s === undefined && origDst !== null && typeof origDst === "object" && origDst.$s === undefined) {
+          const dBlk = globalThis.__rt._blk_get(origDst.$b);
+          if (dBlk !== undefined && dBlk.typed !== undefined && origDst.$b !== dBlk.typed) {
+            const tail = globalThis.__rt._split_tail_byte(dBlk, origDst.$o, count, true);
+            if (tail !== undefined) {
+              dp = { p: { $b: tail.buf, $o: origDst.$o - tail.pad }, cl: undefined, ns: false };
+            }
+          }
+        } else if (sp.p.$s !== undefined && dp.p.$s === undefined && origSrc !== null && typeof origSrc === "object" && origSrc.$s === undefined) {
+          const sBlk = globalThis.__rt._blk_get(origSrc.$b);
+          if (sBlk !== undefined && sBlk.typed !== undefined && origSrc.$b !== sBlk.typed) {
+            const tail = globalThis.__rt._split_tail_byte(sBlk, origSrc.$o, count, true);
+            if (tail !== undefined) {
+              sp = { p: { $b: tail.buf, $o: origSrc.$o - tail.pad }, cl: undefined, ns: false };
+            }
+          }
+        }
+      }
       return {
         dst: dp.p,
         src: sp.p,
@@ -1716,6 +1763,8 @@ globalThis.__rt._bv_enable = (() => {
           if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(dst.$b) && block.cl === undefined))) {
             return { $b: block.typed, $o: dst.$o };
           }
+          const tail = globalThis.__rt._split_tail_byte(block, dst.$o, count, true);
+          if (tail !== undefined) return { $b: tail.buf, $o: dst.$o - tail.pad };
           if (block.sk === undefined) {
             throw __rt.abort_error(new Error(
               "rustc_codegen_js: `write_bytes` of the byte " + byte + " over the byte view of " +
@@ -1739,6 +1788,8 @@ globalThis.__rt._bv_enable = (() => {
       if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(p.$b) && block.cl === undefined))) {
         return { $b: block.typed, $o: p.$o };
       }
+      const tail = globalThis.__rt._split_tail_byte(block, p.$o, 0, false);
+      if (tail !== undefined) return { $b: tail.buf, $o: p.$o - tail.pad };
       if (block.sk !== undefined) {
         return {
           $b: globalThis.__rt._byte_view(block.typed, block.es, block.sk, false),
@@ -1789,6 +1840,20 @@ globalThis.__rt._bv_enable = (() => {
       const block = globalThis.__rt._heap_block(p.$b);
       if (block !== undefined && block.typed !== undefined && p.$b !== block.typed && block.hdr === undefined) {
         if (block.sk === undefined) {
+          if (typeof p.$o === "number" && p.$o >= block.es) {
+            if (block.split !== undefined && block.split.tail === true) {
+              const sp = block.split;
+              if (sp.es === 1 && p.$o >= sp.pad && p.$o <= sp.end) {
+                return globalThis.__rt._scalar_view({ $b: sp.buf, $o: p.$o - sp.pad }, size, kind);
+              }
+              if (sp.es === size && p.$o >= sp.pad && p.$o <= sp.end && (p.$o - sp.pad) % size === 0) {
+                return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+              }
+            } else if (block.split === undefined) {
+              const sp = globalThis.__rt._split_init(block.typed, block, p.$o, size, undefined, 0);
+              if (sp !== undefined) return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+            }
+          }
           if (block.es !== size) {
             throw __rt.abort_error(new Error(
               "rustc_codegen_js: this heap block already holds " + block.es +
@@ -1929,6 +1994,10 @@ globalThis.__rt._bv_enable = (() => {
             if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(p.$b) && block.cl === undefined))) {
               const slot = { $b: block.typed, $o: p.$o };
               return signed ? globalThis.__rt.byte_sign(slot, true) : slot;
+            }
+            const tail = globalThis.__rt._split_tail_byte(block, p.$o, 0, false);
+            if (tail !== undefined) {
+              return signed ? globalThis.__rt.byte_sign({ $b: tail.buf, $o: p.$o - tail.pad }, true) : p;
             }
             if (block.sk !== undefined) {
               return { $b: globalThis.__rt._byte_view(block.typed, block.es, block.sk, signed), $o: p.$o };

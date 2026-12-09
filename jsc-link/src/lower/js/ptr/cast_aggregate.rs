@@ -131,6 +131,41 @@ impl<'a> JsCx<'a> {
         None
     }
 
+    /// Equal-size heterogeneous byte-viewable POD struct/tuple cast (e.g.
+    /// `*const Repr(*const (), [u8; 3], LastByte) -> *const HeapBuffer { ptr, len }`): routes
+    /// through `pod_byte_view` + `pod_unbyte_view` for full bidirectional field-mutating aliasing.
+    fn cast_equal_size_pod_byte_struct_ptr(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        value: &Expr,
+    ) -> Option<Expr> {
+        if from == to
+            || from_size != to_size
+            || from_size == 0
+            || self.byte_views.elide_scale_scalar()
+            || self.pod_flat_layout(from).is_some()
+            || self.pod_flat_layout(to).is_some()
+        {
+            return None;
+        }
+        let (_, from_sz, from_dag) = self.classify_pod_byte_dag(from)?;
+        let (_, to_sz, to_dag) = self.classify_pod_byte_dag(to)?;
+        if from_sz != from_size || to_sz != to_size {
+            return None;
+        }
+        let bytes = shim_call(
+            ShimHelper::PodByteView,
+            vec![value.clone(), jsast::num(from_sz as f64), from_dag],
+        );
+        Some(shim_call(
+            ShimHelper::PodUnbyteView,
+            vec![bytes, jsast::num(to_sz as f64), to_dag],
+        ))
+    }
+
     /// Lowers a proven non-arithmetic, non-escaping offset-0 `*Struct -> *Field0` cast directly
     /// to a plain field slot `{ $b: ..., $o: last_key }`, avoiding `pod_elem_view` Proxy
     /// allocations on hot paths while preserving uninitialized-slot write fallbacks.
@@ -492,6 +527,11 @@ impl<'a> JsCx<'a> {
             self.cast_pod_struct_to_array_ptr(from, to, from_size, to_size, &value)
         {
             return Some(array_cast);
+        }
+        if let Some(pod_byte_cast) =
+            self.cast_equal_size_pod_byte_struct_ptr(from, to, from_size, to_size, &value)
+        {
+            return Some(pod_byte_cast);
         }
         // Equal-size POD pointer view when JS indirection shapes differ (e.g. `*const Identifier`
         // -> `*const NonZero<u64>` or `*const Pair` -> `*const u32`).
@@ -1706,6 +1746,98 @@ pub(super) fn fold_single_field_pod_elem_view_with(
     }
 
     None
+}
+
+/// Whether `from` and `to` are two distinct equal-size indirect structs/tuples whose JS object or
+/// tuple field shapes differ (e.g. `Repr(*const (), [u8; 3], LastByte)` vs
+/// `HeapBuffer { ptr, len }`), so an identity pointer cast would read/write wrong keys.
+pub(crate) fn has_distinct_indirect_field_shape(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    has_distinct_indirect_field_shape_at(table, interns, pod_flat, from, to, 0)
+}
+
+fn has_distinct_indirect_field_shape_at(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    from: TypeId,
+    to: TypeId,
+    depth: usize,
+) -> bool {
+    let from = table.peeled(from);
+    let to = table.peeled(to);
+    if from == to || depth > 8 {
+        return false;
+    }
+    if !table.is_indirect(from) || !table.is_indirect(to) {
+        return false;
+    }
+    if pod_flat.is_some_and(|pf| pf.contains(table, from) || pf.contains(table, to)) {
+        return false;
+    }
+    let (Some(fd), Some(td)) = (table.get(from), table.get(to)) else {
+        return false;
+    };
+    if fd.candidate().is_special_repr() || td.candidate().is_special_repr() {
+        return false;
+    }
+    struct FieldShape {
+        offset: u64,
+        key: String,
+        ty: TypeId,
+        size: u64,
+    }
+    let collect =
+        |desc: &rcgjs_object::jir::types::TypeDescriptor| -> Option<(bool, Vec<FieldShape>)> {
+            let (is_tuple, fields) = match &desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => (false, fields.as_slice()),
+                TypeKind::Tuple(_) => (true, desc.js.fields.as_slice()),
+                _ => return None,
+            };
+            let mut live = Vec::new();
+            for f in fields {
+                if table.is_zst(f.ty) {
+                    continue;
+                }
+                let key = value::key_name(interns, f.key)?;
+                let size = size_of(table, f.ty)?;
+                live.push(FieldShape {
+                    offset: f.offset,
+                    key,
+                    ty: table.peeled(f.ty),
+                    size,
+                });
+            }
+            live.sort_by(|a, b| a.offset.cmp(&b.offset).then_with(|| a.key.cmp(&b.key)));
+            Some((is_tuple, live))
+        };
+    let (Some((f_tuple, f_live)), Some((t_tuple, t_live))) = (collect(fd), collect(td)) else {
+        return false;
+    };
+    if f_tuple != t_tuple || f_live.len() != t_live.len() {
+        return true;
+    }
+    for (a, b) in f_live.iter().zip(t_live.iter()) {
+        if a.offset != b.offset
+            || a.key != b.key
+            || a.size != b.size
+            || table.is_indirect(a.ty) != table.is_indirect(b.ty)
+        {
+            return true;
+        }
+        if has_distinct_indirect_field_shape_at(table, interns, pod_flat, a.ty, b.ty, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `from` and `to` are two distinct homogeneous-element aggregates over the same leaf type

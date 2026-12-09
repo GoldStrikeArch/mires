@@ -1132,6 +1132,31 @@ pub(super) fn classify_cast(
         return None;
     }
 
+    // Equal-size indirect struct/tuple cast with distinct JS field shapes where both sides are
+    // byte-viewable POD layouts (`pod_byte_view` + `pod_unbyte_view`).
+    if from_p != to_p
+        && from_size.is_some()
+        && from_size == to_size
+        && table.is_indirect(from_p)
+        && table.is_indirect(to_p)
+        && crate::lower::js::ptr::cast_aggregate::has_distinct_indirect_field_shape(
+            table, interns, pod_flat, from_p, to_p,
+        )
+        && crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
+            table, interns, from_p, pod_flat,
+        )
+        .is_some()
+        && crate::lower::js::pod_codec::classify_pod_byte_dag_with_pod_flat(
+            table, interns, to_p, pod_flat,
+        )
+        .is_some()
+    {
+        return Some(CastHazard {
+            kind: CastHazardKind::ScalarByteView,
+            reason: "pod_byte_struct_pun",
+        });
+    }
+
     // User/crate 1-byte pointer -> zero-padding POD-scalar struct (`bytemuck::from_bytes` /
     // `cast_slice::<u8, Vertex>`): needs `pod_unbyte_view` (`elide_scale_scalar = false`), while
     // keeping stdlib allocator wrappers (`RawVec`/`Box`/`Vec`) completely free of byte views.

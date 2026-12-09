@@ -883,6 +883,10 @@ globalThis.__rt._dag_write_sub = (dag, nid, buf, baseOff, val) => {
 globalThis.__rt._dag_alias = (dag, nid, buf, baseOff) => {
   const n = dag[nid];
   if (typeof n === "number") {
+    if (n === 2) {
+      const a = globalThis.__rt._scalar_load(buf, baseOff, globalThis.__rt._scalar_parts("u32"));
+      return globalThis.__rt._live_addrs !== null && a >= 4096 ? globalThis.__rt.resolve_addr(a, 1) : a;
+    }
     const b = buf[baseOff] & 255;
     return n === 1 && b > 127 ? b - 256 : b;
   }
@@ -913,9 +917,13 @@ function _dag_alias_spec(dag, nid) {
   if (tag === "a") {
     const elemId = n[1], esz = n[2], len = n[3];
     const elemNode = dag[elemId];
-    const etype = typeof elemNode === "number" ? 0 : typeof elemNode === "string" ? 1 : 2;
+    const etype = typeof elemNode === "number" ? (elemNode === 2 ? 3 : 0) : typeof elemNode === "string" ? 1 : 2;
     const isSigned = etype === 0 && elemNode === 1;
-    const parts = etype === 1 ? globalThis.__rt._scalar_parts(elemNode) : null;
+    const parts = etype === 1
+      ? globalThis.__rt._scalar_parts(elemNode)
+      : etype === 3
+      ? globalThis.__rt._scalar_parts("u32")
+      : null;
     const parseIdx = globalThis.__rt._parse_idx;
     const allKeys = new Array(len + 1);
     for (let i = 0; i < len; i++) allKeys[i] = String(i);
@@ -927,6 +935,10 @@ function _dag_alias_spec(dag, nid) {
         return isSigned && b > 127 ? b - 256 : b;
       }
       if (etype === 1) return globalThis.__rt._scalar_load(t[_dag_sb], off, parts);
+      if (etype === 3) {
+        const a = globalThis.__rt._scalar_load(t[_dag_sb], off, parts);
+        return globalThis.__rt._live_addrs !== null && a >= 4096 ? globalThis.__rt.resolve_addr(a, 1) : a;
+      }
       let ch = t[_dag_sc];
       if (ch === undefined) {
         ch = new Array(len);
@@ -943,6 +955,10 @@ function _dag_alias_spec(dag, nid) {
       const off = t[_dag_so] + i * esz;
       if (etype === 0) t[_dag_sb][off] = v & 255;
       else if (etype === 1) globalThis.__rt._scalar_store(t[_dag_sb], off, parts, v);
+      else if (etype === 3) {
+        const a = typeof v === "number" ? (v >>> 0) : (v === undefined ? 0 : globalThis.__rt.addr(v, 1) >>> 0);
+        globalThis.__rt._scalar_store(t[_dag_sb], off, parts, a);
+      }
       else globalThis.__rt._dag_write_sub(dag, elemId, t[_dag_sb], off, v);
     };
     spec = {
@@ -1022,7 +1038,9 @@ function _dag_alias_spec(dag, nid) {
     const childId = f[2];
     const childNode = dag[childId];
     if (typeof childNode === "number") {
-      fields[key] = { t: 0, o: f[0], s: childNode === 1 };
+      fields[key] = childNode === 2
+        ? { t: 3, o: f[0], p: globalThis.__rt._scalar_parts("u32") }
+        : { t: 0, o: f[0], s: childNode === 1 };
     } else if (typeof childNode === "string") {
       fields[key] = { t: 1, o: f[0], p: globalThis.__rt._scalar_parts(childNode) };
     } else {
@@ -1038,6 +1056,10 @@ function _dag_alias_spec(dag, nid) {
       return f.s && b > 127 ? b - 256 : b;
     }
     if (f.t === 1) return globalThis.__rt._scalar_load(t[_dag_sb], off, f.p);
+    if (f.t === 3) {
+      const a = globalThis.__rt._scalar_load(t[_dag_sb], off, f.p);
+      return globalThis.__rt._live_addrs !== null && a >= 4096 ? globalThis.__rt.resolve_addr(a, 1) : a;
+    }
     let ch = t[_dag_sc];
     if (ch === undefined) {
       ch = Object.create(null);
@@ -1054,6 +1076,10 @@ function _dag_alias_spec(dag, nid) {
     const off = t[_dag_so] + f.o;
     if (f.t === 0) t[_dag_sb][off] = v & 255;
     else if (f.t === 1) globalThis.__rt._scalar_store(t[_dag_sb], off, f.p, v);
+    else if (f.t === 3) {
+      const a = typeof v === "number" ? (v >>> 0) : (v === undefined ? 0 : globalThis.__rt.addr(v, 1) >>> 0);
+      globalThis.__rt._scalar_store(t[_dag_sb], off, f.p, a);
+    }
     else globalThis.__rt._dag_write_sub(dag, f.c, t[_dag_sb], off, v);
   };
   spec = {
@@ -2604,6 +2630,20 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
       }
       if (p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number") {
         const buf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
+        const blk = globalThis.__rt._heap_block(buf);
+        if (blk !== undefined && !blk.fresh && blk.es === p.$s && blk.es > 1 && p.$o >= blk.es) {
+          if (blk.split !== undefined && blk.split.tail === true) {
+            const sp = blk.split;
+            if (sp.es === size && p.$o >= sp.pad && p.$o <= sp.end && (p.$o - sp.pad) % size === 0) {
+              if (cl !== undefined && sp.cl === undefined) sp.cl = cl;
+              return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+            }
+          } else if (blk.split === undefined) {
+            const act = blk.typed !== undefined ? blk.typed : buf;
+            const sp = globalThis.__rt._split_init(act, blk, p.$o, size, cl, 0);
+            if (sp !== undefined) return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+          }
+        }
         return { $b: globalThis.__rt._unscale_refuse_view(buf, p.$o, size, p.$s), $o: 0 };
       }
       throw __rt.abort_error(new Error(
@@ -2665,6 +2705,24 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
   }
   if (p !== null && typeof p === "object" && p.$s === undefined && typeof p.$b !== "number") {
     if (globalThis.__rt._bv !== null) {
+      if (typeof p.$o === "number") {
+        const rawBuf = globalThis.__rt._bv.unwrap_buf(p.$b);
+        if (rawBuf !== p.$b) {
+          const rawBlk = globalThis.__rt._heap_block(rawBuf);
+          if (rawBlk !== undefined && !rawBlk.fresh && rawBlk.es > 1 && p.$o >= rawBlk.es) {
+            if (rawBlk.split !== undefined && rawBlk.split.tail === true) {
+              const sp = rawBlk.split;
+              if (sp.es === size && p.$o >= sp.pad && p.$o <= sp.end && (p.$o - sp.pad) % size === 0) {
+                return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+              }
+            } else if (rawBlk.split === undefined) {
+              const act = rawBlk.typed !== undefined ? rawBlk.typed : rawBuf;
+              const sp = globalThis.__rt._split_init(act, rawBlk, p.$o, size, undefined, 0);
+              if (sp !== undefined) return { $b: sp.buf, $o: (p.$o - sp.pad) / size };
+            }
+          }
+        }
+      }
       const hit = globalThis.__rt._bv.unscale_scalar(p, size, mk, kind);
       if (hit !== undefined) return hit;
     }

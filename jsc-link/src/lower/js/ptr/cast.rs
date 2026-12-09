@@ -14,7 +14,8 @@ use rcgjs_object::jir::types::{
 use super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
 use super::super::{shim_call, JsCx, Res};
 use super::cast_aggregate::{
-    is_distinct_homogeneous_bytes_pair, is_distinct_homogeneous_elems_pair,
+    has_distinct_indirect_field_shape, is_distinct_homogeneous_bytes_pair,
+    is_distinct_homogeneous_elems_pair,
 };
 use super::offset::extract_window_slot;
 use super::read_write::is_typed_array_of;
@@ -473,6 +474,7 @@ impl<'a> JsCx<'a> {
             && equal_size_tagged_enum_payload_key(table, from, to).is_none()
             && !is_distinct_homogeneous_bytes_pair(table, self.interns, self.pod_flat, from, to)
             && !is_distinct_homogeneous_elems_pair(table, self.interns, self.pod_flat, from, to)
+            && !has_distinct_indirect_field_shape(table, self.interns, self.pod_flat, from, to)
         {
             return Ok(value);
         }

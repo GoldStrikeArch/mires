@@ -1754,6 +1754,7 @@ struct PodByteDagBuilder<'a> {
     has_byte_leaf: bool,
     has_ptr_leaf: bool,
     has_wide_scalar_leaf: bool,
+    has_restricted_leaf: bool,
 }
 
 const MAX_POD_BYTE_DAG_NODES: usize = 64;
@@ -1773,6 +1774,7 @@ impl<'a> PodByteDagBuilder<'a> {
             has_byte_leaf: false,
             has_ptr_leaf: false,
             has_wide_scalar_leaf: false,
+            has_restricted_leaf: false,
         }
     }
 
@@ -1877,8 +1879,15 @@ impl<'a> PodByteDagBuilder<'a> {
                     None
                 }
             }
+            TypeKind::Pattern(base) => {
+                self.has_restricted_leaf = true;
+                self.build(*base, depth + 1)
+            }
             TypeKind::RawPointer { pointee, .. }
-                if total_size == 4 && self.table.byte_element(self.table.peeled(*pointee)) =>
+                if total_size == 4 && {
+                    let p = self.table.peeled(*pointee);
+                    self.table.byte_element(p) || self.table.is_zst(p)
+                } =>
             {
                 self.has_ptr_leaf = true;
                 self.push_node(peeled, jsast::num(2))
@@ -2021,13 +2030,14 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     if root + 1 != builder.nodes.len() {
         return None;
     }
-    if builder.has_wide_scalar_leaf && builder.has_ptr_leaf {
-        return None;
-    }
-    let kind = if builder.has_wide_scalar_leaf {
+    let kind = if builder.has_ptr_leaf || builder.has_restricted_leaf {
+        if builder.has_byte_leaf || builder.has_wide_scalar_leaf {
+            PodByteKind::MixedBytePtr
+        } else {
+            return None;
+        }
+    } else if builder.has_wide_scalar_leaf {
         PodByteKind::PodScalars
-    } else if builder.has_ptr_leaf && builder.has_byte_leaf {
-        PodByteKind::MixedBytePtr
     } else if builder.has_byte_leaf {
         PodByteKind::HomogeneousBytes
     } else {
