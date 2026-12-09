@@ -206,7 +206,7 @@ fn check_emission(
     label: &str,
 ) {
     use mires_jsast::{minify, optimizer, sroa};
-    use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
+    use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
     let summary = summary(&[]);
     let name = JsName::new("entry".to_owned());
     for dispatch in [false, true] {
@@ -317,9 +317,13 @@ fn check_emission(
                             assert!(!interns.strings.contains(name));
                         }
                     }
-                    let structured =
-                        crate::lower::structure::structure(func, &plan, &interns.types, dispatch)
-                            .unwrap();
+                    let structured = crate::lower::structure::structure_with_dispatch(
+                        func,
+                        &plan,
+                        &interns.types,
+                        dispatch,
+                    )
+                    .unwrap();
                     let input = LowerInput {
                         name: &name,
                         summary: &summary,
@@ -336,18 +340,13 @@ fn check_emission(
                         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                         heap: None,
                         nested_clone: crate::lower::NestedClone::default(),
-                        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                        str_repr: crate::lower::StrWireRepr::Bytes,
                         track_panic_unwind: false,
                     };
                     let lowered = function::lower(&input, func, &plan, structured.region).unwrap();
                     let (decl, _) = optimizer::optimize_tracked(lowered.decl, mode);
-                    let (mut decl, _) = sroa::optimize_jir_for_speed_tracked(
-                        decl,
-                        mode,
-                        EcmaTarget::Es2018,
-                        StrRepr::Bytes,
-                        false,
-                    );
+                    let (mut decl, _) =
+                        sroa::optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, false);
                     if rename {
                         minify::shorten_locals_for_measurement(&mut decl);
                     }
@@ -476,8 +475,13 @@ for (thrown of [undefined, Symbol('drop')]) for (failAt of [0, 1, 2, 3]) {
     for dispatch in [false, true] {
         let plan =
             crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-        let structured =
-            crate::lower::structure::structure(&func, &plan, &interns.types, dispatch).unwrap();
+        let structured = crate::lower::structure::structure_with_dispatch(
+            &func,
+            &plan,
+            &interns.types,
+            dispatch,
+        )
+        .unwrap();
         let source = lower(
             &interns,
             "entry",

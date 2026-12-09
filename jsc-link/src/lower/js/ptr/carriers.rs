@@ -406,11 +406,11 @@ impl FatSliceExpr {
         ))
     }
 
-    /// Decodes this UTF-8 byte slice into a JS string via `__rt.bytes_str`.
+    /// Converts this UTF-8 byte slice into a ByteStr via `__rt.bstr_of`.
     pub(in super::super) fn into_str(self, cx: &mut JsCx<'_>) -> Expr {
         let (setup, bytes) = cx.reread(self.0, &[BUF, OFF, LEN]);
         let decoded = shim_call(
-            ShimHelper::BytesStr,
+            ShimHelper::BstrOf,
             vec![
                 ptr::slot_buf(bytes.clone()),
                 ptr::slot_off(bytes.clone()),

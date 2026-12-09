@@ -502,7 +502,7 @@ fn link_item(name: &str, refs: &[&str]) -> LinkItem {
         linkage: Linkage::internal(),
         debug_path: String::new(),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -1734,10 +1734,10 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
     .expect("caller optimizes");
 
     let plan_callee = crate::lower::fuse::plan(&callee_func, None, &interns.types, &interns, &opts);
-    crate::lower::structure::structure(&callee_func, &plan_callee, &interns.types, false)
+    crate::lower::structure::structure(&callee_func, &plan_callee, &interns.types)
         .expect("callee structures");
     let plan_caller = crate::lower::fuse::plan(&caller_func, None, &interns.types, &interns, &opts);
-    crate::lower::structure::structure(&caller_func, &plan_caller, &interns.types, false)
+    crate::lower::structure::structure(&caller_func, &plan_caller, &interns.types)
         .expect("caller structures");
 }
 
@@ -2202,7 +2202,6 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             std::sync::Arc::new(interns.clone()),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };
@@ -2748,7 +2747,6 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             shared.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };
@@ -3471,7 +3469,6 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             shared.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };
@@ -3907,7 +3904,6 @@ fn track_b_all_zst_sentinel_result_uses_zero_spills() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             shared.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };
@@ -4414,7 +4410,6 @@ fn track_b_slice_result_mixed_escaping_threshold_zero_offset_and_invoke() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             shared.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };
@@ -5010,7 +5005,6 @@ fn track_b_relaxed_slice_param_and_per_field_mut_ref_written_mask() {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             shared.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         it
     };

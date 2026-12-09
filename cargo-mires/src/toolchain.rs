@@ -1276,7 +1276,11 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 ))
             })?;
             prebuilt_sysroots.insert(
-                mires_config::legacy_prebuilt_sysroot_key(profile, panic),
+                mires_config::prebuilt_sysroot_key(
+                    profile,
+                    panic,
+                    PanicFmt::default_for_profile(profile),
+                ),
                 rel,
             );
         }

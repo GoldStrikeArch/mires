@@ -738,11 +738,7 @@ impl JsCx<'_> {
                 _ => None,
             };
             if let Some(sub) = folded {
-                let encoded = if self.bstr_enabled() {
-                    crate::lower::bstr::byte_string(sub)
-                } else {
-                    sub.to_owned()
-                };
+                let encoded = crate::lower::bstr::byte_string(sub);
                 if !jsast::is_droppable(&s) {
                     prelude.push(jsast::expr_stmt(s));
                 }

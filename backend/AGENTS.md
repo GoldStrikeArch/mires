@@ -5,7 +5,7 @@ Read root [`AGENTS.md`](../AGENTS.md) first. This file covers traps specific to 
 ## Sysroot Cache & Crate Boundary Traps
 
 - **Backend edits invalidate every sysroot:** `scripts/sysroot-cache.sh` hashes the built `rustc_codegen_mires` dylib (`-Cllvm-args=js-producer=<sha256>`). Never move link-time optimization, JS-AST, or runtime-emitter logic into `backend/` or `rcgjs-object/`.
-- **Pinned nightly & target:** `backend/` uses `#![feature(rustc_private)]` against the exact nightly in [`rust-toolchain.toml`](../rust-toolchain.toml) and compiles target crates for [`targets/mires32-unwind.json`](../targets/mires32-unwind.json) (32-bit `usize`/pointers, `-Cpanic=unwind`).
+- **Pinned nightly & targets:** `backend/` uses `#![feature(rustc_private)]` against the exact nightly in [`rust-toolchain.toml`](../rust-toolchain.toml) and compiles target crates for [`targets/mires32-unwind.json`](../targets/mires32-unwind.json) (32-bit `usize`/pointers, `-Cpanic=unwind`) or `wasm32-unknown-unknown` (`-Cpanic=abort`).
 - **Rebuild via script:** Always rebuild with `bash scripts/build.sh --locked` (with `CARGO_INCREMENTAL` unset for reproducible sysroots).
 
 ## Wire Schema & Encoding Traps

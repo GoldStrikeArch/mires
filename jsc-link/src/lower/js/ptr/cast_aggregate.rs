@@ -292,6 +292,55 @@ impl<'a> JsCx<'a> {
     /// The initialized sized-pointer cast rows after array windowing and 1-byte identity checks:
     /// sole-field reprojection, single- and multi-level offset-0 layout-prefix casts, equal-size
     /// POD pointer views (`*const Identifier -> *const NonZero<u64>`), and byte scale/unscale.
+    fn cast_pod_struct_to_array_ptr(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        value: &Expr,
+    ) -> Option<Expr> {
+        if from_size == 0 || self.pod_flat_layout(from).is_some() {
+            return None;
+        }
+        let table = self.table;
+        let (element, length) = self.flat_array_shape(to)?;
+        let elem_ty = table.peeled(element);
+        if let Some(TypeKind::Integer {
+            signed,
+            width: IntWidth::W8,
+        }) = value::kind(table, elem_ty)
+        {
+            if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
+                self.classify_pod_byte_dag(from)
+            {
+                if from_size == to_size || !self.byte_views.elide_scale_scalar() {
+                    let mut arguments = vec![value.clone(), jsast::num(size as f64), dag];
+                    if *signed {
+                        arguments.push(Expr::Bool(true));
+                    }
+                    if from_size == to_size {
+                        return Some(shim_call(ShimHelper::PodByteArrayView, arguments));
+                    }
+                    let byte_view =
+                        SlotExpr::from_expr(shim_call(ShimHelper::PodByteView, arguments));
+                    return Some(byte_view.into_pod_window(Some(length)).into_expr());
+                }
+            }
+        }
+        if from_size == to_size {
+            if let Some((count, dag)) = self.classify_pod_elem_dag(from, elem_ty, false) {
+                if count == length {
+                    return Some(shim_call(
+                        ShimHelper::PodElemArrayView,
+                        vec![value.clone(), jsast::num(count as f64), dag],
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors PointerCast fields plus precomputed pointee sizes"
@@ -315,6 +364,9 @@ impl<'a> JsCx<'a> {
         if from_size == to_size
             && (is_niche_payload_pair(table, from, to) || is_niche_payload_pair(table, to, from))
         {
+            return Some(value);
+        }
+        if is_erased_tail_struct_pair(table, self.interns, self.pod_flat, from, to) {
             return Some(value);
         }
         // Homogeneous-byte aggregate -> homogeneous-byte aggregate of distinct layout (e.g.
@@ -436,49 +488,10 @@ impl<'a> JsCx<'a> {
                 return Some(projected);
             }
         }
-        // Homogeneous-byte struct -> `[u8/i8; N]` (equal-size uses `pod_byte_array_view`,
-        // unequal-size such as `time::Digits` (16B) -> `[MaybeUninit<u8>; 9]` in dev windows
-        // `pod_byte_view` to `length`), and equal-size homogeneous-element struct -> `[T; N]`
-        // (`generic-array` casting `*const GenericArray<i32, U4> -> *const [i32; 4]`).
-        if from_size > 0 && self.pod_flat_layout(from).is_none() {
-            if let Some((element, length)) = self.flat_array_shape(to) {
-                let elem_ty = table.peeled(element);
-                if let Some(TypeKind::Integer {
-                    signed,
-                    width: IntWidth::W8,
-                }) = value::kind(table, elem_ty)
-                {
-                    if let Some((
-                        super::super::pod_codec::PodByteKind::HomogeneousBytes,
-                        size,
-                        dag,
-                    )) = self.classify_pod_byte_dag(from)
-                    {
-                        if from_size == to_size || !self.byte_views.elide_scale_scalar() {
-                            let mut arguments = vec![value, jsast::num(size as f64), dag];
-                            if *signed {
-                                arguments.push(Expr::Bool(true));
-                            }
-                            if from_size == to_size {
-                                return Some(shim_call(ShimHelper::PodByteArrayView, arguments));
-                            }
-                            let byte_view =
-                                SlotExpr::from_expr(shim_call(ShimHelper::PodByteView, arguments));
-                            return Some(byte_view.into_pod_window(Some(length)).into_expr());
-                        }
-                    }
-                }
-                if from_size == to_size {
-                    if let Some((count, dag)) = self.classify_pod_elem_dag(from, elem_ty, false) {
-                        if count == length {
-                            return Some(shim_call(
-                                ShimHelper::PodElemArrayView,
-                                vec![value, jsast::num(count as f64), dag],
-                            ));
-                        }
-                    }
-                }
-            }
+        if let Some(array_cast) =
+            self.cast_pod_struct_to_array_ptr(from, to, from_size, to_size, &value)
+        {
+            return Some(array_cast);
         }
         // Equal-size POD pointer view when JS indirection shapes differ (e.g. `*const Identifier`
         // -> `*const NonZero<u64>` or `*const Pair` -> `*const u32`).
@@ -1066,11 +1079,7 @@ impl<'a> JsCx<'a> {
         let blk_id = jsast::id("$blk");
         let a_id = jsast::id("$a");
         let rt_id = jsast::id("__rt");
-        let str_len_expr = if self.bstr_enabled() {
-            jsast::member(p_id.clone(), "length")
-        } else {
-            ptr::slot_len(shim_call(ShimHelper::StrBytes, vec![p_id.clone()]))
-        };
+        let str_len_expr = jsast::member(p_id.clone(), "length");
         let header_size = table.get(to).and_then(|d| d.layout.size()).unwrap_or(0);
         // A ZST slice `*mut [()]` carries the underlying allocation pointer in `$p.$b`
         // (`{ $b: data, $o: 0, $l: len }`), so unwrap one nested `{ $b, $o }` slot layer before
@@ -1424,6 +1433,73 @@ fn is_niche_payload_pair(table: &TypeTable, enum_ty: TypeId, payload_ty: TypeId)
         return false;
     };
     field.offset == 0 && table.peeled(field.ty) == table.peeled(payload_ty)
+}
+
+/// Type-erased trailing-payload generic struct pair (`S<()>` <-> `S<T>`, such as
+/// `anyhow::error::ErrorImpl<()>` <-> `anyhow::error::ErrorImpl<E>`): both indirect structs share
+/// the same short name, field count >= 2, identical prefix `(key, offset, peeled ty)`, and the
+/// same trailing field key where one side is a ZST placeholder and the other holds the concrete
+/// payload. In JS's property-keyed object model both views alias the same object directly.
+fn is_erased_tail_struct_pair(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    let from = table.peeled(from);
+    let to = table.peeled(to);
+    if from == to
+        || !table.is_indirect(from)
+        || !table.is_indirect(to)
+        || pod_flat.is_some_and(|p| p.contains(table, from) || p.contains(table, to))
+    {
+        return false;
+    }
+    let (Some(fd), Some(td)) = (table.get(from), table.get(to)) else {
+        return false;
+    };
+    if fd.candidate().is_special_repr() || td.candidate().is_special_repr() {
+        return false;
+    }
+    let (
+        TypeKind::Adt {
+            kind:
+                AdtKind::Struct {
+                    name: from_name,
+                    fields: from_fields,
+                },
+            ..
+        },
+        TypeKind::Adt {
+            kind:
+                AdtKind::Struct {
+                    name: to_name,
+                    fields: to_fields,
+                },
+            ..
+        },
+    ) = (&fd.kind, &td.kind)
+    else {
+        return false;
+    };
+    if from_fields.len() != to_fields.len()
+        || from_fields.len() < 2
+        || interns.str(*from_name) != interns.str(*to_name)
+    {
+        return false;
+    }
+    let (Some((from_last, from_prefix)), Some((to_last, to_prefix))) =
+        (from_fields.split_last(), to_fields.split_last())
+    else {
+        return false;
+    };
+    if from_last.key != to_last.key || table.is_zst(from_last.ty) == table.is_zst(to_last.ty) {
+        return false;
+    }
+    from_prefix.iter().zip(to_prefix.iter()).all(|(a, b)| {
+        a.key == b.key && a.offset == b.offset && table.peeled(a.ty) == table.peeled(b.ty)
+    })
 }
 
 /// Walks a chain of 1-field `#[repr(Rust/C)]` structs (e.g. `UnsafeCell<usize>`,

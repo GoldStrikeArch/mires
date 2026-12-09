@@ -52,7 +52,7 @@ fn render_func(
         },
     );
     let structured =
-        crate::lower::structure::structure(func, &plan, &interns.types, false).expect("structure");
+        crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
     let (body, _tmps) = super::emit(&mut cx, structured.region).expect("emit");
     let params = func
         .params()
@@ -1077,7 +1077,7 @@ fn render_and_verify_func(
         },
     );
     let structured =
-        crate::lower::structure::structure(func, &plan, &interns.types, false).expect("structure");
+        crate::lower::structure::structure(func, &plan, &interns.types).expect("structure");
     let (emitted, tmps) = super::emit(&mut cx, structured.region).expect("emit");
     let params: Vec<String> = func
         .params()
@@ -1987,7 +1987,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         ..crate::opts::LinkOpts::default()
     });
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-    let region = crate::lower::structure::structure(&func, &plan, &interns.types, false)
+    let region = crate::lower::structure::structure(&func, &plan, &interns.types)
         .expect("structure must succeed")
         .region;
     let name = JsName::from("unwrap_and_add");
@@ -2015,7 +2015,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let lowered = super::super::function::lower(&input, &func, &plan, region)

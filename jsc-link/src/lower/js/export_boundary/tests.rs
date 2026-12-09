@@ -1419,22 +1419,19 @@ fn identity_types_emit_zero_wrapper_overhead() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
-    for ty in [unit, b, i32_ty, js_val, str_ref, point] {
+    for ty in [unit, b, i32_ty, js_val, point] {
         assert!(!needs_js_to_rust(&cx, ty));
         assert!(!needs_rust_to_js(&cx, ty));
     }
+    assert!(needs_js_to_rust(&cx, str_ref));
+    assert!(needs_rust_to_js(&cx, str_ref));
 
-    let func = dummy_func(vec![i32_ty, js_val, str_ref, point], i32_ty);
+    let func = dummy_func(vec![i32_ty, js_val, point], i32_ty);
     let orig_body = vec![jsast::ret(jsast::id("a"))];
     let mut body = orig_body.clone();
-    let params = vec![
-        "a".to_owned(),
-        "b".to_owned(),
-        "c".to_owned(),
-        "d".to_owned(),
-    ];
+    let params = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
     let reassigned = wrap_js_export(&cx, &func, &params, &mut body);
     assert!(reassigned.is_empty());
     assert_eq!(body, orig_body);
@@ -1457,7 +1454,7 @@ fn option_tagged_and_niche_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     // Tagged Option<i32>: JS undefined/null <-> { TAG: "None" }, 42 <-> { TAG: "Some", _0: 42 }
@@ -1632,11 +1629,7 @@ fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            str_repr: if bstr {
-                crate::lower::StrWireRepr::Bytes
-            } else {
-                crate::lower::StrWireRepr::Utf16
-            },
+            str_repr: crate::lower::StrWireRepr::from_fat(!bstr),
         };
         let func = dummy_func(vec![str_ty], str_ty);
         let mut body = vec![jsast::ret(jsast::id("s"))];
@@ -1657,7 +1650,7 @@ fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &raw_heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let f_drop = dummy_func(vec![str_ty], unit);
     let mut b_drop = vec![
@@ -1712,11 +1705,7 @@ fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap,
-            str_repr: if bstr {
-                crate::lower::StrWireRepr::Bytes
-            } else {
-                crate::lower::StrWireRepr::Utf16
-            },
+            str_repr: crate::lower::StrWireRepr::from_fat(!bstr),
         };
         let func = dummy_func(vec![ty], ty);
         let mut body = vec![jsast::ret(jsast::id("v"))];
@@ -1735,7 +1724,7 @@ fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &native_heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let f_slice = dummy_func(vec![slice_i32], i32_ty);
     let mut b_slice = vec![jsast::ret(jsast::binary(
@@ -1779,7 +1768,7 @@ fn parse_options_struct_with_optional_bools_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     assert!(needs_js_to_rust(&cx, opts_struct));
     assert!(needs_rust_to_js(&cx, opts_struct));
@@ -2161,7 +2150,7 @@ fn map_entries_and_hashmap_marshaling_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &raw_heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     assert!(needs_js_to_rust(&cx_native, entries_str_i32));
@@ -2216,7 +2205,7 @@ fn map_entries_and_hashmap_marshaling_in_node() {
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n\
          const mkNStr = (s) => {{ const b = __rt.bstr_in(s); return {{ s: b, cap: b.length }}; }};\n\
          const mkRawStr = (s) => {{\n\
-           const b = __rt.str_bytes_mut(s);\n\
+           const b = __rt.bstr_bytes_mut(__rt.bstr_in(s));\n\
            const ptr = b.$l === 0 ? 1 : __rt._register(b.$b, b.$l, false);\n\
            return {{ vec: {{ buf: {{ inner: {{ ptr, cap: b.$l, alloc: undefined }}, _marker: undefined }}, len: b.$l }} }};\n\
          }};\n\
@@ -2427,7 +2416,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: Some(&heap),
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
@@ -2473,11 +2462,11 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
         native_vec_enabled: true,
         ..HeapPlan::default()
     };
-    let cx_utf16 = BoundaryCx {
+    let cx_default = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_default,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let cx_bstr = BoundaryCx {
         table: &tt.interns.types,
@@ -2486,7 +2475,21 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
         str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
-    // Identity-only signature under UTF-16 emits zero wrapper (None).
+    // Pure primitive signature emits zero wrapper (None).
+    let prim_sig = Signature {
+        arguments: vec![i32_ty],
+        result: bool_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    assert!(!needs_js_export_wrapper(&cx_default, &prim_sig));
+    assert!(
+        build_js_export_wrapper(&cx_default, "prim_fn", "prim_fn$rs", &prim_sig, None).is_none()
+    );
+
+    // Under ByteStr, a `&str` parameter requires one thin wrapper with `__rt.bstr_in`.
     let id_sig = Signature {
         arguments: vec![i32_ty, str_ref],
         result: bool_ty,
@@ -2495,10 +2498,6 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
             ..AbiSignature::default()
         },
     };
-    assert!(!needs_js_export_wrapper(&cx_utf16, &id_sig));
-    assert!(build_js_export_wrapper(&cx_utf16, "id_fn", "id_fn$rs", &id_sig, None).is_none());
-
-    // Under `js-str=bytes`, the `&str` parameter requires one thin wrapper with `__rt.bstr_in`.
     assert!(needs_js_export_wrapper(&cx_bstr, &id_sig));
     let bstr_id_decl = build_js_export_wrapper(&cx_bstr, "id_fn", "id_fn$rs", &id_sig, None)
         .expect("bstr wrapper emitted");
@@ -2513,7 +2512,7 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
     );
 
     // `fn render_markdown(&str) -> String` (npm-markdown shape):
-    // UTF-16 leaves `&str` untouched and converts return `String` via `__rt.bytes_str`.
+    // Default heap converts `&str` via `bstr_in` and return `String` via `bstr_out(bstr_of(...))`.
     let md_sig = Signature {
         arguments: vec![str_ref],
         result: string_ty,
@@ -2522,18 +2521,19 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
             ..AbiSignature::default()
         },
     };
-    let md_utf16 = jsast::stmt_to_string(
+    let md_default = jsast::stmt_to_string(
         &build_js_export_wrapper(
-            &cx_utf16,
+            &cx_default,
             "render_markdown",
             "render_markdown$rs",
             &md_sig,
             None,
         )
-        .expect("utf16 wrapper"),
+        .expect("default wrapper"),
     );
-    assert!(md_utf16.contains("render_markdown$rs(a0)"), "{md_utf16}");
-    assert!(md_utf16.contains("__rt.bytes_str"), "{md_utf16}");
+    assert!(md_default.contains("__rt.bstr_in(a0)"), "{md_default}");
+    assert!(md_default.contains("__rt.bstr_of"), "{md_default}");
+    assert!(md_default.contains("__rt.bstr_out"), "{md_default}");
 
     // Under `bstr + native_string`, one wrapper does BOTH `bstr_in` and `bstr_out` with zero UTF-16 helpers.
     let md_bstr = jsast::stmt_to_string(
@@ -2687,11 +2687,7 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            str_repr: if typed_heap {
-                crate::lower::StrWireRepr::Bytes
-            } else {
-                crate::lower::StrWireRepr::Utf16
-            },
+            str_repr: crate::lower::StrWireRepr::Bytes,
         };
         let mut recorder = MarshalRecorder::new();
         recorder.record_signature(&cx, &sig);
@@ -3201,7 +3197,6 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
             false,
             true,
         ),
-        ("utf16", HeapPlan::default(), false, false),
     ];
 
     let mut script = String::new();
@@ -3210,13 +3205,7 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            str_repr: if fat_str {
-                crate::lower::StrWireRepr::FatSlice
-            } else if bstr {
-                crate::lower::StrWireRepr::Bytes
-            } else {
-                crate::lower::StrWireRepr::Utf16
-            },
+            str_repr: crate::lower::StrWireRepr::from_fat(fat_str),
         };
         assert!(needs_js_to_rust(&cx, host_hm));
         assert!(needs_rust_to_js(&cx, host_hm));
@@ -3226,9 +3215,9 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
             .expect("host_hm wrapper");
         let decl_js = jsast::stmt_to_string(&decl);
         if bstr {
-            assert!(decl_js.contains("__rt.bstr_in("), "{decl_js}");
+            assert!(decl_js.contains("__rt.bstr_in($eb_p4[0])"), "{decl_js}");
         } else {
-            assert!(!decl_js.contains("__rt.bstr_in("), "{decl_js}");
+            assert!(!decl_js.contains("__rt.bstr_in($eb_p4[0])"), "{decl_js}");
         }
         script.push_str(&format!(
             "(() => {{\n\
@@ -3443,22 +3432,12 @@ fn host_hashset_string_and_i32_js_to_rust_in_node() {
     };
 
     let mut script = String::new();
-    for (label, bstr, fat_str) in [
-        ("bstr", true, false),
-        ("fat_str", false, true),
-        ("utf16", false, false),
-    ] {
+    for (label, bstr, fat_str) in [("bstr", true, false), ("fat_str", false, true)] {
         let cx = BoundaryCx {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            str_repr: if fat_str {
-                crate::lower::StrWireRepr::FatSlice
-            } else if bstr {
-                crate::lower::StrWireRepr::Bytes
-            } else {
-                crate::lower::StrWireRepr::Utf16
-            },
+            str_repr: crate::lower::StrWireRepr::from_fat(fat_str),
         };
         assert!(needs_js_to_rust(&cx, hs_str));
         assert!(needs_js_to_rust(&cx, hs_i32));
@@ -4046,7 +4025,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         crate::lower::lower_item(&input).expect("marshal intrinsic lowers cleanly")
@@ -4474,7 +4453,7 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     assert!(needs_js_to_rust(&cx, cfg_ty));
@@ -5345,7 +5324,7 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: Some(&heap),
                 nested_clone: crate::lower::NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             crate::lower::lower_item(&input).expect("codec item lowers cleanly")
@@ -5452,7 +5431,7 @@ fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &HeapPlan::default(),
-        str_repr: crate::lower::StrWireRepr::Utf16,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
         abi: AbiSignature {

@@ -310,7 +310,7 @@ fn check_body(interns: &Interns, body: &Body) -> (Func, super::super::plan::Plan
     let func = build(body, None, &interns.types, interns).expect("builds");
     func.verify(&interns.types).expect("verifies");
     let plan = fuse::plan(&func, None, &interns.types, interns, &Opts::default());
-    let structured = structure::structure(&func, &plan, &interns.types, false).expect("structures");
+    let structured = structure::structure(&func, &plan, &interns.types).expect("structures");
     let _ = structured.stats;
     let sets = argument_sets(&body.as_fn().unwrap().signature.arguments, &interns.types)
         .expect("argument samples");
@@ -1296,7 +1296,7 @@ fn address_taken_transparent_direct_local_promotes_to_boxed_cell() {
     let func = build(&source, None, &interns.types, &interns).expect("builds");
     func.verify(&interns.types).expect("verifies");
     let plan = fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    structure::structure(&func, &plan, &interns.types, false).expect("structures");
+    structure::structure(&func, &plan, &interns.types).expect("structures");
     assert!(
         func.cells.iter().any(|cell| cell.ty == WRAP && cell.boxed),
         "transparent wrapper over direct i32 with address-taken field must be a boxed cell"
@@ -2092,7 +2092,7 @@ mod fixtures {
             let plan = fuse::plan(&func, Some(&origins), table, interns, &Opts::default());
             counts.planned += 1;
             counts.inline += plan.inline.len();
-            match structure::structure(&func, &plan, table, false) {
+            match structure::structure(&func, &plan, table) {
                 Ok(_) => counts.structured += 1,
                 Err(_) => counts.structure_declined += 1,
             }

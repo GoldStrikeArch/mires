@@ -1,19 +1,13 @@
-//! The object file: format 34.
+//! The pure binary object file: format 35.
 //!
-//! An object is what one codegen unit becomes and what the link step reads back out of an rlib. It
-//! has two halves. The **text section** comes first: the codegen unit's prologue and every item's
-//! printed baseline JavaScript, concatenated, so an item's `js` is a byte-identical slice. The
-//! **binary member** follows, and a fixed-size **trailer** closes the file so a reader finds the
-//! member without scanning the text:
+//! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
 //! ```text
-//! text section        UTF-8: prologue + item JavaScript, back to back
-//! member              RCGJS\0 · u16 format · u32 header len · postcard(Header)
-//!                     · u32 table len · postcard(Vec<SectionEntry>) · sections
-//! trailer (16 bytes)  RCGJS\0 · u16 format · u64 member offset (from the start of the file)
+//! RCGJS\0 · u16 format · u32 header len · postcard(Header)
+//! · u32 table len · postcard(Vec<SectionEntry>) · sections
 //! ```
 //!
-//! Every section is a byte range of the member (`SectionEntry.offset` is member-relative) with a
+//! Every section is a byte range of the file (`SectionEntry.offset` is from byte 0) with a
 //! [`Hash128`] checksum the reader verifies before decoding anything out of it:
 //!
 //! | id | section | contents |
@@ -21,14 +15,14 @@
 //! | S1 | interns | `postcard(Packed { ulen, compress(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`, decoded lazily on first access. |
 //! | S2 | summaries | `postcard(Vec<ItemSummary>)`, uncompressed, decoded eagerly. |
 //! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently compressed `postcard(Body)` blobs; two items with one body share one blob. |
-//! | S4 | baseline | Per-item baseline records (zombies, debug path, source map, TypeScript signature, optimization info, allocator provider). |
+//! | S4 | item meta | Per-item metadata (zombies, debug path, TypeScript signature, allocator provider, synthesized item descriptor). |
 //! | S5 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
-//! | S7 | sources | Independently compressed source text, retained for later source-map emission. |
+//! | S6 | sources | Independently compressed source text, retained for later source-map emission. |
 //!
-//! [`ItemSummary::fallback`] addresses the text section (`offset` from the start of the file),
-//! [`ItemSummary::body_blob`] a blob in S3 and [`ItemSummary::origin_blob`] a blob in S5, both
-//! relative to their section's start. A reader inflates a body only when it asks for it, which is
-//! what makes "decode only the reachable bodies" a property of the reader rather than of the writer.
+//! [`ItemSummary::body_blob`] addresses a blob in S3 and [`ItemSummary::origin_blob`] a blob in
+//! S5, both relative to their section's start. A reader inflates a body only when it asks for it,
+//! which is what makes "decode only the reachable bodies" a property of the reader rather than of
+//! the writer.
 //!
 //! [`FORMAT_VERSION`] is bumped whenever any of this changes shape; postcard is not
 //! self-describing, so an object written in another shape would parse into something else rather
@@ -54,13 +48,10 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 34;
+pub const FORMAT_VERSION: u16 = 35;
 
-/// The marker that opens the member and the trailer.
+/// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
-
-/// The trailer: magic, format, member offset.
-const TRAILER_LEN: usize = 6 + 2 + 8;
 
 // -------------------------------------------------------------------------------------------
 // Item metadata shared by the summary index and the producer
@@ -96,30 +87,6 @@ impl ItemKind {
     pub fn is_binding(self) -> bool {
         matches!(self, ItemKind::Static | ItemKind::Vtable | ItemKind::Const)
     }
-}
-
-/// Where a declaration whose *order* is part of what it means came from.
-///
-/// A `view!` template cloner is the case, and the only one so far. The reference compiler declares
-/// one per distinct template in the order the module first uses them, and a trace numbers them in
-/// declaration order, so the order is observable. The backend names a cloner after a hash of its
-/// HTML, which orders it arbitrarily, so it carries the source position of the `view!` that built
-/// it instead and the link step sorts on that.
-///
-/// The position is the *expansion's*, not the generated item's, so every template one `view!` built
-/// shares it; [`SourceOrder::within`] is what then keeps them in the order the expansion declared
-/// them, which is the order the view mentions them in.
-///
-/// A template several views use takes the *earliest* position of any of them, which is what "first
-/// use" means. It cannot be the first one codegenned: items are codegenned in a symbol-hash order
-/// that has nothing to do with the source.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct SourceOrder {
-    pub file: String,
-    pub line: u32,
-    pub col: u32,
-    /// Which declaration of that one expansion this is, for two that share the position above.
-    pub within: u32,
 }
 
 /// Attribute-declared code-split chunk target attached to an exported item.
@@ -341,9 +308,9 @@ pub enum SectionId {
     Interns = 1,
     Summaries = 2,
     Bodies = 3,
-    Baseline = 4,
+    ItemMeta = 4,
     Origins = 5,
-    Sources = 7,
+    Sources = 6,
 }
 
 impl SectionId {
@@ -351,7 +318,7 @@ impl SectionId {
         SectionId::Interns,
         SectionId::Summaries,
         SectionId::Bodies,
-        SectionId::Baseline,
+        SectionId::ItemMeta,
         SectionId::Origins,
         SectionId::Sources,
     ];
@@ -361,9 +328,9 @@ impl SectionId {
             SectionId::Interns => "S1 interns",
             SectionId::Summaries => "S2 summaries",
             SectionId::Bodies => "S3 bodies",
-            SectionId::Baseline => "S4 baseline",
+            SectionId::ItemMeta => "S4 item meta",
             SectionId::Origins => "S5 origins",
-            SectionId::Sources => "S7 sources",
+            SectionId::Sources => "S6 sources",
         }
     }
 
@@ -384,8 +351,8 @@ pub struct SectionEntry {
     pub checksum: Hash128,
 }
 
-/// A byte range inside a section (or, for a fallback, inside the file), with the length it
-/// inflates to. `clen == ulen` for an uncompressed range.
+/// A byte range inside a section, with the length it inflates to. `clen == ulen` for an
+/// uncompressed range.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct BlobRef {
     pub offset: u64,
@@ -424,7 +391,7 @@ struct Packed {
 /// A failure to read an object.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ObjectError {
-    /// The trailer names another format.
+    /// The header names another format.
     Format { found: u16 },
     /// The header's JIR schema is not this crate's.
     Schema { found: u16 },
@@ -491,17 +458,15 @@ pub struct ItemInput<'a> {
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
-    pub order: Option<SourceOrder>,
     pub dts: bool,
 }
 
-/// Builds one object: text section first, then the member, then the trailer.
+/// Builds one pure-binary object file.
 ///
 /// Items are pushed in output order; the index [`Writer::push_item`] returns is the item's position
 /// in S2, which is also the position the producer writes its S4 record at.
 pub struct Writer {
     header: Header,
-    text: String,
     interns: Interns,
     summaries: Vec<ItemSummary>,
     blobs: Vec<BlobEntry>,
@@ -512,12 +477,10 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Starts an object whose text section begins with `prologue`. `interns` are the crate-scope
-    /// tables every body pushed later refers into.
-    pub fn new(header: Header, prologue: &str, interns: Interns) -> Writer {
+    /// Starts an object with crate-scope `interns` that every pushed body refers into.
+    pub fn new(header: Header, interns: Interns) -> Writer {
         Writer {
             header,
-            text: prologue.to_owned(),
             interns,
             summaries: Vec::new(),
             blobs: Vec::new(),
@@ -527,23 +490,9 @@ impl Writer {
         }
     }
 
-    /// The bytes written to the text section so far: the offset the next item's JavaScript lands
-    /// at.
-    pub fn text_len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// Appends the item's JavaScript to the text section and its summary to the index, storing its
-    /// body (content-addressed) and origins. Returns the item's index.
-    pub fn push_item(&mut self, js: &str, item: ItemInput<'_>) -> usize {
-        let start = self.text.len();
-        self.text.push_str(js);
-        let fallback = BlobRef {
-            offset: start as u64,
-            clen: js.len() as u64,
-            ulen: js.len() as u64,
-        };
-
+    /// Appends the item's summary to the index, storing its body (content-addressed) and origins.
+    /// Returns the item's index.
+    pub fn push_item(&mut self, item: ItemInput<'_>) -> usize {
         let payload = match item.body {
             ItemInputBody::Available { body, origins } => {
                 let bytes = codec::encode_body(body);
@@ -600,10 +549,7 @@ impl Writer {
             deps: item.deps,
             kind: item.kind,
             linkage: item.linkage,
-            order: item.order,
             dts: item.dts,
-            fallback,
-            estimated_bytes: js.len().min(u32::MAX as usize) as u32,
         });
         self.summaries.len() - 1
     }
@@ -613,8 +559,8 @@ impl Writer {
         &self.summaries
     }
 
-    /// Finishes the object. `baseline` is the producer's S4 payload.
-    pub fn finish(self, baseline: &[u8], sources: &BTreeMap<String, String>) -> Vec<u8> {
+    /// Finishes the object. `item_meta` is the producer's S4 payload.
+    pub fn finish(self, item_meta: &[u8], sources: &BTreeMap<String, String>) -> Vec<u8> {
         let codec = self.header.codec;
 
         let interns_plain = codec::encode(&self.interns);
@@ -641,7 +587,7 @@ impl Writer {
         let s5 = self.origin_bytes;
 
         let source_bytes = codec::encode(sources);
-        let s7 = codec::encode(&Packed {
+        let s6 = codec::encode(&Packed {
             ulen: source_bytes.len() as u64,
             data: codec.compress(&source_bytes),
         });
@@ -649,9 +595,9 @@ impl Writer {
             (SectionId::Interns, &s1),
             (SectionId::Summaries, &s2),
             (SectionId::Bodies, &s3),
-            (SectionId::Baseline, baseline),
+            (SectionId::ItemMeta, item_meta),
             (SectionId::Origins, &s5),
-            (SectionId::Sources, &s7),
+            (SectionId::Sources, &s6),
         ];
 
         let header = codec::encode(&self.header);
@@ -683,8 +629,14 @@ impl Writer {
             table = next;
         }
 
-        let member_offset = self.text.len() as u64;
-        let mut out = self.text.into_bytes();
+        let total_len: usize = MAGIC.len()
+            + 2
+            + 4
+            + header.len()
+            + 4
+            + table.len()
+            + sections.iter().map(|(_, b)| b.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
@@ -694,9 +646,6 @@ impl Writer {
         for (_, bytes) in &sections {
             out.extend_from_slice(bytes);
         }
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&member_offset.to_le_bytes());
         out
     }
 }
@@ -708,8 +657,8 @@ impl Writer {
 /// The shared, immutable object backing retained inside `Arc<Object>` for lazy interns, body,
 /// origin, and source decoding.
 ///
-/// Unlike [`RawObject`], `Object` never holds the one-shot `text`, `baseline`, or `summaries`
-/// buffers, so sharing an `Arc<Object>` across items can never retain hollowed buffers.
+/// Unlike [`RawObject`], `Object` never holds the one-shot `item_meta` or `summaries` buffers, so
+/// sharing an `Arc<Object>` across items can never retain hollowed buffers.
 pub struct Object {
     pub header: Header,
     interns_section: Vec<u8>,
@@ -757,25 +706,16 @@ impl fmt::Debug for Object {
     }
 }
 
-/// The one-shot eagerly read tables and text section separated from [`RawObject`] by
-/// [`RawObject::into_parts`].
+/// The one-shot eagerly read tables separated from [`RawObject`] by [`RawObject::into_parts`].
 #[derive(Clone, Debug)]
 pub struct ObjectTables {
     pub summaries: Vec<ItemSummary>,
-    pub text: String,
     /// The producer's S4 payload.
-    pub baseline: Vec<u8>,
-}
-
-impl ObjectTables {
-    /// Slices `item`'s baseline JavaScript out of the text section.
-    pub fn text_of(&self, item: &ItemSummary) -> Result<&str, ObjectError> {
-        slice_fallback_text(&self.text, item)
-    }
+    pub item_meta: Vec<u8>,
 }
 
 /// A freshly read object file: the immutable [`Object`] backing paired with its one-shot
-/// `summaries`, `text`, and `baseline` buffers.
+/// `summaries` and `item_meta` buffers.
 ///
 /// Call [`RawObject::into_parts`] to move the one-shot buffers out by value before wrapping the
 /// [`Object`] in `Arc<Object>`.
@@ -783,28 +723,21 @@ impl ObjectTables {
 pub struct RawObject {
     pub object: Object,
     pub summaries: Vec<ItemSummary>,
-    pub text: String,
     /// The producer's S4 payload.
-    pub baseline: Vec<u8>,
+    pub item_meta: Vec<u8>,
 }
 
 impl RawObject {
     /// Splits this raw object into its shared [`Object`] backing and one-shot [`ObjectTables`],
-    /// moving out `summaries`, `text`, and `baseline` without hollowing the `Object`.
+    /// moving out `summaries` and `item_meta` without hollowing the `Object`.
     pub fn into_parts(self) -> (Object, ObjectTables) {
         (
             self.object,
             ObjectTables {
                 summaries: self.summaries,
-                text: self.text,
-                baseline: self.baseline,
+                item_meta: self.item_meta,
             },
         )
-    }
-
-    /// Slices `item`'s baseline JavaScript out of the text section.
-    pub fn text_of(&self, item: &ItemSummary) -> Result<&str, ObjectError> {
-        slice_fallback_text(&self.text, item)
     }
 }
 
@@ -816,59 +749,27 @@ impl Deref for RawObject {
     }
 }
 
-fn slice_fallback_text<'a>(text: &'a str, item: &ItemSummary) -> Result<&'a str, ObjectError> {
-    let start = item.fallback.offset as usize;
-    let end = start.checked_add(item.fallback.clen as usize);
-    end.and_then(|end| text.get(start..end))
-        .ok_or_else(|| ObjectError::Item {
-            name: item.key.link_name.clone(),
-            message: "points outside the object body".to_owned(),
-        })
-}
-
-/// Whether `bytes` end in an object trailer (`MAGIC`). Cheap; does not validate anything else.
+/// Whether `bytes` start with the object magic (`MAGIC`). Cheap; does not validate anything else.
 pub fn is_object(bytes: &[u8]) -> bool {
-    bytes.len() >= TRAILER_LEN && bytes[bytes.len() - TRAILER_LEN..].starts_with(&MAGIC)
+    bytes.len() >= MAGIC.len() + 2 && bytes.starts_with(&MAGIC)
 }
 
-/// Reads an object. `Ok(None)` for bytes with no trailer: something another producer wrote, or a
-/// finished program. A trailer in another format is an error.
+/// Reads an object. `Ok(None)` for bytes that do not start with `MAGIC`: something another
+/// producer wrote (e.g. rustc metadata), or a finished JavaScript program. An object in another
+/// format is an error.
 pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
     if !is_object(bytes) {
         return Ok(None);
     }
-    let trailer = &bytes[bytes.len() - TRAILER_LEN..];
-    let format = u16::from_le_bytes([trailer[6], trailer[7]]);
-    if format != FORMAT_VERSION {
-        return Err(ObjectError::Format { found: format });
-    }
-    let mut offset_bytes = [0u8; 8];
-    offset_bytes.copy_from_slice(&trailer[8..16]);
-    let member_offset = u64::from_le_bytes(offset_bytes) as usize;
-    if member_offset > bytes.len() - TRAILER_LEN {
-        return Err(ObjectError::Corrupt(
-            "trailer points past the end of the object".to_owned(),
-        ));
-    }
-    let text = std::str::from_utf8(&bytes[..member_offset])
-        .map_err(|err| ObjectError::Corrupt(format!("text section is not UTF-8: {err}")))?
-        .to_owned();
-    let member = &bytes[member_offset..bytes.len() - TRAILER_LEN];
-
-    let mut cursor = Cursor {
-        bytes: member,
-        at: 0,
-    };
+    let mut cursor = Cursor { bytes, at: 0 };
     if cursor.take(MAGIC.len())? != MAGIC {
         return Err(ObjectError::Corrupt(
-            "member does not start with the magic".to_owned(),
+            "object does not start with the magic".to_owned(),
         ));
     }
-    let member_format = cursor.u16()?;
-    if member_format != FORMAT_VERSION {
-        return Err(ObjectError::Format {
-            found: member_format,
-        });
+    let format = cursor.u16()?;
+    if format != FORMAT_VERSION {
+        return Err(ObjectError::Format { found: format });
     }
     let header_len = cursor.u32()? as usize;
     let header: Header = codec::decode(cursor.take(header_len)?, "object header")?;
@@ -885,11 +786,11 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
         let start = entry.offset as usize;
         let end = start
             .checked_add(entry.len as usize)
-            .filter(|end| *end <= member.len())
+            .filter(|end| *end <= bytes.len())
             .ok_or_else(|| {
-                ObjectError::Corrupt(format!("section {} lies outside the member", entry.id))
+                ObjectError::Corrupt(format!("section {} lies outside the object", entry.id))
             })?;
-        let payload = &member[start..end];
+        let payload = &bytes[start..end];
         if Hash128::of(payload) != entry.checksum {
             let name = SectionId::from_id(entry.id).map_or("unknown section", SectionId::name);
             return Err(ObjectError::Corrupt(format!(
@@ -928,8 +829,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
             sources: section(SectionId::Sources)?.to_vec(),
         },
         summaries,
-        text,
-        baseline: section(SectionId::Baseline)?.to_vec(),
+        item_meta: section(SectionId::ItemMeta)?.to_vec(),
     }))
 }
 
@@ -1294,7 +1194,6 @@ mod tests {
                 .collect(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            order: None,
             dts: false,
         }
     }
@@ -1305,8 +1204,7 @@ mod tests {
             "src/lib.rs".to_owned(),
             "pub fn generic<T>(x: T) -> T { x }\n".to_owned(),
         )]);
-        let build =
-            || Writer::new(test_header("generic"), "", Interns::new()).finish(b"", &sources);
+        let build = || Writer::new(test_header("generic"), Interns::new()).finish(b"", &sources);
         let bytes = build();
         let object = read(&bytes).unwrap().unwrap();
         assert!(object.summaries.is_empty());
@@ -1322,7 +1220,7 @@ mod tests {
         assert!(read(&corrupt)
             .unwrap_err()
             .to_string()
-            .contains("S7 sources"));
+            .contains("S6 sources"));
     }
 
     fn sample() -> (Vec<u8>, Vec<Body>) {
@@ -1334,31 +1232,22 @@ mod tests {
         let origins_a = origins_for(&a, &mut interns);
         let origins_b = origins_for(&b, &mut interns);
         let origins_c = origins_for(&c, &mut interns);
-        let mut writer = Writer::new(test_header("crate"), "// prologue\n", interns);
-        writer.push_item(
-            "function a(x) {\n  return x + 1;\n}\n",
-            input("a", &["x"], Some((&a, &origins_a))),
-        );
-        writer.push_item(
-            "function b(x) {\n  return x + 1;\n}\n",
-            input("b", &["a", "x"], Some((&b, &origins_b))),
-        );
-        writer.push_item(
-            "function c(x) {\n  return x + 1;\n}\n",
-            input("c", &["b"], Some((&c, &origins_c))),
-        );
-        writer.push_item("function d() {}\n", input("d", &[], None));
+        let mut writer = Writer::new(test_header("crate"), interns);
+        writer.push_item(input("a", &["x"], Some((&a, &origins_a))));
+        writer.push_item(input("b", &["a", "x"], Some((&b, &origins_b))));
+        writer.push_item(input("c", &["b"], Some((&c, &origins_c))));
+        writer.push_item(input("d", &[], None));
         (writer.finish(b"S4", &BTreeMap::new()), vec![a, b, c])
     }
 
     #[test]
-    fn round_trips_bodies_text_and_payloads() {
+    fn round_trips_bodies_and_payloads() {
         let (bytes, bodies) = sample();
         assert!(is_object(&bytes));
-        assert!(bytes.starts_with(b"// prologue\nfunction a(x)"));
+        assert!(bytes.starts_with(&MAGIC));
         let object = read(&bytes).unwrap().unwrap();
         assert_eq!(object.header, test_header("crate"));
-        assert_eq!(object.baseline, b"S4");
+        assert_eq!(object.item_meta, b"S4");
         assert_eq!(object.summaries.len(), 4);
         assert_eq!(object.blobs.len(), 2, "identical bodies share one blob");
 
@@ -1368,12 +1257,7 @@ mod tests {
             .map(|summary| summary.key.link_name.as_str())
             .collect();
         assert_eq!(names, ["a", "b", "c", "d"]);
-        assert_eq!(
-            object.text_of(&object.summaries[1]).unwrap(),
-            "function b(x) {\n  return x + 1;\n}\n"
-        );
         assert_eq!(object.summaries[1].deps, ["a", "x"]);
-        assert_eq!(object.summaries[1].estimated_bytes, 34);
         assert_eq!(
             object.summaries[0].body_hash(),
             object.summaries[2].body_hash()
@@ -1400,7 +1284,7 @@ mod tests {
         );
 
         let (shared_object, tables) = object.into_parts();
-        assert_eq!(tables.baseline, b"S4");
+        assert_eq!(tables.item_meta, b"S4");
         let decoded_interns = shared_object.interns().unwrap();
         for (summary, expected) in tables.summaries.iter().zip(&bodies) {
             let (body, origins) = shared_object.decode_verified(summary).unwrap().unwrap();
@@ -1471,11 +1355,8 @@ mod tests {
             let origins = origins_for(&body, &mut interns);
             let mut header = test_header("codec_test");
             header.codec = codec;
-            let mut writer = Writer::new(header.clone(), "// prologue\n", interns);
-            writer.push_item(
-                "function a(x) { return x + 1; }\n",
-                input("a", &[], Some((&body, &origins))),
-            );
+            let mut writer = Writer::new(header.clone(), interns);
+            writer.push_item(input("a", &[], Some((&body, &origins))));
             let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn a() {}\n".to_owned())]);
             let bytes = writer.finish(b"S4", &sources);
             let raw = read(&bytes).unwrap().unwrap();
@@ -1492,20 +1373,13 @@ mod tests {
     #[test]
     fn a_corrupted_section_fails_its_checksum() {
         let (mut bytes, _) = sample();
-        // Flip a byte inside the S3 blob bytes: past the text and well inside the member.
         let object = read(&bytes).unwrap().unwrap();
-        let member_offset = bytes.len() - TRAILER_LEN;
-        let member_offset = {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[member_offset + 8..member_offset + 16]);
-            u64::from_le_bytes(raw) as usize
-        };
         let s3 = object
             .sections
             .iter()
             .find(|entry| entry.id == SectionId::Bodies as u16)
             .unwrap();
-        let at = member_offset + s3.offset as usize + s3.len as usize - 1;
+        let at = s3.offset as usize + s3.len as usize - 1;
         bytes[at] ^= 0x55;
         let err = read(&bytes).unwrap_err();
         assert!(
@@ -1531,7 +1405,7 @@ mod tests {
     #[test]
     fn another_format_is_a_rebuild_diagnostic() {
         let (mut bytes, _) = sample();
-        let at = bytes.len() - TRAILER_LEN + 6;
+        let at = MAGIC.len();
         bytes[at..at + 2].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
         let err = read(&bytes).unwrap_err();
         assert_eq!(
@@ -1553,18 +1427,15 @@ mod tests {
     }
 
     #[test]
-    fn text_without_a_trailer_is_not_an_object() {
+    fn non_magic_bytes_are_not_an_object() {
         assert!(read(b"function f() {}\n").unwrap().is_none());
         assert!(read(b"").unwrap().is_none());
     }
 
     #[test]
-    fn a_truncated_member_is_corrupt() {
+    fn a_truncated_object_is_corrupt() {
         let (bytes, _) = sample();
-        // Keep the trailer, drop the middle: the trailer's offset then points into a member that
-        // no longer holds the sections it names.
-        let mut cut = bytes[..bytes.len() - TRAILER_LEN - 40].to_vec();
-        cut.extend_from_slice(&bytes[bytes.len() - TRAILER_LEN..]);
+        let cut = bytes[..bytes.len() - 40].to_vec();
         assert!(matches!(read(&cut), Err(ObjectError::Corrupt(_))));
     }
 
@@ -1627,10 +1498,10 @@ mod tests {
             })
         );
 
-        let mut writer = Writer::new(test_header("crate"), "", Interns::new());
+        let mut writer = Writer::new(test_header("crate"), Interns::new());
         let mut entry = input("mount_counter", &[], None);
         entry.linkage = linkage.clone();
-        writer.push_item("function mount_counter() {}\n", entry);
+        writer.push_item(entry);
         let bytes = writer.finish(b"", &BTreeMap::new());
         let object = read(&bytes).unwrap().unwrap();
         assert_eq!(object.summaries[0].linkage, linkage);

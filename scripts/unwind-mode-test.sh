@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The unwind build mode's own fixtures (examples/unwind-tests/), in the mode JSC_PANIC selects:
-# run it once unset (`unwind` default) and once with `JSC_PANIC=abort`. Each fixture compiles on the JIR lane under
-# js-profile=release-balanced in optimizer modes off and on, in two settings (rustc's defaults, and
+# run it once unset (`unwind` default) and once with `JSC_PANIC=abort`. Each fixture compiles under
+# js-profile=release-speed in optimizer modes off and on, in two settings (rustc's defaults, and
 # JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z), then runs normally and with the host throwing
 # (scripts/unwind-mode-check.mjs): the guard must drop and the thrown value must leave unchanged.
 #
@@ -28,7 +28,7 @@
 # there each must be refused, with messages that contain every fragment `refusal` lists (each names
 # the fix, extern "C-unwind"), and nothing may be linked. In abort mode every fixture compiles
 # cleanly (no unwind_check refusal), passes normal-path drops, and propagates the host exception
-# marker untouched without landing-pad drops (`js-cleanup` is a compatibility no-op). 313 compiles
+# marker untouched without landing-pad drops. 313 compiles
 # and passes in both modes. A fixture that `dependency` names is compiled against that crate, built
 # from examples/unwind-tests/deps/ first.
 #
@@ -228,8 +228,8 @@ for setting in defaults inline-z; do
 		unset JSC_RUST_MIR_INLINE JSC_RUST_OPT_LEVEL
 	fi
 	for mode in off on; do
-		# `UNWIND_MODE_LINK_ARGS` adds link-only options (`js-str=bytes`) to every build.
-		export JS_EXTRA_ARGS="js-profile=release-balanced js-opt=$mode${UNWIND_MODE_LINK_ARGS:+ $UNWIND_MODE_LINK_ARGS}"
+		# `UNWIND_MODE_LINK_ARGS` adds link-only options (e.g. `js-ecma-target=2018`) to every build.
+		export JS_EXTRA_ARGS="js-profile=release-speed js-opt=$mode${UNWIND_MODE_LINK_ARGS:+ $UNWIND_MODE_LINK_ARGS}"
 		SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >"$work/sysroot-$setting-$mode.log" 2>&1
 		for source in "$root"/examples/unwind-tests/*.rs; do
 			name=$(basename -- "$source" .rs)
@@ -241,7 +241,7 @@ for setting in defaults inline-z; do
 			if [ -n "${dep_source:-}" ]; then
 				dep_dir="$work/deps-$name-$setting-$mode"
 				mkdir -p "$dep_dir"
-				JS_EXTRA_ARGS="$JS_EXTRA_ARGS js-lane=jir" "$script_dir/compile_core.sh" \
+				"$script_dir/compile_core.sh" \
 					"$root/examples/unwind-tests/deps/$dep_source" "$dep_dir/lib$dep_crate.rlib" \
 					--crate-type rlib --crate-name "$dep_crate" >"$program.dep.log" 2>&1 || {
 					echo "$tag: FAILED to compile its dependency; see $program.dep.log" >&2
@@ -250,7 +250,7 @@ for setting in defaults inline-z; do
 				}
 				externs=(--extern "$dep_name=$dep_dir/lib$dep_crate.rlib")
 			fi
-			JS_EXTRA_ARGS="$JS_EXTRA_ARGS js-lane=jir" "$script_dir/compile_core.sh" "$source" "$program" \
+			"$script_dir/compile_core.sh" "$source" "$program" \
 				${externs[@]+"${externs[@]}"} >"$program.compile.log" 2>&1 || compiled=0
 			expected=$(refusal "$name" "$setting")
 			if [ "$panic" = unwind ] && [ -n "$expected" ]; then

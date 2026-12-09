@@ -80,7 +80,7 @@ impl HostArgsStats {
             if index > 0 {
                 out.push(',');
             }
-            crate::lane_report::push_string(&mut out, reason.as_code());
+            rcgjs_object::ident::push_json_string(&mut out, reason.as_code());
             let _ = write!(out, ":{count}");
         }
         let _ = write!(

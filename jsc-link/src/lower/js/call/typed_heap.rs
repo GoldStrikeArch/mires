@@ -834,7 +834,7 @@ mod tests {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(heap),
             nested_clone,
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func

@@ -1,10 +1,8 @@
-//! The AOT driver: the `rustc_codegen_ssa` half that turns codegen units into "object files".
+//! The AOT driver: the `rustc_codegen_ssa` half that turns codegen units into binary JIR object
+//! files.
 //!
-//! Modeled on cg_clif's `src/driver/aot.rs`. The object file we write is the printed JavaScript
-//! text followed by the binary member `link.rs` reads back (see `item.rs` and
-//! `rcgjs_object::object` for the format); rustc's `produce_final_output_artifacts` then copies
-//! the single CGU's object onto the `-o` path, which is how `-o out.js --emit=obj` ends up
-//! containing our JS.
+//! Modeled on cg_clif's `src/driver/aot.rs`. Each CGU is encoded into a pure binary object file
+//! (`rcgjs_object::object`) that `jsc-link` reads directly or out of `.rlib` archives.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -33,13 +31,12 @@ use rustc_span::Symbol;
 
 use crate::cgu::CguCx;
 use crate::item::{
-    object_identity, prologue, Decline, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage,
-    ObjectIdentity, Zombie, ZombieKind, ZombieLog,
+    object_identity, Decline, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage,
+    ObjectIdentity, SynthesizedItem, Zombie, ZombieKind, ZombieLog,
 };
 
-/// A codegen unit's worth of JavaScript, as a list of independently linkable items.
+/// A codegen unit's worth of JIR items ready for pure-binary object serialization.
 pub(crate) struct JsModule {
-    pub(crate) cgu_name: String,
     pub(crate) crate_name: String,
     pub(crate) items: Vec<JsItem>,
     /// What the object header records about this compilation.
@@ -49,9 +46,8 @@ pub(crate) struct JsModule {
 }
 
 impl JsModule {
-    fn new(cgu_name: &str, crate_name: &str, identity: ObjectIdentity) -> JsModule {
+    fn new(crate_name: &str, identity: ObjectIdentity) -> JsModule {
         JsModule {
-            cgu_name: cgu_name.to_owned(),
             crate_name: crate_name.to_owned(),
             items: Vec::new(),
             identity,
@@ -78,7 +74,7 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
     let mono_items = cgu.items_in_deterministic_order(tcx);
 
     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-    let mut cx = CguCx::new(tcx, crate::opts::get());
+    let mut cx = CguCx::new(tcx);
 
     for (mono_item, _) in mono_items {
         match mono_item {
@@ -96,13 +92,9 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
             MonoItem::GlobalAsm(item_id) => {
                 let def_id = item_id.owner_id.to_def_id();
                 let span = tcx.def_span(def_id);
+                let message = "`global_asm!` is not supported by rustc_codegen_js".to_string();
                 let zombies = ZombieLog::default();
-                let value = zombies.record(
-                    tcx,
-                    span,
-                    ZombieKind::Unsupported,
-                    "`global_asm!` is not supported by rustc_codegen_js".to_string(),
-                );
+                zombies.record(tcx, span, ZombieKind::Unsupported, message.clone());
                 let name = cx.namer.synthetic_name(
                     "global_asm",
                     &format!("{:?}\u{1}{span:?}", item_id.owner_id),
@@ -110,12 +102,11 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
                 let debug_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
                 // Global assembly is emitted whether or not anything names it, so it is its own
                 // root: the zombie in it is always reported.
-                let js = format!("let {name} = {value};\n");
                 let refs = BTreeSet::from([JsName::new("__rt".to_owned())]);
-                cx.push_item(JsItem::new_raw(
+                cx.push_item(JsItem::new_synthesized(
                     name.clone(),
                     ItemKind::Static,
-                    js,
+                    SynthesizedItem::GlobalAsmPoison { message },
                     refs,
                     zombies.take(),
                     Linkage::rooted(name),
@@ -126,7 +117,6 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
     }
 
     cx.finish(
-        cgu_name.as_str(),
         crate_name.as_str(),
         object_identity(tcx.sess),
         |cx, inst| {
@@ -260,11 +250,7 @@ fn codegen_jir_static<'tcx>(cx: &mut CguCx<'tcx>, def_id: rustc_hir::def_id::Def
     )
 }
 
-/// Write a codegen unit's JavaScript out as its "object file" and describe it to rustc.
-///
-/// `output_filenames.temp_path_for_cgu(OutputType::Object, name)` is the path rustc expects the
-/// object at; handing it back as `CompiledModule::object` makes rustc's
-/// `produce_final_output_artifacts` copy it onto the user's `-o` path (single CGU only).
+/// Write a codegen unit out as a binary JIR object file and describe it to rustc.
 fn emit_module(
     output_filenames: &OutputFilenames,
     prof: &SelfProfilerRef,
@@ -274,19 +260,17 @@ fn emit_module(
 ) -> Result<CompiledModule, String> {
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
 
-    let text = crate::item::write_object(
-        &prologue(&format!("codegen unit `{}`", module.cgu_name)),
+    let bytes = crate::item::write_object(
         &module.items,
-        crate::opts::get().link.comments,
         &module.crate_name,
         &module.identity,
         module.interns,
         &Default::default(),
     );
 
-    if let Err(err) = fs::write(&tmp_file, &text) {
+    if let Err(err) = fs::write(&tmp_file, &bytes) {
         return Err(format!(
-            "error writing js file `{}`: {err}",
+            "error writing object file `{}`: {err}",
             tmp_file.display()
         ));
     }
@@ -296,7 +280,7 @@ fn emit_module(
             || Cow::Borrowed(name.as_str()),
             |file| file.to_string_lossy(),
         );
-        prof.artifact_size("object_file", artifact_name, text.len() as u64);
+        prof.artifact_size("object_file", artifact_name, bytes.len() as u64);
     }
 
     Ok(CompiledModule {
@@ -321,14 +305,13 @@ impl ExtraBackendMethods for JsDriver {
     fn codegen_allocator<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
-        module_name: &str,
+        _module_name: &str,
         methods: &[AllocatorMethod],
     ) -> Self::Module {
         // The bodies live in `alloc_support.rs`, which is also where the heap they call into is
         // described. Nothing here is a dead code elimination root: a program that never allocates
         // drops the whole module.
         let mut module = JsModule::new(
-            module_name,
             tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str(),
             object_identity(tcx.sess),
         );

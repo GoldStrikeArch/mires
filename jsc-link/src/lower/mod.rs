@@ -200,15 +200,11 @@ impl<'a> LoweringPhase<'a> {
 
 /// Effective runtime wire representation of shared `&str` values for one lowered item.
 ///
-/// Collapses the `(opts.str_repr, fat_str)` matrix into three mutually exclusive states so
-/// impossible combinations (`bstr && fat_str` or `Utf16` with `fat_str = true`) are
-/// unrepresentable by construction.
+/// Mutually exclusive between default Latin-1 byte strings (`Bytes`) and selective provenance-promoted
+/// `{ $b, $o, $l }` fat UTF-8 slices (`FatSlice`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StrWireRepr {
-    /// `&str` is a plain UTF-16 JavaScript `string`.
-    Utf16,
-    /// `&str` is a byte-string JavaScript `string` (`js-str=bytes`, one UTF-8 byte per code
-    /// unit). Matches [`crate::opts::StrRepr::default`].
+    /// `&str` is a byte-string JavaScript `string` (one UTF-8 byte per code unit).
     #[default]
     Bytes,
     /// `&str` is a `{ $b, $o, $l }` fat UTF-8 slice (`analysis::str_provenance`).
@@ -216,26 +212,17 @@ pub enum StrWireRepr {
 }
 
 impl StrWireRepr {
-    /// Derives the effective [`StrWireRepr`] from link options when `fat_str` is inactive.
+    /// Derives the effective [`StrWireRepr`] from the `fat_str` provenance flag.
     #[must_use]
-    pub const fn from_opts(opts: &Opts) -> Self {
-        match opts.link.str_repr {
-            crate::opts::StrRepr::Utf16 => Self::Utf16,
-            crate::opts::StrRepr::Bytes => Self::Bytes,
-        }
-    }
-
-    /// Derives the effective [`StrWireRepr`] from link options and the `fat_str` provenance flag.
-    #[must_use]
-    pub const fn from_opts_and_fat(opts: &Opts, fat_str: bool) -> Self {
+    pub const fn from_fat(fat_str: bool) -> Self {
         if fat_str {
             Self::FatSlice
         } else {
-            Self::from_opts(opts)
+            Self::Bytes
         }
     }
 
-    /// Returns `true` when `&str` is lowered as a `js-str=bytes` primitive byte string.
+    /// Returns `true` when `&str` is lowered as a primitive byte string.
     #[must_use]
     pub const fn is_bytes(self) -> bool {
         matches!(self, Self::Bytes)
@@ -247,14 +234,12 @@ impl StrWireRepr {
         matches!(self, Self::FatSlice)
     }
 
-    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript,
-    /// or `None` when `&str` is already a plain UTF-16 JavaScript string.
+    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript.
     #[must_use]
-    pub const fn host_mode(self) -> Option<bstr::StrHostMode> {
+    pub const fn host_mode(self) -> bstr::StrHostMode {
         match self {
-            Self::Utf16 => None,
-            Self::Bytes => Some(bstr::StrHostMode::Bytes),
-            Self::FatSlice => Some(bstr::StrHostMode::FatSlice),
+            Self::Bytes => bstr::StrHostMode::Bytes,
+            Self::FatSlice => bstr::StrHostMode::FatSlice,
         }
     }
 }
@@ -305,7 +290,7 @@ pub struct LowerInput<'a> {
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// Per-function nested native carrier clone guard (`value::clone_expr_with`).
     pub nested_clone: NestedClone,
-    /// Effective `&str` wire representation (`Utf16`, `Bytes`, or `FatSlice`).
+    /// Effective `&str` wire representation (`Bytes` or `FatSlice`).
     pub str_repr: StrWireRepr,
     /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
     /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
@@ -498,12 +483,8 @@ pub fn lower_func_with_pass_plans<S>(
     let plan = crate::profile::time("lower.fuse", || {
         fuse::plan(func, input.origins, input.table, input.interns, input.opts)
     });
-    let force_dispatch = matches!(
-        input.opts.link.structure,
-        crate::opts::Structure::Trampoline
-    );
     let structured = crate::profile::time("lower.structure", || {
-        structure::structure(func, &plan, input.table, force_dispatch)
+        structure::structure(func, &plan, input.table)
     })?;
     crate::profile::time("lower.js_emit", || {
         js::function::lower_with_pass_plans(input, func, &plan, structured.region, pass_plans)
@@ -528,7 +509,6 @@ mod tests {
     #[test]
     fn lowering_phase_active_abi_and_str_wire_repr_enforce_invariants() {
         use crate::lower::bstr::StrHostMode;
-        use crate::opts::StrRepr;
         use crate::plan::abi_flat::AbiPlan;
 
         let probe = LoweringPhase::InlineSizingProbe;
@@ -559,33 +539,11 @@ mod tests {
         assert!(final_phase.abi().is_some());
         assert!(final_phase.bigints().is_some());
 
-        let opts_utf16 = Opts::from_link(crate::opts::LinkOpts {
-            str_repr: StrRepr::Utf16,
-            ..crate::opts::LinkOpts::default()
-        });
-        let opts_bytes = Opts::from_link(crate::opts::LinkOpts {
-            str_repr: StrRepr::Bytes,
-            ..crate::opts::LinkOpts::default()
-        });
-
-        assert_eq!(StrWireRepr::from_opts(&opts_utf16), StrWireRepr::Utf16);
-        assert_eq!(StrWireRepr::from_opts(&opts_bytes), StrWireRepr::Bytes);
-        assert_eq!(
-            StrWireRepr::from_opts_and_fat(&opts_utf16, true),
-            StrWireRepr::FatSlice
-        );
-        assert_eq!(
-            StrWireRepr::from_opts_and_fat(&opts_bytes, true),
-            StrWireRepr::FatSlice
-        );
-        assert!(!StrWireRepr::Utf16.is_bytes() && !StrWireRepr::Utf16.is_fat());
+        assert_eq!(StrWireRepr::from_fat(false), StrWireRepr::Bytes);
+        assert_eq!(StrWireRepr::from_fat(true), StrWireRepr::FatSlice);
         assert!(StrWireRepr::Bytes.is_bytes() && !StrWireRepr::Bytes.is_fat());
         assert!(!StrWireRepr::FatSlice.is_bytes() && StrWireRepr::FatSlice.is_fat());
-        assert_eq!(StrWireRepr::Utf16.host_mode(), None);
-        assert_eq!(StrWireRepr::Bytes.host_mode(), Some(StrHostMode::Bytes));
-        assert_eq!(
-            StrWireRepr::FatSlice.host_mode(),
-            Some(StrHostMode::FatSlice)
-        );
+        assert_eq!(StrWireRepr::Bytes.host_mode(), StrHostMode::Bytes);
+        assert_eq!(StrWireRepr::FatSlice.host_mode(), StrHostMode::FatSlice);
     }
 }

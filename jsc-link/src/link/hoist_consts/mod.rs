@@ -353,7 +353,7 @@ fn is_location_filename_expr(expr: &Expr) -> bool {
         || matches!(
             ast_util::rt_call(expr),
             Some((
-                "str_bytes" | "bstr_bytes" | "bstr_bytes_const",
+                "bstr_bytes" | "bstr_bytes_const",
                 [ArgOrElem::Value(Expr::Str(_))]
             ))
         )
@@ -715,7 +715,7 @@ pub(super) fn build_synthesized_link_item_for(
         linkage: Linkage::internal(),
         debug_path: debug_path.to_owned(),
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: item_map(mappings),
         dts: None,
         optimization: Default::default(),
@@ -735,13 +735,12 @@ fn collect_immutable_const_items(
     table: &BTreeMap<JsName, LinkItem>,
     defined: &BTreeSet<JsName>,
     live: &BTreeSet<JsName>,
-    opts: &Opts,
+    _opts: &Opts,
     fat_str: bool,
 ) -> BTreeSet<String> {
     let mut const_items = BTreeSet::new();
     for (name, item) in table {
         if item.kind == ItemKind::Const
-            && item.order.is_none()
             && live.contains(name)
             && !item
                 .refs
@@ -751,7 +750,7 @@ fn collect_immutable_const_items(
             const_items.insert(name.as_str().to_owned());
         }
     }
-    if !fat_str && crate::lower::bstr::enabled_for(opts) {
+    if !fat_str {
         for name in defined {
             if !live.contains(name) {
                 continue;
@@ -760,7 +759,7 @@ fn collect_immutable_const_items(
                 let s_name = JsName::new(format!("s$h{suffix}"));
                 if table
                     .get(&s_name)
-                    .is_some_and(|it| it.kind == ItemKind::Const && it.order.is_none())
+                    .is_some_and(|it| it.kind == ItemKind::Const)
                 {
                     const_items.insert(name.as_str().to_owned());
                 }
@@ -809,7 +808,7 @@ fn is_pure_const_item_expr(expr: &Expr, pure_idents: &HashSet<&str>, allow_bigin
         Expr::Call(..) => matches!(
             ast_util::rt_call(expr),
             Some((
-                "str_bytes" | "bstr_bytes" | "bstr_bytes_const",
+                "bstr_bytes" | "bstr_bytes_const",
                 [ArgOrElem::Value(Expr::Str(_))]
             )) | Some((
                 "slice_from_parts",
@@ -1121,7 +1120,6 @@ fn deduplicate_const_items(
                     continue;
                 };
                 if t_item.kind != ItemKind::Const
-                    || t_item.order.is_some()
                     || t_item.linkage.is_exported()
                     || t_item
                         .refs
@@ -1347,16 +1345,9 @@ fn seed_table_dedup(
 }
 
 /// Normalizes a `Location` object's `filename` expression for module-level hoisting, rewriting
-/// `__rt.str_bytes(...)` / `__rt.bstr_bytes(...)` to `__rt.bstr_bytes_const(...)` under
-/// `js-str=bytes`.
-fn normalize_location_filename_expr(mut file_expr: Expr, bstr_strings: bool, opts: &Opts) -> Expr {
+/// `__rt.bstr_bytes(...)` to `__rt.bstr_bytes_const(...)`.
+fn normalize_location_filename_expr(mut file_expr: Expr, bstr_strings: bool, _opts: &Opts) -> Expr {
     if bstr_strings {
-        let mut tmp = Stmt::ExprStmt(file_expr);
-        crate::lower::bstr::rewrite(&mut tmp, opts);
-        file_expr = match tmp {
-            Stmt::ExprStmt(e) => e,
-            _ => unreachable!("Stmt::ExprStmt rewrite preserves variant"),
-        };
         if let Expr::Call(callee, _) = &mut file_expr {
             if let Expr::Member(ns, method) = callee.as_mut() {
                 if matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt") && method == "bstr_bytes"
@@ -1724,10 +1715,9 @@ fn raw_loc_file_key(expr: &Expr) -> Option<(Option<&str>, &str)> {
     match expr {
         Expr::Str(s) => Some((None, s.as_str())),
         _ => match ast_util::rt_call(expr) {
-            Some((
-                m @ ("str_bytes" | "bstr_bytes" | "bstr_bytes_const"),
-                [ArgOrElem::Value(Expr::Str(s))],
-            )) => Some((Some(m), s.as_str())),
+            Some((m @ ("bstr_bytes" | "bstr_bytes_const"), [ArgOrElem::Value(Expr::Str(s))])) => {
+                Some((Some(m), s.as_str()))
+            }
             _ => None,
         },
     }
@@ -1907,7 +1897,7 @@ pub(crate) fn run(
     let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
     let mut used_rt_helper = false;
     let allow_bigint = opts.link.ecma_target != EcmaTarget::Es2018;
-    let bstr_strings = !fat_str && crate::lower::bstr::enabled_for(opts);
+    let bstr_strings = !fat_str;
     let mut const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
     let mutated_idents = collect_mutated_idents(lowered);
 
@@ -2216,7 +2206,7 @@ mod par_tests {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: item_map(Vec::new()),
             dts: None,
             optimization: Default::default(),
@@ -2387,11 +2377,10 @@ mod par_tests {
 
     #[test]
     fn sparse_pass2_rewrites_hoisted_bstr_inside_unhoisted_scalar_array() {
-        let mut opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ..crate::opts::LinkOpts::default()
         });
-        opts.link.str_repr = crate::opts::StrRepr::Bytes;
         let long_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut defined: BTreeSet<JsName> = BTreeSet::new();

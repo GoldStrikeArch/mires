@@ -107,7 +107,7 @@ pub(crate) fn merge_duplicates(
     reachable: &[JsName],
     pinned: &BTreeSet<JsName>,
     opts: &crate::opts::Opts,
-    conflicts: &mut Vec<ConflictRecord>,
+    mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> DedupSummary {
     let mut summary = DedupSummary::default();
     if !opts.applies(OptimizerPass::LinkDedup) {
@@ -134,7 +134,13 @@ pub(crate) fn merge_duplicates(
     }
 
     for _ in 0..MAX_ROUNDS {
-        commit(table, &groups, &mut live, &mut summary, conflicts);
+        commit(
+            table,
+            &groups,
+            &mut live,
+            &mut summary,
+            conflicts.as_deref_mut(),
+        );
         groups = duplicate_groups(table, &live, pinned, &opts.link.roots);
         if groups.is_empty() {
             break;
@@ -149,7 +155,7 @@ fn commit(
     groups: &[Group],
     live: &mut BTreeSet<JsName>,
     summary: &mut DedupSummary,
-    conflicts: &mut Vec<ConflictRecord>,
+    mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
     let mut survivor: BTreeMap<JsName, JsName> = BTreeMap::new();
     let mut redirect: BTreeMap<String, String> = BTreeMap::new();
@@ -175,7 +181,7 @@ fn commit(
             // this pass has already compared. Choose one deterministic alias body for the survivor
             // instead of running the same-name duplicate merge, which would treat distinct generic
             // instantiations as a conflict and drop late-IR availability.
-            choose_alias_body(winner, &duplicate, conflicts);
+            choose_alias_body(winner, &duplicate, conflicts.as_deref_mut());
             // The analyses that produced their metadata ran in two compilation contexts and may
             // have found different facts; the union is what is kept.
             winner.merge_duplicate_metadata(&duplicate);
@@ -243,10 +249,9 @@ fn commit(
 fn choose_alias_body(
     winner: &mut LinkItem,
     duplicate: &LinkItem,
-    conflicts: &mut Vec<ConflictRecord>,
+    conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
     let (Some(left), Some(right)) = (winner.jir.summary(), duplicate.jir.summary()) else {
-        // A format 19 object on one side. Keep whichever body exists; there is nothing to compare.
         if !winner.jir.has_body() && duplicate.jir.has_body() {
             winner.jir = duplicate.jir.clone();
         }
@@ -256,7 +261,9 @@ fn choose_alias_body(
         MergeDecision::Merge | MergeDecision::Available(Side::Left) => {}
         MergeDecision::Available(Side::Right) => winner.jir = duplicate.jir.clone(),
         MergeDecision::Choose { keep, .. } => {
-            conflicts.push(alias_conflict(winner, duplicate));
+            if let Some(conflicts) = conflicts {
+                conflicts.push(alias_conflict(winner, duplicate));
+            }
             if keep == Side::Right {
                 winner.jir = duplicate.jir.clone();
             }
@@ -386,8 +393,6 @@ fn is_mergeable(
     extra_roots: &[String],
 ) -> bool {
     item.linkage.is_internal()
-        // A declaration whose position is part of what it means cannot be moved onto another one.
-        && item.order.is_none()
         && !pinned.contains(name)
         && !extra_roots.iter().any(|root| root == name.as_str())
 }
@@ -413,7 +418,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -496,13 +501,7 @@ mod tests {
 
         let mut live = live;
         let mut summary = DedupSummary::default();
-        commit(
-            &mut table,
-            &groups,
-            &mut live,
-            &mut summary,
-            &mut Vec::new(),
-        );
+        commit(&mut table, &groups, &mut live, &mut summary, None);
 
         let caller = &table[&JsName::new("caller$h0".to_owned())];
         assert!(
@@ -555,7 +554,7 @@ mod tests {
             &groups,
             &mut live,
             &mut DedupSummary::default(),
-            &mut Vec::new(),
+            None,
         );
         assert_eq!(
             table[&JsName::new("down_a$h1".to_owned())].js,
@@ -629,13 +628,7 @@ mod tests {
         let mut groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
         let mut rounds = 0;
         while !groups.is_empty() && rounds < MAX_ROUNDS {
-            commit(
-                &mut table,
-                &groups,
-                &mut live,
-                &mut summary,
-                &mut Vec::new(),
-            );
+            commit(&mut table, &groups, &mut live, &mut summary, None);
             groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
             rounds += 1;
         }
@@ -709,7 +702,7 @@ mod tests {
             &groups,
             &mut live,
             &mut DedupSummary::default(),
-            &mut Vec::new(),
+            None,
         );
 
         assert_eq!(
@@ -775,13 +768,7 @@ mod tests {
             ..crate::opts::LinkOpts::default()
         });
 
-        let summary = merge_duplicates(
-            &mut table,
-            &reachable,
-            &BTreeSet::new(),
-            &opts,
-            &mut Vec::new(),
-        );
+        let summary = merge_duplicates(&mut table, &reachable, &BTreeSet::new(), &opts, None);
         assert!(summary.references_changed());
         assert_eq!(summary.records().count(), 2);
         assert!(table[&JsName::new("a$h1".to_owned())]

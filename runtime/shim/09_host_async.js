@@ -742,28 +742,10 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
-// returns already cross `bstr_out`/`bstr_in` under `js-str=bytes`); `str_to_*` /
-// `bstr_to_*` are used directly by native String lowering with an ASCII fast path.
-globalThis.__rt._str_wf = (s) => {
-  if (typeof s.toWellFormed === "function") return s.toWellFormed();
-  let out = null;
-  let from = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if ((c & 0xf800) !== 0xd800) continue;
-    if (c < 0xdc00 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-      i++;
-      continue;
-    }
-    out = (out === null ? "" : out) + s.slice(from, i) + String.fromCharCode(0xfffd);
-    from = i + 1;
-  }
-  return out === null ? s : out + s.slice(from);
-};
+// returns cross `bstr_out`/`bstr_in`); `bstr_to_*` is used directly by native String
+// lowering with an ASCII fast path.
 globalThis.__rt.host_str_to_lowercase = (s) => s.toLowerCase();
 globalThis.__rt.host_str_to_uppercase = (s) => s.toUpperCase();
-globalThis.__rt.str_to_lowercase = (s) => globalThis.__rt._str_wf(s).toLowerCase();
-globalThis.__rt.str_to_uppercase = (s) => globalThis.__rt._str_wf(s).toUpperCase();
 globalThis.__rt.bstr_to_lowercase = (s) =>
   globalThis.__rt._bstr_is_ascii(s)
     ? s.toLowerCase()

@@ -444,7 +444,6 @@ pub(super) fn install_fat_region_and_bodies<S>(
 ) -> (InstalledFatRegion, FatStrOptCtx) {
     if !env.fat_str
         || !env.opts.is_optimized()
-        || !crate::lower::bstr::enabled_for(env.opts)
         || crate::lower::js::PassGroup::BstrOpt.is_disabled()
     {
         return (InstalledFatRegion::default(), FatStrOptCtx::default());
@@ -471,16 +470,8 @@ pub(super) fn install_fat_region_and_bodies<S>(
             );
         }
 
-        // 1. Align `NativeMap` `KeyLowering::FatStrRef` lookups with `{ s: byteString, cap }`
-        //    `NativeString` keys so non-ASCII keys match identically.
-        if env.heap.native_string_enabled {
-            for body in repr_bodies.values_mut() {
-                crate::lower::bstr::rewrite_bytes_str_to_bstr_of(&mut body.statements);
-            }
-        }
-
-        // 1b. Record authenticated `core::char::encode_utf8_raw*` names (and `$fstr` clones)
-        //     for constant-char `starts_with`/`ends_with`/`eq` folding inside `fat_str` items.
+        // 1. Record authenticated `core::char::encode_utf8_raw*` names (and `$fstr` clones)
+        //    for constant-char `starts_with`/`ends_with`/`eq` folding inside `fat_str` items.
         record_encode_utf8_names(installer.items, &mut opt_ctx);
 
         // Helper maps for region-scoped mode: retarget `R` calls to dedicated `$fstr` `NativeBody`

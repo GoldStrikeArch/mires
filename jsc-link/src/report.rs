@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::diag::Sink;
 
 use crate::item::{ItemKind, JsName, LinkItem, OptimizationMiss, OptimizationSelection};
-use crate::lane_report::push_string as json_string;
+use rcgjs_object::ident::push_json_string as json_string;
 
 mod operations;
 
@@ -131,7 +131,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str(", \"applied\": ");
     write_passes(
         &mut out,
-        actually_applied_passes(table, reachable, dedup, opts).into_iter(),
+        actually_applied_passes(table, reachable, dedup, lane, opts).into_iter(),
     );
     out.push('}');
     out.push_str(",\n  \"jir_census_schema\": 1,\n  \"jir_census_scope\": ");
@@ -356,6 +356,7 @@ fn actually_applied_passes(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     dedup: &crate::link_dedup::DedupSummary,
+    lane: Option<&crate::link::lane::LaneRun>,
     opts: &crate::opts::Opts,
 ) -> Vec<crate::opts::OptimizerPass> {
     use crate::opts::OptimizerPass;
@@ -373,8 +374,9 @@ fn actually_applied_passes(
             OptimizerPass::Sroa => applied("sroa"),
             OptimizerPass::AstDce => applied("ast-dce"),
             OptimizerPass::FuturePoller => applied("future-poller"),
-            // Legacy pass name kept registered for report schema compatibility; never applies.
-            OptimizerPass::NativeRepresentations => false,
+            OptimizerPass::NativeRepresentations => {
+                lane.is_some_and(|l| l.repr().is_some_and(|r| r.applied > 0))
+            }
             OptimizerPass::LinkDedup => applied("link-dedup") && dedup.records().next().is_some(),
         })
         .collect()

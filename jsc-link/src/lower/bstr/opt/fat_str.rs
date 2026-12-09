@@ -1,11 +1,8 @@
 //! Post-lowering AST optimizations for selective fat-slice (`fat_str = true`) items when
-//! `js-str=bytes` and `opts.is_optimized()` are active.
+//! `opts.is_optimized()` is active.
 //!
 //! Operates strictly on lowered JS ASTs without changing `&str` pointer/offset provenance:
 //! - Remaps shared vtable/fn-ptr identifiers to `$fstr` clones (`vtable_remaps`).
-//! - Rewrites inline `__rt.str_bytes("lit")` to `__rt.bstr_bytes(byte_string("lit"))` so
-//!   constant `&str` buffers are `Uint8Array`-backed, and `parse_f{32,64}(bytes_str(...))` to
-//!   `bstr_of`.
 //! - Folds `__rt.sfp(...)` double-allocations into `{ $b, $o, $l }` literals.
 //! - Folds inline `__rt.addr_diff({ $b: B1, $o: O1 }, { $b: B2, $o: O2 })`.
 //! - Folds decoupled universal `NativeString` (`{ s, cap }`) + fat-slice `&str` roundtrips and
@@ -25,9 +22,7 @@ use super::super::super::js::ast_util::{
     exact_u32, expr_has_side_effect, expr_mentions_ident, ident_member, is_zero_num,
     tally_ident_mentions,
 };
-use super::super::{
-    byte_string, rt_call as shim_rt_call, rt_member_expr, ByteStrExpr, FatStrSliceExpr,
-};
+use super::super::{rt_call as shim_rt_call, ByteStrExpr, FatStrSliceExpr};
 use super::{
     collect_fn_locals, is_pure_atom_or_prop, match_method_call, match_simple_binding, rt_shim_call,
     rt_shim_member, FnScope,
@@ -140,22 +135,6 @@ pub fn rewrite_decl(stmt: &mut Stmt, ctx: &FatStrOptCtx) -> bool {
     rewriter.changed
 }
 
-/// Rewrites `__rt.bytes_str(b, o, l)` -> `__rt.bstr_of(b, o, l)` inside a statement slice.
-///
-/// Used by `driver.rs` on committed `NativeMap` bodies when `fat_str && native_string_enabled`:
-/// `NativeMap` stores `String` keys as Latin-1 byte strings (`arg.s`), so `KeyLowering::FatStrRef`
-/// must extract raw byte strings (`bstr_of`) rather than UTF-16 strings (`bytes_str`) so non-ASCII
-/// keys match identically.
-pub fn rewrite_bytes_str_to_bstr_of(stmts: &mut [Stmt]) {
-    jsast::visit_each_expr_mut(stmts, |expr| {
-        if let Expr::Call(callee, args) = expr {
-            if rt_shim_member(callee) == Some(ShimHelper::BytesStr) && args.len() == 3 {
-                **callee = rt_member_expr(ShimHelper::BstrOf);
-            }
-        }
-    });
-}
-
 struct FatStrRewriter<'a> {
     ctx: &'a FatStrOptCtx,
     shadowed: BTreeSet<String>,
@@ -248,10 +227,6 @@ impl VisitMut for FatStrRewriter<'_> {
             return;
         }
         walk_expr_mut(self, expr);
-        if rewrite_inline_str_bytes(expr) {
-            self.changed = true;
-            return;
-        }
         if let Some(folded) = try_fold_nstr_and_str_expr(expr, self.ctx, &self.shadowed)
             .or_else(|| try_fold_sfp(expr))
             .or_else(|| {
@@ -264,41 +239,6 @@ impl VisitMut for FatStrRewriter<'_> {
             *expr = folded;
             self.changed = true;
         }
-    }
-}
-
-/// Rewrites `__rt.str_bytes("text")` -> `__rt.bstr_bytes(byte_string("text"))` so constant
-/// `&str` literals use `Uint8Array` buffers and populate `_bstr_src`, and rewrites
-/// `__rt.parse_{f32,f64}(__rt.bytes_str(b, o, l))` -> `__rt.parse_{f32,f64}(__rt.bstr_of(b, o, l))`.
-fn rewrite_inline_str_bytes(expr: &mut Expr) -> bool {
-    let Expr::Call(callee, args) = expr else {
-        return false;
-    };
-    match (rt_shim_member(callee), args.as_mut_slice()) {
-        (
-            Some(helper @ (ShimHelper::StrBytes | ShimHelper::StrBytesMut)),
-            [ArgOrElem::Value(Expr::Str(text))],
-        ) => {
-            let target = if helper == ShimHelper::StrBytesMut {
-                ShimHelper::BstrBytesMut
-            } else {
-                ShimHelper::BstrBytes
-            };
-            let encoded = byte_string(text);
-            **callee = rt_member_expr(target);
-            *text = encoded;
-            true
-        }
-        (
-            Some(ShimHelper::ParseF64 | ShimHelper::ParseF32),
-            [ArgOrElem::Value(Expr::Call(inner_callee, inner_args))],
-        ) if rt_shim_member(inner_callee) == Some(ShimHelper::BytesStr)
-            && inner_args.len() == 3 =>
-        {
-            **inner_callee = rt_member_expr(ShimHelper::BstrOf);
-            true
-        }
-        _ => false,
     }
 }
 

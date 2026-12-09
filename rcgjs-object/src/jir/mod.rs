@@ -19,7 +19,7 @@ mod tests;
 /// Postcard encodes enum variants and struct fields positionally, so any non-append-only layout
 /// change bumps `JIR_SCHEMA` and forces stale objects/sysroots to be rejected rather than misread.
 /// See the crate documentation for the append-only rule and git history for past bumps.
-pub const JIR_SCHEMA: u16 = 31;
+pub const JIR_SCHEMA: u16 = 32;
 
 use serde::{Deserialize, Serialize};
 

@@ -51,7 +51,6 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
 
 use crate::item::{JsName, Linkage};
-use crate::opts::NameStyle;
 
 /// Where an ADT's unified export/codec schema originated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,17 +70,15 @@ pub(crate) struct LoadedExportSchema {
 
 pub(crate) struct Namer<'tcx> {
     tcx: TyCtxt<'tcx>,
-    style: NameStyle,
     /// Per-ADT cache of evaluated unified export/codec schemas so `tcx.const_eval_poly` runs at
     /// most once per ADT across the codegen unit instead of once per field.
     export_schemas: RefCell<FxHashMap<DefId, Option<LoadedExportSchema>>>,
 }
 
 impl<'tcx> Namer<'tcx> {
-    pub(crate) fn new(tcx: TyCtxt<'tcx>, style: NameStyle) -> Namer<'tcx> {
+    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> Namer<'tcx> {
         Namer {
             tcx,
-            style,
             export_schemas: RefCell::new(FxHashMap::default()),
         }
     }
@@ -93,18 +90,7 @@ impl<'tcx> Namer<'tcx> {
         if let Some(exact) = self.exact_name(def_id, symbol) {
             return exact;
         }
-        match self.style {
-            NameStyle::Mangled => {
-                debug_assert!(
-                    ident::is_plain_ident(symbol),
-                    "`{symbol}` is not a JS identifier"
-                );
-                JsName::new(symbol.to_owned())
-            }
-            NameStyle::Readable => {
-                JsName::new(readable_ident(&self.stem(def_id), &self.hash_key(instance)))
-            }
-        }
+        JsName::new(readable_ident(&self.stem(def_id), &self.hash_key(instance)))
     }
 
     /// The key a readable function name's hash is taken over: the instance's **stable hash**.
@@ -171,10 +157,7 @@ impl<'tcx> Namer<'tcx> {
                 format!("vtable\u{1}{type_hash:032x}\u{1}{ty}"),
             ),
         };
-        match self.style {
-            // Even in mangled mode a vtable has no symbol to fall back on.
-            NameStyle::Readable | NameStyle::Mangled => JsName::new(readable_ident(&path, &key)),
-        }
+        JsName::new(readable_ident(&path, &key))
     }
 
     fn stable_const(&self, c: ty::Const<'tcx>) -> String {
@@ -453,19 +436,9 @@ impl<'tcx> Namer<'tcx> {
         Some(JsName::new(symbol.to_owned()))
     }
 
-    /// The name of a non-exported item, in whichever style this compilation asked for.
+    /// The name of a non-exported item.
     fn derived(&self, def_id: DefId, symbol: &str) -> JsName {
-        match self.style {
-            NameStyle::Mangled => {
-                // v0 and legacy symbols are already plain identifiers, and already unique.
-                debug_assert!(
-                    ident::is_plain_ident(symbol),
-                    "`{symbol}` is not a JS identifier"
-                );
-                JsName::new(symbol.to_owned())
-            }
-            NameStyle::Readable => JsName::new(readable_ident(&self.stem(def_id), symbol)),
-        }
+        JsName::new(readable_ident(&self.stem(def_id), symbol))
     }
 }
 

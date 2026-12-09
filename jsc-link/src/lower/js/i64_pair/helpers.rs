@@ -131,7 +131,7 @@ fn synth_i64_item(
         linkage: Linkage::internal(),
         debug_path: "i64 scalar-pair runtime helper".to_owned(),
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),

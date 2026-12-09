@@ -779,11 +779,7 @@ impl<'a> Normalizer<'a> {
         let target = call.target.map(|block| self.block(block));
         let unwind = self.unwind(call.unwind);
         let track_caller = call.track_caller.map_site(|fact| self.source_fact(fact));
-        // A `str` call-site identity (`StandardOperation::is_str`) is only a lowering hint
-        // for `js-str=bytes`; the link step forgets it in every other mode, so it is no part
-        // of what the body means and the hash is the same with or without it.
         let semantic = match &call.semantic {
-            CallSemantic::Standard(operation) if operation.is_str() => CallSemantic::Ordinary,
             CallSemantic::Host(host) => CallSemantic::Host(self.host(host)),
             semantic => semantic.clone(),
         };

@@ -26,7 +26,7 @@ scripts/fuzz/run.sh 15 --ast --flag-matrix --all-profiles -j 4         # orthogo
 
 ## Pass-trigger verification (`--verify-passes`)
 
-Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-lane-report=<path>` (which emits `<out>.js.lane.json`), `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
+Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-lane-sidecar=on` (which emits `<out>.js.lane.json`), `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
 
 - Core required passes (`--ast` and `--family j`): `soa_vec`, `enum_repr`, `abi_flat`, `loop_opt`, `post_opt` (plus zero optimizer witness failures).
 - Family `j` additionally asserts `fat_str`, `abi_registers` (`$rN` spill registers), `copyWithin`, `indexOf` (`memchr`), `ascii_lut`, `switch_stmt`, and `math_minmax`.
@@ -36,11 +36,11 @@ This prevents silent pass disqualifications (such as boxing a `Vec<T>` element t
 ## Orthogonal flag-fuzzing (`--flag-matrix`)
 
 `--flag-matrix` deterministically cycles seeds across orthogonal compiler & link-time flag presets:
-- `bytes-latest`: default opt-level, `JSC_PANIC=unwind`, `js-str=bytes`, `js-ecma-target=latest`
-- `utf16-es2018`: default opt-level, `JSC_PANIC=unwind`, `js-str=utf16`, `js-ecma-target=2018`
-- `fat-opt2`: `JSC_RUST_OPT_LEVEL=2`, `JSC_PANIC=unwind`, `JSC_STR_PROVENANCE=fat`, `js-str=bytes`
-- `abort-es2018` (`opt2-es2018` in `--std-ast`): `JSC_PANIC=abort`, `js-str=bytes`, `js-ecma-target=2018`
-- `fat-utf16`: `JSC_STR_PROVENANCE=fat`, `js-str=utf16`, `js-ecma-target=latest`
+- `latest`: default opt-level, `JSC_PANIC=unwind`, `js-ecma-target=latest`
+- `es2018`: default opt-level, `JSC_PANIC=unwind`, `js-ecma-target=2018`
+- `fat-opt2`: `JSC_RUST_OPT_LEVEL=2`, `JSC_PANIC=unwind`, `JSC_STR_PROVENANCE=fat`, `js-ecma-target=latest`
+- `abort-es2018` (`opt2-es2018` in `--std-ast`): `JSC_PANIC=abort`, `js-ecma-target=2018`
+- `fat-abort` (`fat-es2018` in `--std-ast`): `JSC_PANIC=abort`, `JSC_STR_PROVENANCE=fat`, `js-ecma-target=latest`
 
 All required keyed sysroots are pre-built sequentially before spawning parallel workers.
 

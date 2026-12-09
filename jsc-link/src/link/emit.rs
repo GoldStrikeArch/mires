@@ -84,11 +84,11 @@ fn slim_clone_item(orig: &LinkItem, js: String, map: ItemMap) -> LinkItem {
         linkage: orig.linkage.clone(),
         debug_path: String::new(),
         crate_name: String::new(),
-        order: orig.order.clone(),
         map,
         dts: None,
         optimization: Default::default(),
         allocator_provider: orig.allocator_provider,
+        synthesized: None,
         jir: crate::item::LinkJir::Synthesized,
     }
 }
@@ -98,12 +98,10 @@ fn prepare_unit_items<'a>(
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> PreparedItems<'a> {
-    let needs_alloc_minify =
-        opts.link.minify.is_enabled() && items.iter().any(|item| item.kind == ItemKind::Alloc);
     let needs_static_var = opts.is_esm()
         && opts.esm_var_statics()
         && items.iter().any(|item| item.kind == ItemKind::Static);
-    if renames.is_empty() && !needs_alloc_minify && !needs_static_var {
+    if renames.is_empty() && !needs_static_var {
         return PreparedItems::Borrowed(items);
     }
     PreparedItems::Owned(rename_unit_items(items, opts, renames))
@@ -321,99 +319,6 @@ pub(super) fn finalize_deployment_manifest(
     }
 }
 
-fn is_simple_js_ident(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_' || first == b'$')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-}
-
-/// Re-minifies a codegen-synthesized allocator shim (`ItemKind::Alloc`) at link time so
-/// `js-minify` stays 100% link-only even when objects were compiled unminified.
-fn minify_alloc_shim_js(item: &LinkItem, opts: &Opts) -> Option<String> {
-    let code = item.code().trim();
-    let rest = code.strip_prefix("function ")?;
-    let (fn_name, rest) = rest.split_once('(')?;
-    let fn_name = fn_name.trim();
-    if !is_simple_js_ident(fn_name) {
-        return None;
-    }
-    let (params_str, rest) = rest.split_once(')')?;
-    let mut params = Vec::new();
-    for raw in params_str.split(',') {
-        let param = raw.trim();
-        if param.is_empty() {
-            if !params_str.trim().is_empty() {
-                return None;
-            }
-            continue;
-        }
-        if !is_simple_js_ident(param) {
-            return None;
-        }
-        params.push(param.to_owned());
-    }
-    let body_str = rest.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
-    let body = if body_str.is_empty() {
-        Vec::new()
-    } else {
-        let stmt_str = body_str.strip_suffix(';').unwrap_or(body_str).trim();
-        let (is_ret, call_str) = match stmt_str.strip_prefix("return") {
-            Some(after) if after.starts_with(char::is_whitespace) => (true, after.trim_start()),
-            _ => (false, stmt_str),
-        };
-        let (callee_str, args_rest) = call_str.split_once('(')?;
-        let args_str = args_rest.trim().strip_suffix(')')?;
-        let callee_str = callee_str.trim();
-        let callee = if let Some((obj, prop)) = callee_str.split_once('.') {
-            let (obj, prop) = (obj.trim(), prop.trim());
-            if !is_simple_js_ident(obj) || !is_simple_js_ident(prop) {
-                return None;
-            }
-            jsast::member(jsast::id(obj), prop)
-        } else {
-            if !is_simple_js_ident(callee_str) {
-                return None;
-            }
-            jsast::id(callee_str)
-        };
-        let mut args = Vec::new();
-        for raw in args_str.split(',') {
-            let arg = raw.trim();
-            if arg.is_empty() {
-                if !args_str.trim().is_empty() {
-                    return None;
-                }
-                continue;
-            }
-            if !is_simple_js_ident(arg) {
-                return None;
-            }
-            args.push(jsast::id(arg));
-        }
-        let call = jsast::call(callee, args);
-        if is_ret {
-            vec![jsast::ret(call)]
-        } else {
-            vec![jsast::expr_stmt(call)]
-        }
-    };
-    let mut decl = jsast::function(fn_name, params, body);
-    crate::minify::shorten_locals_for_measurement(&mut decl);
-    let mut stmts = Vec::with_capacity(2);
-    if opts.link.comments && !item.debug_path.is_empty() {
-        stmts.push(jsast::comment(item.debug_path.clone()));
-    }
-    stmts.push(decl);
-    Some(jsast::program_to_string_styled_for_target(
-        &stmts,
-        jsast::Style::Compact,
-        opts.link.ecma_target,
-    ))
-}
-
 /// Prints each unit, sharing one item rename across all of them.
 ///
 /// The rename is shared because a name that crosses a file boundary is spelled in two places: the
@@ -579,27 +484,20 @@ pub(super) fn print_units_with_box_sym_mode(
     printed
 }
 
-/// Builds slim emit-only copies of every item in a unit, re-minifying allocator shims and applying
-/// whole-program item renames in parallel while preserving exact item order and source-map
-/// positions. Drops `jir` (`Body` + `OriginTable` + `ItemSummary`) and non-emit metadata so
-/// multi-threaded emission never deep-clones decoded JIR bodies.
+/// Builds slim emit-only copies of every item in a unit, applying whole-program item renames in
+/// parallel while preserving exact item order and source-map positions. Drops `jir` (`Body` +
+/// `OriginTable` + `ItemSummary`) and non-emit metadata so multi-threaded emission never
+/// deep-clones decoded JIR bodies.
 fn rename_unit_items(
     items: &[&LinkItem],
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> Vec<LinkItem> {
     let rename_one = |orig: &LinkItem| {
-        let minified_alloc = (orig.kind == ItemKind::Alloc && opts.link.minify.is_enabled())
-            .then(|| minify_alloc_shim_js(orig, opts))
-            .flatten();
         let (js, map) = if !renames.is_empty() {
-            let src_js = minified_alloc.as_deref().unwrap_or(&orig.js);
-            crate::minify::apply_renames_mapped(src_js, &orig.map, renames)
+            crate::minify::apply_renames_mapped(&orig.js, &orig.map, renames)
         } else {
-            (
-                minified_alloc.unwrap_or_else(|| orig.js.clone()),
-                orig.map.clone(),
-            )
+            (orig.js.clone(), orig.map.clone())
         };
         let mut item = slim_clone_item(orig, js, map);
         rewrite_esm_static_let_to_var(&mut item, opts);
@@ -1018,7 +916,7 @@ fn byte_balanced_item_chunks<'a>(
     if start < items.len() {
         weighted.push((acc, &items[start..]));
     }
-    weighted.sort_by(|a, b| b.0.cmp(&a.0));
+    weighted.sort_by_key(|item| std::cmp::Reverse(item.0));
     weighted.into_iter().map(|(_, chunk)| chunk).collect()
 }
 
@@ -1682,10 +1580,8 @@ fn has_dynamic_import_candidate(text: &str) -> bool {
                 }
                 match bytes.get(i).copied() {
                     Some(b'/' | 0x80..=0xff) => return true,
-                    Some(b'"' | b'\'') => {
-                        if bytes.get(i + 1..i + 3) == Some(b"./") {
-                            return true;
-                        }
+                    Some(b'"' | b'\'') if bytes.get(i + 1..i + 3) == Some(b"./") => {
+                        return true;
                     }
                     _ => {}
                 }
@@ -1765,18 +1661,17 @@ pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
     LinkItem {
         name: name.clone(),
         kind: ItemKind::Import,
-        js: jsast::program_to_string_with_str_repr(
+        js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
             opts.link.ecma_target,
-            opts.link.str_repr,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
         linkage: Linkage::fixed(name),
         debug_path: source,
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -2040,7 +1935,7 @@ pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts
                 linkage: Linkage::internal(),
                 debug_path: format!("mires weak fallback for `{symbol}`"),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -2098,7 +1993,7 @@ pub(crate) fn stub_missing(
                     linkage: Linkage::internal(),
                     debug_path: format!("stub for `{}`", referenced.as_str()),
                     crate_name: "generated".to_owned(),
-                    order: None,
+                    synthesized: None,
                     map: ItemMap::default(),
                     dts: None,
                     optimization: Default::default(),
@@ -2202,7 +2097,7 @@ mod tests {
             linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2365,7 +2260,7 @@ assert.strictEqual(helperMin(), 7);
             linkage: Linkage::internal(),
             debug_path: "__slots".to_owned(),
             crate_name: "demo".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -3107,7 +3002,7 @@ assert.strictEqual(bare('ok'), 'ok');
             linkage: Linkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap {
                 sources: vec!["src/lib.rs".to_owned()],
                 names: vec![name.to_owned()],
@@ -3290,7 +3185,6 @@ assert.strictEqual(bare('ok'), 'ok');
                 body,
                 crate::jir::OriginTable::empty(agg_name),
                 Arc::clone(&interns),
-                crate::opts::StrRepr::default(),
             );
             item
         };
@@ -3584,7 +3478,7 @@ assert.strictEqual(bare('ok'), 'ok');
             &sources,
             &[Unit {
                 label: "bundle".to_owned(),
-                dest: UnitDest::File(out_path.clone()),
+                dest: UnitDest::File(out_path),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
                 entry: None,

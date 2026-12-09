@@ -1236,7 +1236,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             linkage: ItemLinkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: Default::default(),
             dts: None,
             optimization: Default::default(),
@@ -1256,7 +1256,6 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             body,
             crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
             std::sync::Arc::new(interns.clone()),
-            crate::opts::StrRepr::Bytes,
         );
         item
     };
@@ -1324,7 +1323,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let lowered = lower_func(&input, func)
@@ -2377,7 +2376,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
             linkage: ItemLinkage::internal(),
             debug_path: debug_path.to_owned(),
             crate_name: "app".to_owned(),
-            order: None,
+            synthesized: None,
             map: Default::default(),
             dts: None,
             optimization: Default::default(),
@@ -2398,7 +2397,6 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
                 body,
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
         } else {
             item.jir = crate::item::LinkJir::from_summary_with_interns(
@@ -2556,7 +2554,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let lowered = lower_func(&input, func)

@@ -2,11 +2,6 @@
 //! `BTreeMap*`) plus compact standard-operation effect summaries for `analysis/effects.rs` and
 //! `analysis/callgraph.rs`.
 
-#![allow(
-    dead_code,
-    reason = "semantic-op adapters expose helpers used selectively across lowering and tests"
-)]
-
 pub mod drop;
 pub mod fmt_kernel;
 pub mod map;
@@ -129,7 +124,6 @@ pub enum ReferenceRequirement {
 /// A deterministic reason an otherwise reachable standard operation keeps its baseline body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticDecline {
-    NotAFunction,
     NotAStandardOperation,
     UnsupportedOperation(StandardOperation),
     SpreadAbi,
@@ -154,7 +148,6 @@ pub enum SemanticDecline {
 impl SemanticDecline {
     pub const fn reason(self) -> &'static str {
         match self {
-            Self::NotAFunction => "the item is not a function",
             Self::NotAStandardOperation => "the body has no canonical standard operation",
             Self::UnsupportedOperation(_) => {
                 "the canonical standard operation has no exact native body lowering"
@@ -779,6 +772,7 @@ pub fn rewrite(cx: &LowerCx<'_>, selected: &[Carrier]) -> Result<Rewrite, Semant
 
 /// Builds a native `BTreeMap` or `btree_map::{Iter, Keys, Values, IntoIter}` replacement body
 /// using the whole-map configuration (`bstr` string ordering and `preserve_key` entry layout).
+#[cfg(test)]
 pub fn rewrite_map(cx: &LowerCx<'_>, cfg: MapLowerConfig) -> Result<Rewrite, SemanticDecline> {
     rewrite_map_with_opts(cx, cfg, false)
 }

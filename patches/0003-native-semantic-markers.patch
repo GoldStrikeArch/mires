@@ -24,14 +24,6 @@ by `ToString` so a monomorphic numeric implementation can be recognized.
      fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
          // We use a specialization for `Sized` types to avoid an indirection
          // through `&mut self`
-@@ -229,6 +230,7 @@ pub trait Write {
- 
-         impl<W: Write> SpecWriteFmt for &mut W {
-             #[inline]
-+            #[rustc_diagnostic_item = "rcgjs_fmt_spec_write_fmt"]
-             fn spec_write_fmt(self, args: Arguments<'_>) -> Result {
-                 if let Some(s) = args.as_statically_known_str() {
-                     self.write_str(s)
 --- a/library/alloc/src/string.rs
 +++ b/library/alloc/src/string.rs
 @@ -2920,6 +2920,7 @@ impl<T: fmt::Display + ?Sized> SpecToString for T {

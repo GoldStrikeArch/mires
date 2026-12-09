@@ -730,18 +730,17 @@ fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&JsName>, opts: &
     LinkItem {
         name: JsName::new(format!("$chunk${chunk}")),
         kind: ItemKind::Import,
-        js: jsast::program_to_string_with_str_repr(
+        js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
             opts.link.ecma_target,
-            opts.link.str_repr,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
         linkage: Linkage::internal(),
         debug_path: source,
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),

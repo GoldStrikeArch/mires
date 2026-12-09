@@ -1494,17 +1494,13 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | ShimHelper::TailRef
             | ShimHelper::Sfp
             | ShimHelper::SliceFromParts
-            | ShimHelper::StrBytes
-            | ShimHelper::StrBytesMut
             | ShimHelper::BstrBytes
             | ShimHelper::BstrBytesConst
             | ShimHelper::BstrBytesMut
-            | ShimHelper::BytesStr
             | ShimHelper::BstrOf
             | ShimHelper::BstrIn
             | ShimHelper::BstrOut
             | ShimHelper::FstrOut
-            | ShimHelper::StrLen
             | ShimHelper::BstrBoundary
             | ShimHelper::F2i
             | ShimHelper::F2iBig
@@ -1908,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_disabled_passes_accepts_all_ten_groups_and_normalizes_separators() {
+    fn parse_disabled_passes_accepts_all_groups_and_normalizes_separators() {
         use super::super::PassGroup;
 
         let joined = PassGroup::ALL
@@ -1917,7 +1913,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         let parsed = PassGroup::parse_disabled_set(&joined);
-        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed.len(), PassGroup::ALL.len());
         for &group in PassGroup::ALL {
             assert!(parsed.contains(&group), "missing pass {group:?}");
         }

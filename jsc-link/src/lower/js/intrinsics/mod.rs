@@ -750,6 +750,39 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                     return Some(inner_expr);
                 }
                 if cx.is_inline(*inner_val) {
+                    if cx.heap().native_vec_enabled {
+                        if let Some(Op {
+                            kind:
+                                OpKind::Call {
+                                    semantic:
+                                        rcgjs_object::jir::semantic::CallSemantic::Standard(
+                                            rcgjs_object::jir::semantic::StandardOperation::NativeVecAsPtr
+                                            | rcgjs_object::jir::semantic::StandardOperation::NativeVecAsMutPtr,
+                                        ),
+                                    args,
+                                    ..
+                                },
+                            ..
+                        }) = cx.def_of(*inner_val)
+                        {
+                            if let [vec_arg] = args.as_slice() {
+                                if !cx.is_inline(*vec_arg)
+                                    && cx.ty_of(*vec_arg).ok().and_then(|ty| {
+                                        table.pointer_form(ty)
+                                    }) == Some(rcgjs_object::jir::types::PointerForm::Thin)
+                                {
+                                    if let Some(vec_name) = cx.env.plan.names.get(vec_arg) {
+                                        if cx.unique_ssa_ident_value(vec_name) == Some(*vec_arg) {
+                                            return Some(js_ptr::slot(
+                                                jsast::member(jsast::id(vec_name.clone()), "buf"),
+                                                jsast::num(0.0),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return None;
                 }
                 let name = cx.env.plan.names.get(inner_val)?;
@@ -910,7 +943,7 @@ mod unwrap_slice_view_tests {
             byte_views,
             heap: Some(&heap),
             nested_clone: NestedClone::default(),
-            str_repr: StrWireRepr::from_opts(&opts),
+            str_repr: StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func
@@ -1147,9 +1180,9 @@ mod unwrap_slice_view_tests {
             ByteViewPlan::proxy_free_elide_scalar(),
         );
         assert!(
-            !js_proxy_free_no_th.contains("__rt.slice_from_parts(")
-                && !js_proxy_free_no_th.contains("__rt.sfp("),
-            "proxy_free without typed_heap must unwrap __rt.slice_from_parts:\n{js_proxy_free_no_th}"
+            js_proxy_free_no_th.contains("__rt.copy_nonoverlapping($v1, $v0, $v2)")
+                && !js_proxy_free_no_th.contains("let $v4"),
+            "proxy_free without typed_heap must unwrap SliceView directly to $v0 for copy_nonoverlapping:\n{js_proxy_free_no_th}"
         );
 
         let js_raw_opaque = lower_with_plans(
@@ -1159,7 +1192,7 @@ mod unwrap_slice_view_tests {
             ByteViewPlan::raw_byte_derefs_plan(),
         );
         assert!(
-            js_raw_opaque.contains("__rt.slice_from_parts("),
+            js_raw_opaque.contains("__rt.copy_nonoverlapping($v1, $v4, $v2)"),
             "RawByteDerefs must NOT unwrap opaque *const u8 SliceView:\n{js_raw_opaque}"
         );
     }
@@ -1249,9 +1282,9 @@ mod unwrap_slice_view_tests {
             ByteViewPlan::raw_byte_derefs_plan(),
         );
         assert!(
-            !js_raw_vec.contains("__rt.slice_from_parts(")
-                && !js_raw_vec.contains("__rt.pod_field_byte("),
-            "provably unscaled NativeVecAsPtr SliceView must unwrap slice_from_parts and pod_field_byte even under RawByteDerefs:\n{js_raw_vec}"
+            !js_raw_vec.contains("__rt.copy_nonoverlapping($v1, $v5, $v2)")
+                && !js_raw_vec.contains("let $v5"),
+            "provably unscaled NativeVecAsPtr SliceView must unwrap directly to $v0.buf slot for copy_nonoverlapping even under RawByteDerefs:\n{js_raw_vec}"
         );
     }
 }

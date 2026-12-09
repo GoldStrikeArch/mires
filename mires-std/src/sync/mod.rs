@@ -5,12 +5,14 @@
 //! single-threaded interior mutability cells wrapped with `Sync`, while still
 //! enforcing Rust's dynamic borrow and poison invariants.
 
+pub mod mpsc;
 mod mutex;
 mod once_lock;
 mod rwlock;
 
 use crate::error::Error;
 use crate::fmt;
+use crate::time::Duration;
 
 pub use alloc_crate::sync::{Arc, Weak};
 pub use core_crate::sync::atomic;
@@ -153,6 +155,43 @@ impl Condvar {
             panic!("Condvar::wait_while would deadlock on single-threaded JavaScript target");
         }
         Ok(guard)
+    }
+
+    /// Blocks the current thread until notified or `dur` elapses.
+    pub fn wait_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        dur: Duration,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+        crate::thread::sleep(dur);
+        Ok((guard, WaitTimeoutResult(true)))
+    }
+
+    /// Blocks the current thread while `condition` returns `true`, until notified or `dur` elapses.
+    pub fn wait_timeout_while<'a, T, F>(
+        &self,
+        mut guard: MutexGuard<'a, T>,
+        dur: Duration,
+        mut condition: F,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)>
+    where
+        F: FnMut(&mut T) -> bool,
+    {
+        if !condition(&mut *guard) {
+            return Ok((guard, WaitTimeoutResult(false)));
+        }
+        crate::thread::sleep(dur);
+        Ok((guard, WaitTimeoutResult(true)))
+    }
+
+    #[deprecated(since = "1.6.0", note = "replaced by `Condvar::wait_timeout`")]
+    pub fn wait_timeout_ms<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        ms: u32,
+    ) -> LockResult<(MutexGuard<'a, T>, bool)> {
+        crate::thread::sleep(Duration::from_millis(u64::from(ms)));
+        Ok((guard, false))
     }
 
     /// Wakes up one blocked thread (no-op on single-threaded JS).

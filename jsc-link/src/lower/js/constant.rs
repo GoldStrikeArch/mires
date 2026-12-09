@@ -49,7 +49,9 @@ impl<'a> JsCx<'a> {
     /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
     /// selective `&str` provenance analysis promotes `&str` to fat slices.
     pub fn fat_str_literal(&mut self, text: &str) -> Expr {
-        let init = shim_call(ShimHelper::StrBytes, vec![jsast::string(text)]);
+        let init = crate::lower::bstr::ByteStrExpr::literal(text)
+            .into_fat_slice()
+            .into_expr();
         if self.items.is_empty() {
             return init;
         }
@@ -62,26 +64,21 @@ impl<'a> JsCx<'a> {
     }
 
     /// A `&str` literal: references the hoisted `const` when the item's `deps` record one, or
-    /// spells the literal inline otherwise. Under `js-str=bytes` non-ASCII hoisted strings use the
-    /// byte-string `bs$h..` name (`lower/bstr/`).
+    /// spells the byte-string literal inline otherwise. Non-ASCII hoisted strings use `bs$h..`.
     pub fn string_literal(&mut self, text: &str) -> Expr {
         if self.is_fat_str() {
             return self.fat_str_literal(text);
         }
-        let bytes = self.bstr_enabled();
         if text.len() >= HOIST_STRING_BYTES {
             let name = hoisted_name("s", text);
             if self.summary.deps.iter().any(|dep| dep.as_str() == name) {
-                if !bytes || text.is_ascii() {
+                if text.is_ascii() {
                     return jsast::id(name);
                 }
                 return jsast::id(hoisted_name("bs", text));
             }
         }
-        if bytes {
-            return jsast::string(crate::lower::bstr::byte_string(text));
-        }
-        jsast::string(text)
+        jsast::string(crate::lower::bstr::byte_string(text))
     }
 
     /// A [`ConstTree`] as the JavaScript value of type `ty`.
@@ -1539,28 +1536,21 @@ impl<'a> JsCx<'a> {
         let line = fact.line;
         let column = fact.col + 1;
         let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
-        // `Location::file` is a Rust `str`: under `js-str=bytes`, a `NonNull<str>` `loc$h..` is
-        // rewritten to `__rt.bstr_bytes(...)` in `lane.rs`, whereas a plain `&str` `loc$h..`
-        // (`mini_core`) holds UTF-16 text and only matches when ASCII.
-        let bytes = self.bstr_enabled();
         let (file_key, file_is_mut_str, line_key, col_key) = self.location_field_keys()?;
-        if (!self.is_fat_str() || file_is_mut_str)
-            && (!bytes || file_is_mut_str || file.is_ascii())
+        if (file_is_mut_str || (!self.is_fat_str() && file.is_ascii()))
             && self.summary.deps.iter().any(|dep| dep.as_str() == hoisted)
         {
             return Ok(jsast::id(hoisted));
         }
-        let file = if bytes {
-            crate::lower::bstr::byte_string(&file)
-        } else {
-            file
-        };
         let file_expr = if self.is_fat_str() {
             self.fat_str_literal(&file)
-        } else if file_is_mut_str {
-            self.str_to_bytes(jsast::string(file))
         } else {
-            jsast::string(file)
+            let file = crate::lower::bstr::byte_string(&file);
+            if file_is_mut_str {
+                self.str_to_bytes(jsast::string(file))
+            } else {
+                jsast::string(file)
+            }
         };
         Ok(jsast::object(vec![
             (file_key, file_expr),

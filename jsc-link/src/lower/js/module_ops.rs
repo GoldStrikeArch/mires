@@ -279,9 +279,7 @@ fn normalize_chunk_specifier(chunk_name: &str, ext: &str) -> String {
 /// Converts a dynamic Rust `&str` argument into a host UTF-16 JavaScript string across `utf16`,
 /// `bytes`, and selective fat-slice `&str` modes.
 fn host_str_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    let Some(mode) = cx.str_host_mode() else {
-        return Ok(value);
-    };
+    let mode = cx.str_host_mode();
     if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
         return Ok(value);
     }
@@ -362,7 +360,7 @@ mod tests {
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-    use rcgjs_object::opts::{ChunkExt, EsmConfig, LinkOpts, ModuleConfig, Opts, StrRepr};
+    use rcgjs_object::opts::{ChunkExt, EsmConfig, LinkOpts, ModuleConfig, Opts};
     use test_node::Node;
 
     use super::*;
@@ -609,7 +607,7 @@ mod tests {
             &summary,
             ProgramPlans {
                 items,
-                str_repr: crate::lower::StrWireRepr::from_opts_and_fat(opts, fat_str),
+                str_repr: crate::lower::StrWireRepr::from_fat(fat_str),
                 ..ProgramPlans::default()
             },
         );
@@ -854,7 +852,6 @@ mod tests {
                 chunk_ext: ChunkExt::Mjs,
                 ..EsmConfig::default()
             }),
-            str_repr: StrRepr::Utf16,
             ..LinkOpts::default()
         });
         let opts_js = Opts::from_link(LinkOpts {
@@ -862,7 +859,6 @@ mod tests {
                 chunk_ext: ChunkExt::Js,
                 ..EsmConfig::default()
             }),
-            str_repr: StrRepr::Bytes,
             ..LinkOpts::default()
         });
 
@@ -896,8 +892,8 @@ mod tests {
             "empty chunk name must decline"
         );
 
-        // Dynamic `&str` under UTF-16, bytes, and fat-slice modes.
-        let (dyn_utf16, _) = lower_marker_with_param(
+        // Dynamic `&str` under bytes and fat-slice modes.
+        let (dyn_mjs, _) = lower_marker_with_param(
             &mut interns,
             &items,
             "importchunk",
@@ -906,7 +902,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(dyn_utf16, "import(\"./\" + arg0 + \".mjs\")");
+        assert_eq!(dyn_mjs, "import(\"./\" + __rt.bstr_out(arg0) + \".mjs\")");
 
         let (dyn_bytes, _) = lower_marker_with_param(
             &mut interns,

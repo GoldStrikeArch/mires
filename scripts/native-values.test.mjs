@@ -2873,28 +2873,22 @@ test("Wave 1A: __proto__ and Object.prototype pollution hazards are guarded acro
   assert.equal(pirObj.__proto__, pirVal);
 });
 
-test("str_to_lowercase/str_to_uppercase handle ASCII, Unicode, surrogate pairs, and minimalShim", () => {
-  // str_to_lowercase / str_to_uppercase work with ASCII, Unicode, surrogate pairs, lone surrogates, and minimalShim.
-  assert.equal(rt.str_to_lowercase("Hello WORLD 123"), "hello world 123");
-  assert.equal(rt.str_to_uppercase("Hello world 123"), "HELLO WORLD 123");
-  assert.equal(rt.str_to_lowercase("ΟΣ ΟΣΑ Σ"), "ος οσα σ");
-  assert.equal(rt.str_to_uppercase("tschüß"), "TSCHÜSS");
-  assert.equal(rt.str_to_lowercase("A\uD800B\uDC00C😀D"), "a\uFFFDb\uFFFDc😀d");
-  assert.equal(rt.str_to_uppercase("a\uD800b\uDC00c😀d"), "A\uFFFDB\uFFFDC😀D");
+test("bstr_to_lowercase/bstr_to_uppercase handle ASCII, Unicode, surrogate pairs, and minimalShim", () => {
+  assert.equal(rt.bstr_out(rt.bstr_to_lowercase(rt.bstr_in("Hello WORLD 123"))), "hello world 123");
+  assert.equal(rt.bstr_out(rt.bstr_to_uppercase(rt.bstr_in("Hello world 123"))), "HELLO WORLD 123");
+  assert.equal(rt.bstr_out(rt.bstr_to_lowercase(rt.bstr_in("ΟΣ ΟΣΑ Σ"))), "ος οσα σ");
+  assert.equal(rt.bstr_out(rt.bstr_to_uppercase(rt.bstr_in("tschüß"))), "TSCHÜSS");
+  assert.equal(rt.bstr_out(rt.bstr_to_lowercase(rt.bstr_in("A\uD800B\uDC00C😀D"))), "a\uFFFDb\uFFFDc😀d");
+  assert.equal(rt.bstr_out(rt.bstr_to_uppercase(rt.bstr_in("a\uD800b\uDC00c😀d"))), "A\uFFFDB\uFFFDC😀D");
+  assert.equal(rt.host_str_to_lowercase("Hello WORLD 123"), "hello world 123");
+  assert.equal(rt.host_str_to_uppercase("tschüß"), "TSCHÜSS");
 
-  // Fallback path without String.prototype.toWellFormed (ES2018 engine).
   const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
-  const es2018Ctx = vm.createContext({});
-  vm.runInContext("String.prototype.toWellFormed = undefined;", es2018Ctx);
-  vm.runInContext(shimSrc, es2018Ctx);
-  assert.equal(es2018Ctx.__rt.str_to_lowercase("A\uD800B\uDC00C😀D\uD83D"), "a\uFFFDb\uFFFDc😀d\uFFFD");
-  assert.equal(es2018Ctx.__rt.str_to_uppercase("a\uD800b\uDC00c😀d\uD83D"), "A\uFFFDB\uFFFDC😀D\uFFFD");
-
-  // minimalShim must succeed with no missing `native_str_wf` member.
-  const extracted = minimalShim(["__rt.str_to_lowercase(s); __rt.str_to_uppercase(s);"], shimSrc);
-  assert.ok(extracted.names.includes("_str_wf"));
-  assert.ok(extracted.names.includes("str_to_lowercase"));
-  assert.ok(extracted.names.includes("str_to_uppercase"));
+  const extracted = minimalShim(["__rt.bstr_to_lowercase(s); __rt.bstr_to_uppercase(s);"], shimSrc);
+  assert.ok(extracted.names.includes("bstr_to_lowercase"));
+  assert.ok(extracted.names.includes("bstr_to_uppercase"));
+  assert.ok(extracted.names.includes("bstr_in"));
+  assert.ok(extracted.names.includes("bstr_out"));
 });
 
 test("Wave 1A: MIRES-021 large alloc_zeroed (160 MiB) succeeds cleanly across read/write/retype/realloc/dealloc", () => {

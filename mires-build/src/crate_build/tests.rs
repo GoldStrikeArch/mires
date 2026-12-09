@@ -377,31 +377,25 @@ fn resolve_toolchain_root_omits_root_outside_checkout_when_unconfigured() {
     fs::write(checkout.path().join("scripts/build_sysroot.sh"), "").unwrap();
 
     assert_eq!(
-        resolve_toolchain_root_from(None, None, None, non_checkout.path()),
+        resolve_toolchain_root_from(None, None, non_checkout.path()),
         None
     );
     assert_eq!(
-        resolve_toolchain_root_from(
-            None,
-            Some(OsStr::new("")),
-            Some(OsStr::new("")),
-            non_checkout.path(),
-        ),
+        resolve_toolchain_root_from(None, Some(OsStr::new("")), non_checkout.path()),
         None
     );
     assert_eq!(
-        resolve_toolchain_root_from(None, None, None, checkout.path()),
+        resolve_toolchain_root_from(None, None, checkout.path()),
         Some(checkout.path().to_path_buf())
     );
     assert_eq!(
-        resolve_toolchain_root_from(None, Some(OsStr::new("/env/mires")), None, checkout.path()),
+        resolve_toolchain_root_from(None, Some(OsStr::new("/env/mires")), checkout.path()),
         Some(PathBuf::from("/env/mires"))
     );
     assert_eq!(
         resolve_toolchain_root_from(
             Some(Path::new("/explicit/mires")),
             Some(OsStr::new("/env/mires")),
-            Some(OsStr::new("/legacy/mires")),
             checkout.path(),
         ),
         Some(PathBuf::from("/explicit/mires"))

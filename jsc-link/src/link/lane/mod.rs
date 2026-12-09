@@ -46,4 +46,4 @@ mod tests;
 
 pub(crate) use driver::refs_of;
 pub(crate) use driver::run;
-pub(crate) use report::{write_sidecar, LaneOutcome, LaneRun, ReprBlock, ReprDecision};
+pub(crate) use report::{write_sidecar, LaneRun, ReprBlock, ReprDecision};

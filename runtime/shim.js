@@ -8260,9 +8260,10 @@ globalThis.__rt.unwindow = (p, width) => {
   return { $b: held, $o: 0 };
 };
 
-// The `str` hybrid. A `&str` is a JavaScript string, and its byte view is
-// produced on demand by the helpers below. The wrappers construct their native
-// codec on first use, so importing a package never needs browser codecs.
+// UTF-8 codecs and byte-string helpers. The codec wrappers construct native
+// `TextEncoder` / `TextDecoder` on first use (with pure-JS fallbacks), so
+// importing a package never requires codecs until non-ASCII text crosses the
+// host boundary.
 globalThis.__rt._encoder = {
   value: null,
   encode(value) {
@@ -8369,159 +8370,15 @@ globalThis.__rt._decoder = {
   },
 };
 
-// _utf8(s): the UTF-8 bytes of a JavaScript string as a fresh plain array,
-// exactly the bytes `TextEncoder` produces -- a lone surrogate is U+FFFD.
-//
-// A short ASCII string is built straight from its code units: a call into the
-// native encoder costs more than the whole loop. Anything else is encoded
-// natively and copied element by element into an array allocated at its final
-// length, which is an order of magnitude cheaper than handing the typed array to
-// `Array.prototype.slice` or `Array.from`. Strings of up to 4096 code units are
-// encoded into one reused 12 KiB scratch buffer, so they allocate only the
-// result; a longer one allocates a transient `Uint8Array`.
-globalThis.__rt._utf8_scratch = null;
-globalThis.__rt._utf8 = (s) => {
-  const n = s.length;
-  if (n <= 48) {
-    const bytes = new Array(n);
-    let i = 0;
-    for (; i < n; i++) {
-      const c = s.charCodeAt(i);
-      if (c > 0x7f) break;
-      bytes[i] = c;
-    }
-    if (i === n) return bytes;
-  }
-  let source;
-  let len;
-  if (n <= 4096) {
-    source = globalThis.__rt._utf8_scratch ||
-      (globalThis.__rt._utf8_scratch = new Uint8Array(3 * 4096));
-    len = globalThis.__rt._encoder.into(s, source);
-  } else {
-    source = globalThis.__rt._encoder.encode(s);
-    len = source.length;
-  }
-  const bytes = new Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = source[i];
-  return bytes;
-};
-
-// The byte-view memo: string -> the `{ buf, off: 0, len }` record `str_bytes`
-// returned for it.
-//
-// A `&str` sliced out of a longer one is encoded again on every slice, because
-// `&s[a..b]` is `s.as_bytes()` plus a decode: a parser walking a document asks
-// for the document's bytes once per token. The memo makes that one encode per
-// operation instead of one per token, which is the difference between linear
-// and quadratic. Its lifetime is the operation and its size is bounded:
-//
-//   * it is emptied when the JavaScript stack unwinds -- the first insertion
-//     queues a microtask that clears it, so no entry outlives the synchronous
-//     run of Rust code (an export, a callback, one poll of a future) that made
-//     it. Without `queueMicrotask` only the bound below applies;
-//   * it holds at most `budget` (4 MiB) of encoded bytes; the insertion that
-//     would exceed it empties it first;
-//   * a string longer than `budget / 4` is held apart from that budget, and at
-//     most the two most recent such strings are, so one large document that
-//     every slice re-reads is not evicted by its own slices.
-//
-// Strings are immutable, so an entry can never be stale: a `String` that is
-// mutated derefs to a different JavaScript string. Two equal strings share one
-// record, which is as good as two everywhere but pointer identity -- and
-// CONTRACT.md documents identity across independent calls as not guaranteed.
-// The record and its buffer are never handed to an owner that mutates them:
-// the converters that build an owned `String` from a host string copy.
-globalThis.__rt._str_memo = { map: new Map(), bytes: 0, huge: [], armed: false, budget: 4194304 };
-
-globalThis.__rt._str_memo_clear = () => {
-  const memo = globalThis.__rt._str_memo;
-  memo.map.clear();
-  memo.bytes = 0;
-  memo.huge.length = 0;
-  memo.armed = false;
-  _sub_reset();
-};
-
-function _arm_str_memo() {
-  const memo = globalThis.__rt._str_memo;
-  if (!memo.armed) {
-    memo.armed = true;
-    if (typeof queueMicrotask === "function") queueMicrotask(globalThis.__rt._str_memo_clear);
-  }
-}
-
-// str_bytes(s): the UTF-8 bytes of a JavaScript string as `{ buf, off, len }`,
-// which is `str::as_bytes` and `str::as_ptr`.
-//
-// `buf` is a plain JavaScript array, not the `Uint8Array` the encoder returns,
-// because that is what every other `[u8]` in the emitted program is: a slice
-// built from a Rust array literal is a plain array, and the two have to be the
-// same kind of thing for `__rt.copy`, `__rt.overwrite` and a bare `p.buf[p.off]`
-// write to work on both.
-//
-// A repeated call within one operation returns the *same* record (see the memo
-// above), so `s.as_bytes().as_ptr() == s.as_bytes().as_ptr()` holds in the
-// shapes a program actually writes and a byte slice compared with itself takes
-// the fast path. Correctness never depends on it.
-globalThis.__rt.str_bytes = (s) => {
-  if (s !== "") {
-    if (s === _sub_k0) return _sub_v0;
-    if (s === _sub_k1) return _sub_v1;
-    if (s === _sub_k2) return _sub_v2;
-    if (s === _sub_k3) return _sub_v3;
-  }
-  const memo = globalThis.__rt._str_memo;
-  let record = memo.map.get(s);
-  if (record !== undefined) return record;
-  const bytes = globalThis.__rt._utf8(s);
-  record = { $b: bytes, $o: 0, $l: bytes.length };
-  (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
-  if (bytes.length === s.length) {
-    (_ascii_src || (_ascii_src = new WeakMap())).set(bytes, s);
-  }
-  if (_sub_arm === undefined) _sub_arm = _arm_str_memo;
-  _arm_str_memo();
-  if (bytes.length > memo.budget / 4) {
-    if (memo.huge.length === 2) {
-      memo.map.delete(memo.huge.shift());
-      _sub_reset();
-    }
-    memo.huge.push(s);
-  } else {
-    if (memo.bytes + bytes.length > memo.budget) {
-      const huge = memo.huge.map((key) => memo.map.get(key));
-      memo.map.clear();
-      memo.huge.forEach((key, i) => memo.map.set(key, huge[i]));
-      memo.bytes = 0;
-      _sub_reset();
-    }
-    memo.bytes += bytes.length;
-  }
-  memo.map.set(s, record);
-  return record;
-};
-
-// str_bytes_mut(s): `str::as_bytes_mut` and `as_mut_ptr` -- the same bytes as
-// `str_bytes`, in a fresh record that is never memoized. A `&mut str` has no
-// mutable JavaScript form (a write through it is lost; CONTRACT.md), and the
-// `&mut str` a `String` derefs to is a decoded copy, so the one thing this owes
-// is containment: the write must not land in the view an equal string shares.
-globalThis.__rt.str_bytes_mut = (s) => {
-  const bytes = globalThis.__rt._utf8(s);
-  return { $b: bytes, $o: 0, $l: bytes.length };
-};
-
 globalThis.__rt._str_memo_bufs = null;
 globalThis.__rt._str_memo_tag = Symbol("rustc_codegen_js.str_memo");
 
 // detach_str_memo(p): when a `*const str` backed by a memoized `&str` byte view
-// (`str_bytes`, `bstr_bytes`, `bstr_utf8_bytes`) crosses a const->mut boundary
-// (`*const str as *mut str`, `&mut *p_const`, `NonNull::from(&str).as_mut()`),
-// detach a fresh copy so writes cannot corrupt `_str_memo` / `_bstr_memo` for
-// unrelated uses of the same string. Live heap blocks (`Box<str>`, `String`),
-// stack arrays, and already-detached buffers are never in `_str_memo_bufs` and
-// pass through unchanged.
+// (`bstr_bytes`, `bstr_bytes_const`, `bstr_utf8_bytes`) crosses a const->mut
+// boundary (`*const str as *mut str`, `&mut *p_const`, `NonNull::from(&str).as_mut()`),
+// detach a fresh copy so writes cannot corrupt `_bstr_memo` for unrelated uses
+// of the same string. Live heap blocks (`Box<str>`, `String`), stack arrays, and
+// already-detached buffers are never in `_str_memo_bufs` and pass through unchanged.
 globalThis.__rt.detach_str_memo = (p) => {
   if (
     typeof p === "object" &&
@@ -8539,139 +8396,16 @@ globalThis.__rt.detach_str_memo = (p) => {
   return p;
 };
 
-// str_len(s): the UTF-8 byte length of a JavaScript string, which is the
-// metadata of a `&str` and `str::len`.
-//
-// Nothing is encoded: a code unit below 0x80 is one byte, below 0x800 two, a
-// surrogate pair four, and any other unit three -- including a lone surrogate,
-// which the encoder replaces with the three-byte U+FFFD. A string long enough
-// for the scan to cost more than a lookup is answered from the byte-view memo
-// when an earlier `str_bytes` already has it, which keeps a length asked once
-// per token of a long document from costing a scan each time.
-globalThis.__rt.str_len = (s) => {
-  const n = s.length;
-  if (n > 16) {
-    if (s === _sub_k0) return _sub_v0.$l;
-    if (s === _sub_k1) return _sub_v1.$l;
-    if (s === _sub_k2) return _sub_v2.$l;
-    if (s === _sub_k3) return _sub_v3.$l;
-  }
-  const map = globalThis.__rt._str_memo.map;
-  if (n > 64 && map.size !== 0) {
-    const record = map.get(s);
-    if (record !== undefined) return record.$l;
-  }
-  let len = n;
-  for (let i = 0; i < n; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) continue;
-    if (c < 0x800) {
-      len += 1;
-    } else if ((c & 0xfc00) === 0xd800 && i + 1 < n && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-      len += 2;
-      i++;
-    } else {
-      len += 2;
-    }
-  }
-  return len;
-};
-
-// bytes_str(buf, off, len): decodes the `len` UTF-8 bytes at `buf[off]` back
-// into a JavaScript string, which is `str::from_utf8_unchecked` and a raw
-// pointer whose pointee is `str`.
-//
-// The bytes are a plain array (see str_bytes), which the decoder does not take,
-// so they are copied into a `Uint8Array` first; a typed array that arrived from
-// somewhere else is viewed directly. The copy is also what reads an `i8`
-// element as its byte: a store into a `Uint8Array` wraps a negative number.
-//
-// The ASCII fast path is what a `String` built out of `alloc` actually hits:
-// every byte below 0x80 is its own code point, so the string is assembled
-// directly and neither the copy nor the decoder runs. `String.fromCharCode`
-// takes a bounded run of arguments, so the loop chunks; above the chunk size,
-// or at the first byte that is not ASCII (a negative `i8` included), the
-// decoder takes over.
-globalThis.__rt._ASCII_CHUNK = 4096;
-let _ascii_src;
-let _sub_k0 = "";
-let _sub_v0;
-let _sub_k1 = "";
-let _sub_v1;
-let _sub_k2 = "";
-let _sub_v2;
-let _sub_k3 = "";
-let _sub_v3;
-let _sub_i = 0;
-let _sub_arm;
-function _sub_reset() {
-  _sub_k0 = _sub_k1 = _sub_k2 = _sub_k3 = "";
-  _sub_v0 = _sub_v1 = _sub_v2 = _sub_v3 = undefined;
-}
-globalThis.__rt.bytes_str = (buf, off, len) => {
-  // A zero length `str` reads nothing, and the buffer it names may not exist at
-  // all: `let none: [u8; 0] = []` is a zero sized place, whose JavaScript value
-  // is `undefined`.
-  if (len === 0) return "";
-  if (_ascii_src !== undefined && typeof buf === "object" && buf !== null) {
-    const src = _ascii_src.get(buf);
-    if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
-      if (off === 0 && len === src.length) return src;
-      const sub = src.slice(off, off + len);
-      if (_sub_arm !== undefined) _sub_arm();
-      const slot = { $b: buf, $o: off, $l: len };
-      if (_sub_i === 0) {
-        _sub_k0 = sub;
-        _sub_v0 = slot;
-      } else if (_sub_i === 1) {
-        _sub_k1 = sub;
-        _sub_v1 = slot;
-      } else if (_sub_i === 2) {
-        _sub_k2 = sub;
-        _sub_v2 = slot;
-      } else {
-        _sub_k3 = sub;
-        _sub_v3 = slot;
-      }
-      _sub_i = (_sub_i + 1) & 3;
-      return sub;
-    }
-  }
-  const typed = buf instanceof Uint8Array;
-  if (len <= globalThis.__rt._ASCII_CHUNK) {
-    let i = 0;
-    while (i < len && (buf[off + i] & 0x80) === 0) i++;
-    if (i === len) {
-      return String.fromCharCode.apply(
-        null,
-        typed ? buf.subarray(off, off + len)
-          : (off === 0 && len === buf.length && Array.isArray(buf)
-            ? buf : Array.prototype.slice.call(buf, off, off + len)),
-      );
-    }
-  }
-  let bytes;
-  if (typed) {
-    bytes = buf.subarray(off, off + len);
-  } else {
-    bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) bytes[i] = buf[off + i];
-  }
-  return globalThis.__rt._decoder.decode(bytes);
-};
-
 // ---------------------------------------------------------------------------
-// Byte strings (`-Cllvm-args=js-str=bytes`, experimental)
+// Byte strings (Rust `str` representation)
 // ---------------------------------------------------------------------------
 //
-// Under the link-time switch `js-str=bytes` a Rust `str` is a *byte string*: a
-// JavaScript string whose code unit `i` is byte `i` of the UTF-8 text, so every
-// unit is below 256, `length` is the Rust length and a byte offset is an index
-// (js_of_ocaml holds OCaml strings the same way). A program linked that way
-// never calls the UTF-16 helpers above; it calls these. Only two of them are
-// codecs, and they run where Rust text meets the host: `bstr_in` (host text
-// becoming a Rust `str`) and `bstr_out` (Rust text reaching the host). Every
-// other conversion is a copy of code units.
+// A Rust `str` is a *byte string*: a JavaScript string whose code unit `i` is
+// byte `i` of the UTF-8 text, so every unit is below 256, `length` is the Rust
+// byte length, and a byte offset is an index. Only two helpers are UTF-8 codecs
+// (`bstr_in` / `bstr_out`, plus the fat-slice `bstr_utf8_bytes` / `fstr_out`),
+// and they run where Rust text meets the host. Every other conversion is a copy
+// of code units.
 
 // _bstr_units(buf, off, len): the byte string of `len` bytes at `buf[off]`, a
 // plain array or a typed array. An `i8` element is read as its byte.
@@ -8985,12 +8719,12 @@ globalThis.__rt.bstr_char = (c) => {
   );
 };
 
-// The byte-view memo of `bstr_bytes`: the same contract and bounds as the
-// UTF-16 memo above (`_str_memo`), over byte strings. A view's buffer is the
-// string's code units, so `_bstr_src` maps every memoized buffer back to its
-// string and `bstr_of` over any range of it is a `slice`; the four-entry
-// `_bsub_*` cache maps such a slice back to its view, so asking for the bytes of
-// a slice just made copies nothing.
+// The byte-view memo of `bstr_bytes`: holds at most 4 MiB of byte views (plus
+// up to two huge strings > budget / 4) and clears on microtask unwind. A view's
+// buffer is the string's code units, so `_bstr_src` maps every memoized buffer
+// back to its string and `bstr_of` over any range of it is a `slice`; the
+// `_bsub_*` cache maps such a slice back to its view, so asking for the bytes
+// of a slice just made copies nothing.
 globalThis.__rt._bstr_memo = { map: new Map(), utf8: new Map(), bytes: 0, huge: [], armed: false, budget: 4194304 };
 let _bstr_src;
 let _bsrc_k;
@@ -9105,8 +8839,8 @@ function _bsub_put(k, v, child) {
   _bsub_set(k, v, child);
 }
 
-// bstr_bytes(s): `str::as_bytes` of a byte string, `{ buf, off, len }` over a
-// `Uint8Array` of its code units, memoized for the operation like `str_bytes`.
+// bstr_bytes(s): `str::as_bytes` of a byte string, `{ $b, $o, $l }` over a
+// `Uint8Array` of its code units, memoized for the operation.
 //
 // Empty strings share `_bstr_empty`; short strings (`1..=64` bytes) hit the
 // dedicated 32-slot direct-mapped `_bshort_*` cache (populated by `bstr_bytes`,
@@ -9319,7 +9053,7 @@ globalThis.__rt.bstr_utf8_bytes = (s) => {
 };
 
 // bstr_bytes_mut(s): `as_bytes_mut`/`as_mut_ptr` -- the same bytes in a fresh,
-// unmemoized record, for the containment `str_bytes_mut` documents.
+// unmemoized record so writes never corrupt shared `_bstr_memo` views.
 globalThis.__rt.bstr_bytes_mut = (s) => {
   const n = s.length;
   const bytes = new Uint8Array(n);
@@ -9620,13 +9354,41 @@ globalThis.__rt.bstr_str_in = (s) => {
 
 // Fat-slice `&str` (`{ $b, $o, $l }`) host-boundary conversions (when selective
 // `&str` provenance analysis promotes `&str` to fat slices).
-globalThis.__rt.fstr_out = (s) => globalThis.__rt.bytes_str(s.$b, s.$o, s.$l);
+globalThis.__rt.fstr_out = (s) => {
+  const len = s.$l;
+  if (len === 0) return "";
+  const buf = s.$b;
+  const off = s.$o;
+  const typed = buf instanceof Uint8Array;
+  if (len <= 4096) {
+    let i = 0;
+    while (i < len && (buf[off + i] & 0x80) === 0) i++;
+    if (i === len) {
+      return String.fromCharCode.apply(
+        null,
+        typed
+          ? buf.subarray(off, off + len)
+          : off === 0 && len === buf.length && Array.isArray(buf)
+            ? buf
+            : Array.prototype.slice.call(buf, off, off + len),
+      );
+    }
+  }
+  let bytes;
+  if (typed) {
+    bytes = buf.subarray(off, off + len);
+  } else {
+    bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = buf[off + i];
+  }
+  return globalThis.__rt._decoder.decode(bytes);
+};
 
 globalThis.__rt.fstr_str_in = (s) => {
   if (typeof s !== "string") {
     throw new TypeError(`expected a string for \`str\`, got ${typeof s}`);
   }
-  return globalThis.__rt.str_bytes(s);
+  return globalThis.__rt.bstr_utf8_bytes(s);
 };
 
 globalThis.__rt._bstr_has = Object.prototype.hasOwnProperty;
@@ -12459,28 +12221,10 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
-// returns already cross `bstr_out`/`bstr_in` under `js-str=bytes`); `str_to_*` /
-// `bstr_to_*` are used directly by native String lowering with an ASCII fast path.
-globalThis.__rt._str_wf = (s) => {
-  if (typeof s.toWellFormed === "function") return s.toWellFormed();
-  let out = null;
-  let from = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if ((c & 0xf800) !== 0xd800) continue;
-    if (c < 0xdc00 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-      i++;
-      continue;
-    }
-    out = (out === null ? "" : out) + s.slice(from, i) + String.fromCharCode(0xfffd);
-    from = i + 1;
-  }
-  return out === null ? s : out + s.slice(from);
-};
+// returns cross `bstr_out`/`bstr_in`); `bstr_to_*` is used directly by native String
+// lowering with an ASCII fast path.
 globalThis.__rt.host_str_to_lowercase = (s) => s.toLowerCase();
 globalThis.__rt.host_str_to_uppercase = (s) => s.toUpperCase();
-globalThis.__rt.str_to_lowercase = (s) => globalThis.__rt._str_wf(s).toLowerCase();
-globalThis.__rt.str_to_uppercase = (s) => globalThis.__rt._str_wf(s).toUpperCase();
 globalThis.__rt.bstr_to_lowercase = (s) =>
   globalThis.__rt._bstr_is_ascii(s)
     ? s.toLowerCase()
@@ -13564,7 +13308,7 @@ globalThis.__rt.hex_u8_tuples = (s, k) => {
 
 // Decodes concatenated 16-hex-char big-endian unsigned 64-bit chunks into an
 // Array<BigInt> (`[u64; N]`), where each 16-char slice parses as
-// `BigInt("0x" + slice)` (e.g. `"0000000000000001"` -> `1n`).
+// `BigInt("0x" + slice)` (e.g. `"0000000000000001"` -> `BigInt(1)`).
 globalThis.__rt.hex_u64 = (s) => {
   const n = s.length >>> 4;
   const out = new Array(n);

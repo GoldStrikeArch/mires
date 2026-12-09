@@ -1,28 +1,17 @@
-//! Byte strings: the `js-str=bytes` representation of a Rust `str` (experimental).
+//! Byte strings: the canonical runtime representation of a Rust `str`.
 //!
-//! Under `-Cllvm-args=js-str=bytes` a Rust `str` is a JavaScript string whose code unit `i` is
-//! byte `i` of its UTF-8 text, so every unit is below 256 and `length` is the Rust length (the
-//! way js_of_ocaml holds an OCaml string). Every entry point here is gated behind
-//! [`enabled_for`], keeping `js-str=utf16` output byte-identical.
+//! A Rust `&str` is a JavaScript string whose code unit `i` is byte `i` of its UTF-8 text, so
+//! every unit is below 256 and `length` is the Rust byte length (or a `{ $b, $o, $l }` fat UTF-8
+//! slice under selective `fat_str` provenance promotion).
 //!
-//! The lowering is written once, against the hybrid's runtime helpers (`__rt.str_bytes`,
-//! `__rt.bytes_str`, `__rt.str_len`, the native `String` helpers), and so are all the peepholes
-//! and purity tables that recognize them by name. A byte string differs from a UTF-16 string in
-//! three places only, and this module owns all three:
-//!
-//! * **what each helper means** — [`rewrite`] swaps every hybrid helper the installed
-//!   declaration calls for its byte-string twin in `runtime/shim.js` (a copy of code units where
-//!   the hybrid encodes or decodes), turns `__rt.str_len(s)` into `s.length` and drops
-//!   `__rt.native_str_wf`, which is the identity on a byte string;
-//! * **what a literal is** — [`byte_string`] is the text of a `&'static str` constant as the
-//!   JavaScript string of its bytes, and the printer writes its non-ASCII units as `\xNN`;
-//! * **where Rust text meets the host** — `__rt.bstr_in` (host text becoming a Rust `str`: UTF-8
-//!   encode, lone surrogate to U+FFFD) and `__rt.bstr_out` (the way back: decode), wrapped by
-//!   [`host_in`] and [`host_out`] around each crossing the lowering knows by type.
-//!
-//! [`leftover_helper`] is the backstop: the link step refuses a program in which an item still
-//! calls a hybrid helper after the rewrite (a verbatim `js!` fragment, say), rather than mixing
-//! the two representations.
+//! This module owns:
+//! * **representation carriers** — [`HostStrExpr`], [`ByteStrExpr`], [`FatStrSliceExpr`];
+//! * **byte-string literals** — [`byte_string`] turns a `&'static str` into the JavaScript string
+//!   of its UTF-8 bytes, printed with `\xNN` escapes for non-ASCII code units;
+//! * **host crossings** — `__rt.bstr_in`/`__rt.bstr_out` (and `__rt.bstr_utf8_bytes`/`__rt.fstr_out`
+//!   for fat slices) wrapped around every Rust↔JS crossing;
+//! * **post-lowering ByteStr/fat-str AST optimizations** — [`rewrite`] /
+//!   [`rewrite_with_ascii_statics`] and [`rewrite_fat_str_decl`].
 
 mod convert;
 pub mod fat_bodies;
@@ -35,7 +24,6 @@ use mires_jsast::ptr;
 
 use crate::jir::types::{TypeId, TypeTable};
 use crate::jsast::{self, BinOp, Expr};
-use crate::opts::StrRepr;
 
 use super::js::value;
 
@@ -49,11 +37,10 @@ pub use fat_bodies::{
     is_fat_str_bridged_nstr_op,
 };
 pub use opt::fat_str::{
-    rewrite_bytes_str_to_bstr_of, rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes,
-    FatStrFnRole, FatStrOptCtx,
+    rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes, FatStrFnRole, FatStrOptCtx,
 };
+pub use opt::rewrite;
 pub use opt::rewrite_with_ascii_statics;
-pub use opt::{leftover_helper, rewrite};
 
 /// Calls a canonical `__rt.<helper>(args...)` shim function from [`ShimHelper`].
 #[inline]
@@ -82,23 +69,7 @@ impl HostStrExpr {
         Self(expr)
     }
 
-    /// Builds a UTF-16 host string literal.
-    #[inline]
-    pub(crate) fn literal(text: &str) -> Self {
-        Self(jsast::string(text))
-    }
-
-    /// Builds `String.fromCodePoint(point)` for one Unicode scalar value.
-    #[inline]
-    pub(crate) fn from_code_point(point: Expr) -> Self {
-        Self(jsast::method_call(
-            jsast::id("String"),
-            "fromCodePoint",
-            vec![point],
-        ))
-    }
-
-    /// Encodes this host string into a `js-str=bytes` Latin-1 byte string (`__rt.bstr_in`).
+    /// Encodes this host string into a Latin-1 byte string (`__rt.bstr_in`).
     ///
     /// A string literal constructed by the compiler itself is already encoded as a byte string.
     #[inline]
@@ -109,10 +80,14 @@ impl HostStrExpr {
         }
     }
 
-    /// Encodes this host string into a `{ $b, $o, $l }` fat UTF-8 byte slice (`__rt.str_bytes`).
+    /// Encodes this host string into a `{ $b, $o, $l }` fat UTF-8 byte slice
+    /// (`__rt.bstr_utf8_bytes`, or `__rt.bstr_bytes(byte_string(lit))` for a literal).
     #[inline]
     pub(crate) fn encode_to_fat_slice(self) -> FatStrSliceExpr {
-        FatStrSliceExpr(rt_call(ShimHelper::StrBytes, vec![self.0]))
+        match self.0 {
+            Expr::Str(text) => ByteStrExpr::literal(&text).into_fat_slice(),
+            value => FatStrSliceExpr(rt_call(ShimHelper::BstrUtf8Bytes, vec![value])),
+        }
     }
 
     /// Encodes this host string into the active non-UTF-16 Rust `&str` representation.
@@ -296,14 +271,13 @@ impl FatStrSliceExpr {
     }
 }
 
-/// How Rust `&str` values cross between Rust and the JavaScript host when `&str` is NOT a plain
-/// UTF-16 JavaScript string.
+/// How Rust `&str` values cross between Rust and the JavaScript host.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum StrHostMode {
-    /// `js-str=bytes`: `&str` is a Latin-1 byte string (`bstr_in` / `bstr_out`).
+    /// Default: `&str` is a Latin-1 byte string (`bstr_in` / `bstr_out`).
     Bytes,
     /// Selective `&str` provenance: `&str` is a `{ $b, $o, $l }` UTF-8 byte slice
-    /// (`str_bytes` / `fstr_out`).
+    /// (`bstr_utf8_bytes` / `fstr_out`).
     FatSlice,
 }
 
@@ -322,47 +296,14 @@ pub fn host_out_for(value: Expr, mode: StrHostMode) -> Expr {
     }
 }
 
-/// Whether `opts` holds a `str` as a byte string.
-pub fn enabled_for(opts: &crate::opts::Opts) -> bool {
-    opts.link.str_repr == StrRepr::Bytes
-}
-
 /// The byte string of `text`: one `char` per UTF-8 byte, each below U+0100.
 pub fn byte_string(text: &str) -> String {
     text.bytes().map(char::from).collect()
 }
 
-/// The Rust length of a `str` literal printed under `bytes` mode (`js-str=bytes`).
-pub fn literal_len_for(literal: &str, bytes: bool) -> usize {
-    if bytes {
-        literal.chars().count()
-    } else {
-        literal.len()
-    }
-}
-
-/// A Rust `str` literal under `bytes` mode: the text itself, or its byte string.
-pub fn literal_for(text: &str, bytes: bool) -> Expr {
-    if bytes {
-        ByteStrExpr::literal(text).into_expr()
-    } else {
-        HostStrExpr::literal(text).into_expr()
-    }
-}
-
-/// The Rust text of one `char` code point under `bytes` mode: UTF-16 or UTF-8 byte string.
-pub fn char_text_for(point: Expr, bytes: bool) -> Expr {
-    if bytes {
-        ByteStrExpr::from_char(point).into_expr()
-    } else {
-        HostStrExpr::from_code_point(point).into_expr()
-    }
-}
-
 /// Whether `ty` is a shared `&str` reference: a value the run time holds as the JavaScript string
 /// itself. Mutable `&mut str` and raw `str` pointers (`*const str`, `*mut str`, `NonNull<str>`,
-/// `Unique<str>`, `Box<str>`) are live `{ buf, off, len }` UTF-8 byte slices
-/// (`PointerForm::FatSlice`), identical in `utf16` and `bytes` modes.
+/// `Unique<str>`, `Box<str>`) are live `{ $b, $o, $l }` UTF-8 byte slices (`PointerForm::FatSlice`).
 pub fn is_str_pointer(table: &TypeTable, ty: TypeId) -> bool {
     value::is_const_str_ptr(table, ty)
 }

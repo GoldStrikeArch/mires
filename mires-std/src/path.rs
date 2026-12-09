@@ -3,15 +3,19 @@
 use crate::borrow::{Borrow, Cow, ToOwned};
 use crate::boxed::Box;
 use crate::cmp::Ordering;
+use crate::collections::TryReserveError;
 use crate::convert::Infallible;
 use crate::error::Error;
 use crate::ffi::{OsStr, OsString};
 use crate::fmt;
 use crate::hash::{Hash, Hasher};
+use crate::io;
 use crate::iter::FusedIterator;
-use crate::ops::Deref;
+use crate::ops::{Deref, DerefMut};
+use crate::rc::Rc;
 use crate::str::FromStr;
 use crate::string::String;
+use crate::sync::Arc;
 
 /// The primary separator of path components (`'/'`).
 pub const MAIN_SEPARATOR: char = '/';
@@ -24,6 +28,35 @@ pub const MAIN_SEPARATOR_STR: &str = "/";
 #[inline]
 pub fn is_separator(c: char) -> bool {
     c == '/'
+}
+
+/// Makes the path absolute without accessing the filesystem (returns `Unsupported`
+/// for relative paths when `env::current_dir()` is unavailable).
+pub fn absolute<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot make an empty path absolute",
+        ));
+    }
+    let joined;
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        let mut cwd = crate::env::current_dir()?;
+        cwd.push(path);
+        joined = cwd;
+        joined.as_path()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
 }
 
 /// An error returned from [`Path::strip_prefix`] if the prefix was not found.
@@ -515,6 +548,19 @@ impl Path {
     }
 
     #[inline]
+    fn from_mut_os_str(s: &mut OsStr) -> &mut Path {
+        // SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`.
+        unsafe { &mut *(s as *mut OsStr as *mut Path) }
+    }
+
+    /// Yields a mutable reference to the underlying [`OsStr`] slice.
+    #[must_use]
+    #[inline]
+    pub fn as_mut_os_str(&mut self) -> &mut OsStr {
+        &mut self.inner
+    }
+
+    #[inline]
     fn from_str(s: &str) -> &Path {
         Path::new(OsStr::new(s))
     }
@@ -657,6 +703,14 @@ impl Path {
         Some(OsStr::new(stem))
     }
 
+    /// Extracts the portion of [`Path::file_name`] before the first `.`.
+    #[must_use]
+    pub fn file_prefix(&self) -> Option<&OsStr> {
+        let name = self.file_name()?.to_str()?;
+        let (prefix, _) = split_file_at_first_dot(name);
+        Some(OsStr::new(prefix))
+    }
+
     /// Extracts the extension of [`Path::file_name`], if possible.
     #[must_use]
     pub fn extension(&self) -> Option<&OsStr> {
@@ -686,6 +740,14 @@ impl Path {
     pub fn with_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
         let mut buf = self.to_path_buf();
         buf.set_extension(extension);
+        buf
+    }
+
+    /// Creates an owned [`PathBuf`] like `self` but with `extension` appended.
+    #[must_use]
+    pub fn with_added_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
+        let mut buf = self.to_path_buf();
+        buf.add_extension(extension);
         buf
     }
 
@@ -746,10 +808,22 @@ impl Path {
         crate::fs::metadata(self)
     }
 
+    /// Queries metadata without following symlinks (`Unsupported` on JS).
+    #[inline]
+    pub fn symlink_metadata(&self) -> crate::io::Result<crate::fs::Metadata> {
+        crate::fs::symlink_metadata(self)
+    }
+
     /// Returns the canonical form of the path (`Unsupported` on JS).
     #[inline]
     pub fn canonicalize(&self) -> crate::io::Result<PathBuf> {
         crate::fs::canonicalize(self)
+    }
+
+    /// Reads a symbolic link, returning the file that the link points to (`Unsupported` on JS).
+    #[inline]
+    pub fn read_link(&self) -> crate::io::Result<PathBuf> {
+        crate::fs::read_link(self)
     }
 
     /// Returns an iterator over directory entries (`Unsupported` on JS).
@@ -766,6 +840,23 @@ fn split_file_at_dot(file: &str) -> (&str, Option<&str>) {
     match rfind_byte(file, b'.') {
         None | Some(0) => (file, None),
         Some(idx) => (&file[..idx], Some(&file[idx + 1..])),
+    }
+}
+
+fn split_file_at_first_dot(file: &str) -> (&str, Option<&str>) {
+    if file == ".." {
+        return (file, None);
+    }
+    let bytes = file.as_bytes();
+    if bytes.len() <= 1 {
+        return (file, None);
+    }
+    match bytes[1..].iter().position(|&b| b == b'.') {
+        None => (file, None),
+        Some(rel) => {
+            let idx = rel + 1;
+            (&file[..idx], Some(&file[idx + 1..]))
+        }
     }
 }
 
@@ -869,6 +960,34 @@ impl PathBuf {
         true
     }
 
+    /// Appends `extension` to [`Path::file_name`], preserving any existing extension.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `extension` contains a path separator (`'/'`).
+    pub fn add_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+        let ext = extension.as_ref().to_str().unwrap_or("");
+        if ext.as_bytes().contains(&b'/') {
+            panic!("the extension cannot contain path separators");
+        }
+        let mut comps = self.components();
+        comps.trim_right();
+        let end_of_name = comps.path.len();
+        let Some(Component::Normal(_)) = comps.next_back() else {
+            return false;
+        };
+        if !ext.is_empty() {
+            let mut s = crate::mem::take(&mut self.inner)
+                .into_string()
+                .unwrap_or_default();
+            s.truncate(end_of_name);
+            s.push('.');
+            s.push_str(ext);
+            self.inner = OsString::from(s);
+        }
+        true
+    }
+
     /// Consumes the `PathBuf`, yielding its internal [`OsString`] storage.
     #[must_use]
     #[inline]
@@ -908,10 +1027,28 @@ impl PathBuf {
         self.inner.reserve_exact(additional);
     }
 
+    /// Tries to reserve capacity for at least `additional` more bytes.
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+
+    /// Tries to reserve the minimum capacity for at least `additional` more bytes.
+    #[inline]
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+
     /// Shrinks the capacity of the underlying buffer as much as possible.
     #[inline]
     pub fn shrink_to_fit(&mut self) {
         self.inner.shrink_to_fit();
+    }
+
+    /// Shrinks the capacity of the underlying buffer with a lower bound.
+    #[inline]
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity);
     }
 
     /// Converts this `PathBuf` into a boxed [`Path`].
@@ -922,6 +1059,13 @@ impl PathBuf {
         // SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`.
         unsafe { Box::from_raw(raw as *mut Path) }
     }
+
+    /// Consumes and leaks the `PathBuf`, returning a mutable reference to its contents.
+    #[must_use]
+    #[inline]
+    pub fn leak<'a>(self) -> &'a mut Path {
+        Box::leak(self.into_boxed_path())
+    }
 }
 
 impl Deref for PathBuf {
@@ -930,6 +1074,13 @@ impl Deref for PathBuf {
     #[inline]
     fn deref(&self) -> &Path {
         self.as_path()
+    }
+}
+
+impl DerefMut for PathBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Path {
+        Path::from_mut_os_str(&mut self.inner)
     }
 }
 
@@ -988,6 +1139,13 @@ impl AsRef<Path> for OsString {
     #[inline]
     fn as_ref(&self) -> &Path {
         Path::new(self)
+    }
+}
+
+impl AsRef<Path> for Cow<'_, OsStr> {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        Path::new(&**self)
     }
 }
 
@@ -1135,26 +1293,90 @@ impl Hash for PathBuf {
     }
 }
 
-impl PartialEq<Path> for PathBuf {
-    #[inline]
-    fn eq(&self, other: &Path) -> bool {
-        self.as_path() == other
-    }
+macro_rules! impl_cmp {
+    ($lhs:ty, $rhs:ty) => {
+        impl PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <Path as PartialEq>::eq(self, other)
+            }
+        }
+
+        impl PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <Path as PartialEq>::eq(self, other)
+            }
+        }
+
+        impl PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+
+        impl PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+    };
 }
 
-impl PartialEq<&Path> for PathBuf {
-    #[inline]
-    fn eq(&self, other: &&Path) -> bool {
-        self.as_path() == *other
-    }
+impl_cmp!(PathBuf, Path);
+impl_cmp!(PathBuf, &Path);
+impl_cmp!(Cow<'_, Path>, Path);
+impl_cmp!(Cow<'_, Path>, &Path);
+impl_cmp!(Cow<'_, Path>, PathBuf);
+
+macro_rules! impl_cmp_os_str {
+    ($lhs:ty, $rhs:ty) => {
+        impl PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <Path as PartialEq>::eq(self, other.as_ref())
+            }
+        }
+
+        impl PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <Path as PartialEq>::eq(self.as_ref(), other)
+            }
+        }
+
+        impl PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other.as_ref())
+            }
+        }
+
+        impl PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self.as_ref(), other)
+            }
+        }
+    };
 }
 
-impl PartialEq<PathBuf> for Path {
-    #[inline]
-    fn eq(&self, other: &PathBuf) -> bool {
-        self == other.as_path()
-    }
-}
+impl_cmp_os_str!(PathBuf, OsStr);
+impl_cmp_os_str!(PathBuf, &OsStr);
+impl_cmp_os_str!(PathBuf, Cow<'_, OsStr>);
+impl_cmp_os_str!(PathBuf, OsString);
+impl_cmp_os_str!(Path, OsStr);
+impl_cmp_os_str!(Path, &OsStr);
+impl_cmp_os_str!(Path, Cow<'_, OsStr>);
+impl_cmp_os_str!(Path, OsString);
+impl_cmp_os_str!(&Path, OsStr);
+impl_cmp_os_str!(&Path, Cow<'_, OsStr>);
+impl_cmp_os_str!(&Path, OsString);
+impl_cmp_os_str!(Cow<'_, Path>, OsStr);
+impl_cmp_os_str!(Cow<'_, Path>, &OsStr);
+impl_cmp_os_str!(Cow<'_, Path>, OsString);
 
 impl PartialEq<str> for Path {
     #[inline]
@@ -1231,5 +1453,79 @@ impl Default for Box<Path> {
     #[inline]
     fn default() -> Box<Path> {
         PathBuf::new().into_boxed_path()
+    }
+}
+
+impl From<&Path> for Arc<Path> {
+    #[inline]
+    fn from(s: &Path) -> Arc<Path> {
+        let arc: Arc<OsStr> = Arc::from(s.as_os_str());
+        // SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`.
+        unsafe { Arc::from_raw(Arc::into_raw(arc) as *const Path) }
+    }
+}
+
+impl From<&mut Path> for Arc<Path> {
+    #[inline]
+    fn from(s: &mut Path) -> Arc<Path> {
+        Arc::from(&*s)
+    }
+}
+
+impl From<PathBuf> for Arc<Path> {
+    #[inline]
+    fn from(s: PathBuf) -> Arc<Path> {
+        Arc::from(s.as_path())
+    }
+}
+
+impl From<&Path> for Rc<Path> {
+    #[inline]
+    fn from(s: &Path) -> Rc<Path> {
+        let rc: Rc<OsStr> = Rc::from(s.as_os_str());
+        // SAFETY: `Path` is `#[repr(transparent)]` over `OsStr`.
+        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const Path) }
+    }
+}
+
+impl From<&mut Path> for Rc<Path> {
+    #[inline]
+    fn from(s: &mut Path) -> Rc<Path> {
+        Rc::from(&*s)
+    }
+}
+
+impl From<PathBuf> for Rc<Path> {
+    #[inline]
+    fn from(s: PathBuf) -> Rc<Path> {
+        Rc::from(s.as_path())
+    }
+}
+
+impl<'a> From<&'a Path> for Cow<'a, Path> {
+    #[inline]
+    fn from(s: &'a Path) -> Cow<'a, Path> {
+        Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<PathBuf> for Cow<'a, Path> {
+    #[inline]
+    fn from(s: PathBuf) -> Cow<'a, Path> {
+        Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a PathBuf> for Cow<'a, Path> {
+    #[inline]
+    fn from(s: &'a PathBuf) -> Cow<'a, Path> {
+        Cow::Borrowed(s.as_path())
+    }
+}
+
+impl<'a> From<Cow<'a, Path>> for PathBuf {
+    #[inline]
+    fn from(s: Cow<'a, Path>) -> PathBuf {
+        s.into_owned()
     }
 }

@@ -6,7 +6,7 @@
 //! * [`measure_inline_item`]: prices an inlining candidate by lowering it, shortening locals in
 //!   place via [`crate::minify::shorten_locals_for_measurement`], and computing its renamed compact
 //!   UTF-8 byte length without allocating an intermediate printed JS buffer via
-//!   [`jsast::decl_compact_len_with_str_repr`].
+//!   [`jsast::decl_compact_len`].
 //!
 //! Runtime shim indexing and helper closure queries live in [`crate::runtime_shim`] and are
 //! re-exported here for callers that still reference them via `plan::cost`.
@@ -168,7 +168,7 @@ pub(crate) fn runtime_members_parallel(sources: &[&str]) -> BTreeSet<String> {
     if start < sources.len() {
         chunks.push((acc, &sources[start..]));
     }
-    chunks.sort_by(|a, b| b.0.cmp(&a.0));
+    chunks.sort_by_key(|chunk| std::cmp::Reverse(chunk.0));
 
     let partials: Vec<BTreeSet<&str>> = crate::par::map(&chunks, |&(_, chunk)| {
         let mut local = BTreeSet::new();
@@ -356,30 +356,28 @@ fn compact_renamed_len_in_place(
     renames: &BTreeMap<String, String>,
 ) -> u64 {
     let target = opts.link.ecma_target;
-    let str_repr = opts.link.str_repr;
     if renames.is_empty() {
         if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
-            let base = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
+            let base = jsast::decl_compact_len(decl, target) as isize;
             return usize::try_from(base + delta)
                 .expect("shortened compact byte length stays nonnegative")
                 as u64;
         }
         crate::minify::shorten_locals_for_measurement(decl);
-        return jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as u64;
+        return jsast::decl_compact_len(decl, target) as u64;
     }
 
     crate::minify::shorten_locals_for_measurement(decl);
     if let Some(delta) = item_rename_delta(decl, target, renames) {
-        let base = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
+        let base = jsast::decl_compact_len(decl, target) as isize;
         return usize::try_from(base + delta).expect("renamed compact byte length stays nonnegative")
             as u64;
     }
 
-    let compact = jsast::program_to_string_with_str_repr(
+    let compact = jsast::program_to_string_styled_for_target(
         std::slice::from_ref(decl),
         jsast::Style::Compact,
         target,
-        str_repr,
     );
     crate::minify::renamed_len(&compact, renames) as u64
 }
@@ -655,30 +653,27 @@ mod tests {
         ];
 
         for target in [EcmaTarget::Latest, EcmaTarget::Es2018] {
-            for str_repr in [crate::opts::StrRepr::Bytes, crate::opts::StrRepr::Utf16] {
-                let mut opts = Opts::default();
-                opts.link.ecma_target = target;
-                opts.link.str_repr = str_repr;
-                for decl in &decls {
-                    for map in [BTreeMap::new(), renames.clone()] {
-                        let mut ref_decl = decl.clone();
-                        crate::minify::shorten_locals_for_measurement(&mut ref_decl);
-                        let printed = jsast::program_to_string_with_str_repr(
-                            std::slice::from_ref(&ref_decl),
-                            jsast::Style::Compact,
-                            target,
-                            str_repr,
-                        );
-                        let expected = crate::minify::renamed_len(&printed, &map) as u64;
+            let mut opts = Opts::default();
+            opts.link.ecma_target = target;
+            for decl in &decls {
+                for map in [BTreeMap::new(), renames.clone()] {
+                    let mut ref_decl = decl.clone();
+                    crate::minify::shorten_locals_for_measurement(&mut ref_decl);
+                    let printed = jsast::program_to_string_styled_for_target(
+                        std::slice::from_ref(&ref_decl),
+                        jsast::Style::Compact,
+                        target,
+                    );
+                    let expected = crate::minify::renamed_len(&printed, &map) as u64;
 
-                        let mut fast_decl = decl.clone();
-                        let actual = compact_renamed_len_in_place(&mut fast_decl, &opts, &map);
-                        assert_eq!(
-                            actual, expected,
-                            "mismatch for target={target:?} str_repr={str_repr:?} renames={} printed={printed}",
-                            map.len()
-                        );
-                    }
+                    let mut fast_decl = decl.clone();
+                    let actual = compact_renamed_len_in_place(&mut fast_decl, &opts, &map);
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "mismatch for target={target:?} renames={} printed={printed}",
+                        map.len()
+                    );
                 }
             }
         }

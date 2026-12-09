@@ -58,8 +58,7 @@ fn thenable(value: JsValue, succeed: bool) -> JsValue {
         let function = if succeed { resolve } else { reject };
         let _ = invoke(function, JsValue::undefined(), &[value]);
         JsValue::undefined()
-    })
-    .as_value();
+    });
     set_then(object, settle);
     object
 }
@@ -118,13 +117,13 @@ impl Drop for TryCapture {
 
 #[js_export]
 pub fn rust_entry() {
-    let zero = callback(|| JsValue::erase("zero")).as_value();
+    let zero = callback(|| JsValue::erase("zero"));
     report(
         "callback0",
         invoke(zero, JsValue::undefined(), &[]).strictly_equals(JsValue::erase("zero")),
     );
 
-    let one = callback(|value: JsValue| value).as_value();
+    let one = callback(|value: JsValue| value);
     report(
         "callback1",
         invoke(one, JsValue::undefined(), &[JsValue::erase("one")])
@@ -137,8 +136,7 @@ pub fn rust_entry() {
         } else {
             first
         }
-    })
-    .as_value();
+    });
     report(
         "callback2",
         invoke(
@@ -187,16 +185,13 @@ pub fn rust_entry() {
     );
 
     let retained = JsValue::erase("retained");
-    queue_microtask(
-        callback(move || {
-            report(
-                "retained",
-                retained.strictly_equals(JsValue::erase("retained")),
-            );
-            JsValue::undefined()
-        })
-        .as_value(),
-    );
+    queue_microtask(callback(move || {
+        report(
+            "retained",
+            retained.strictly_equals(JsValue::erase("retained")),
+        );
+        JsValue::undefined()
+    }));
 
     let _ = future_to_promise(async {
         log("side-start", JsValue::erase(true));
@@ -240,11 +235,10 @@ pub fn rust_entry() {
             dropped.get() && value.strictly_equals(reason),
         );
         JsValue::undefined()
-    })
-    .as_value();
+    });
     let _ = promise_then(
         promise,
-        callback(|_: JsValue| JsValue::undefined()).as_value(),
+        callback(|_: JsValue| JsValue::undefined()),
         rejected,
     );
 

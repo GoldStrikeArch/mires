@@ -125,18 +125,8 @@ fn strings_escape_quotes_backslashes_and_control_characters() {
     assert_eq!(p(string("\u{7f}")), "\"\\x7f\"");
     assert_eq!(p(string("\u{8}\u{b}\u{c}")), "\"\\b\\v\\f\"");
     assert_eq!(p(string("a\u{2028}b\u{2029}c")), "\"a\\u2028b\\u2029c\"");
-    // Under default `StrRepr::Bytes`, Latin-1 bytes (>= 0x80..=0xFF) escape as `\xNN`, while
-    // non-Latin-1 printable Unicode stays UTF-8; under `StrRepr::Utf16`, both stay UTF-8.
+    // Latin-1 bytes (0x80..=0xFF) escape as `\xNN`, while non-Latin-1 printable Unicode stays UTF-8.
     assert_eq!(p(string("caf\u{e9} \u{1f600}")), "\"caf\\xe9 \u{1f600}\"");
-    assert_eq!(
-        program_to_string_with_str_repr(
-            &[expr_stmt(string("caf\u{e9} \u{1f600}"))],
-            Style::Readable,
-            rcgjs_object::opts::EcmaTarget::Latest,
-            rcgjs_object::opts::StrRepr::Utf16,
-        ),
-        "\"caf\u{e9} \u{1f600}\";\n"
-    );
 }
 
 #[test]
@@ -1168,7 +1158,7 @@ fn generated_columns_are_counted_in_utf16_units() {
             col: 1,
         }),
         lets(vec![
-            ("a".to_string(), Some(string("caf\u{e9}\u{1f600}"))),
+            ("a".to_string(), Some(string("caf\u{03b1}\u{1f600}"))),
             ("b".to_string(), None),
         ]),
     ];
@@ -1179,12 +1169,11 @@ fn generated_columns_are_counted_in_utf16_units() {
         None,
         Style::Readable,
         rcgjs_object::opts::EcmaTarget::Latest,
-        rcgjs_object::opts::StrRepr::Utf16,
     );
-    assert_eq!(text, "let a = \"caf\u{e9}\u{1f600}\", b;\n");
+    assert_eq!(text, "let a = \"caf\u{03b1}\u{1f600}\", b;\n");
 
     // `b` is the 19th UTF-16 unit of the line: the astral emoji before it counts as two, and
-    // the accented letter as one, where the byte offset would say 23.
+    // the non-ASCII BMP letter as one, where the byte offset would say 23.
     let named = mappings
         .iter()
         .find(|m| m.name.is_some())
@@ -1861,7 +1850,6 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Compact,
             target: EcmaTarget::Latest,
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
         }
     );
     assert_eq!(
@@ -1869,7 +1857,6 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Compact,
             target: EcmaTarget::Es2018,
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
         }
     );
     assert_eq!(
@@ -1877,7 +1864,6 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Readable,
             target: EcmaTarget::Latest,
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
         }
     );
 }

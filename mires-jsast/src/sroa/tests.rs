@@ -1,5 +1,5 @@
 use crate::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
+use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
 
 use super::alias::{forward_stable_aliases, rewrite_expr, rewrite_stmt, FreshAllocations};
 use super::rewrite::split_locals;
@@ -9,7 +9,7 @@ use super::{
 };
 
 fn optimize_jir_default(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
-    optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, StrRepr::Bytes, false)
+    optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, false)
 }
 
 fn rewrite(expr: Expr) -> Expr {
@@ -993,15 +993,9 @@ fn fixed_length_array_literal_and_nested_boxes_split() {
             )),
         ],
     );
-    let opt = optimize_jir_for_speed_tracked(
-        nested,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0
-    .to_string();
+    let opt = optimize_jir_for_speed_tracked(nested, OptimizerMode::On, EcmaTarget::Es2018, true)
+        .0
+        .to_string();
     assert!(
         !opt.contains('['),
         "all nested array boxes must peel away: {opt}"
@@ -1227,22 +1221,10 @@ fn speed_priority_accepts_partial_loop_allocation_reduction() {
             ],
         )
     };
-    let speed_out = optimize_jir_for_speed_tracked(
-        make_decl(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0;
-    let size_out = optimize_jir_for_speed_tracked(
-        make_decl(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        false,
-    )
-    .0;
+    let speed_out =
+        optimize_jir_for_speed_tracked(make_decl(), OptimizerMode::On, EcmaTarget::Es2018, true).0;
+    let size_out =
+        optimize_jir_for_speed_tracked(make_decl(), OptimizerMode::On, EcmaTarget::Es2018, false).0;
     assert_eq!(FreshAllocations::of(&speed_out).in_loop, 1, "{speed_out}");
     assert!(
         FreshAllocations::of(&speed_out).in_loop < FreshAllocations::of(&make_decl()).in_loop,
@@ -1599,14 +1581,8 @@ fn scalarizes_pod_init_slot_copy_struct_slice_swap() {
             ]),
         ],
     };
-    let optimized = optimize_jir_for_speed_tracked(
-        func,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0;
+    let optimized =
+        optimize_jir_for_speed_tracked(func, OptimizerMode::On, EcmaTarget::Es2018, true).0;
     let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
     assert!(
         !printed.contains("pod_init_slot"),
@@ -1658,14 +1634,8 @@ fn refuses_pod_init_slot_elision_when_read_before_write() {
             ),
         ],
     };
-    let optimized = optimize_jir_for_speed_tracked(
-        func,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0;
+    let optimized =
+        optimize_jir_for_speed_tracked(func, OptimizerMode::On, EcmaTarget::Es2018, true).0;
     let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
     assert!(
         printed.contains("pod_init_slot"),
@@ -1713,14 +1683,8 @@ fn sinks_cold_panic_boxed_arrays_and_keeps_loop_carried_boxes_hoisted() {
             ]),
         ],
     };
-    let optimized = optimize_jir_for_speed_tracked(
-        func,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0;
+    let optimized =
+        optimize_jir_for_speed_tracked(func, OptimizerMode::On, EcmaTarget::Es2018, true).0;
     let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
     assert!(
         !printed.contains("cold = []") && printed.contains("cold = [v]"),
@@ -1955,14 +1919,8 @@ fn pod_init_slot_verifies_many_candidates_and_control_flow_invalidation() {
         body,
     };
 
-    let optimized = optimize_jir_for_speed_tracked(
-        func,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        true,
-    )
-    .0;
+    let optimized =
+        optimize_jir_for_speed_tracked(func, OptimizerMode::On, EcmaTarget::Es2018, true).0;
     let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
     // `a0` must keep its `pod_init_slot` because `if(c)` invalidated its `defined` fact.
     assert!(
@@ -2013,7 +1971,6 @@ fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
         small_fn.clone(),
         OptimizerMode::On,
         EcmaTarget::Es2018,
-        StrRepr::Bytes,
         false,
     );
     assert!(inline_changed);
@@ -2023,13 +1980,8 @@ fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
         "small object and array should both scalarize in InlineProbe:\n{inline_js}"
     );
     // Full / Probe still scalarize identically.
-    let (probe_out, probe_changed) = optimize_jir_for_probe_tracked(
-        small_fn,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        false,
-    );
+    let (probe_out, probe_changed) =
+        optimize_jir_for_probe_tracked(small_fn, OptimizerMode::On, EcmaTarget::Es2018, false);
     assert!(probe_changed);
     assert_eq!(jsast::stmt_to_string(&probe_out), inline_js);
 
@@ -2060,7 +2012,6 @@ fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
         big_arr_fn.clone(),
         OptimizerMode::On,
         EcmaTarget::Es2018,
-        StrRepr::Bytes,
         false,
     );
     assert!(!size_probe_changed);
@@ -2072,7 +2023,6 @@ fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
         big_arr_fn,
         OptimizerMode::On,
         EcmaTarget::Es2018,
-        StrRepr::Bytes,
         true,
     );
     assert!(speed_probe_changed);
@@ -2103,20 +2053,14 @@ fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
         sink_fn.clone(),
         OptimizerMode::On,
         EcmaTarget::Es2018,
-        StrRepr::Bytes,
         false,
     );
     assert!(
         jsast::stmt_to_string(&inline_sink_out).contains("let b = [];"),
         "InlineProbe must skip sink_boxed_array_inits_in_place"
     );
-    let (probe_sink_out, _) = optimize_jir_for_probe_tracked(
-        sink_fn,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        StrRepr::Bytes,
-        false,
-    );
+    let (probe_sink_out, _) =
+        optimize_jir_for_probe_tracked(sink_fn, OptimizerMode::On, EcmaTarget::Es2018, false);
     assert!(
         !jsast::stmt_to_string(&probe_sink_out).contains("let b = [];")
             && jsast::stmt_to_string(&probe_sink_out).contains("b = [v];"),

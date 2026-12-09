@@ -31,8 +31,7 @@ pub fn rust_entry() {
         let _ = &capture;
         log("callback-run", JsValue::erase(true));
         JsValue::erase("done")
-    })
-    .as_value();
+    });
     let result = invoke(cb, JsValue::undefined(), &[]);
     log(
         "callback-return",

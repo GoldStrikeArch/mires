@@ -17,7 +17,7 @@ function runtime(code = source, globals = { TextEncoder, TextDecoder, Uint8Array
 test('minimalShim closes over _blocks cache helpers and parses as ES2018', () => {
   for (const direct of [
     ['alloc', 'dealloc', 'realloc', 'unscale', '_put', 'copy', 'copy_nonoverlapping', 'overwrite', 'addr'],
-    ['str_bytes', 'str_len', 'bytes_str'],
+    ['bstr_bytes', 'bstr_of', 'fstr_out'],
   ]) {
     const extracted = minimalShim([], source, { direct });
     parse(extracted.source, { ecmaVersion: 2018 });
@@ -106,10 +106,12 @@ test('standalone jsc CLI runs runtime/shim.js UTF-8 and heap ops without TextEnc
     eq(typeof TextEncoder, 'undefined', 'no TextEncoder');
     eq(typeof TextDecoder, 'undefined', 'no TextDecoder');
     for (const s of ['', '\\ufeff[]', 'Grüße 世界 😀', 'a'.repeat(128), 'é'.repeat(5000), '\\ud800x']) {
-      const r = rt.str_bytes(s);
-      eq(rt.str_len(s), r.$l, 'str_len');
+      const bs = rt.bstr_in(s);
+      const r = rt.bstr_bytes(bs);
+      eq(bs.length, r.$l, 'bstr len');
       const want = s.replace(/\\ud800/g, '\\ufffd');
-      eq(rt.bytes_str(r.$b, r.$o, r.$l), want, 'roundtrip');
+      eq(rt.bstr_out(rt.bstr_of(r.$b, r.$o, r.$l)), want, 'bstr roundtrip');
+      eq(rt.fstr_out(r), want, 'fstr roundtrip');
     }
     const p = rt.alloc(16, 4);
     const u = rt.unscale(p, 4);
@@ -132,7 +134,7 @@ test('shim hot-path microbenchmarks (printed, not asserted)', () => {
     const p = rt.unscale(rt.alloc(64, 4), 4);
     const s = { x: 1, y: 2, z: 3 };
     const s32 = 'application/json; charset=utf-8!';
-    const b32 = rt.str_bytes(s32).$b;
+    const b32 = rt.bstr_bytes(s32).$b;
     const bench = (fn, iters) => {
       for (let i = 0; i < 5000; i++) fn(i);
       const t0 = now();
@@ -142,8 +144,8 @@ test('shim hot-path microbenchmarks (printed, not asserted)', () => {
     return [
       { op: '_heap_block (cached)', timing: bench(() => rt._heap_block(p.$b), 1000000) },
       { op: 'overwrite struct', timing: bench((i) => rt.overwrite(s, { x: i, y: i + 1, z: i + 2 }), 200000) },
-      { op: '_utf8 32B ASCII', timing: bench(() => rt._utf8(s32), 100000) },
-      { op: 'bytes_str 32B ASCII', timing: bench(() => rt.bytes_str(b32, 0, 32), 100000) },
+      { op: 'bstr_bytes 32B ASCII', timing: bench(() => rt.bstr_bytes(s32), 100000) },
+      { op: 'bstr_of 32B ASCII', timing: bench(() => rt.bstr_of(b32, 0, 32), 100000) },
     ];
   })()`, context);
   console.log('# shim hot-path timing (in-realm)');

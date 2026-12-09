@@ -11,7 +11,7 @@ use rustc_span::{Span, Symbol};
 
 use mires_marker_abi::block::PREFIX as BLOCK_PREFIX;
 use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
-use rcgjs_object::ident::{is_plain_ident, sanitize_ident, write_js_string};
+use rcgjs_object::ident::{is_plain_ident, sanitize_ident};
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{CallerLocation, OriginKind, SourceFact, SourceFactId};
@@ -19,14 +19,13 @@ use rcgjs_object::jir::semantic::{
     BasicBlock, BlockId, Call, CallSemantic, Callee, ConstTree, Constant, DirectItemRef, DropGlue,
     HostPayload, Operand, OperandKind, StandardOperation, Terminator, Unwind,
 };
-use rcgjs_object::opts::StrRepr;
 
 use super::mir::{block_id, unwind_action};
 use super::origins::resolve_caller_location_span;
 use super::FnEncoder;
 use crate::cgu::CguCx;
 use crate::descriptor::{Descriptor, Root, PREFIX as EXTERN_PREFIX};
-use crate::item::{ItemKind, JsItem, JsName, Linkage};
+use crate::item::{ItemKind, JsItem, JsName, Linkage, SynthesizedItem};
 use crate::jir::types::{definition_id, type_name};
 use crate::unwind_check::{is_sysroot_build, is_sysroot_crate};
 use crate::value::typing_env;
@@ -50,18 +49,13 @@ impl PendingExternImport {
     pub(super) fn intern_into(self, cgu: &mut CguCx<'_>) {
         let Self { name, head, source } = self;
         cgu.intern(name.clone(), || {
-            let local = name.as_str();
-            let mut js = if head == local {
-                format!("import {{ {head} }} from ")
-            } else {
-                format!("import {{ {head} as {local} }} from ")
-            };
-            write_js_string(&mut js, &source, StrRepr::Bytes);
-            js.push_str(";\n");
-            JsItem::new_raw(
+            JsItem::new_synthesized(
                 name.clone(),
                 ItemKind::Import,
-                js,
+                SynthesizedItem::ExternImport {
+                    exported_name: head,
+                    module: source.clone(),
+                },
                 BTreeSet::new(),
                 Vec::new(),
                 Linkage::fixed(name.clone()),

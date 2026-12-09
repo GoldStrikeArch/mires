@@ -86,8 +86,8 @@ pub struct BoundaryCx<'a> {
 
 impl BoundaryCx<'_> {
     #[inline]
-    pub(super) fn converts_str_refs(&self) -> bool {
-        self.str_repr != crate::lower::StrWireRepr::Utf16
+    pub(super) const fn converts_str_refs(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -99,7 +99,6 @@ impl BoundaryCx<'_> {
             crate::lower::StrWireRepr::Bytes => {
                 HostStrExpr::from_host(expr).encode_to_bytes().into_expr()
             }
-            crate::lower::StrWireRepr::Utf16 => expr,
         }
     }
 
@@ -112,7 +111,6 @@ impl BoundaryCx<'_> {
             crate::lower::StrWireRepr::Bytes => {
                 ByteStrExpr::from_bytes(expr).decode_to_host().into_expr()
             }
-            crate::lower::StrWireRepr::Utf16 => expr,
         }
     }
 }
@@ -529,11 +527,15 @@ fn prepend_helpers(pool: FinalizedMarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt
 /// Whether a JS caller value of Rust type `ty` requires marshaling into Rust's representation.
 #[cfg(test)]
 pub fn needs_js_to_rust(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(cx, ty, ConvertMode::export_in(false, false))
+    needs_conversion(
+        cx,
+        ty,
+        ConvertMode::export_in(cx.converts_str_refs(), false),
+    )
 }
 
 /// Whether a Rust value of type `ty` requires marshaling into a JS value for JS callers.
 #[cfg(test)]
 pub fn needs_rust_to_js(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(cx, ty, ConvertMode::export_out(false))
+    needs_conversion(cx, ty, ConvertMode::export_out(cx.converts_str_refs()))
 }

@@ -419,7 +419,7 @@ impl_into_js_callback!(
 /// The closure may return either `()` (producing JavaScript `undefined`) or any [`HostValue`]
 /// (erased via [`JsValue::erase`]).
 ///
-/// The callback has the same host-owned capture contract as [`callback0`]: its capture
+/// The callback has the same host-owned capture contract as `callback0`: its capture
 /// environment is transferred to the host for the rest of the JavaScript realm, and captured Rust
 /// destructors are intentionally not run.
 #[must_use]

@@ -140,8 +140,8 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
                     if let Some(helper) = ast_util::rt_shim_member(callee) {
                         match helper {
                             ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
-                            ShimHelper::BytesStr => self.flags.set(FnOptPresence::RT_BYTES_STR),
-                            ShimHelper::StrBytes | ShimHelper::StrLen => {
+                            ShimHelper::BstrOf => self.flags.set(FnOptPresence::RT_BYTES_STR),
+                            ShimHelper::BstrBytes => {
                                 self.flags.set(FnOptPresence::RT_STR_VIEW);
                             }
                             ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
@@ -164,10 +164,12 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
                     walk_expr(self, expr);
                 }
                 Expr::Member(obj, prop) => {
-                    if matches!(obj.as_ref(), Expr::Ident(_))
-                        && (prop == ptr::BUF || prop == ptr::OFF)
-                    {
-                        self.flags.set(FnOptPresence::SLOT_PROP_READ);
+                    if matches!(obj.as_ref(), Expr::Ident(_)) {
+                        if prop == ptr::BUF || prop == ptr::OFF {
+                            self.flags.set(FnOptPresence::SLOT_PROP_READ);
+                        } else if prop == "length" {
+                            self.flags.set(FnOptPresence::RT_STR_VIEW);
+                        }
                     }
                     self.visit_expr(obj);
                 }

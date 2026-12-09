@@ -130,6 +130,78 @@ impl Builder {
             "spawning threads is not supported on JavaScript targets",
         ))
     }
+
+    /// Spawns a new scoped thread — always returns [`io::ErrorKind::Unsupported`] on JS.
+    pub fn spawn_scoped<'scope, 'env, F, T>(
+        self,
+        _scope: &'scope Scope<'scope, 'env>,
+        _f: F,
+    ) -> io::Result<ScopedJoinHandle<'scope, T>>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        Err(io::Error::unsupported(
+            "spawning threads is not supported on JavaScript targets",
+        ))
+    }
+}
+
+/// A scope to spawn scoped threads in (single-threaded stub matching `wasm32-unknown-unknown`).
+#[derive(Debug)]
+pub struct Scope<'scope, 'env: 'scope> {
+    _scope: PhantomData<&'scope mut &'scope ()>,
+    _env: PhantomData<&'env mut &'env ()>,
+}
+
+impl<'scope, 'env> Scope<'scope, 'env> {
+    /// Spawns a new thread within a scope — panics with unsupported error on JS.
+    pub fn spawn<F, T>(&'scope self, f: F) -> ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        Builder::new()
+            .spawn_scoped(self, f)
+            .expect("failed to spawn thread")
+    }
+}
+
+/// An owned permission to join on a scoped thread (cannot be created on single-threaded JS).
+#[derive(Debug)]
+pub struct ScopedJoinHandle<'scope, T> {
+    _marker: PhantomData<(&'scope (), T)>,
+}
+
+impl<'scope, T> ScopedJoinHandle<'scope, T> {
+    /// Extracts a handle to the underlying thread.
+    #[must_use]
+    pub fn thread(&self) -> &Thread {
+        unreachable!("ScopedJoinHandle cannot be constructed on single-threaded JavaScript")
+    }
+
+    /// Waits for the associated thread to finish.
+    pub fn join(self) -> Result<T> {
+        unreachable!("ScopedJoinHandle cannot be constructed on single-threaded JavaScript")
+    }
+
+    /// Checks if the associated thread has finished running.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        unreachable!("ScopedJoinHandle cannot be constructed on single-threaded JavaScript")
+    }
+}
+
+/// Creates a scope for spawning scoped threads.
+pub fn scope<'env, F, T>(f: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+{
+    let scope = Scope {
+        _scope: PhantomData,
+        _env: PhantomData,
+    };
+    f(&scope)
 }
 
 /// Spawns a new thread — panics with unsupported error matching `wasm32-unknown-unknown`.

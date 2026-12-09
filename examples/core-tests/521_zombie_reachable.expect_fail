@@ -1,4 +1,4 @@
-examples/tests/zombie_reachable.rs:
+examples/core-tests/521_zombie_reachable.rs:
 ptr_mask
 cannot cast a pointer to `Pair` into a pointer to `Triple`
 in `repack`

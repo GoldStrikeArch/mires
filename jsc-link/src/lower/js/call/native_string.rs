@@ -154,10 +154,9 @@ impl JsCx<'_> {
                 if let Some(c) = self.const_scalar_u128(*ch_v) {
                     if let Some(ch) = u32::try_from(c).ok().and_then(char::from_u32) {
                         let mut buf = [0u8; 4];
-                        let piece = crate::lower::bstr::literal_for(
-                            ch.encode_utf8(&mut buf),
-                            self.bstr_enabled() || self.heap().native_string_enabled,
-                        );
+                        let piece =
+                            crate::lower::bstr::ByteStrExpr::literal(ch.encode_utf8(&mut buf))
+                                .into_expr();
                         return Ok(Some(Lowered::Done(vec![jsast::expr_stmt(
                             jsast::compound_assign(
                                 jsast::CompoundOp::Add,
@@ -763,7 +762,7 @@ mod tests {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&heap),
             nested_clone: NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func

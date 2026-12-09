@@ -75,7 +75,7 @@ impl<'a> JsCx<'a> {
 
     /// `s.as_bytes()` (`ptr.rs::str_to_bytes`).
     ///
-    /// When folding `__rt.bytes_str(buf, off, len)` straight back into a byte slice, wrap it in
+    /// When folding `__rt.bstr_of(buf, off, len)` straight back into a byte slice, wrap it in
     /// `__rt.byte_slice_ref(...)` so a fresh 1-byte heap allocation (`Box::<str>::from`) commits
     /// `block.fresh = false` before any downstream `__rt.unscale_scalar` (e.g. `is_ascii::runtime`).
     pub fn str_to_bytes(&self, string: Expr) -> Expr {
@@ -84,7 +84,7 @@ impl<'a> JsCx<'a> {
 
     fn str_to_bytes_slice(&self, string: Expr) -> FatSliceExpr {
         let (pre, tail) = peel_seq(string);
-        match bytes_str_args(tail) {
+        match bstr_of_args(tail) {
             Ok((buf, off, len)) => {
                 let slice = FatSliceExpr::new(buf, off, len);
                 let slice = if self.needs_byte_slice_ref() {
@@ -95,7 +95,7 @@ impl<'a> JsCx<'a> {
                 FatSliceExpr::from_expr(sequenced_vec(pre, slice.into_expr()))
             }
             Err(tail) => FatSliceExpr::from_expr(shim_call(
-                ShimHelper::StrBytes,
+                ShimHelper::BstrBytes,
                 vec![sequenced_vec(pre, tail)],
             )),
         }
@@ -116,7 +116,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn str_to_bytes_mut_slice(&self, string: Expr) -> FatSliceExpr {
-        FatSliceExpr::from_expr(shim_call(ShimHelper::StrBytesMut, vec![string]))
+        FatSliceExpr::from_expr(shim_call(ShimHelper::BstrBytesMut, vec![string]))
     }
 
     /// `str::from_utf8_unchecked(v)` (`ptr.rs::bytes_to_str`).
@@ -124,15 +124,13 @@ impl<'a> JsCx<'a> {
         FatSliceExpr::from_expr(bytes).into_str(self)
     }
 
-    /// `__rt.str_len(s)` (`ptr.rs::str_len`).
+    /// Byte length of a `ByteStr` (`s.length`, folding constant byte-string literals and
+    /// `__rt.bstr_of(buf, off, len)` directly).
     pub fn str_len(&self, string: Expr) -> Expr {
         let (mut pre, tail) = peel_seq(string);
         match tail {
-            Expr::Str(s) => sequenced_vec(
-                pre,
-                jsast::num(crate::lower::bstr::literal_len_for(&s, self.bstr_enabled()) as f64),
-            ),
-            other => match bytes_str_args(other) {
+            Expr::Str(s) => sequenced_vec(pre, jsast::num(s.chars().count() as f64)),
+            other => match bstr_of_args(other) {
                 Ok((buf, off, len)) => {
                     if !jsast::is_droppable(&buf) {
                         pre.push(buf);
@@ -142,13 +140,13 @@ impl<'a> JsCx<'a> {
                     }
                     sequenced_vec(pre, len)
                 }
-                Err(tail) => shim_call(ShimHelper::StrLen, vec![sequenced_vec(pre, tail)]),
+                Err(tail) => jsast::member(sequenced_vec(pre, tail), "length"),
             },
         }
     }
 
-    /// The length of a fat slice (`ptr.rs::slice_len`): `slice.len`, except over a `&str`'s byte
-    /// view, where `__rt.str_bytes(s).len` is `__rt.str_len(s)`. `str::len` is
+    /// The length of a fat slice (`ptr.rs::slice_len`): `slice.$l`, except over a `&str`'s byte
+    /// view, where `__rt.bstr_bytes(s).$l` is `s.length`. `str::len` is
     /// `self.as_bytes().len()`, and a length needs no bytes.
     pub fn slice_len(&self, slice: Expr) -> Expr {
         let (pre, tail) = peel_seq(slice);
@@ -177,7 +175,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        match str_bytes_operand(tail) {
+        match bstr_bytes_operand(tail) {
             Ok(string) => self.str_len(sequenced_vec(pre, string)),
             Err(Expr::Object(entries)) if jsast::folds_property(&entries, LEN) => {
                 sequenced_vec(pre, ptr::slot_len(Expr::Object(entries)))
@@ -343,8 +341,8 @@ impl<'a> JsCx<'a> {
     }
 }
 
-/// If `expr` is `__rt.bytes_str(b, o, l)`, returns `Ok((b, o, l))`.
-pub(in super::super) fn bytes_str_args(expr: Expr) -> Result<(Expr, Expr, Expr), Expr> {
+/// If `expr` is `__rt.bstr_of(b, o, l)`, returns `Ok((b, o, l))`.
+pub(in super::super) fn bstr_of_args(expr: Expr) -> Result<(Expr, Expr, Expr), Expr> {
     match expr {
         Expr::Call(callee, mut args)
             if matches!(
@@ -354,7 +352,7 @@ pub(in super::super) fn bytes_str_args(expr: Expr) -> Result<(Expr, Expr, Expr),
                     jsast::ArgOrElem::Value(_),
                     jsast::ArgOrElem::Value(_)
                 ]
-            ) && match_shim_member(&callee) == Some(ShimHelper::BytesStr) =>
+            ) && match_shim_member(&callee) == Some(ShimHelper::BstrOf) =>
         {
             let len = args
                 .pop()
@@ -374,14 +372,12 @@ pub(in super::super) fn bytes_str_args(expr: Expr) -> Result<(Expr, Expr, Expr),
     }
 }
 
-/// The string a `__rt.str_bytes(s)` call encodes, or the expression back when it is anything else
-/// (`ptr.rs::str_bytes_operand`). `str_bytes` has no effect a program can observe, so a consumer
-/// that needs only what the string itself answers may drop the call.
-fn str_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
+/// The string a `__rt.bstr_bytes(s)` call views, or the expression back when it is anything else.
+fn bstr_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
     match expr {
         Expr::Call(callee, mut args)
             if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
-                && match_shim_member(&callee) == Some(ShimHelper::StrBytes) =>
+                && match_shim_member(&callee) == Some(ShimHelper::BstrBytes) =>
         {
             Ok(args
                 .pop()

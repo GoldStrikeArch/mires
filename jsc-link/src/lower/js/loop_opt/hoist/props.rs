@@ -432,7 +432,6 @@ pub(super) fn is_non_null_rt_helper(helper: ShimHelper) -> bool {
         helper,
         ShimHelper::Sfp
             | ShimHelper::BstrBytes
-            | ShimHelper::StrBytes
             | ShimHelper::UnwindowSlice
             | ShimHelper::Scale
             | ShimHelper::ScaleScalar

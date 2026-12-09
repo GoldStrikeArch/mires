@@ -14,7 +14,7 @@ pub mod plan_api;
 pub use jsc_runtime::runtime_emit;
 pub(crate) use jsc_runtime::{rt_helper, runtime_shim};
 
-/// The `js!{}` block and `#[js_extern]` descriptor formats, shared via `mires-marker-abi`.
+/// The `js!{}` block and `js_bindings!` descriptor formats, shared via `mires-marker-abi`.
 pub(crate) use mires_marker_abi::{block, descriptor};
 
 mod analysis;
@@ -28,7 +28,6 @@ mod profile;
 mod report;
 
 /// The shared wire and consumer modules, re-exported under canonical internal names.
-pub(crate) use mires_jir_ssa::lane_report;
 pub(crate) use mires_jsast::{dts, jsast, minify, ptr, sourcemap};
 pub(crate) use rcgjs_object::{item, jslex, manifest, opts};
 pub(crate) mod jir {

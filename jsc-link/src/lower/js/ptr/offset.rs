@@ -736,7 +736,7 @@ impl<'a> JsCx<'a> {
                 } else {
                     let (setup, data) = self.reread(data, &[BUF, OFF]);
                     let decoded = shim_call(
-                        ShimHelper::BytesStr,
+                        ShimHelper::BstrOf,
                         vec![ptr::slot_buf(data.clone()), ptr::slot_off(data), meta],
                     );
                     Ok(sequenced(setup, decoded))

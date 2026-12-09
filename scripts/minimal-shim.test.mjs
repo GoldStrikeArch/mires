@@ -71,7 +71,7 @@ test("manifest publication distinguishes application hooks from canonical helper
   const publish = (source, requirement, flags = []) => {
     writeFileSync(path.join(directory, "program.js"), source);
     writeFileSync(manifestPath, JSON.stringify({
-      schema: 2, object_format: 34, jir_schema: 31,
+      schema: 2, object_format: 35, jir_schema: 32,
       semantic_policy: "faithful", syntax_ceiling: "2018",
       entries: { program: { role: "main", program: "program.js", roots: { entry: "rust:entry" } } },
       artifacts: { "program.js": {
@@ -242,27 +242,26 @@ test("dealloc skips _addrHeap WeakMap lookup when no heap address was minted", (
   assert.equal(rt.addr(p3, 1), a2);
 });
 
-test("minimalShim isolates _ASCII_CHUNK subslice state cleanly in classic and module modes", async () => {
+test("minimalShim isolates _bstr_memo and _bstr_sub_reset subslice state cleanly in classic and module modes", async () => {
   const { parse } = await import("acorn");
   const fullShim = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
 
   for (const mod of [false, true]) {
-    const bytesOnly = minimalShim(["__rt.bytes_str(b, 0, n);"], fullShim, { module: mod });
-    assert.ok(bytesOnly.names.includes("_ASCII_CHUNK"));
-    assert.ok(!bytesOnly.names.includes("_str_memo"));
-    assert.ok(!bytesOnly.names.includes("str_bytes"));
-    parse(bytesOnly.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+    const bstrOfOnly = minimalShim(["__rt.bstr_of(b, 0, n);"], fullShim, { module: mod });
+    assert.ok(bstrOfOnly.names.includes("_bstr_memo"));
+    assert.ok(bstrOfOnly.names.includes("_bstr_sub_reset"));
+    assert.ok(!bstrOfOnly.names.includes("bstr_bytes"));
+    parse(bstrOfOnly.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
 
-    const lenOnly = minimalShim(["__rt.str_len(s);"], fullShim, { module: mod });
-    assert.ok(lenOnly.names.includes("_ASCII_CHUNK"));
-    assert.ok(lenOnly.names.includes("_str_memo"));
-    assert.ok(!lenOnly.names.includes("bytes_str"));
-    assert.ok(!lenOnly.names.includes("str_bytes"));
-    parse(lenOnly.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+    const utf8Only = minimalShim(["__rt.bstr_utf8_bytes(s);"], fullShim, { module: mod });
+    assert.ok(utf8Only.names.includes("_bstr_memo"));
+    assert.ok(!utf8Only.names.includes("_bstr_sub_reset"));
+    assert.ok(!utf8Only.names.includes("bstr_bytes"));
+    parse(utf8Only.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
   }
 
   const combined = minimalShim(
-    ["__rt.str_bytes(s); __rt.bytes_str(b, 0, n); __rt.str_len(s);"],
+    ["__rt.bstr_bytes(s); __rt.bstr_of(b, 0, n);"],
     fullShim,
     { module: true },
   );
@@ -270,13 +269,13 @@ test("minimalShim isolates _ASCII_CHUNK subslice state cleanly in classic and mo
   const mod = await import(
     `data:text/javascript;base64,${Buffer.from(combined.source).toString("base64")}`
   );
-  const src = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  const rec = mod.str_bytes(src);
-  const sub = mod.bytes_str(rec.$b, 5, 22);
-  assert.equal(sub, src.slice(5, 27));
-  assert.equal(mod.str_bytes(sub).$b, rec.$b);
-  assert.equal(mod.str_bytes(sub).$o, 5);
-  assert.equal(mod.str_len(sub), 22);
+  const src = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(2);
+  const rec = mod.bstr_bytes(src);
+  const sub = mod.bstr_of(rec.$b, 5, 70);
+  assert.equal(sub, src.slice(5, 75));
+  assert.equal(mod.bstr_bytes(sub).$b, rec.$b);
+  assert.equal(mod.bstr_bytes(sub).$o, 5);
+  assert.equal(sub.length, 70);
 });
 
 test("referencedMembers and module rewriting ignore strings, template text, comments, and regexes", () => {
@@ -359,7 +358,7 @@ test("minimalShim isolates bstr and _byte_store helpers without leaking unrelate
     parse(units.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
 
     const bstrIn = minimalShim(["__rt.bstr_in(s);"], fullShim, { module: mod });
-    for (const forbidden of ["bytes_str", "_ASCII_CHUNK", "_decoder"]) {
+    for (const forbidden of ["fstr_out", "_decoder"]) {
       assert.equal(bstrIn.names.includes(forbidden), false, `bstr_in pulled ${forbidden}`);
     }
     parse(bstrIn.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
@@ -373,7 +372,7 @@ test("minimalShim isolates bstr and _byte_store helpers without leaking unrelate
     parse(bstrUtf8.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
 
     const bstrOf = minimalShim(["__rt.bstr_of(b, 0, n);"], fullShim, { module: mod });
-    for (const forbidden of ["bytes_str", "_ASCII_CHUNK", "_decoder"]) {
+    for (const forbidden of ["fstr_out", "_decoder"]) {
       assert.equal(bstrOf.names.includes(forbidden), false, `bstr_of pulled ${forbidden}`);
     }
     assert.equal(bstrOf.source.includes("_bstr_buf_from"), false);

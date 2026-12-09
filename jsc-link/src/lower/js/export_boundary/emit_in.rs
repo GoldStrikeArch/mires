@@ -318,14 +318,10 @@ impl MarshalEmitter<'_, '_> {
 
         let (vec_key, vec_ty_opt, str_extras) =
             string_vec_field(self.cx.table, self.cx.interns, str_ty);
-        let bytes_call = if self.cx.str_repr.is_bytes() {
-            rt_call(
-                ShimHelper::BstrBytesMut,
-                vec![HostStrExpr::from_host(expr).encode_to_bytes().into_expr()],
-            )
-        } else {
-            rt_call(ShimHelper::StrBytesMut, vec![expr])
-        };
+        let bytes_call = rt_call(
+            ShimHelper::BstrBytesMut,
+            vec![HostStrExpr::from_host(expr).encode_to_bytes().into_expr()],
+        );
 
         let use_native_vec = self.cx.heap.native_vec_enabled
             && vec_ty_opt.is_none_or(|vt| {
@@ -338,19 +334,14 @@ impl MarshalEmitter<'_, '_> {
         let b_name = self.fresh("b");
         let b_id = jsast::id(b_name.clone());
         let vec_expr = if use_native_vec {
-            let buf_expr = if self.cx.str_repr.is_bytes() {
-                // `bstr_bytes_mut` already returns a fresh `Uint8Array`.
-                ptr::slot_buf(b_id.clone())
-            } else {
-                // `str_bytes_mut` returns a fresh plain JS `Array`; native `Vec<u8>` uses `Uint8Array`.
-                TypedArrayKind::U8.new_expr(ptr::slot_buf(b_id.clone()))
-            };
+            // `bstr_bytes_mut` already returns a fresh `Uint8Array`.
+            let buf_expr = ptr::slot_buf(b_id.clone());
             jsast::object_of(vec![("buf", buf_expr), ("len", ptr::slot_len(b_id))])
         } else {
             let layout =
                 raw_vec_layout(self.cx.table, self.cx.interns, vec_ty_opt.unwrap_or(str_ty));
             let len_expr = ptr::slot_len(b_id.clone());
-            let buf_expr = if self.cx.str_repr.is_bytes() && !self.cx.heap.typed_heap_enabled {
+            let buf_expr = if !self.cx.heap.typed_heap_enabled {
                 // RawVec debug `realloc` sets `active.length`, which requires a plain JS `Array`.
                 jsast::method_call(jsast::id("Array"), "from", vec![ptr::slot_buf(b_id)])
             } else {
@@ -1757,7 +1748,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            str_repr: crate::lower::StrWireRepr::Utf16,
+            str_repr: crate::lower::StrWireRepr::Bytes,
         };
 
         assert!(needs_js_to_rust(&cx, custom_ev));
@@ -1833,7 +1824,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            str_repr: crate::lower::StrWireRepr::Utf16,
+            str_repr: crate::lower::StrWireRepr::Bytes,
         };
         let sig = Signature {
             arguments: vec![ev_ty],

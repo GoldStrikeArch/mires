@@ -32,8 +32,8 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
 
-/// Coordination gate flipped to `true` once all JS op lowerings consume [`PodFlatPlan`].
-pub(crate) const POD_FLAT_LOWERING_READY: bool = false;
+/// Whole-program toggle enabling homogeneous-byte POD struct flattening.
+pub(crate) const POD_FLAT_LOWERING_READY: bool = true;
 
 const MAX_POD_FLAT_BYTES: u64 = 65_536;
 const MIN_POD_FLAT_ROOT_BYTES: u64 = 2;
@@ -57,13 +57,6 @@ impl PodFlatElem {
         matches!(self, Self::I8)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "TypedArray constructor helper consumed by PodFlat JS op lowering (Worker B2)"
-        )
-    )]
     pub const fn ta_ctor(self) -> &'static str {
         match self {
             Self::U8 => "Uint8Array",
@@ -841,6 +834,15 @@ fn audit_live_calls_and_static_paths<F: Borrow<Func>, V>(
                     };
                     for op in block.all_ops() {
                         match &op.kind {
+                            OpKind::Cast { from, to, .. } if from != to => {
+                                disqualify_custom_dst_unsizing(
+                                    *from,
+                                    *to,
+                                    &interns.types,
+                                    global,
+                                    disqualified,
+                                );
+                            }
                             OpKind::Const(tree) => {
                                 audit_const_tree_static_paths(
                                     tree,
@@ -889,6 +891,77 @@ fn audit_live_calls_and_static_paths<F: Borrow<Func>, V>(
                             _ => {}
                         }
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn disqualify_custom_dst_unsizing(
+    from: TypeId,
+    to: TypeId,
+    local_table: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    disqualified: &mut BTreeSet<TypeId>,
+) {
+    let mut stack = vec![(from, to)];
+    let mut seen: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+    while let Some((cur_from, cur_to)) = stack.pop() {
+        let from_p = peel_global(cur_from, global);
+        let to_p = peel_global(cur_to, global);
+        if from_p == to_p || !seen.insert((from_p, to_p)) {
+            continue;
+        }
+        let (Some(from_desc), Some(to_desc)) = (
+            lookup_desc(from_p, local_table, global),
+            lookup_desc(to_p, local_table, global),
+        ) else {
+            continue;
+        };
+        let to_is_unsized_aggregate = (!to_desc.layout.is_sized()
+            || to_desc.js.unsized_tail.is_some())
+            && matches!(
+                to_desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+            );
+        if to_is_unsized_aggregate {
+            disqualified.insert(cur_from);
+            disqualified.insert(from_p);
+        }
+        match (&from_desc.kind, &to_desc.kind) {
+            (
+                TypeKind::Reference { pointee: fp, .. } | TypeKind::RawPointer { pointee: fp, .. },
+                TypeKind::Reference { pointee: tp, .. } | TypeKind::RawPointer { pointee: tp, .. },
+            ) => {
+                stack.push((*fp, *tp));
+            }
+            (
+                TypeKind::Array { element: fe, .. } | TypeKind::Slice(fe),
+                TypeKind::Array { element: te, .. } | TypeKind::Slice(te),
+            ) => {
+                stack.push((*fe, *te));
+            }
+            (
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields: ff, .. },
+                    ..
+                },
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields: tf, .. },
+                    ..
+                },
+            ) if ff.len() == tf.len() => {
+                for (f, t) in ff.iter().zip(tf.iter()) {
+                    stack.push((f.ty, t.ty));
+                }
+            }
+            (TypeKind::Tuple(ff), TypeKind::Tuple(tf)) if ff.len() == tf.len() => {
+                for (&f, &t) in ff.iter().zip(tf.iter()) {
+                    stack.push((f, t));
                 }
             }
             _ => {}
@@ -1483,7 +1556,6 @@ mod tests {
             body,
             OriginTable::empty(rcgjs_object::jir::StrId(0)),
             interns,
-            crate::opts::StrRepr::Bytes,
         );
         let item = LinkItem {
             name: js_name.clone(),
@@ -1494,7 +1566,7 @@ mod tests {
             linkage,
             debug_path: name.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2023,7 +2095,6 @@ mod tests {
             static_body,
             OriginTable::empty(rcgjs_object::jir::StrId(0)),
             interns.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         let static_item = LinkItem {
             name: static_name.clone(),
@@ -2034,7 +2105,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: "MY_STATIC".to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2182,7 +2253,6 @@ mod tests {
             vt_body,
             OriginTable::empty(rcgjs_object::jir::StrId(0)),
             interns.clone(),
-            crate::opts::StrRepr::Bytes,
         );
         let vt_item = LinkItem {
             name: vt_name.clone(),
@@ -2193,7 +2263,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: "vt".to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),

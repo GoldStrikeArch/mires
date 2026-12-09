@@ -339,10 +339,6 @@ llvm_wasm32_skip_reason() {
 		printf 'uses-mires-js'
 		return 1
 	fi
-	if grep -qE 'JsStr|sb_new|sb_push|sb_take' "$src"; then
-		printf 'uses-js-str-builder'
-		return 1
-	fi
 	if grep -q 'host_throw' "$src"; then
 		printf 'uses-host-throw'
 		return 1

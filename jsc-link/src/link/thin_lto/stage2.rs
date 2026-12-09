@@ -56,7 +56,6 @@ use super::stage1::{solve_stage1, ThinLtoPartitionSlice, ThinLtoPlan};
 pub(crate) enum ThinLtoItemOutcome {
     Applied {
         class: ItemClass,
-        bytes_baseline: usize,
         bytes_jir: usize,
         bytes_min: usize,
         refs_changed: bool,
@@ -66,7 +65,6 @@ pub(crate) enum ThinLtoItemOutcome {
     },
     Declined {
         class: ItemClass,
-        bytes_baseline: usize,
         decline: Decline,
         refs_equal: bool,
     },
@@ -206,7 +204,6 @@ pub(crate) fn run_thin_lto(
         unreachable!("invariant: ThinLTO Stage 1 always constructs GlobalPlan::ThinLto");
     };
 
-    let only: BTreeSet<&str> = opts.link.lane_only.iter().map(String::as_str).collect();
     let partitions: Vec<PartitionWork> = plan
         .slices
         .values()
@@ -215,10 +212,9 @@ pub(crate) fn run_thin_lto(
                 .items
                 .iter()
                 .filter(|name| {
-                    (only.is_empty() || only.contains(name.as_str()))
-                        && table
-                            .get(*name)
-                            .is_some_and(|item| is_offered_item(item, opts))
+                    table
+                        .get(*name)
+                        .is_some_and(|item| is_offered_item(item, opts))
                 })
                 .cloned()
                 .collect();
@@ -251,7 +247,6 @@ pub(crate) fn run_thin_lto(
         &spliced.outcomes,
         std::mem::take(&mut spliced.hit_extra_refs),
         opts,
-        &only,
     );
 
     let mut inline_stats = InlineStats::default();
@@ -277,7 +272,6 @@ pub(crate) fn run_thin_lto(
                     &mut extra_miss_offered,
                     &plan,
                     opts,
-                    &only,
                 )
             });
 
@@ -530,7 +524,6 @@ fn splice_hit_partitions(
                         continue;
                     };
                     let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-                    let bytes_baseline = item.js.len();
                     let bytes_jir = item_cache.js.len();
                     let refs_set: BTreeSet<JsName> = item_cache.refs.into_iter().collect();
                     for r in &refs_set {
@@ -550,7 +543,6 @@ fn splice_hit_partitions(
                         item_cache.name,
                         ThinLtoItemOutcome::Applied {
                             class,
-                            bytes_baseline,
                             bytes_jir,
                             bytes_min: 0,
                             refs_changed: item_cache.refs_changed,
@@ -582,7 +574,7 @@ fn splice_hit_partitions(
                                 linkage: Linkage::internal(),
                                 debug_path: synth.debug_path,
                                 crate_name: "generated".to_owned(),
-                                order: None,
+                                synthesized: None,
                                 map: synth.map,
                                 dts: None,
                                 optimization: Default::default(),
@@ -607,7 +599,6 @@ fn collect_extra_hit_misses(
     outcomes: &BTreeMap<JsName, ThinLtoItemOutcome>,
     hit_extra_refs: Vec<JsName>,
     opts: &Opts,
-    only: &BTreeSet<&str>,
 ) -> Vec<JsName> {
     let mut extra_miss_offered: Vec<JsName> = Vec::new();
     let mut extra_queue: VecDeque<JsName> = hit_extra_refs
@@ -617,10 +608,7 @@ fn collect_extra_hit_misses(
     while let Some(name) = extra_queue.pop_front() {
         reachable.push(name.clone());
         if let Some(item) = table.get(&name) {
-            if (only.is_empty() || only.contains(name.as_str()))
-                && is_offered_item(item, opts)
-                && !outcomes.contains_key(&name)
-            {
+            if is_offered_item(item, opts) && !outcomes.contains_key(&name) {
                 extra_miss_offered.push(name.clone());
             }
             for dep in &item.refs {
@@ -653,7 +641,6 @@ fn decode_for_miss_partitions(
     extra_miss_offered: &mut Vec<JsName>,
     plan: &ThinLtoPlan,
     opts: &Opts,
-    only: &BTreeSet<&str>,
 ) -> (Vec<JsName>, BTreeSet<JsName>, BTreeSet<JsName>) {
     let mut miss_offered: Vec<JsName> = Vec::new();
     let mut miss_set: BTreeSet<JsName> = BTreeSet::new();
@@ -690,10 +677,7 @@ fn decode_for_miss_partitions(
         }
         while let Some(dep) = s2_queue.pop_front() {
             if let Some(item) = table.get(&dep) {
-                if (only.is_empty() || only.contains(dep.as_str()))
-                    && is_offered_item(item, opts)
-                    && miss_set.insert(dep.clone())
-                {
+                if is_offered_item(item, opts) && miss_set.insert(dep.clone()) {
                     miss_offered.push(dep.clone());
                     extra_miss_offered.push(dep.clone());
                 }
@@ -814,10 +798,7 @@ fn decode_for_miss_partitions(
     let mut newly_added_offered: Vec<JsName> = Vec::new();
     while let Some(dep) = imp_deps_queue.pop_front() {
         if let Some(item) = table.get(&dep) {
-            if (only.is_empty() || only.contains(dep.as_str()))
-                && is_offered_item(item, opts)
-                && miss_set.insert(dep.clone())
-            {
+            if is_offered_item(item, opts) && miss_set.insert(dep.clone()) {
                 miss_offered.push(dep.clone());
                 extra_miss_offered.push(dep.clone());
                 newly_added_offered.push(dep.clone());
@@ -1025,7 +1006,6 @@ fn run_one_partition_phase_o(
             plan.track_panic_unwind,
             has_custom_allocator,
             &env.opts.link.roots,
-            env.opts.link.str_repr,
         );
         witnesses_recorded += pruned.witnesses_recorded;
         witnesses_failed += pruned.witnesses_failed;
@@ -1101,7 +1081,6 @@ fn run_one_partition_phase_o(
                 plan.track_panic_unwind,
                 has_custom_allocator,
                 &env.opts.link.roots,
-                env.opts.link.str_repr,
             );
             witnesses_recorded += pruned.witnesses_recorded;
             witnesses_failed += pruned.witnesses_failed;
@@ -1222,11 +1201,11 @@ fn light_interns_shell(item: &LinkItem, override_interns: Option<&Arc<Interns>>)
         linkage: item.linkage.clone(),
         debug_path: item.debug_path.clone(),
         crate_name: item.crate_name.clone(),
-        order: item.order.clone(),
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
         allocator_provider: item.allocator_provider,
+        synthesized: item.synthesized.clone(),
         jir,
     }
 }
@@ -1244,10 +1223,6 @@ fn fresh_sentinel_name(base: &str, avoid: &BTreeMap<JsName, LinkItem>) -> JsName
 /// Runs `opt::prune_invoke::run_checked` strictly over one partition's `part_funcs`, injecting
 /// conservative open-world sentinels so indirect calls, virtual calls, dynamic drops, custom
 /// allocators, and whole-program unwinding panics stay 100% sound and partition-independent.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "builds isolated partition-local prune_invoke table with exact global unwind/allocator sentinels"
-)]
 fn run_partition_prune_invoke(
     table: &BTreeMap<JsName, LinkItem>,
     part_scope: &BTreeSet<JsName>,
@@ -1256,7 +1231,6 @@ fn run_partition_prune_invoke(
     track_panic_unwind: bool,
     has_custom_allocator: bool,
     roots: &[String],
-    str_repr: crate::opts::StrRepr,
 ) -> crate::opt::prune_invoke::PruneInvokeStats {
     let mut prune_table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
     let mut prune_live: BTreeSet<JsName> = BTreeSet::new();
@@ -1294,7 +1268,7 @@ fn run_partition_prune_invoke(
             linkage: Linkage::internal(),
             debug_path: "thin_lto open fn sentinel".to_owned(),
             crate_name: "generated".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1320,7 +1294,7 @@ fn run_partition_prune_invoke(
             linkage: Linkage::internal(),
             debug_path: "thin_lto open vtable sentinel".to_owned(),
             crate_name: "generated".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1361,7 +1335,7 @@ fn run_partition_prune_invoke(
                 linkage: Linkage::internal(),
                 debug_path: "thin_lto unwinding panic sentinel".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -1372,7 +1346,6 @@ fn run_partition_prune_invoke(
                     linked_interns: None,
                     body: Box::new(body),
                     origins: None,
-                    str_repr,
                 },
             },
         );
@@ -1653,7 +1626,6 @@ fn run_partition_inline(
                 sizes: &sizes,
                 allow_std_post_repr: true,
                 profile: opts.link.profile,
-                str_repr: opts.link.str_repr,
                 call_retargets: None,
                 fat_str: env.fat_str,
             },
@@ -1878,7 +1850,7 @@ fn splice_stage3(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::num::NonZeroU64;
     use std::path::PathBuf;
@@ -1902,8 +1874,7 @@ mod tests {
     use rcgjs_object::opts::{Opts, Profile, RawOpts};
 
     use crate::diag::Sink;
-    use crate::jsast;
-    use crate::manifest::{Manifest, Mode, MANIFEST_VERSION};
+    use crate::manifest::{Manifest, MANIFEST_VERSION};
 
     const U32: TypeId = TypeId(10);
 
@@ -2066,24 +2037,17 @@ mod tests {
             },
         });
         let origins = make_origins(path_id, &body);
-        let stub = jsast::function(
-            sym.to_owned(),
-            vec!["x".to_owned()],
-            vec![jsast::ret(jsast::id("x"))],
-        );
-        let js_item = jsast::js_item_from_stmt(
+        let js_item = rcgjs_object::item::JsItem::new_jir(
             JsName::new(sym.to_owned()),
             ItemKind::Fn,
-            &stub,
+            BTreeSet::new(),
             Vec::new(),
             linkage,
             debug_path.to_owned(),
-        )
-        .with_jir(JirItem { body, origins });
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
         write_object(
-            "",
             &[js_item],
-            false,
             crate_name,
             &ObjectIdentity::default(),
             interns,
@@ -2191,28 +2155,20 @@ mod tests {
             },
         });
         let origins = make_origins(entry_path, &body);
-        let decl = jsast::function(
-            "app_entry".to_owned(),
-            vec!["x".to_owned()],
-            vec![jsast::ret(jsast::binary(
-                jsast::BinOp::Add,
-                jsast::call(jsast::id(math_sym), vec![jsast::id("x")]),
-                jsast::call(jsast::id(util_sym), vec![jsast::id("x")]),
-            ))],
-        );
-        let js_item = jsast::js_item_from_stmt(
+        let js_item = rcgjs_object::item::JsItem::new_jir(
             JsName::new("app_entry".to_owned()),
             ItemKind::Fn,
-            &decl,
+            BTreeSet::from([
+                JsName::new(math_sym.to_owned()),
+                JsName::new(util_sym.to_owned()),
+            ]),
             Vec::new(),
             Linkage::exported(JsName::new("app_entry".to_owned())),
             "crate_app::main::entry".to_owned(),
-        )
-        .with_jir(JirItem { body, origins });
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
         write_object(
-            "",
             &[js_item],
-            false,
             "crate_app",
             &ObjectIdentity::default(),
             interns,
@@ -2291,27 +2247,17 @@ mod tests {
             },
         });
         let origins = make_origins(entry_path, &body);
-        let decl = jsast::function(
-            sym.to_owned(),
-            vec!["x".to_owned()],
-            vec![jsast::ret(jsast::call(
-                jsast::id(callee_sym),
-                vec![jsast::id("x")],
-            ))],
-        );
-        let js_item = jsast::js_item_from_stmt(
+        let js_item = rcgjs_object::item::JsItem::new_jir(
             JsName::new(sym.to_owned()),
             ItemKind::Fn,
-            &decl,
+            BTreeSet::from([JsName::new(callee_sym.to_owned())]),
             Vec::new(),
             Linkage::exported(JsName::new(sym.to_owned())),
             debug_path.to_owned(),
-        )
-        .with_jir(JirItem { body, origins });
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
         write_object(
-            "",
             &[js_item],
-            false,
             crate_name,
             &ObjectIdentity::default(),
             interns,
@@ -2430,11 +2376,9 @@ mod tests {
                     leaf_o.clone(),
                 ],
                 sources: Vec::new(),
-                mode: Mode::Program {
-                    crate_type: "cdylib".to_owned(),
-                    output: Some(out_js.clone()),
-                    rlibs: Vec::new(),
-                },
+                crate_type: "cdylib".to_owned(),
+                output: Some(out_js.clone()),
+                rlibs: Vec::new(),
                 opts: release_fast_opts(cdir),
             };
             assert_eq!(crate::link::run(&manifest), 0);
@@ -2619,24 +2563,17 @@ mod tests {
             },
         });
         let origins = make_origins(path_id, &body);
-        let stub = jsast::function(
-            "big_entry".to_owned(),
-            vec!["x".to_owned()],
-            vec![jsast::ret(jsast::id("x"))],
-        );
-        let js_item = jsast::js_item_from_stmt(
+        let js_item = rcgjs_object::item::JsItem::new_jir(
             JsName::new("big_entry".to_owned()),
             ItemKind::Fn,
-            &stub,
+            BTreeSet::new(),
             Vec::new(),
             Linkage::exported(JsName::new("big_entry".to_owned())),
             "crate_big::math::add_big".to_owned(),
-        )
-        .with_jir(JirItem { body, origins });
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
         let big_bytes = write_object(
-            "",
             &[js_item],
-            false,
             "crate_big",
             &ObjectIdentity::default(),
             interns,
@@ -2675,11 +2612,9 @@ mod tests {
                 crate_name: "crate_big".to_owned(),
                 objects: vec![big_o.clone(), sib_o.clone()],
                 sources: Vec::new(),
-                mode: Mode::Program {
-                    crate_type: "cdylib".to_owned(),
-                    output: Some(out_js.clone()),
-                    rlibs: Vec::new(),
-                },
+                crate_type: "cdylib".to_owned(),
+                output: Some(out_js.clone()),
+                rlibs: Vec::new(),
                 opts: release_fast_opts(cdir),
             };
             assert_eq!(crate::link::run(&manifest), 0);

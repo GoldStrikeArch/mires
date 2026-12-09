@@ -102,13 +102,6 @@ pub enum PassGroup {
 
 impl PassGroup {
     /// Every canonical [`PassGroup`] in declaration order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "canonical registry of all toggleable optimization pass groups"
-        )
-    )]
     pub const ALL: &'static [Self] = &[
         Self::LoopOpt,
         Self::PostOpt,
@@ -579,14 +572,11 @@ pub struct ProgramPlans<'a> {
 }
 
 impl ProgramPlans<'_> {
-    /// Default plans whose `str_repr` matches `opts.str_repr` (with `fat_str` inactive).
+    /// Default plans with `StrWireRepr::Bytes` (`fat_str` inactive).
     #[cfg(test)]
     #[must_use]
-    pub fn for_opts(opts: &Opts) -> Self {
-        Self {
-            str_repr: crate::lower::StrWireRepr::from_opts(opts),
-            ..Self::default()
-        }
+    pub fn for_opts(_opts: &Opts) -> Self {
+        Self::default()
     }
 }
 
@@ -665,7 +655,7 @@ pub struct LowerEnv<'a> {
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    /// Effective runtime wire representation of shared `&str` values (`Utf16`, `Bytes`, or
+    /// Effective runtime wire representation of shared `&str` values (`Bytes` or `FatSlice`).
     /// `FatSlice`).
     pub str_repr: crate::lower::StrWireRepr,
     /// Whether emitted cleanup landing pads bracket `Drop` execution with `__rt.unwind_enter` /
@@ -1173,9 +1163,8 @@ impl<'a> LowerEnv<'a> {
             || (self.is_fat_str() && value::is_const_str_ptr(self.table, ty))
     }
 
-    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript, or
-    /// `None` when `&str` is already a plain UTF-16 JavaScript string.
-    pub(super) const fn str_host_mode(&self) -> Option<crate::lower::bstr::StrHostMode> {
+    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript.
+    pub(super) const fn str_host_mode(&self) -> crate::lower::bstr::StrHostMode {
         self.str_repr.host_mode()
     }
 
@@ -1294,30 +1283,18 @@ impl<'a> LowerEnv<'a> {
 
     /// Returns the `PodFlatLayout` for `ty` (after peeling), if `ty` is flattened to a byte
     /// TypedArray under the active [`crate::plan::pod_flat::PodFlatPlan`].
-    #[expect(
-        dead_code,
-        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
-    )]
     pub fn pod_flat_layout(&self, ty: TypeId) -> Option<&'a crate::plan::pod_flat::PodFlatLayout> {
         self.pod_flat?.get(self.table, ty)
     }
 
     /// Returns `(elem_ty, len)` when `ty` is a fixed-length Rust array OR a flattened `PodFlat`
     /// struct/tuple whose byte element type exists in `self.table`.
-    #[expect(
-        dead_code,
-        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
-    )]
     pub fn flat_array_shape(&self, ty: TypeId) -> Option<(TypeId, u64)> {
         crate::plan::pod_flat::PodFlatPlan::flat_array_shape(self.table, self.pod_flat, ty)
     }
 
     /// Returns `(signed, len)` when `ty` is a `[u8; N]`/`[i8; N]` array OR a flattened `PodFlat`
     /// struct/tuple.
-    #[expect(
-        dead_code,
-        reason = "PodFlat lowering query surface consumed by JS op lowering (Worker B2)"
-    )]
     pub fn flat_byte_shape(&self, ty: TypeId) -> Option<(bool, u64)> {
         crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(self.table, self.pod_flat, ty)
     }
@@ -2552,13 +2529,6 @@ impl<'a> JsCx<'a> {
         } else {
             IndexVec::new()
         };
-        debug_assert!(
-            plans.str_repr == crate::lower::StrWireRepr::FatSlice
-                || plans.str_repr == crate::lower::StrWireRepr::from_opts(opts),
-            "ProgramPlans::str_repr ({:?}) disagrees with opts.link.str_repr ({:?})",
-            plans.str_repr,
-            opts.link.str_repr,
-        );
         let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
         let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
         let byte_string_views = if plans.str_repr.is_bytes() && !PassGroup::BstrOpt.is_disabled() {

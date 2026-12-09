@@ -86,7 +86,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         byte_views: ByteViewPlan::ProxyFreeElideScalar,
         heap: Some(heap),
         nested_clone: NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let verified = func
@@ -584,7 +584,6 @@ fn lower_func_bstr(
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        str_repr: crate::opts::StrRepr::Bytes,
         ..crate::opts::LinkOpts::default()
     });
     let vtables = unsize::VtableIndex::new();
@@ -604,7 +603,7 @@ fn lower_func_bstr(
         byte_views,
         heap: Some(heap),
         nested_clone: NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let func_ascii = ascii.map(|a| a.for_item(&js_name));
@@ -1352,7 +1351,6 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        str_repr: crate::opts::StrRepr::Bytes,
         ..crate::opts::LinkOpts::default()
     });
     let mut plan = crate::lower::plan::Plan::default();

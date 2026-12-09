@@ -7,10 +7,6 @@ pub type Result<T = ()> = std::result::Result<T, BuildError>;
 pub enum BuildError {
     #[error("`OUT_DIR` is not set; call from a Cargo build script or set `.out_dir(...)`")]
     NoOutDir,
-    #[error(
-        "JSC_PANIC={value:?} names no build mode; leave it unset (unwind) or set it to `abort`"
-    )]
-    PanicMode { value: String },
     #[error("no Cargo manifest at {}", path.display())]
     ManifestMissing { path: PathBuf },
     #[error(

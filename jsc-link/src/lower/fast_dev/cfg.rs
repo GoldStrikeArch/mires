@@ -8,14 +8,13 @@ use rcgjs_object::jir::semantic::{
     Unwind,
 };
 use rcgjs_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind};
-use rcgjs_object::opts::StrRepr;
 
 use crate::lower::js::constant::hoisted_name;
 use crate::lower::js::value;
 
 use super::{
-    expr, format_int_lit, format_u64_bigint_lit, write_prop_key, write_quoted_str, AssertPlan,
-    Emitter, LocArg,
+    expr, format_int_lit, format_u64_bigint_lit, write_prop_key, write_quoted_bstr,
+    write_quoted_host_str, AssertPlan, Emitter, LocArg,
 };
 
 /// Returns the cleanup landing-pad block for a throwing terminator, matching
@@ -366,7 +365,7 @@ fn emit_terminator(
                     em.record_rt();
                     em.out.push_str(&inner_indent);
                     em.out.push_str("__rt.js_abort(");
-                    write_quoted_str(&mut em.out, msg, StrRepr::Utf16);
+                    write_quoted_host_str(&mut em.out, msg);
                     em.out.push_str(");\n");
                 }
                 AssertPlan::LangCall { panic_fn, loc } => {
@@ -684,11 +683,8 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     let file = em.input.interns.str(fact.file).unwrap_or("");
     let line = fact.line;
     let column = fact.col + 1;
-    let bytes = em.bstr_enabled();
-
     let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
-    if (!em.input.fat_str || keys.file_is_mut_str)
-        && (!bytes || keys.file_is_mut_str || file.is_ascii())
+    if (keys.file_is_mut_str || (!em.input.fat_str && file.is_ascii()))
         && em.summary_deps().iter().any(|d| d.as_str() == hoisted)
     {
         em.record_ref(&hoisted);
@@ -696,19 +692,11 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     }
 
     let mut file_lit = String::new();
-    if bytes {
-        let encoded = crate::lower::bstr::byte_string(file);
-        write_quoted_str(&mut file_lit, &encoded, StrRepr::Bytes);
-    } else {
-        write_quoted_str(&mut file_lit, file, em.str_repr());
-    }
+    let encoded = crate::lower::bstr::byte_string(file);
+    write_quoted_bstr(&mut file_lit, &encoded);
     let file_expr = if keys.file_is_mut_str {
         em.record_rt();
-        if bytes {
-            format!("__rt.bstr_bytes({file_lit})")
-        } else {
-            format!("__rt.str_bytes({file_lit})")
-        }
+        format!("__rt.bstr_bytes({file_lit})")
     } else {
         file_lit
     };

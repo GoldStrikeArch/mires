@@ -2117,7 +2117,7 @@ mod tests {
             linkage,
             debug_path: debug_path.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2554,7 +2554,6 @@ mod tests {
             fail_body,
             rcgjs_object::jir::OriginTable::empty(fail_path),
             std::sync::Arc::new(interns.clone()),
-            crate::opts::StrRepr::Bytes,
         );
         table.insert(
             JsName::new("core$str$slice_error_fail$h123".to_owned()),
@@ -2668,7 +2667,6 @@ mod tests {
                 body,
                 rcgjs_object::jir::OriginTable::empty(path_id),
                 std::sync::Arc::new(interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
             item
         };
@@ -3278,7 +3276,6 @@ mod tests {
                 body,
                 rcgjs_object::jir::OriginTable::empty(path_id),
                 std::sync::Arc::new(interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
             item
         };

@@ -2235,7 +2235,7 @@ mod tests {
                 byte_views: ByteViewPlan::RawByteDerefs,
                 heap: Some(&no_typed_heap),
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             let verified = func

@@ -1371,7 +1371,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),

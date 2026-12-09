@@ -1470,7 +1470,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: String::new(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1765,7 +1765,6 @@ mod tests {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             vt_interns,
-            crate::opts::StrRepr::Bytes,
         );
         vt
     }
@@ -2691,7 +2690,6 @@ mod tests {
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             vt_interns,
-            crate::opts::StrRepr::Bytes,
         );
         let (mut funcs_mismatched, mut items_mismatched) = make_state(mismatched);
         let stats_mismatched = run_with_world(

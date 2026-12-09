@@ -16,31 +16,24 @@
 //!
 //! # Object file format
 //!
-//! A codegen unit's "object file" uses [`crate::object`] (format [`FORMAT_VERSION`]): the
-//! concatenated printed JavaScript of its items — the **text section** — followed by a binary
-//! member holding the crate-scope interns (S1), the eagerly read summary index (S2), the
-//! content-addressed JIR bodies (S3), this module's baseline records (S4: zombies, debug path,
-//! source map, TypeScript signature, optimization info, allocator provider), the origin tables
-//! (S5), and the captured source texts (S7). Every item's summary stores the byte range of its
-//! JavaScript **into the text section** rather than a second copy of the text, which keeps the
-//! member small and makes splicing at link time a slice. Spans do not survive serialization (they
-//! are meaningless in another compilation session), so every zombie carries a location string
-//! rendered when it was recorded.
+//! A codegen unit's object file uses [`crate::object`] (pure binary format [`FORMAT_VERSION`]):
+//! crate-scope interns (S1), the eagerly read summary index (S2), content-addressed JIR bodies
+//! (S3), per-item metadata (S4: zombies, debug path, TypeScript signature, allocator provider,
+//! synthesized item descriptors), origin tables (S5), and captured source texts (S6). Spans do not
+//! survive serialization (they are meaningless in another compilation session), so every zombie
+//! carries a location string rendered when it was recorded.
 //!
 //! The format is versioned because postcard is not self describing: a table written in an older
 //! shape does not fail to parse, it parses into something else, and the program that comes out is
 //! wrong rather than rejected. The version turns that into a diagnostic naming the rebuild that
 //! fixes it.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::jir::codec::Codec;
 use crate::jir::hash::HashAlgorithm;
 use serde::{Deserialize, Serialize};
-
-use crate::opts::StrRepr;
 
 pub use crate::ident::JsName;
 pub use crate::jir::hash::Hash128;
@@ -51,7 +44,7 @@ pub use crate::jir::summary::{ItemSummary, SemanticKey, SummaryPayload};
 pub use crate::jir::Decline;
 pub use crate::object::{
     ChunkTarget, Header, ItemInput, ItemInputBody, ItemKind, ItemMap, Linkage, MapSegment, Object,
-    ObjectError, ObjectTables, RawObject, SourceOrder, Writer, FORMAT_VERSION,
+    ObjectError, ObjectTables, RawObject, Writer, FORMAT_VERSION,
 };
 
 /// The allocator implementation selected for a final linked artifact.
@@ -91,7 +84,7 @@ pub enum ZombieKind {
 /// duplicate resolution, so a reachable copy that owes cleanup fails the link rather than losing
 /// its destructors to a copy lowered from MIR without cleanup.
 pub const CLEANUP_LOWERING_REQUIRED: &str =
-    "requires semantic cleanup lowering; baseline fallback would discard its cleanup paths";
+    "requires semantic cleanup lowering; cleanup paths cannot be discarded";
 
 /// Something the backend could not lower, standing in the emitted JavaScript as a runtime abort.
 ///
@@ -210,26 +203,51 @@ impl OptimizationInfo {
     }
 }
 
+/// The body of a compiler-synthesized allocator shim function (`ItemKind::Alloc`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AllocShimBody {
+    /// Empty marker function (`__rust_no_alloc_shim_is_unstable`).
+    Empty,
+    /// Calls `__rt.<member>(params...)`, returning the result when `returns` is true.
+    Runtime { member: String, returns: bool },
+    /// Forwards to another allocator symbol `<callee>(params...)`.
+    Forward { callee: JsName, returns: bool },
+}
+
+/// Structured descriptor for a compiler-synthesized item that has no Rust MIR body.
+///
+/// Stored in object section S4 (`ItemMeta`) and lowered to JavaScript at link time by `jsc-link`
+/// according to the active link options (`js-minify`, `js-comments`, `js-ecma-target`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SynthesizedItem {
+    /// Allocator shim function (`ItemKind::Alloc`).
+    AllocShim {
+        params: Vec<String>,
+        body: AllocShimBody,
+    },
+    /// ES module import binding (`ItemKind::Import`) for `js_bindings!(module = "...")`.
+    ExternImport {
+        exported_name: String,
+        module: String,
+    },
+    /// Poison static for unsupported `global_asm!` (always accompanied by a zombie).
+    GlobalAsmPoison { message: String },
+}
+
 /// The content payload of a [`JsItem`] during codegen.
 ///
-/// Unifies the item's printed JavaScript text and its JIR-S state into one exhaustive enum so raw
-/// synthesized items, encoded JIR items, and declined JIR items cannot drift out of sync.
+/// Unifies synthesized items, encoded JIR-S items, and declined JIR-S items into one exhaustive
+/// enum so object serialization carries structured IR only, never pre-formatted JavaScript text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JsItemPayload {
-    /// A synthesized or raw JavaScript item (allocator shims, extern imports, global-asm poison)
-    /// with pre-formatted `js` text and no Rust JIR identity.
-    Raw { js: String },
+    /// A synthesized compiler item (allocator shim, extern import, global-asm poison) with no
+    /// Rust MIR body.
+    Synthesized(SynthesizedItem),
     /// An item carrying an encoded JIR-S body and origins, written to S3/S5.
-    /// `fallback_js` is empty for production JIR items lowered at link time and may carry baseline
-    /// JavaScript in fixtures/tests.
-    JirEncoded {
-        fallback_js: String,
-        jir: Box<JirItem>,
-    },
+    JirEncoded(Box<JirItem>),
     /// The encoder declined this item; `item` keeps its stable identity when known so direct
     /// calls and function pointers still resolve to it.
     JirDeclined {
-        fallback_js: String,
         item: Option<crate::jir::semantic::ItemId>,
         decline: Decline,
     },
@@ -237,70 +255,56 @@ pub enum JsItemPayload {
 
 impl From<JirItem> for JsItemPayload {
     fn from(jir: JirItem) -> Self {
-        Self::JirEncoded {
-            fallback_js: String::new(),
-            jir: Box::new(jir),
-        }
+        Self::JirEncoded(Box::new(jir))
     }
 }
 
 impl JsItemPayload {
-    /// Builds a raw/synthesized JavaScript item payload.
-    pub fn raw(js: String) -> Self {
-        Self::Raw { js }
+    /// Builds a synthesized item payload.
+    pub fn synthesized(item: SynthesizedItem) -> Self {
+        Self::Synthesized(item)
     }
 
-    /// Builds an encoded JIR-S payload with empty baseline fallback JavaScript.
+    /// Builds an encoded JIR-S payload.
     pub fn encoded(jir: JirItem) -> Self {
         Self::from(jir)
     }
 
-    /// Builds a declined JIR-S payload with empty baseline fallback JavaScript.
+    /// Builds a declined JIR-S payload.
     pub fn declined(item: Option<crate::jir::semantic::ItemId>, decline: Decline) -> Self {
-        Self::JirDeclined {
-            fallback_js: String::new(),
-            item,
-            decline,
-        }
-    }
-
-    /// The pre-formatted JavaScript text written to the object's text section (empty for ordinary
-    /// JIR items).
-    pub fn js(&self) -> &str {
-        match self {
-            Self::Raw { js }
-            | Self::JirEncoded {
-                fallback_js: js, ..
-            }
-            | Self::JirDeclined {
-                fallback_js: js, ..
-            } => js.as_str(),
-        }
+        Self::JirDeclined { item, decline }
     }
 
     pub fn encoded_jir(&self) -> Option<&JirItem> {
         match self {
-            Self::JirEncoded { jir, .. } => Some(jir),
-            Self::Raw { .. } | Self::JirDeclined { .. } => None,
+            Self::JirEncoded(jir) => Some(jir),
+            Self::Synthesized(_) | Self::JirDeclined { .. } => None,
+        }
+    }
+
+    pub fn synthesized_item(&self) -> Option<&SynthesizedItem> {
+        match self {
+            Self::Synthesized(synth) => Some(synth),
+            Self::JirEncoded(_) | Self::JirDeclined { .. } => None,
         }
     }
 
     pub fn item_id(&self) -> Option<crate::jir::semantic::ItemId> {
         match self {
-            Self::JirEncoded { jir, .. } => Some(jir.body.item()),
+            Self::JirEncoded(jir) => Some(jir.body.item()),
             Self::JirDeclined { item, .. } => *item,
-            Self::Raw { .. } => None,
+            Self::Synthesized(_) => None,
         }
     }
 
     pub fn to_input_body(&self) -> ItemInputBody<'_> {
         match self {
-            Self::JirEncoded { jir, .. } => ItemInputBody::Available {
+            Self::JirEncoded(jir) => ItemInputBody::Available {
                 body: &jir.body,
                 origins: &jir.origins,
             },
             Self::JirDeclined { decline, .. } => ItemInputBody::Unavailable(decline.clone()),
-            Self::Raw { .. } => ItemInputBody::Unavailable(Decline::Encode(
+            Self::Synthesized(_) => ItemInputBody::Unavailable(Decline::Encode(
                 crate::jir::decline::EncodeDecline::Synthesized,
             )),
         }
@@ -311,7 +315,7 @@ impl JsItemPayload {
 pub struct JsItem {
     pub name: JsName,
     pub kind: ItemKind,
-    /// The item's content payload (raw JS, encoded JIR-S, or declined JIR-S).
+    /// The item's content payload (synthesized descriptor, encoded JIR-S, or declined JIR-S).
     pub payload: JsItemPayload,
     /// Every identifier this item references.
     pub refs: BTreeSet<JsName>,
@@ -319,14 +323,9 @@ pub struct JsItem {
     pub linkage: Linkage,
     /// The Rust def path, for comments and for `required by` chains.
     pub debug_path: String,
-    /// Where this item has to be declared, for the kinds whose order is observable. `None` for
-    /// everything else, which is ordered by dependency and then by name. See [`SourceOrder`].
-    pub order: Option<SourceOrder>,
     /// The item's TypeScript signature, for `js-dts=on`. `Some` only for a function whose Rust
     /// signature and emitted parameter list agree; see the backend's `dts::signature`.
     pub dts: Option<crate::dts::Dts>,
-    /// Decisions and rejected candidates collected by representation and lowering passes.
-    pub optimization: OptimizationInfo,
     /// Allocator provider metadata carried on the allocator shim marker item.
     pub allocator_provider: AllocatorProvider,
 }
@@ -335,12 +334,12 @@ pub struct JsItem {
 pub use crate::jir::JirItem;
 
 impl JsItem {
-    /// Builds a synthesized or raw JavaScript item (allocator shims, extern imports, poison items)
-    /// with pre-formatted `js` text and explicit outgoing `refs`.
-    pub fn new_raw(
+    /// Builds a synthesized compiler item (allocator shim, extern import, global-asm poison)
+    /// with structured metadata and explicit outgoing `refs`.
+    pub fn new_synthesized(
         name: JsName,
         kind: ItemKind,
-        js: String,
+        synthesized: SynthesizedItem,
         mut refs: BTreeSet<JsName>,
         zombies: Vec<Zombie>,
         linkage: Linkage,
@@ -350,14 +349,12 @@ impl JsItem {
         JsItem {
             name,
             kind,
-            payload: JsItemPayload::Raw { js },
+            payload: JsItemPayload::Synthesized(synthesized),
             refs,
             zombies,
             linkage,
             debug_path,
-            order: None,
             dts: None,
-            optimization: OptimizationInfo::default(),
             allocator_provider: AllocatorProvider::Unknown,
         }
     }
@@ -381,9 +378,7 @@ impl JsItem {
             zombies,
             linkage,
             debug_path,
-            order: None,
             dts: None,
-            optimization: OptimizationInfo::default(),
             allocator_provider: AllocatorProvider::Unknown,
         }
     }
@@ -398,34 +393,9 @@ impl JsItem {
         self
     }
 
-    /// Attaches an encoded [`JirItem`] while preserving any baseline fallback JavaScript text.
-    pub fn with_jir(mut self, jir: JirItem) -> Self {
-        let fallback_js = match self.payload {
-            JsItemPayload::Raw { js }
-            | JsItemPayload::JirEncoded {
-                fallback_js: js, ..
-            }
-            | JsItemPayload::JirDeclined {
-                fallback_js: js, ..
-            } => js,
-        };
-        self.payload = JsItemPayload::JirEncoded {
-            fallback_js,
-            jir: Box::new(jir),
-        };
-        self
-    }
-
     /// Attaches the TypeScript signature `js-dts=on` writes into the `.d.ts`.
     pub fn with_dts(mut self, dts: Option<crate::dts::Dts>) -> JsItem {
         self.dts = dts;
-        self
-    }
-
-    /// Fixes where this item is declared relative to the others that carry one. See
-    /// [`SourceOrder`].
-    pub fn with_order(mut self, order: SourceOrder) -> JsItem {
-        self.order = Some(order);
         self
     }
 
@@ -434,27 +404,6 @@ impl JsItem {
         self.allocator_provider = provider;
         self
     }
-}
-
-/// Formats `item`'s text section entry, prepending a `// <debug_path>` line comment when
-/// `comments` is enabled on a non-empty non-`Const` item.
-fn format_item_text<'a>(item: &'a JsItem, comments: bool) -> Cow<'a, str> {
-    let js = item.payload.js();
-    if !comments || item.kind == ItemKind::Const || js.is_empty() {
-        return Cow::Borrowed(js);
-    }
-    let mut out = String::with_capacity(item.debug_path.len() + js.len() + 4);
-    out.push_str("// ");
-    for ch in item.debug_path.chars() {
-        out.push(if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-            ' '
-        } else {
-            ch
-        });
-    }
-    out.push('\n');
-    out.push_str(js);
-    Cow::Owned(out)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -485,13 +434,13 @@ pub fn normalized_emit_args(args: &[String]) -> String {
     mires_config::normalized_emit_args(args)
 }
 
-/// An item read back out of an object file: the same shape as a [`JsItem`], with the declaration
-/// as already-printed text and the zombie spans flattened to strings.
+/// An item read back out of an object file (or synthesized at link time).
 #[derive(Clone, Debug)]
 pub struct LinkItem {
     pub name: JsName,
     pub kind: ItemKind,
-    /// The printed declaration, spliced verbatim into the output. Never re-parsed.
+    /// Lowered JavaScript declaration, filled at link time by `jsc-link`. Empty when first read
+    /// from a binary object file.
     pub js: String,
     pub refs: BTreeSet<JsName>,
     pub zombies: Vec<FlatZombie>,
@@ -499,18 +448,16 @@ pub struct LinkItem {
     pub debug_path: String,
     /// The Rust crate that emitted this item.
     pub crate_name: String,
-    /// Where this item has to be declared, for the kinds whose order is observable. See
-    /// [`SourceOrder`].
-    pub order: Option<SourceOrder>,
-    /// The source map entries for `js`, relative to its first line. Empty unless source maps were
-    /// on when the object was written.
+    /// The source map entries for `js`, relative to its first line (filled at link time).
     pub map: ItemMap,
     /// The item's TypeScript signature, or `None` for one that has none.
     pub dts: Option<crate::dts::Dts>,
-    /// Optimization metadata carried through rlibs into the final link.
+    /// Optimization metadata collected by link-time passes.
     pub optimization: OptimizationInfo,
     /// Allocator provider metadata carried on the allocator shim marker item.
     pub allocator_provider: AllocatorProvider,
+    /// Structured descriptor when this object item was synthesized by codegen without MIR.
+    pub synthesized: Option<SynthesizedItem>,
     /// The JIR half: the item's summary, and its body once the link step has decided the item is
     /// reachable and decoded it. See [`LinkJir`].
     pub jir: LinkJir,
@@ -544,10 +491,8 @@ impl InternsSnapshot {
 /// - [`LinkJir::SummaryOnly`]: summary metadata without a backing object (e.g. unit tests or
 ///   synthetic metadata).
 /// - [`LinkJir::Encoded`]: read from an object file; body is not decoded until
-///   [`LinkJir::decode_for`] is called for reachable items.
-/// - [`LinkJir::Decoded`]: body and origins verified and decoded for a specific [`StrRepr`].
-///   Calling [`LinkJir::decode_for`] again with a different [`StrRepr`] re-decodes cleanly from
-///   `object` instead of returning a stale body.
+///   [`LinkJir::decode`] or [`LinkJir::decode_with_origins`] is called for reachable items.
+/// - [`LinkJir::Decoded`]: body (and optionally origins) verified and decoded.
 #[derive(Clone, Debug, Default)]
 pub enum LinkJir {
     /// Synthesized at link time: no summary, no object, no body.
@@ -564,14 +509,13 @@ pub enum LinkJir {
         object: Arc<Object>,
         linked_interns: Option<Arc<Interns>>,
     },
-    /// Verified body (and optionally origins) decoded for `str_repr`.
+    /// Verified body (and optionally origins) decoded from an object or synthesized at link time.
     Decoded {
         summary: Box<ItemSummary>,
         object: Option<Arc<Object>>,
         linked_interns: Option<Arc<Interns>>,
         body: Box<Body>,
         origins: Option<Box<OriginTable>>,
-        str_repr: StrRepr,
     },
 }
 
@@ -600,7 +544,6 @@ impl LinkJir {
         body: Body,
         origins: OriginTable,
         interns: Arc<Interns>,
-        str_repr: StrRepr,
     ) -> LinkJir {
         LinkJir::Decoded {
             summary: Box::new(summary),
@@ -608,7 +551,6 @@ impl LinkJir {
             linked_interns: Some(interns),
             body: Box::new(body),
             origins: Some(Box::new(origins)),
-            str_repr,
         }
     }
 
@@ -637,7 +579,8 @@ impl LinkJir {
         self.summary_mut().map(|slot| std::mem::replace(slot, next))
     }
 
-    /// The decoded body, once [`LinkJir::decode_for`] has succeeded.
+    /// The decoded body, once [`LinkJir::decode`] or [`LinkJir::decode_with_origins`] has
+    /// succeeded.
     pub fn body(&self) -> Option<&Body> {
         match self {
             LinkJir::Decoded { body, .. } => Some(body),
@@ -678,14 +621,6 @@ impl LinkJir {
     pub fn replace_origins(&mut self, next: OriginTable) -> Option<OriginTable> {
         match self {
             LinkJir::Decoded { origins, .. } => origins.replace(Box::new(next)).map(|prev| *prev),
-            LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
-        }
-    }
-
-    /// The [`StrRepr`] this body was decoded for, when [`LinkJir::Decoded`].
-    pub const fn str_repr(&self) -> Option<StrRepr> {
-        match self {
-            LinkJir::Decoded { str_repr, .. } => Some(*str_repr),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
@@ -799,18 +734,12 @@ impl LinkJir {
         }
     }
 
-    /// Inflates, decodes, and verifies the body (and optionally origins) for `str_repr`.
+    /// Inflates, decodes, and verifies the body (and optionally origins).
     ///
     /// Returns `Ok(false)` for an item that has no body. When `load_origins` is `false`, section
     /// S5 (`OriginTable`) is not decompressed or decoded and [`LinkJir::origins`] returns `None`.
-    /// Idempotent when already decoded for the same `str_repr` (and origins, if requested); if
-    /// already decoded for a *different* `str_repr` or missing requested origins, re-decodes
-    /// cleanly from the backing `Object` (or returns `Err` when no backing `Object` exists).
-    pub fn decode_for_with_origins(
-        &mut self,
-        str_repr: StrRepr,
-        load_origins: bool,
-    ) -> Result<bool, String> {
+    /// Idempotent when already decoded (loading missing origins lazily if requested later).
+    pub fn decode_with_origins(&mut self, load_origins: bool) -> Result<bool, String> {
         match self {
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => Ok(false),
             LinkJir::Decoded {
@@ -818,80 +747,34 @@ impl LinkJir {
                 object,
                 body,
                 origins,
-                str_repr: prev,
                 ..
             } => {
-                if *prev == str_repr {
-                    if !load_origins || origins.is_some() {
-                        return Ok(true);
-                    }
-                    let Some(obj) = object.as_ref() else {
-                        return Err(format!(
-                            "cannot load origins for synthetic item `{}` without a backing object",
-                            summary.key.link_name,
-                        ));
-                    };
-                    let fresh_origins = obj
-                        .origins(summary)
-                        .map_err(|err| err.to_string())?
-                        .ok_or_else(|| {
-                            format!(
-                                "backing object for `{}` has no origin table",
-                                summary.key.link_name,
-                            )
-                        })?;
-                    body.verify_origins(&fresh_origins).map_err(|err| {
-                        format!(
-                            "rcgjs item `{}`: origin table does not verify: {err}",
-                            summary.key.link_name,
-                        )
-                    })?;
-                    *origins = Some(Box::new(fresh_origins));
+                if !load_origins || origins.is_some() {
                     return Ok(true);
                 }
                 let Some(obj) = object.as_ref() else {
                     return Err(format!(
-                        "cannot re-decode synthetic item `{}` from str_repr `{}` to `{}` without a backing object",
+                        "cannot load origins for synthetic item `{}` without a backing object",
                         summary.key.link_name,
-                        prev.as_str(),
-                        str_repr.as_str(),
                     ));
                 };
-                if load_origins {
-                    match obj.decode_verified(summary) {
-                        Ok(Some((mut fresh_body, fresh_origins))) => {
-                            if str_repr != StrRepr::Bytes {
-                                fresh_body.forget_str_calls();
-                            }
-                            **body = fresh_body;
-                            *origins = Some(Box::new(fresh_origins));
-                            *prev = str_repr;
-                            Ok(true)
-                        }
-                        Ok(None) => Err(format!(
-                            "backing object for `{}` no longer carries a body on re-decode",
+                let fresh_origins = obj
+                    .origins(summary)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| {
+                        format!(
+                            "backing object for `{}` has no origin table",
                             summary.key.link_name,
-                        )),
-                        Err(err) => Err(err.to_string()),
-                    }
-                } else {
-                    match obj.decode_verified_body_only(summary) {
-                        Ok(Some(mut fresh_body)) => {
-                            if str_repr != StrRepr::Bytes {
-                                fresh_body.forget_str_calls();
-                            }
-                            **body = fresh_body;
-                            *origins = None;
-                            *prev = str_repr;
-                            Ok(true)
-                        }
-                        Ok(None) => Err(format!(
-                            "backing object for `{}` no longer carries a body on re-decode",
-                            summary.key.link_name,
-                        )),
-                        Err(err) => Err(err.to_string()),
-                    }
-                }
+                        )
+                    })?;
+                body.verify_origins(&fresh_origins).map_err(|err| {
+                    format!(
+                        "rcgjs item `{}`: origin table does not verify: {err}",
+                        summary.key.link_name,
+                    )
+                })?;
+                *origins = Some(Box::new(fresh_origins));
+                Ok(true)
             }
             LinkJir::Encoded {
                 summary, object, ..
@@ -906,10 +789,7 @@ impl LinkJir {
                         .map(|opt| opt.map(|body| (body, None)))
                 };
                 match decoded {
-                    Ok(Some((mut body, origins))) => {
-                        if str_repr != StrRepr::Bytes {
-                            body.forget_str_calls();
-                        }
+                    Ok(Some((body, origins))) => {
                         let prev = std::mem::take(self);
                         let LinkJir::Encoded {
                             summary,
@@ -925,7 +805,6 @@ impl LinkJir {
                             linked_interns,
                             body: Box::new(body),
                             origins,
-                            str_repr,
                         };
                         Ok(true)
                     }
@@ -936,19 +815,10 @@ impl LinkJir {
         }
     }
 
-    /// Inflates, decodes, and verifies the body and origins for `str_repr`.
-    ///
-    /// Returns `Ok(false)` for an item that has no body. Idempotent when already decoded for the
-    /// same `str_repr`; if already decoded for a *different* `str_repr`, re-decodes cleanly from
-    /// the backing `Object` (or returns `Err` when no backing `Object` exists).
-    pub fn decode_for(&mut self, str_repr: StrRepr) -> Result<bool, String> {
-        self.decode_for_with_origins(str_repr, true)
-    }
-
-    /// Inflates, decodes and verifies the body and origins using [`StrRepr::Bytes`]. Returns
-    /// whether a body was decoded: `Ok(false)` for an item that has none. Idempotent.
+    /// Inflates, decodes, and verifies the body and origins. Returns whether a body was decoded:
+    /// `Ok(false)` for an item that has none. Idempotent.
     pub fn decode(&mut self) -> Result<bool, String> {
-        self.decode_for(StrRepr::Bytes)
+        self.decode_with_origins(true)
     }
 }
 
@@ -1099,15 +969,14 @@ impl From<SerZombie> for FlatZombie {
     }
 }
 
-/// The per-item S4 record: metadata beyond the summary index and the text itself.
+/// The per-item S4 record: metadata beyond the summary index.
 #[derive(Serialize, Deserialize)]
-struct SerBaseline {
+struct SerItemMeta {
     zombies: Vec<SerZombie>,
     debug_path: String,
-    map: ItemMap,
     dts: Option<crate::dts::Dts>,
-    optimization: OptimizationInfo,
     allocator_provider: AllocatorProvider,
+    synthesized: Option<SynthesizedItem>,
 }
 
 fn parse_object_codec(value: Option<&str>) -> Codec {
@@ -1124,11 +993,9 @@ pub fn default_object_codec() -> Codec {
     parse_object_codec(std::env::var("MIRES_OBJECT_CODEC").ok().as_deref())
 }
 
-/// Renders a codegen unit's items as an object file: the printed JavaScript, then the member.
+/// Serializes a codegen unit's items as a pure binary JIR object file.
 pub fn write_object(
-    prologue: &str,
     items: &[JsItem],
-    comments: bool,
     crate_name: &str,
     identity: &ObjectIdentity,
     interns: Interns,
@@ -1143,38 +1010,32 @@ pub fn write_object(
         codec: default_object_codec(),
         hash: HashAlgorithm::SipHash13x128,
     };
-    let mut writer = Writer::new(header, prologue, interns);
-    let mut baseline = Vec::with_capacity(items.len());
+    let mut writer = Writer::new(header, interns);
+    let mut item_meta = Vec::with_capacity(items.len());
     for item in items {
-        let js = format_item_text(item, comments);
         let deps: Vec<JsName> = item.refs.iter().cloned().collect();
         debug_assert!(deps.windows(2).all(|pair| pair[0] < pair[1]));
-        writer.push_item(
-            &js,
-            ItemInput {
-                key: SemanticKey {
-                    link_name: item.name.clone(),
-                    item: item.payload.item_id(),
-                },
-                body: item.payload.to_input_body(),
-                deps,
-                kind: item.kind,
-                linkage: item.linkage.clone(),
-                order: item.order.clone(),
-                dts: item.dts.is_some(),
+        writer.push_item(ItemInput {
+            key: SemanticKey {
+                link_name: item.name.clone(),
+                item: item.payload.item_id(),
             },
-        );
-        baseline.push(SerBaseline {
+            body: item.payload.to_input_body(),
+            deps,
+            kind: item.kind,
+            linkage: item.linkage.clone(),
+            dts: item.dts.is_some(),
+        });
+        item_meta.push(SerItemMeta {
             zombies: item.zombies.iter().map(SerZombie::from).collect(),
             debug_path: item.debug_path.clone(),
-            map: ItemMap::default(),
             dts: item.dts.clone(),
-            optimization: item.optimization.clone(),
             allocator_provider: item.allocator_provider,
+            synthesized: item.payload.synthesized_item().cloned(),
         });
     }
-    let baseline = postcard::to_allocvec(&baseline).expect("S4 records are always serializable");
-    writer.finish(&baseline, sources)
+    let item_meta = postcard::to_allocvec(&item_meta).expect("S4 records are always serializable");
+    writer.finish(&item_meta, sources)
 }
 
 /// Renders items as a finished program: runnable JavaScript, no item table.
@@ -1215,12 +1076,12 @@ impl ReadObject {
     }
 }
 
-/// Reads an object file's items back, slicing each declaration out of the text section.
+/// Reads an object file's summaries and metadata back.
 ///
-/// Returns `Ok(None)` for bytes without an object trailer — an object some other backend wrote,
-/// rustc metadata, or one of ours that was already pruned down to a finished program. An object
-/// this backend cannot read is an error rather than a `None`: dropping every item of a stale rlib
-/// on the floor would report itself as a program missing half of `core`.
+/// Returns `Ok(None)` for bytes without the object magic — an object some other backend wrote,
+/// rustc metadata, or a finished JavaScript program. An object this backend cannot read is an
+/// error rather than a `None`: dropping every item of a stale rlib on the floor would report
+/// itself as a program missing half of `core`.
 ///
 /// Bodies are **not** decoded here; see [`LinkJir`].
 pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
@@ -1229,53 +1090,44 @@ pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
     }
     let object = crate::object::read(bytes)
         .map_err(|err| err.to_string())?
-        .expect("a trailer was found");
+        .expect("object magic was found");
     decode_object(object).map(Some)
 }
 
 fn decode_object(raw: RawObject) -> Result<ReadObject, String> {
     let (object, tables) = raw.into_parts();
-    let baseline: Vec<SerBaseline> = postcard::from_bytes(&tables.baseline)
-        .map_err(|err| format!("corrupt rcgjs baseline section (postcard: {err})"))?;
-    if baseline.len() != tables.summaries.len() {
+    let item_meta: Vec<SerItemMeta> = postcard::from_bytes(&tables.item_meta)
+        .map_err(|err| format!("corrupt rcgjs item meta section (postcard: {err})"))?;
+    if item_meta.len() != tables.summaries.len() {
         return Err(format!(
-            "corrupt rcgjs object: {} summaries, {} baseline records",
+            "corrupt rcgjs object: {} summaries, {} item meta records",
             tables.summaries.len(),
-            baseline.len(),
+            item_meta.len(),
         ));
     }
 
-    let mut texts = Vec::with_capacity(tables.summaries.len());
-    for summary in &tables.summaries {
-        texts.push(
-            tables
-                .text_of(summary)
-                .map_err(|err| err.to_string())?
-                .to_owned(),
-        );
-    }
     let crate_name = object.header.crate_name.clone();
     let header = object.header.clone();
     let object = Arc::new(object);
 
     let mut items = Vec::with_capacity(tables.summaries.len());
-    for ((summary, js), record) in tables.summaries.into_iter().zip(texts).zip(baseline) {
+    for (summary, record) in tables.summaries.into_iter().zip(item_meta) {
         let name = summary.key.link_name.clone();
         let zombies: Vec<FlatZombie> = record.zombies.into_iter().map(FlatZombie::from).collect();
         items.push(LinkItem {
             name,
             kind: summary.kind,
-            js,
+            js: String::new(),
             refs: summary.deps.iter().cloned().collect(),
             zombies,
             linkage: summary.linkage.clone(),
             debug_path: record.debug_path,
             crate_name: crate_name.clone(),
-            order: summary.order.clone(),
-            map: record.map,
+            map: ItemMap::default(),
             dts: record.dts,
-            optimization: record.optimization,
+            optimization: OptimizationInfo::default(),
             allocator_provider: record.allocator_provider,
+            synthesized: record.synthesized,
             jir: LinkJir::Encoded {
                 summary: Box::new(summary),
                 object: Arc::clone(&object),
@@ -1306,20 +1158,18 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: "crate::f".to_owned(),
             crate_name: "crate".to_owned(),
-            order: None,
             map: ItemMap::default(),
             dts: None,
             optimization,
             allocator_provider: AllocatorProvider::Unknown,
+            synthesized: None,
             jir: Default::default(),
         }
     }
 
     fn write(items: &[JsItem]) -> Vec<u8> {
         write_object(
-            "",
             items,
-            false,
             "crate",
             &ObjectIdentity::default(),
             Interns::new(),
@@ -1332,10 +1182,13 @@ mod tests {
     }
 
     fn object(provider: AllocatorProvider) -> Vec<u8> {
-        let item = JsItem::new_raw(
+        let item = JsItem::new_synthesized(
             JsName::new("f".to_owned()),
-            ItemKind::Fn,
-            "function f() {}\n".to_owned(),
+            ItemKind::Alloc,
+            SynthesizedItem::AllocShim {
+                params: Vec::new(),
+                body: AllocShimBody::Empty,
+            },
             BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
@@ -1346,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn allocator_provider_round_trips_without_changing_program_bytes() {
+    fn allocator_provider_round_trips_in_item_meta() {
         let first = object(AllocatorProvider::Default);
         let second = object(AllocatorProvider::Custom);
         assert_ne!(first, second);
@@ -1355,18 +1208,19 @@ mod tests {
         let second = read(&second).unwrap().unwrap();
         assert_eq!(first[0].allocator_provider, AllocatorProvider::Default);
         assert_eq!(second[0].allocator_provider, AllocatorProvider::Custom);
-        let first_refs = first.iter().collect::<Vec<_>>();
-        let second_refs = second.iter().collect::<Vec<_>>();
         assert_eq!(
-            write_program("", &first_refs).0,
-            write_program("", &second_refs).0
+            first[0].synthesized,
+            Some(SynthesizedItem::AllocShim {
+                params: Vec::new(),
+                body: AllocShimBody::Empty,
+            })
         );
     }
 
     #[test]
     fn object_reader_rejects_a_stale_format_with_the_rebuild_note() {
         let mut object = object(AllocatorProvider::Unknown);
-        let at = object.len() - 10;
+        let at = crate::object::MAGIC.len();
         object[at..at + 2].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
         let error = read_object(&object).unwrap_err();
         assert!(
@@ -1383,18 +1237,21 @@ mod tests {
     }
 
     #[test]
-    fn the_object_starts_with_the_printed_text_and_ends_with_the_trailer() {
+    fn pure_binary_object_starts_with_magic_and_carries_synthesized_meta() {
         let object = object(AllocatorProvider::Unknown);
-        assert!(object.starts_with(b"function f() {"), "{:?}", &object[..20]);
+        assert!(
+            object.starts_with(&crate::object::MAGIC),
+            "{:?}",
+            &object[..8]
+        );
         assert!(crate::object::is_object(&object));
         let items = read(&object).unwrap().unwrap();
-        assert_eq!(items[0].js, "function f() {}\n");
+        assert!(items[0].js.is_empty());
         assert_eq!(items[0].crate_name, "crate");
         let summary = items[0].jir.summary().unwrap();
         assert_eq!(summary.key.link_name, "f");
         assert_eq!(summary.key.item, None);
         assert!(!summary.is_available());
-        assert_eq!(summary.estimated_bytes, 16);
         assert_eq!(summary.deps, Vec::<JsName>::new());
     }
 
@@ -1415,9 +1272,7 @@ mod tests {
             }),
         );
         let bytes = write_object(
-            "",
             &[item],
-            false,
             "crate",
             &ObjectIdentity::default(),
             interns,
@@ -1437,7 +1292,6 @@ mod tests {
         assert_eq!(item.jir.decode(), Ok(true));
         assert_eq!(item.jir.body(), Some(&body));
         assert_eq!(item.jir.origins(), Some(&origins));
-        assert_eq!(item.jir.str_repr(), Some(StrRepr::Bytes));
         assert_eq!(item.jir.decode(), Ok(true), "idempotent");
 
         let mut duplicate = item.clone();
@@ -1495,101 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_for_redecodes_on_str_repr_mismatch_and_errors_without_object() {
-        use crate::jir::semantic::{
-            Call, CallSemantic, Callee, DirectItemRef, Place, Terminator, Unwind,
-        };
-        use crate::jir::CallerLocation;
-
-        let mut interns = Interns::new();
-        let (mut body, origins) = crate::item::tests::jir::sample(&mut interns);
-        let str_callee = interns.intern_str("core$str$len$h1");
-        let item_id = body.item();
-        let str_ty = body.as_fn().unwrap().signature.result;
-        if let Some(func) = body.as_fn_mut() {
-            func.blocks[crate::jir::semantic::BlockId(0)].terminator = Terminator::Call(Call {
-                callee: Callee::Direct(DirectItemRef {
-                    item: item_id,
-                    link_name: str_callee,
-                }),
-                semantic: CallSemantic::Standard(crate::jir::semantic::StandardOperation::StrLen),
-                arguments: Vec::new(),
-                destination: Place {
-                    local: crate::jir::semantic::LocalId(0),
-                    projection: Vec::new(),
-                    ty: str_ty,
-                },
-                target: None,
-                unwind: Unwind::Continue,
-                track_caller: CallerLocation::None,
-            });
-        }
-
-        let item = JsItem::new_jir(
-            JsName::new("str_fn".to_owned()),
-            ItemKind::Fn,
-            BTreeSet::new(),
-            Vec::new(),
-            Linkage::internal(),
-            "crate::str_fn".to_owned(),
-            JsItemPayload::encoded(JirItem {
-                body: body.clone(),
-                origins: origins.clone(),
-            }),
-        );
-        let bytes = write_object(
-            "",
-            &[item],
-            false,
-            "crate",
-            &ObjectIdentity::default(),
-            interns.clone(),
-            &BTreeMap::new(),
-        );
-        let mut items = read(&bytes).unwrap().unwrap();
-        let jir = &mut items[0].jir;
-
-        // First decode with Utf16 strips StrLen via `forget_str_calls()`.
-        assert_eq!(jir.decode_for(StrRepr::Utf16), Ok(true));
-        assert_eq!(jir.str_repr(), Some(StrRepr::Utf16));
-        let utf16_term = &jir.body().unwrap().function_blocks()[0].terminator;
-        assert!(
-            matches!(
-                utf16_term,
-                Terminator::Call(call) if call.semantic == CallSemantic::Ordinary
-            ),
-            "Utf16 decode forgets StrLen semantic"
-        );
-
-        // Re-decoding with Bytes MUST re-decode from the object rather than returning stale Utf16!
-        assert_eq!(jir.decode_for(StrRepr::Bytes), Ok(true));
-        assert_eq!(jir.str_repr(), Some(StrRepr::Bytes));
-        let bytes_term = &jir.body().unwrap().function_blocks()[0].terminator;
-        assert!(
-            matches!(
-                bytes_term,
-                Terminator::Call(call)
-                    if call.semantic
-                        == CallSemantic::Standard(crate::jir::semantic::StandardOperation::StrLen)
-            ),
-            "Bytes re-decode restores StrLen semantic from the object"
-        );
-
-        // A synthetic Decoded LinkJir with no backing Object returns an explicit error on mismatch.
-        let mut synthetic = LinkJir::from_decoded(
-            ItemSummary::synthetic_available(JsName::new("syn".to_owned()), Some(item_id)),
-            body,
-            origins,
-            Arc::new(interns),
-            StrRepr::Utf16,
-        );
-        assert_eq!(synthetic.decode_for(StrRepr::Utf16), Ok(true));
-        let err = synthetic.decode_for(StrRepr::Bytes).unwrap_err();
-        assert!(err.contains("without a backing object"), "{err}");
-    }
-
-    #[test]
-    fn decode_for_with_origins_skips_s5_until_origins_are_requested() {
+    fn decode_with_origins_skips_s5_until_origins_are_requested() {
         let mut interns = Interns::new();
         let (body, origins) = crate::item::tests::jir::sample(&mut interns);
         let item = JsItem::new_jir(
@@ -1605,9 +1365,7 @@ mod tests {
             }),
         );
         let bytes = write_object(
-            "",
             &[item],
-            false,
             "crate",
             &ObjectIdentity::default(),
             interns,
@@ -1618,16 +1376,15 @@ mod tests {
         let mut items = read_obj.items;
         let jir = &mut items[0].jir;
 
-        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, false), Ok(true));
+        assert_eq!(jir.decode_with_origins(false), Ok(true));
         assert_eq!(jir.body(), Some(&body));
         assert_eq!(jir.origins(), None);
-        assert_eq!(jir.str_repr(), Some(StrRepr::Bytes));
         // Repeated body-only request is idempotent.
-        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, false), Ok(true));
+        assert_eq!(jir.decode_with_origins(false), Ok(true));
         assert_eq!(jir.origins(), None);
 
         // Requesting origins later loads S5 cleanly without dropping the body.
-        assert_eq!(jir.decode_for_with_origins(StrRepr::Bytes, true), Ok(true));
+        assert_eq!(jir.decode_with_origins(true), Ok(true));
         assert_eq!(jir.body(), Some(&body));
         assert_eq!(jir.origins(), Some(&origins));
     }
@@ -1643,10 +1400,12 @@ mod tests {
 
     #[test]
     fn ser_zombie_round_trips_all_variants() {
-        let item = JsItem::new_raw(
+        let item = JsItem::new_synthesized(
             JsName::new("z".to_owned()),
-            ItemKind::Fn,
-            "function z() {}\n".to_owned(),
+            ItemKind::Static,
+            SynthesizedItem::GlobalAsmPoison {
+                message: "poison".to_owned(),
+            },
             BTreeSet::new(),
             vec![
                 Zombie {
@@ -1685,34 +1444,27 @@ mod tests {
     }
 
     #[test]
-    fn emit_args_are_normalized_by_key_with_the_last_value_winning() {
+    fn emit_args_ignore_link_only_flags_and_keep_unknown_profiles() {
         let args: Vec<String> = [
-            "js-names=mangled",
             "js-minify=on",
             "js-root=main",
             "js-opt=on",
-            "js-names=readable",
             "js-minify=locals",
-            "js-scoped-lets",
             "js-chunk=a:b",
-            "js-cleanup=off",
-            "js-cleanup=on",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        assert_eq!(normalized_emit_args(&args), "js-names=readable");
+        assert_eq!(normalized_emit_args(&args), "");
         assert_eq!(normalized_emit_args(&[]), "");
-    }
 
-    #[test]
-    fn emit_args_expand_profiles_before_explicit_overrides() {
         for profile in [
             "dev",
             "release",
+            "release-fast",
+            "fast-release",
             "release-speed",
             "release-size",
-            "release-balanced",
         ] {
             let args = [
                 "js-minify=off".to_owned(),
@@ -1723,12 +1475,6 @@ mod tests {
             ];
             assert_eq!(normalized_emit_args(&args), "", "{profile}");
         }
-
-        let with_names = [
-            "js-profile=release-speed".to_owned(),
-            "js-names=mangled".to_owned(),
-        ];
-        assert_eq!(normalized_emit_args(&with_names), "js-names=mangled");
 
         let unknown = ["js-profile=future".to_owned()];
         assert_eq!(normalized_emit_args(&unknown), "js-profile=future");
@@ -1781,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn js_name_borrows_str_and_raw_items_format_optional_comments() {
+    fn js_name_borrows_str_and_synthesized_items_round_trip() {
         let mut map = BTreeMap::new();
         map.insert(JsName::new("alpha".to_owned()), 1u32);
         assert_eq!(map.get("alpha"), Some(&1));
@@ -1789,41 +1535,24 @@ mod tests {
         let s: &str = name.as_ref();
         assert_eq!(s, "beta");
 
-        let item = JsItem::new_raw(
+        let synth = SynthesizedItem::ExternImport {
+            exported_name: "foo".to_owned(),
+            module: "./mod.js".to_owned(),
+        };
+        let item = JsItem::new_synthesized(
             JsName::new("f".to_owned()),
-            ItemKind::Fn,
-            "function f() {\n  return 1;\n}\n".to_owned(),
+            ItemKind::Import,
+            synth.clone(),
             BTreeSet::from([JsName::new("f".to_owned()), JsName::new("g".to_owned())]),
             Vec::new(),
-            Linkage::internal(),
-            "crate::f".to_owned(),
+            Linkage::fixed(JsName::new("f".to_owned())),
+            "./mod.js".to_owned(),
         );
         assert_eq!(item.refs, BTreeSet::from([JsName::new("g".to_owned())]));
-        let with_comment = write_object(
-            "",
-            std::slice::from_ref(&item),
-            true,
-            "crate",
-            &ObjectIdentity::default(),
-            Interns::new(),
-            &BTreeMap::new(),
-        );
-        let read_with = read(&with_comment).unwrap().unwrap();
-        assert_eq!(
-            read_with[0].js,
-            "// crate::f\nfunction f() {\n  return 1;\n}\n"
-        );
-        let without_comment = write_object(
-            "",
-            std::slice::from_ref(&item),
-            false,
-            "crate",
-            &ObjectIdentity::default(),
-            Interns::new(),
-            &BTreeMap::new(),
-        );
-        let read_without = read(&without_comment).unwrap().unwrap();
-        assert_eq!(read_without[0].js, "function f() {\n  return 1;\n}\n");
+        let bytes = write(&[item]);
+        let items = read(&bytes).unwrap().unwrap();
+        assert_eq!(items[0].synthesized, Some(synth));
+        assert!(items[0].js.is_empty());
     }
 
     /// A hand-built JIR body for the object tests: `fn f(x: i32) -> i32 { x + 1 }`.

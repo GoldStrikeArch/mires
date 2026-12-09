@@ -242,7 +242,7 @@ fn link_item<const N: usize>(
         linkage: Linkage::internal(),
         debug_path,
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: item_map(mappings),
         dts: None,
         optimization: Default::default(),

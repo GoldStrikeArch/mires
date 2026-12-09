@@ -27,54 +27,7 @@ pub(super) use elide_bytes::elide_readonly_bstr_bytes;
 #[cfg(test)]
 pub(super) use elide_sub::elide_proven_bstr_sub;
 
-/// The byte-string twin of a hybrid helper, or `None` when `member` is not one.
-fn twin(member: &str) -> Option<&'static str> {
-    if let Some(shim) = ShimHelper::from_name(member) {
-        return Some(
-            match shim {
-                ShimHelper::StrBytes => ShimHelper::BstrBytes,
-                ShimHelper::StrBytesMut => ShimHelper::BstrBytesMut,
-                ShimHelper::BytesStr => ShimHelper::BstrOf,
-                ShimHelper::StrToLowercase => ShimHelper::BstrToLowercase,
-                ShimHelper::StrToUppercase => ShimHelper::BstrToUppercase,
-                _ => return None,
-            }
-            .name(),
-        );
-    }
-    Some(match member {
-        "native_str_is_char_boundary" => ShimHelper::BstrBoundary.name(),
-        "native_str_utf16_index" | "native_str_byte_index" => "bstr_index",
-        _ => return None,
-    })
-}
-
-/// The hybrid helpers no byte-string program may call once [`rewrite`] has run.
-const HYBRID_HELPERS: &[&str] = &[
-    ShimHelper::StrBytes.name(),
-    ShimHelper::StrBytesMut.name(),
-    ShimHelper::BytesStr.name(),
-    ShimHelper::StrLen.name(),
-    "native_str_wf",
-    "native_str_is_char_boundary",
-    "native_str_utf16_index",
-    "native_str_byte_index",
-    ShimHelper::StrToLowercase.name(),
-    ShimHelper::StrToUppercase.name(),
-];
-
-/// The first hybrid helper `js` still names, if any.
-pub fn leftover_helper(js: &str) -> Option<&'static str> {
-    HYBRID_HELPERS.iter().copied().find(|helper| {
-        let needle = format!("__rt.{helper}");
-        js.match_indices(&needle).any(|(at, _)| {
-            let next = js[at + needle.len()..].chars().next();
-            !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        })
-    })
-}
-
-/// Rewrites one installed declaration from the hybrid helpers to the byte-string ones.
+/// Applies post-lowering ByteStr AST optimizations to one declaration.
 pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) {
     let empty = BTreeSet::new();
     let _ = rewrite_with_ascii_statics(stmt, opts, &empty);
@@ -127,11 +80,8 @@ impl VisitMut for Rewriter<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        // Children first, so a helper's argument is already a byte-string expression.
+        // Children first, so inner expressions are already simplified.
         walk_expr_mut(self, expr);
-        if rewrite_hybrid_rt_call(expr, &mut self.changed) {
-            return;
-        }
         if let Some(folded) = fold_slice::try_fold_bstr_slice_roundtrip(expr) {
             *expr = fold_slice::try_fold_bstr_const_expr(&folded).unwrap_or(folded);
             self.changed = true;
@@ -151,45 +101,6 @@ impl VisitMut for Rewriter<'_> {
         }
         self.changed |= unwrap_inline_bstr_in(expr, self.ascii_statics, &self.shadowed);
     }
-}
-
-fn rewrite_hybrid_rt_call(expr: &mut Expr, changed: &mut bool) -> bool {
-    let Expr::Call(callee, args) = expr else {
-        return false;
-    };
-    let Some(member) = rt_member(callee) else {
-        return false;
-    };
-    if ShimHelper::from_name(member) == Some(ShimHelper::StrLen)
-        && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
-    {
-        let string = args
-            .pop()
-            .and_then(jsast::ArgOrElem::into_value)
-            .expect("one value argument");
-        *expr = match string {
-            Expr::Str(text) => jsast::num(text.chars().count() as f64),
-            string => jsast::member(string, "length"),
-        };
-        *changed = true;
-        return true;
-    }
-    if member == "native_str_wf" && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)]) {
-        *expr = args
-            .pop()
-            .and_then(jsast::ArgOrElem::into_value)
-            .expect("one value argument");
-        *changed = true;
-        return true;
-    }
-    if let Some(twin_name) = twin(member) {
-        **callee = match ShimHelper::from_name(twin_name) {
-            Some(helper) => rt_member_expr(helper),
-            None => jsast::member(jsast::id("__rt"), twin_name),
-        };
-        *changed = true;
-    }
-    false
 }
 
 /// Unwraps `__rt.bstr_in(x)` directly inside ASCII-invariant expressions:

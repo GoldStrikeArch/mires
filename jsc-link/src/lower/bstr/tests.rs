@@ -29,39 +29,6 @@ fn a_literal_is_the_string_of_its_bytes() {
     assert_eq!(byte_string("aé😀"), "a\u{c3}\u{a9}\u{f0}\u{9f}\u{98}\u{80}");
 }
 
-#[test]
-fn the_rewrite_swaps_helpers_and_folds_lengths() {
-    let mut stmt = jsast::ret(jsast::binary(
-        jsast::BinOp::Add,
-        rt(
-            "str_len",
-            vec![rt(
-                "bytes_str",
-                vec![jsast::id("b"), jsast::num(0), jsast::num(2)],
-            )],
-        ),
-        rt("str_len", vec![rt("native_str_wf", vec![jsast::id("s")])]),
-    ));
-    rewrite(&mut stmt, &crate::opts::Opts::default());
-    let printed = jsast::program_to_string(std::slice::from_ref(&stmt));
-    assert!(
-        printed.contains("__rt.bstr_of(b, 0, 2).length"),
-        "{printed}"
-    );
-    assert!(printed.contains("s.length"), "{printed}");
-    assert_eq!(leftover_helper(&printed), None, "{printed}");
-}
-
-#[test]
-fn leftovers_are_found_by_whole_name() {
-    assert_eq!(leftover_helper("__rt.str_bytes(s)"), Some("str_bytes"));
-    assert_eq!(
-        leftover_helper("__rt.str_bytes_mut(s)"),
-        Some("str_bytes_mut")
-    );
-    assert_eq!(leftover_helper("__rt.bstr_bytes(s); __rt.str_lenx"), None);
-}
-
 fn make_desc(id: u128, kind: TypeKind, zst: bool) -> TypeDescriptor {
     use crate::jir::types::{JsFacts, LayoutFacts};
     let mut d = TypeDescriptor {
@@ -536,28 +503,6 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
 }
 
 #[test]
-fn rewrites_str_case_helpers_and_catches_leftovers() {
-    let mut stmt = jsast::ret(jsast::binary(
-        jsast::BinOp::Add,
-        rt("str_to_lowercase", vec![jsast::id("a")]),
-        rt("str_to_uppercase", vec![jsast::id("b")]),
-    ));
-    rewrite(&mut stmt, &crate::opts::Opts::default());
-    let printed = jsast::program_to_string(std::slice::from_ref(&stmt));
-    assert!(printed.contains("__rt.bstr_to_lowercase(a)"), "{printed}");
-    assert!(printed.contains("__rt.bstr_to_uppercase(b)"), "{printed}");
-    assert_eq!(leftover_helper(&printed), None, "{printed}");
-    assert_eq!(
-        leftover_helper("__rt.str_to_lowercase(s)"),
-        Some("str_to_lowercase")
-    );
-    assert_eq!(
-        leftover_helper("__rt.str_to_uppercase(s)"),
-        Some("str_to_uppercase")
-    );
-}
-
-#[test]
 fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
     // 1. `($t0 = __rt.sfp(__rt.bstr_bytes(s), b), __rt.bstr_of($t0.$b, $t0.$o, $t0.$l))` -> `__rt.bstr_slice(s, 0, b)`.
     let mut roundtrip = jsast::ret(Expr::Seq(vec![
@@ -565,11 +510,11 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
             jsast::AssignTarget::ident("$t0"),
             Box::new(rt(
                 "sfp",
-                vec![rt("str_bytes", vec![jsast::id("s")]), jsast::id("b")],
+                vec![rt("bstr_bytes", vec![jsast::id("s")]), jsast::id("b")],
             )),
         ),
         rt(
-            "bytes_str",
+            "bstr_of",
             vec![
                 ptr::slot_buf(jsast::id("$t0")),
                 ptr::slot_off(jsast::id("$t0")),
@@ -1593,7 +1538,7 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
 }
 
 #[test]
-fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
+fn fat_str_rewrites_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
     let mut ctx = FatStrOptCtx {
         fast_direct_bytes: true,
         ..FatStrOptCtx::default()
@@ -1607,27 +1552,11 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
         name: "fat_fn".to_owned(),
         params: vec!["s".to_owned(), "an".to_owned(), "vt_shadow".to_owned()],
         body: vec![
-            // 1. `str_bytes("hi")` -> `bstr_bytes("hi")`
             Stmt::Let(
                 "k".to_owned(),
-                Some(rt("str_bytes", vec![jsast::string("hi")])),
+                Some(rt("bstr_bytes", vec![jsast::string("hi")])),
             ),
-            // 2. `parse_f64(bytes_str(b, o, l))` -> `parse_f64(bstr_of(b, o, l))`
-            Stmt::Let(
-                "f".to_owned(),
-                Some(rt(
-                    "parse_f64",
-                    vec![rt(
-                        "bytes_str",
-                        vec![
-                            ptr::slot_buf(jsast::id("s")),
-                            ptr::slot_off(jsast::id("s")),
-                            ptr::slot_len(jsast::id("s")),
-                        ],
-                    )],
-                )),
-            ),
-            // 3. 3-key positive-len `sfp` conditional fold (zero runtime call!)
+            // 1. 3-key positive-len `sfp` conditional fold (zero runtime call!)
             Stmt::Let(
                 "sl".to_owned(),
                 Some(rt(
@@ -1642,7 +1571,7 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     ],
                 )),
             ),
-            // 4. Inline literal `addr_diff` fold
+            // 2. Inline literal `addr_diff` fold
             Stmt::Let(
                 "diff".to_owned(),
                 Some(rt(
@@ -1653,7 +1582,7 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     ],
                 )),
             ),
-            // 5. `encode_utf8('"', new Array(4).fill(0))` + `starts_with` fold
+            // 3. `encode_utf8('"', new Array(4).fill(0))` + `starts_with` fold
             Stmt::Let(
                 "buf".to_owned(),
                 Some(jsast::method_call(
@@ -1679,9 +1608,8 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     vec![jsast::id("s"), jsast::id("needle")],
                 )),
             ),
-            // 6. Vtable remapping
+            // 4. Vtable remapping
             jsast::ret(jsast::array(vec![
-                jsast::id("f"),
                 jsast::id("sl"),
                 jsast::id("diff"),
                 jsast::id("sw"),
@@ -1692,12 +1620,6 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
 
     rewrite_fat_str_decl(&mut decl, &ctx);
     let printed = jsast::stmt_to_string(&decl);
-    assert!(printed.contains("__rt.bstr_bytes(\"hi\")"), "{printed}");
-    assert!(!printed.contains("__rt.str_bytes("), "{printed}");
-    assert!(
-        printed.contains("__rt.parse_f64(__rt.bstr_of("),
-        "{printed}"
-    );
     assert!(
         printed.contains("{ $b: k, $o: an, $l: 4 }") && !printed.contains("__rt.sfp("),
         "positive-len conditional sfp must fold unconditionally: {printed}"
@@ -1767,16 +1689,6 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
         printed.contains("{ $b: [obj], $o: 0 }") && !printed.contains("__rt.box("),
         "rewrite_plain_boxes must replace __rt.box(obj) with plain 1-slot object: {printed}"
     );
-
-    let mut map_stmts = vec![jsast::ret(rt(
-        "bytes_str",
-        vec![jsast::id("b"), jsast::id("o"), jsast::id("l")],
-    ))];
-    rewrite_bytes_str_to_bstr_of(&mut map_stmts);
-    assert_eq!(
-        jsast::stmt_to_string(&map_stmts[0]).trim(),
-        "return __rt.bstr_of(b, o, l);"
-    );
 }
 
 #[test]
@@ -1789,7 +1701,7 @@ fn typed_str_carriers_emit_canonical_conversions() {
     let host_fat = HostStrExpr::from_host(jsast::id("h"));
     assert_eq!(
         jsast::stmt_to_string(&jsast::ret(host_fat.encode_to_fat_slice().into_expr())).trim(),
-        "return __rt.str_bytes(h);"
+        "return __rt.bstr_utf8_bytes(h);"
     );
     let bstr = ByteStrExpr::from_bytes(jsast::id("b"));
     assert_eq!(

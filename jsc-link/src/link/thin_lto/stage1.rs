@@ -199,13 +199,9 @@ pub(crate) fn solve_stage1_with_str_prov_mode(
 /// Deterministic digest of all link/optimizer options that affect Stage 2 ThinLTO lowering.
 pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v1\0");
+    hasher.write(b"mires.thin_lto.opts.v2\0");
     hasher.write(&partition::compute_opts_hash(opts).to_bytes());
-    let opt_tuple = (
-        opts.link.flat_abi,
-        opts.link.thin_lto,
-        crate::lower::bstr::enabled_for(opts),
-    );
+    let opt_tuple = (opts.link.flat_abi, opts.link.thin_lto);
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");
     hash_bytes(&mut hasher, &opt_bytes);
@@ -468,10 +464,8 @@ fn solve_globals(
         && !scan.any_int_to_ptr
         && !non_rc_raw_alloc_reachable;
     let native_vec_enabled = typed_heap_enabled && !scan.any_touches_vec_internals;
-    let native_string_enabled = typed_heap_enabled
-        && !fat_str
-        && crate::lower::bstr::enabled_for(opts)
-        && !scan.any_touches_string_internals;
+    let native_string_enabled =
+        typed_heap_enabled && !fat_str && !scan.any_touches_string_internals;
 
     let heap = HeapPlan {
         typed_heap_enabled,
@@ -590,10 +584,8 @@ struct ImportCandidate {
     est_bytes: u64,
 }
 
-fn is_offered_item(item: &LinkItem, opts: &Opts) -> bool {
-    item.jir
-        .summary()
-        .is_some_and(|s| s.has_body() && opts.link.lane_classes.contains(s.class()))
+fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {
+    item.jir.summary().is_some_and(|s| s.has_body())
 }
 
 fn build_partition_slice(
@@ -1141,7 +1133,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1191,7 +1183,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1313,9 +1305,7 @@ mod tests {
         );
         let identity = rcgjs_object::item::ObjectIdentity::default();
         let bytes = rcgjs_object::item::write_object(
-            "// app.0\n",
             &[js_main, js_helper],
-            false,
             "app",
             &identity,
             interns,

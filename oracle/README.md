@@ -85,7 +85,7 @@ Run the **real-crate benchmark & bundle-size baseline** (raw / gzip-9 / Brotli-1
 node oracle/run-bench.mjs
 ```
 
-You can also filter to specific suites or profiles (`dev`, `release-size`, `release-speed`; `release-balanced` is accepted as an alias for `release-speed`):
+You can also filter to specific suites or profiles (`dev`, `release-size`, `release-speed`):
 
 ```bash
 node oracle/run-oracle.mjs --tier full --only coretests,alloctests

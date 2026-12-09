@@ -98,7 +98,6 @@ pub(super) fn run_thin_lto_lane(
         match outcome {
             ThinLtoItemOutcome::Applied {
                 class,
-                bytes_baseline,
                 bytes_jir,
                 bytes_min,
                 refs_changed,
@@ -125,7 +124,6 @@ pub(super) fn run_thin_lto_lane(
                             bytes_min,
                             refs_equal: !refs_changed,
                         },
-                        bytes_baseline,
                         alloc_json,
                         js_alloc_json,
                         host_args,
@@ -136,7 +134,6 @@ pub(super) fn run_thin_lto_lane(
             }
             ThinLtoItemOutcome::Declined {
                 class,
-                bytes_baseline,
                 decline,
                 refs_equal,
             } => {
@@ -145,11 +142,10 @@ pub(super) fn run_thin_lto_lane(
                     LaneOutcome {
                         name,
                         class,
-                        disposition: LaneDisposition::Fallback {
+                        disposition: LaneDisposition::Declined {
                             decline,
                             refs_equal,
                         },
-                        bytes_baseline,
                         alloc_json: None,
                         js_alloc_json: None,
                         host_args: Default::default(),
@@ -424,7 +420,7 @@ fn lower_thin_lto_batch(
                 linkage: Linkage::internal(),
                 debug_path: "large enum clone helper".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -444,30 +440,25 @@ fn lower_thin_lto_batch(
             }
         }
     }
-    let rewrite_fat_str_consts = fat_str
-        && opts.is_optimized()
-        && crate::lower::bstr::enabled_for(opts)
-        && !PassGroup::BstrOpt.is_disabled();
+    let collect_fat_str_consts =
+        fat_str && opts.is_optimized() && !PassGroup::BstrOpt.is_disabled();
     let es2018_target = opts.link.ecma_target == crate::opts::EcmaTarget::Es2018;
     let mut fat_str_opt = FatStrOptCtx::default();
     for (const_name, mut expr) in const_refs {
-        if rewrite_fat_str_consts {
-            if let jsast::Expr::Call(callee, args) = &mut expr {
+        if collect_fat_str_consts {
+            if let jsast::Expr::Call(callee, args) = &expr {
                 if args.len() == 1
                     && matches!(
                         callee.as_ref(),
                         jsast::Expr::Member(obj, member)
-                            if member == "str_bytes"
+                            if member == "bstr_bytes"
                                 && matches!(obj.as_ref(), jsast::Expr::Ident(id) if id == "__rt")
                     )
                 {
-                    if let jsast::ArgOrElem::Value(jsast::Expr::Str(text)) = &args[0] {
-                        let encoded = crate::lower::bstr::byte_string(text);
+                    if let jsast::ArgOrElem::Value(jsast::Expr::Str(encoded)) = &args[0] {
                         fat_str_opt
                             .const_bytes
                             .insert(const_name.as_str().to_owned(), encoded.clone());
-                        **callee = jsast::member(jsast::id("__rt"), "bstr_bytes");
-                        args[0] = jsast::ArgOrElem::Value(jsast::Expr::Str(encoded));
                     }
                 }
             }
@@ -500,7 +491,7 @@ fn lower_thin_lto_batch(
                 linkage: Linkage::internal(),
                 debug_path: "hoisted constant reference".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -593,7 +584,7 @@ fn lower_thin_lto_batch(
     let needs_telemetry = opts.needs_lane_telemetry();
     let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
     let run_post_opt = !PassGroup::PostOpt.is_disabled();
-    let ascii_statics = if run_bstr_opt && !fat_str && crate::lower::bstr::enabled_for(opts) {
+    let ascii_statics = if run_bstr_opt && !fat_str {
         let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
         for (_, res, _, _) in &lowered {
             if let Ok(item) = res {
@@ -729,7 +720,6 @@ fn lower_thin_lto_batch(
         };
         let is_miss_offered = miss_set.contains(&prepared.name);
         let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-        let bytes_baseline = item.js.len();
         let mut rec = prepared.stats.witnesses_recorded;
         let mut fail = prepared.stats.witnesses_failed;
         match prepared.action {
@@ -765,7 +755,6 @@ fn lower_thin_lto_batch(
                     prepared.name,
                     ThinLtoItemOutcome::Applied {
                         class,
-                        bytes_baseline,
                         bytes_jir: applied.bytes,
                         bytes_min: applied.bytes_min,
                         refs_changed: applied.refs_changed,
@@ -796,7 +785,6 @@ fn lower_thin_lto_batch(
                     prepared.name,
                     ThinLtoItemOutcome::Declined {
                         class,
-                        bytes_baseline,
                         decline,
                         refs_equal: true,
                     },
@@ -825,7 +813,6 @@ fn lower_thin_lto_batch(
                     prepared.name,
                     ThinLtoItemOutcome::Declined {
                         class,
-                        bytes_baseline,
                         decline,
                         refs_equal: false,
                     },
@@ -857,15 +844,13 @@ pub(super) fn run_partitioned_baseline(
     let res = crate::link::partition::run_baseline(dcx, table, reachable, opts, cache_dir, &runner);
     let mut outcomes = BTreeMap::new();
     for (name, outcome) in res.outcomes {
-        let (class, bytes_baseline, disposition) = match outcome {
+        let (class, disposition) = match outcome {
             crate::link::partition::BaselineItemOutcome::Applied {
                 class,
-                bytes_baseline,
                 bytes_jir,
                 refs_changed,
             } => (
                 class,
-                bytes_baseline,
                 LaneDisposition::Jir {
                     bytes_jir,
                     bytes_min: 0,
@@ -874,13 +859,11 @@ pub(super) fn run_partitioned_baseline(
             ),
             crate::link::partition::BaselineItemOutcome::Declined {
                 class,
-                bytes_baseline,
                 decline,
                 refs_equal,
             } => (
                 class,
-                bytes_baseline,
-                LaneDisposition::Fallback {
+                LaneDisposition::Declined {
                     decline,
                     refs_equal,
                 },
@@ -892,7 +875,6 @@ pub(super) fn run_partitioned_baseline(
                 name,
                 class,
                 disposition,
-                bytes_baseline,
                 alloc_json: None,
                 js_alloc_json: None,
                 host_args: Default::default(),
@@ -1060,14 +1042,12 @@ fn lower_partition_miss_batch(
     }
 
     let mut fast_dev_hits: Vec<(JsName, FastDevItem, ItemMetaFacts)> = Vec::new();
-    let fallback_offered: Vec<JsName>;
     let allow_fast_dev = opts.use_fast_dev()
         && !opts.link.lane_sidecar
-        && opts.link.lane_report.is_none()
         && opts.link.optimization_report.is_none()
         && !std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
         && !crate::opt::witness::enabled();
-    if allow_fast_dev && !miss_offered.is_empty() {
+    let fallback_offered: Vec<JsName> = if allow_fast_dev && !miss_offered.is_empty() {
         let pre_built_ref = pre_built_funcs.as_ref();
         let results: Vec<Option<(FastDevItem, ItemMetaFacts)>> =
             crate::profile::time("lane.C.fast_dev", || {
@@ -1140,10 +1120,10 @@ fn lower_partition_miss_batch(
                 None => fallback.push(name.clone()),
             }
         }
-        fallback_offered = fallback;
+        fallback
     } else {
-        fallback_offered = miss_offered.to_vec();
-    }
+        miss_offered.to_vec()
+    };
 
     let fallback_set: BTreeSet<JsName> = fallback_offered.iter().cloned().collect();
 
@@ -1171,7 +1151,7 @@ fn lower_partition_miss_batch(
             }
             for h in &extra_to_decode {
                 if let Some(item) = table.get_mut(h) {
-                    if let Err(err) = item.jir.decode_for(opts.link.str_repr) {
+                    if let Err(err) = item.jir.decode() {
                         dcx.err(format!(
                             "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
                              (`scripts/build_sysroot.sh --clean`)"
@@ -1318,7 +1298,7 @@ fn lower_partition_miss_batch(
                 linkage: Linkage::internal(),
                 debug_path: "large enum clone helper".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -1368,7 +1348,7 @@ fn lower_partition_miss_batch(
                 linkage: Linkage::internal(),
                 debug_path: "hoisted constant reference".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -1460,7 +1440,6 @@ fn lower_partition_miss_batch(
             continue;
         };
         let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-        let bytes_baseline = item.js.len();
         let bytes_jir = fast_item.js.len();
         let refs_changed = item.refs != fast_item.refs;
         let needs_box_sym = body_needs_box_sym_non_enum(item.jir.body());
@@ -1489,7 +1468,6 @@ fn lower_partition_miss_batch(
             name,
             BaselineItemOutcome::Applied {
                 class,
-                bytes_baseline,
                 bytes_jir,
                 refs_changed,
             },
@@ -1502,7 +1480,6 @@ fn lower_partition_miss_batch(
         };
         let is_miss_offered = miss_set.contains(&prepared.name);
         let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-        let bytes_baseline = item.js.len();
         match prepared.action {
             CommitAction::Missing => continue,
             CommitAction::Applied(ready) => {
@@ -1533,7 +1510,6 @@ fn lower_partition_miss_batch(
                     prepared.name,
                     BaselineItemOutcome::Applied {
                         class,
-                        bytes_baseline,
                         bytes_jir: applied.bytes,
                         refs_changed: applied.refs_changed,
                     },
@@ -1554,7 +1530,6 @@ fn lower_partition_miss_batch(
                     prepared.name,
                     BaselineItemOutcome::Declined {
                         class,
-                        bytes_baseline,
                         decline,
                         refs_equal: true,
                     },
@@ -1576,7 +1551,6 @@ fn lower_partition_miss_batch(
                     prepared.name,
                     BaselineItemOutcome::Declined {
                         class,
-                        bytes_baseline,
                         decline,
                         refs_equal: false,
                     },
@@ -1865,10 +1839,7 @@ impl LaneIndexes<'_> {
     /// for decoupled native-`String` lowering and fast fat-slice `NativeBody` substitution.
     fn o_group_ctx(&self) -> Ctx<'_> {
         let mut ctx = self.ctx();
-        if self.str_prov.is_fat_decoupled()
-            && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts)
-        {
+        if self.str_prov.is_fat_decoupled() && self.opts.is_optimized() {
             ctx.fat_str = false;
         }
         ctx
@@ -3340,11 +3311,7 @@ impl LaneCore<'_> {
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
     ) -> crate::analysis::str_provenance::FatStrRegion {
-        if self.indexes.fat_str()
-            && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts)
-            && !PassGroup::BstrOpt.is_disabled()
-        {
+        if self.indexes.fat_str() && self.opts.is_optimized() && !PassGroup::BstrOpt.is_disabled() {
             crate::analysis::str_provenance::compute_fat_region(
                 self.table,
                 funcs,
@@ -3443,10 +3410,7 @@ impl LaneCore<'_> {
             }
         }
         let mut bstr_const_items = Vec::new();
-        if (!self.indexes.fat_str() || fat_region_enabled)
-            && crate::lower::bstr::enabled_for(self.opts)
-            && !PassGroup::BstrOpt.is_disabled()
-        {
+        if (!self.indexes.fat_str() || fat_region_enabled) && !PassGroup::BstrOpt.is_disabled() {
             let record_undo = self.opts.is_optimized();
             for (name, item) in self.table.iter_mut() {
                 if item.kind == rcgjs_object::object::ItemKind::Const
@@ -3658,7 +3622,7 @@ impl LaneCore<'_> {
                 linkage: Linkage::internal(),
                 debug_path: "large enum clone helper".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -3681,30 +3645,8 @@ impl LaneCore<'_> {
                 }
             }
         }
-        let rewrite_fat_str_consts = self.indexes.fat_str()
-            && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts)
-            && !PassGroup::BstrOpt.is_disabled();
         let es2018_target = self.opts.link.ecma_target == crate::opts::EcmaTarget::Es2018;
         for (const_name, mut expr) in const_refs {
-            if rewrite_fat_str_consts {
-                if let jsast::Expr::Call(callee, args) = &mut expr {
-                    if args.len() == 1
-                        && matches!(
-                            callee.as_ref(),
-                            jsast::Expr::Member(obj, member)
-                                if member == "str_bytes"
-                                    && matches!(obj.as_ref(), jsast::Expr::Ident(id) if id == "__rt")
-                        )
-                    {
-                        if let jsast::ArgOrElem::Value(jsast::Expr::Str(text)) = &args[0] {
-                            let encoded = crate::lower::bstr::byte_string(text);
-                            **callee = jsast::member(jsast::id("__rt"), "bstr_bytes");
-                            args[0] = jsast::ArgOrElem::Value(jsast::Expr::Str(encoded));
-                        }
-                    }
-                }
-            }
             if es2018_target && expr_contains_bigint(&expr) {
                 let fallback = match &expr {
                     jsast::Expr::Array(_) => jsast::array(Vec::new()),
@@ -3729,7 +3671,7 @@ impl LaneCore<'_> {
                 linkage: Linkage::internal(),
                 debug_path: "hoisted constant reference".to_owned(),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -3771,7 +3713,6 @@ impl LaneCore<'_> {
             }
             if self.indexes.fat_str()
                 && fat_region.is_enabled()
-                && crate::lower::bstr::enabled_for(self.opts)
                 && !PassGroup::BstrOpt.is_disabled()
             {
                 for (name, item) in self.table.iter_mut() {
@@ -3877,12 +3818,11 @@ impl LaneCore<'_> {
                 continue;
             };
             let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-            let bytes_baseline = item.js.len();
             let mut host_args = prepared.stats.host_args.clone();
             let mut slice_iterator_final_emitted = 0;
             let disposition = match prepared.action {
                 CommitAction::Missing => continue,
-                CommitAction::Declined(decline) => LaneDisposition::Fallback {
+                CommitAction::Declined(decline) => LaneDisposition::Declined {
                     decline,
                     refs_equal: true,
                 },
@@ -3909,7 +3849,7 @@ impl LaneCore<'_> {
                 }
                 CommitAction::Refused { message, decline } => {
                     self.dcx.err(message);
-                    LaneDisposition::Fallback {
+                    LaneDisposition::Declined {
                         decline,
                         refs_equal: false,
                     }
@@ -3919,7 +3859,6 @@ impl LaneCore<'_> {
                 name: prepared.name.clone(),
                 class,
                 disposition,
-                bytes_baseline,
                 alloc_json: prepared.alloc,
                 js_alloc_json: prepared.js_alloc_json,
                 host_args,
@@ -3963,30 +3902,9 @@ impl LaneCore<'_> {
             }
         }
 
-        // When region-scoped `fat_str` kept every root/export outside `R` and zero hybrid
-        // `str_bytes` / `bytes_str` helpers remain in any live item, report `fat_str = false` to
-        // `link.rs` so host export facades use fast `StrHostMode::Bytes`.
-        let leftover_hybrid =
-            if stage_b1.fat_region.is_enabled() && crate::lower::bstr::enabled_for(self.opts) {
-                self.live.iter().find_map(|name| {
-                    let item = self.table.get(name)?;
-                    let helper = crate::lower::bstr::leftover_helper(&item.js)?;
-                    Some((name.as_str().to_owned(), helper))
-                })
-            } else {
-                None
-            };
-        if let Some((ref bad_name, helper)) = leftover_hybrid {
-            if std::env::var("RCGJS_STR_PROV_DEBUG").is_ok() {
-                eprintln!(
-                    "[str-prov.region] keeping fat_str=true: live item `{bad_name}` has `{helper}`"
-                );
-            }
-        }
-        let final_fat_str = if stage_b1.fat_region.is_enabled()
-            && crate::lower::bstr::enabled_for(self.opts)
-            && leftover_hybrid.is_none()
-        {
+        // When region-scoped `fat_str` kept every root/export outside `R`, report `fat_str = false`
+        // to `link.rs` so host export facades use fast `StrHostMode::Bytes`.
+        let final_fat_str = if stage_b1.fat_region.is_enabled() {
             false
         } else {
             self.indexes.fat_str()
@@ -4024,34 +3942,21 @@ fn record_applied_passes(
 ) {
     // What `js-opt-report`'s `passes.applied` reads: a pass is applied to an item only when it
     // changed the item AND that item's lowering is what was printed.
-    if stats.sroa_changed {
-        passes.would_apply.sroa += 1;
-        if opts.applies(OptimizerPass::Sroa) {
-            passes.applied.sroa += 1;
-            item.optimization.applied.insert("sroa".to_owned());
-        }
+    if stats.sroa_changed && opts.applies(OptimizerPass::Sroa) {
+        passes.applied.sroa += 1;
+        item.optimization.applied.insert("sroa".to_owned());
     }
-    if stats.ast_dce_changed || o_stats.dce_items.contains(name) {
-        passes.would_apply.ast_dce += 1;
-        if opts.applies(OptimizerPass::AstDce) {
-            passes.applied.ast_dce += 1;
-            item.optimization.applied.insert("ast-dce".to_owned());
-        }
+    if (stats.ast_dce_changed || o_stats.dce_items.contains(name))
+        && opts.applies(OptimizerPass::AstDce)
+    {
+        passes.applied.ast_dce += 1;
+        item.optimization.applied.insert("ast-dce".to_owned());
     }
-    // The O group's item counts. Only the lane sidecar carries them: `report.rs`'s
-    // `passes.applied` only tracks the five registered `OptimizerPass` names, and `inline`/`devirt`
-    // are not among them, so `item.optimization` is left alone.
-    if o_stats.inline.items.contains(name) {
-        passes.would_apply.inline += 1;
-        if opts.applies(OptimizerPass::AstDce) {
-            passes.applied.inline += 1;
-        }
+    if o_stats.inline.items.contains(name) && opts.applies(OptimizerPass::AstDce) {
+        passes.applied.inline += 1;
     }
-    if o_stats.devirt.items.contains(name) {
-        passes.would_apply.devirt += 1;
-        if opts.applies(OptimizerPass::AstDce) {
-            passes.applied.devirt += 1;
-        }
+    if o_stats.devirt.items.contains(name) && opts.applies(OptimizerPass::AstDce) {
+        passes.applied.devirt += 1;
     }
 }
 
@@ -4130,12 +4035,7 @@ pub(super) struct Ctx<'a> {
 }
 
 /// The names the lane offers to the lowerer, sorted and deduplicated.
-///
-/// `reachable` is a walk order; the sidecar and the binary search over its rows are by name. An
-/// item is offered when it carries a decoded body, its class is promoted, it is not on the allow
-/// list, and `js-lane-only` (when given) names it — see the file header.
-fn offered(table: &BTreeMap<JsName, LinkItem>, reachable: &[JsName], opts: &Opts) -> Vec<JsName> {
-    let only: BTreeSet<&str> = opts.link.lane_only.iter().map(String::as_str).collect();
+fn offered(table: &BTreeMap<JsName, LinkItem>, reachable: &[JsName], _opts: &Opts) -> Vec<JsName> {
     let mut names: Vec<JsName> = reachable
         .iter()
         .filter(|name| {
@@ -4144,13 +4044,10 @@ fn offered(table: &BTreeMap<JsName, LinkItem>, reachable: &[JsName], opts: &Opts
             };
             // A body the link step decoded is the whole of what the lowerer can be given: an item
             // without one was never encoded (it is synthesized) and is not a lane decision at all.
-            let (Some(_), Some(summary), Some(_)) =
-                (item.jir.body(), item.jir.summary(), item.jir.interns())
-            else {
-                return false;
-            };
-            opts.link.lane_classes.contains(summary.class())
-                && (only.is_empty() || only.contains(name.as_str()))
+            matches!(
+                (item.jir.body(), item.jir.summary(), item.jir.interns()),
+                (Some(_), Some(_), Some(_))
+            )
         })
         .cloned()
         .collect();
@@ -4202,7 +4099,7 @@ fn lower_input_with_retargets<'a>(
         byte_views: ctx.byte_views,
         heap: Some(ctx.heap),
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: StrWireRepr::from_opts_and_fat(ctx.opts, ctx.fat_str),
+        str_repr: StrWireRepr::from_fat(ctx.fat_str),
         track_panic_unwind: ctx.track_panic_unwind,
     })
 }
@@ -4227,9 +4124,7 @@ impl LocalLowering {
         };
         let mut decl = measured.lowered.decl;
         crate::minify::shorten_locals_for_measurement(&mut decl);
-        let bytes =
-            jsast::decl_compact_len_with_str_repr(&decl, opts.link.ecma_target, opts.link.str_repr)
-                as u64;
+        let bytes = jsast::decl_compact_len(&decl, opts.link.ecma_target) as u64;
         Self {
             bytes,
             alloc: (sites.total(), sites.in_loop(), measured.alloc_term),
@@ -4345,7 +4240,7 @@ fn lower_exact_for_screening<S>(
         },
         retargets,
     )?;
-    input.str_repr = StrWireRepr::from_opts_and_fat(ctx.opts, is_fat);
+    input.str_repr = StrWireRepr::from_fat(is_fat);
     input.vtables = fat_region.vtables_for(is_fat, ctx.vtables);
     input.nested_clone.map = has_native_map;
     crate::profile::bump(crate::profile::Counter::LowerPhysical);
@@ -5167,7 +5062,7 @@ fn lower_one_item(
         retargets,
     )
     .expect("pre-filtered item has JIR inputs");
-    input.str_repr = StrWireRepr::from_opts_and_fat(lcx.ctx.opts, is_fat);
+    input.str_repr = StrWireRepr::from_fat(is_fat);
     input.vtables = lcx.fat_region.vtables_for(is_fat, lcx.ctx.vtables);
     input.nested_clone.map = lcx.repr.has_native_map();
     crate::profile::bump(crate::profile::Counter::LowerFinal);
@@ -5272,10 +5167,8 @@ fn lower_all(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (lcx.ctx.opts.is_optimized()
-        && (!lcx.ctx.fat_str || lcx.fat_region.is_enabled())
-        && crate::lower::bstr::enabled_for(lcx.ctx.opts))
-    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (lcx.ctx.opts.is_optimized() && (!lcx.ctx.fat_str || lcx.fat_region.is_enabled()))
+        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
 
     let erased_cast_targets = crate::profile::time("lane.C.erased_cast_targets", || {
         compute_program_erased_cast_targets(lcx, &funcs)
@@ -5623,7 +5516,7 @@ fn prepare_commits(
     let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
     let run_post_opt = !PassGroup::PostOpt.is_disabled();
     let mut fat_str_opt = fat_str_opt_base.clone();
-    if run_bstr_opt && fat_str && opts.is_optimized() && crate::lower::bstr::enabled_for(opts) {
+    if run_bstr_opt && fat_str && opts.is_optimized() {
         for (_, res, _, _) in &lowered {
             if let Ok(item) = res {
                 if let jsast::Stmt::Const(name, jsast::Expr::Call(callee, args)) = &item.decl {
@@ -5645,10 +5538,7 @@ fn prepare_commits(
             }
         }
     }
-    let ascii_statics = if run_bstr_opt
-        && (!fat_str || fat_region.is_enabled())
-        && crate::lower::bstr::enabled_for(opts)
-    {
+    let ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
         let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
         for (_, res, _, _) in &lowered {
             if let Ok(item) = res {
@@ -5816,41 +5706,22 @@ fn prepare_apply(
     let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
     let run_fn_opt = !PassGroup::FnOpt.is_disabled();
     let run_post_opt = !PassGroup::PostOpt.is_disabled();
-    // `js-str=bytes`: the lowering spoke the hybrid's helpers; the installed item speaks the
-    // byte-string ones (`lower/bstr.rs`).
-    // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
-    // `__rt` mention with it, so the refs are the rewritten declaration's.
     let has_rt = lowered.refs.contains(crate::link::SHIM_NAMESPACE);
     let mut rewrote_decl = false;
-    if !fat_str && crate::lower::bstr::enabled_for(opts) {
-        if has_rt {
-            if run_bstr_opt {
-                rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
-                    &mut lowered.decl,
-                    opts,
-                    ascii_statics,
-                );
-                if run_fn_opt {
-                    // `fold_bstr_in_bytes_decl` only folds `__rt.{str,bstr}_bytes(__rt.bstr_in(x))`
-                    // into `__rt.bstr_utf8_bytes(x)`, keeping the free-identifier set invariant.
-                    crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
-                }
-            } else {
-                let mut unopt = opts.clone();
-                unopt.link.optimizer = unopt.link.optimizer.disabled();
-                let empty_statics = BTreeSet::new();
-                rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
-                    &mut lowered.decl,
-                    &unopt,
-                    &empty_statics,
-                );
+    if !fat_str {
+        if has_rt && run_bstr_opt {
+            rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
+                &mut lowered.decl,
+                opts,
+                ascii_statics,
+            );
+            if run_fn_opt {
+                // `fold_bstr_in_bytes_decl` only folds `__rt.bstr_bytes(__rt.bstr_in(x))`
+                // into `__rt.bstr_utf8_bytes(x)`, keeping the free-identifier set invariant.
+                crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
             }
         }
-    } else if run_bstr_opt
-        && fat_str
-        && opts.is_optimized()
-        && crate::lower::bstr::enabled_for(opts)
-    {
+    } else if run_bstr_opt && fat_str && opts.is_optimized() {
         rewrote_decl |= crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
     }
     if run_bstr_opt && opts.is_optimized() && plain_box_only && (has_rt || rewrote_decl) {
@@ -5931,18 +5802,17 @@ fn prepare_apply(
 
 fn measure_bytes_min(decl: &jsast::Stmt, opts: &Opts) -> usize {
     let target = opts.link.ecma_target;
-    let str_repr = opts.link.str_repr;
     if opts.link.minify.is_enabled() {
-        return jsast::decl_compact_len_with_str_repr(decl, target, str_repr);
+        return jsast::decl_compact_len(decl, target);
     }
     if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
-        let base = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
+        let base = jsast::decl_compact_len(decl, target) as isize;
         return usize::try_from(base + delta)
             .expect("shortened compact byte length stays nonnegative");
     }
     let mut measured = decl.clone();
     crate::minify::shorten_locals_for_measurement(&mut measured);
-    jsast::decl_compact_len_with_str_repr(&measured, target, str_repr)
+    jsast::decl_compact_len(&measured, target)
 }
 
 /// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
@@ -6100,6 +5970,7 @@ mod phase_state_tests {
     use crate::analysis::heap::HeapPlan;
     use crate::item::JsName;
     use crate::plan::native_types::{NativeBody, ReprOutcome};
+    use std::collections::BTreeSet;
 
     #[test]
     fn effects_state_hides_stale_summaries_from_fresh_consumers() {
@@ -6410,20 +6281,17 @@ mod phase_state_tests {
                 },
             });
             let origins = make_origins(path, &body);
-            let decl = crate::jsast::function("helper$h2", vec!["x".to_owned()], vec![]);
-            let item = crate::jsast::js_item_from_stmt(
+            let item = rcgjs_object::item::JsItem::new_jir(
                 JsName::new("helper$h2".to_owned()),
                 ItemKind::Fn,
-                &decl,
+                BTreeSet::new(),
                 Vec::new(),
                 Linkage::internal(),
                 "crate_lib::math::helper".to_owned(),
-            )
-            .with_jir(JirItem { body, origins });
+                rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
             write_object(
-                "",
                 &[item],
-                false,
                 "crate_lib",
                 &ObjectIdentity::default(),
                 interns,
@@ -6505,27 +6373,17 @@ mod phase_state_tests {
                 },
             });
             let origins = make_origins(path, &body);
-            let decl = crate::jsast::function(
-                "entry$h1",
-                vec!["x".to_owned()],
-                vec![crate::jsast::ret(crate::jsast::call(
-                    crate::jsast::id("helper$h2"),
-                    vec![crate::jsast::id("x")],
-                ))],
-            );
-            let item = crate::jsast::js_item_from_stmt(
+            let item = rcgjs_object::item::JsItem::new_jir(
                 JsName::new("entry$h1".to_owned()),
                 ItemKind::Fn,
-                &decl,
+                BTreeSet::from([JsName::new("helper$h2".to_owned())]),
                 Vec::new(),
                 Linkage::exported("entry$h1".into()),
                 "crate_app::main::entry".to_owned(),
-            )
-            .with_jir(JirItem { body, origins });
+                rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
             write_object(
-                "",
                 &[item],
-                false,
                 "crate_app",
                 &ObjectIdentity::default(),
                 interns,
@@ -6567,7 +6425,7 @@ mod phase_state_tests {
         // 1. Uncached dev baseline reference.
         let mut uncached_table = load_fresh(&entry_v1_bytes);
         for item in uncached_table.values_mut() {
-            assert!(item.jir.decode_for(opts.link.str_repr).expect("decode"));
+            assert!(item.jir.decode().expect("decode"));
         }
         let dcx_uncached = crate::diag::Sink::new();
         let uncached_run =
@@ -6656,7 +6514,7 @@ mod phase_state_tests {
         // 5. Semantic edit in `crate_app::entry$h1` invalidates only entry and matches uncached v2.
         let mut uncached_v2 = load_fresh(&entry_v2_bytes);
         for item in uncached_v2.values_mut() {
-            assert!(item.jir.decode_for(opts.link.str_repr).expect("decode v2"));
+            assert!(item.jir.decode().expect("decode v2"));
         }
         let dcx_u2 = crate::diag::Sink::new();
         let _u2_run = super::run_with_opts(&dcx_u2, &mut uncached_v2, &reachable, &opts, None);
@@ -6681,10 +6539,7 @@ mod phase_state_tests {
         min_opts.link.minify = crate::opts::MinifyMode::Locals;
         let mut uncached_min = load_fresh(&entry_v2_bytes);
         for item in uncached_min.values_mut() {
-            assert!(item
-                .jir
-                .decode_for(min_opts.link.str_repr)
-                .expect("decode min"));
+            assert!(item.jir.decode().expect("decode min"));
         }
         let dcx_umin = crate::diag::Sink::new();
         let _umin = super::run_with_opts(&dcx_umin, &mut uncached_min, &reachable, &min_opts, None);
@@ -7039,36 +6894,32 @@ mod phase_state_tests {
         let callee_name = JsName::new("callee$h2".to_owned());
         let caller_origins = make_origins(caller_path, &caller_body);
         let callee_origins = make_origins(callee_path, &callee_body);
-        let caller_decl = crate::jsast::function("caller$h1", vec!["x".to_owned()], vec![]);
-        let callee_decl = crate::jsast::function("callee$h2", vec!["p".to_owned()], vec![]);
-        let caller_item = crate::jsast::js_item_from_stmt(
+        let caller_item = rcgjs_object::item::JsItem::new_jir(
             caller_name.clone(),
             ItemKind::Fn,
-            &caller_decl,
+            BTreeSet::from([callee_name.clone()]),
             Vec::new(),
             Linkage::exported("caller$h1".into()),
             "crate_app::caller".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: caller_body,
-            origins: caller_origins,
-        });
-        let callee_item = crate::jsast::js_item_from_stmt(
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: caller_body,
+                origins: caller_origins,
+            }),
+        );
+        let callee_item = rcgjs_object::item::JsItem::new_jir(
             callee_name.clone(),
             ItemKind::Fn,
-            &callee_decl,
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "crate_app::callee".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: callee_body,
-            origins: callee_origins,
-        });
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: callee_body,
+                origins: callee_origins,
+            }),
+        );
         let bytes = write_object(
-            "",
             &[caller_item, callee_item],
-            false,
             "crate_app",
             &ObjectIdentity::default(),
             interns,

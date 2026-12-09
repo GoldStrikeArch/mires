@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use rcgjs_object::jir::hash::Hash128;
-use rcgjs_object::manifest::{Manifest, Mode, MANIFEST_VERSION};
+use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
 use crate::item::{read_object, Header, LinkItem, ReadObject};
 use crate::link::partition::cache::{CachedPartition, PartitionMeta, ProgramStrProvHint};
@@ -1274,21 +1274,11 @@ fn resolve_manifest_paths(manifest: &mut Manifest, cwd: &Path) {
     for obj in &mut manifest.objects {
         resolve_path(cwd, obj);
     }
-    match &mut manifest.mode {
-        Mode::Program { output, rlibs, .. } => {
-            if let Some(out) = output.as_mut() {
-                resolve_path(cwd, out);
-            }
-            for rlib in rlibs {
-                resolve_path(cwd, rlib);
-            }
-        }
-        Mode::Prune { first, rest } => {
-            resolve_path(cwd, first);
-            for path in rest {
-                resolve_path(cwd, path);
-            }
-        }
+    if let Some(out) = manifest.output.as_mut() {
+        resolve_path(cwd, out);
+    }
+    for rlib in &mut manifest.rlibs {
+        resolve_path(cwd, rlib);
     }
     if let Some(root) = manifest.opts.link.workspace_root.as_mut() {
         resolve_path(cwd, root);
@@ -1296,15 +1286,10 @@ fn resolve_manifest_paths(manifest: &mut Manifest, cwd: &Path) {
     if let Some(cache_dir) = manifest.opts.link.cache_dir.as_mut() {
         resolve_path(cwd, cache_dir);
     }
-    for report in [
-        &mut manifest.opts.link.optimization_report,
-        &mut manifest.opts.link.lane_report,
-    ] {
-        if let Some(raw) = report.as_mut() {
-            let p = Path::new(raw.as_str());
-            if !raw.is_empty() && p.is_relative() {
-                *raw = cwd.join(p).to_string_lossy().into_owned();
-            }
+    if let Some(raw) = manifest.opts.link.optimization_report.as_mut() {
+        let p = Path::new(raw.as_str());
+        if !raw.is_empty() && p.is_relative() {
+            *raw = cwd.join(p).to_string_lossy().into_owned();
         }
     }
 }
@@ -1408,7 +1393,7 @@ impl DaemonProcessor {
             }
         };
 
-        if matches!(manifest.mode, Mode::Program { output: None, .. }) {
+        if manifest.output.is_none() {
             return DaemonResponse::FallbackRequired {
                 reason: "stdout output mode executes locally".to_owned(),
             };
@@ -1698,12 +1683,11 @@ mod tests {
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::item::{write_object, ItemKind, ItemMap, JsItem, JsName, Linkage, ObjectIdentity};
-    use crate::jir::interns::Interns;
-    use crate::jsast;
+    use crate::item::{write_object, ItemKind, ItemMap, JsName, Linkage, ObjectIdentity};
     use crate::link::partition::cache::{
         CachedItem, CachedSynthesizedItem, PARTITION_CACHE_SCHEMA,
     };
+    use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
     use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, Opts, RuntimeDelivery};
 
     use super::*;
@@ -1733,29 +1717,32 @@ mod tests {
         }
     }
 
-    fn fn_item(name: &str, ret_val: i32, linkage: Linkage, debug_path: &str) -> JsItem {
-        jsast::js_item_from_stmt(
-            JsName::new(name.to_owned()),
-            ItemKind::Fn,
-            &jsast::function(name, vec![], vec![jsast::ret(jsast::num(ret_val))]),
-            vec![],
+    fn fn_item<'a>(
+        name: &'a str,
+        ret_val: i32,
+        linkage: Linkage,
+        debug_path: &'a str,
+    ) -> TestJirFnSpec<'a> {
+        TestJirFnSpec {
+            name,
+            kind: TestJirFnKind::Const(ret_val),
             linkage,
-            debug_path.to_owned(),
-        )
+            debug_path,
+            dts: None,
+        }
     }
 
     fn build_object_bytes(
         crate_name: &str,
-        items: &[JsItem],
+        specs: &[TestJirFnSpec<'_>],
         sources: &BTreeMap<String, String>,
     ) -> Vec<u8> {
+        let (items, interns) = test_jir_i32_object_items(specs);
         write_object(
-            "",
-            items,
-            false,
+            &items,
             crate_name,
             &ObjectIdentity::default(),
-            Interns::new(),
+            interns,
             sources,
         )
     }
@@ -2235,11 +2222,9 @@ mod tests {
                 ..LinkOpts::default()
             }),
             crate_name: "demo".to_owned(),
-            mode: Mode::Program {
-                crate_type: "cdylib".to_owned(),
-                output: Some(out_path.clone()),
-                rlibs: Vec::new(),
-            },
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_path.clone()),
+            rlibs: Vec::new(),
             objects: vec![obj_path],
             sources: Vec::new(),
         };
@@ -2283,11 +2268,9 @@ mod tests {
         // 4. Stdout-only manifest triggers fail-closed FallbackRequired -> DaemonAttempt::Fallback.
         let stdout_manifest_path = dir.join("stdout.manifest");
         let stdout_manifest = Manifest {
-            mode: Mode::Program {
-                crate_type: "bin".to_owned(),
-                output: None,
-                rlibs: Vec::new(),
-            },
+            crate_type: "bin".to_owned(),
+            output: None,
+            rlibs: Vec::new(),
             ..manifest
         };
         fs::write(

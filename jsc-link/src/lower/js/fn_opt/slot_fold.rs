@@ -350,7 +350,6 @@ fn is_readonly_slot_callee(callee: &Expr) -> bool {
                     | ShimHelper::Unwindow
                     | ShimHelper::BstrBytes
                     | ShimHelper::BstrBytesConst
-                    | ShimHelper::StrBytes
                     | ShimHelper::AddrDiff
                     | ShimHelper::PtrAlignMask
                     | ShimHelper::PtrIsNull

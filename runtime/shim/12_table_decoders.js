@@ -38,7 +38,7 @@ globalThis.__rt.hex_u8_tuples = (s, k) => {
 
 // Decodes concatenated 16-hex-char big-endian unsigned 64-bit chunks into an
 // Array<BigInt> (`[u64; N]`), where each 16-char slice parses as
-// `BigInt("0x" + slice)` (e.g. `"0000000000000001"` -> `1n`).
+// `BigInt("0x" + slice)` (e.g. `"0000000000000001"` -> `BigInt(1)`).
 globalThis.__rt.hex_u64 = (s) => {
   const n = s.length >>> 4;
   const out = new Array(n);

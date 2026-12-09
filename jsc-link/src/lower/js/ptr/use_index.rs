@@ -880,6 +880,54 @@ impl<'a> LowerEnv<'a> {
         None
     }
 
+    fn collect_offset0_cast_seeds(
+        &self,
+        index: &PtrUseIndex,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> Option<Vec<ValueId>> {
+        let table = self.table;
+        let func = self.func;
+        if index
+            .transmute_ptr_casts
+            .contains(&(from_peeled, to_peeled))
+        {
+            return None;
+        }
+        let locs = index.ptr_casts.get(&(from_peeled, to_peeled))?;
+        if locs.is_empty() {
+            return None;
+        }
+        let mut seeds = Vec::with_capacity(locs.len());
+        for &loc in locs {
+            let op = index.op(func, loc);
+            let res = op.result.expect("indexed cast has result");
+            let OpKind::Cast { from, to, .. } = &op.kind else {
+                unreachable!("indexed cast op");
+            };
+            let fp = value::pointee_of(table, table.peeled(*from))?;
+            let tp = value::pointee_of(table, table.peeled(*to))?;
+            if table.crosses_transparent_union(fp)
+                || !Self::is_thin_sized_pointee(table, fp)
+                || !Self::is_thin_sized_pointee(table, tp)
+            {
+                return None;
+            }
+            seeds.push(res);
+        }
+        Some(seeds)
+    }
+
+    fn is_thin_sized_pointee(table: &TypeTable, pt: TypeId) -> bool {
+        let p = table.peeled(pt);
+        !table.is_zst(p)
+            && table.unsized_tail(p).is_none()
+            && !matches!(
+                value::kind(table, p),
+                Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. })
+            )
+    }
+
     fn compute_offset0_cast_mode(
         &self,
         index: &PtrUseIndex,
@@ -888,50 +936,10 @@ impl<'a> LowerEnv<'a> {
     ) -> Offset0CastMode {
         let table = self.table;
         let func = self.func;
-        if index
-            .transmute_ptr_casts
-            .contains(&(from_peeled, to_peeled))
-        {
-            return Offset0CastMode::None;
-        }
-        let Some(locs) = index.ptr_casts.get(&(from_peeled, to_peeled)) else {
+        let Some(mut queue) = self.collect_offset0_cast_seeds(index, from_peeled, to_peeled) else {
             return Offset0CastMode::None;
         };
-        if locs.is_empty() {
-            return Offset0CastMode::None;
-        }
-        let is_thin_sized_pointee = |pt: TypeId| {
-            let p = table.peeled(pt);
-            !table.is_zst(p)
-                && table.unsized_tail(p).is_none()
-                && !matches!(
-                    value::kind(table, p),
-                    Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. })
-                )
-        };
-        let mut seeds = Vec::with_capacity(locs.len());
-        for &loc in locs {
-            let op = index.op(func, loc);
-            let res = op.result.expect("indexed cast has result");
-            let OpKind::Cast { from, to, .. } = &op.kind else {
-                unreachable!("indexed cast op");
-            };
-            let (Some(fp), Some(tp)) = (
-                value::pointee_of(table, table.peeled(*from)),
-                value::pointee_of(table, table.peeled(*to)),
-            ) else {
-                return Offset0CastMode::None;
-            };
-            if table.crosses_transparent_union(fp)
-                || !is_thin_sized_pointee(fp)
-                || !is_thin_sized_pointee(tp)
-            {
-                return Offset0CastMode::None;
-            }
-            seeds.push(res);
-        }
         let mut seen = BTreeSet::new();
-        let mut queue = seeds;
         let mut saw_deref = false;
         let mut saw_write = false;
         while let Some(cur) = queue.pop() {
@@ -973,7 +981,7 @@ impl<'a> LowerEnv<'a> {
                             else {
                                 return Offset0CastMode::None;
                             };
-                            if !is_thin_sized_pointee(next_pt_raw) {
+                            if !Self::is_thin_sized_pointee(table, next_pt_raw) {
                                 return Offset0CastMode::None;
                             }
                             let next_pt = table.peeled(next_pt_raw);

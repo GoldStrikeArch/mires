@@ -136,27 +136,17 @@ pub enum SignatureSlot {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VersionDecline {
     NativeCloneCollision,
-    AbiVersions { versions: u32 },
-    CarrierCommitRollback { reason: String },
 }
 
 impl VersionDecline {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NativeCloneCollision => "version.native-clone-collision",
-            Self::AbiVersions { .. } => "version.abi-versions",
-            Self::CarrierCommitRollback { .. } => "version.carrier-commit-rollback",
         }
     }
 
     pub fn catalog() -> Vec<VersionDecline> {
-        vec![
-            VersionDecline::NativeCloneCollision,
-            VersionDecline::AbiVersions { versions: 1 },
-            VersionDecline::CarrierCommitRollback {
-                reason: "a".to_owned(),
-            },
-        ]
+        vec![VersionDecline::NativeCloneCollision]
     }
 }
 
@@ -165,12 +155,6 @@ impl fmt::Display for VersionDecline {
         match self {
             Self::NativeCloneCollision => {
                 f.write_str("native clone name collides with an existing identifier")
-            }
-            Self::AbiVersions { versions } => {
-                write!(f, "the item already has {versions} ABI version(s)")
-            }
-            Self::CarrierCommitRollback { reason } => {
-                write!(f, "the representation commit did not verify: {reason}")
             }
         }
     }
@@ -276,7 +260,6 @@ pub enum EncodeDecline {
     EnumTagWidth {
         ty: String,
     },
-    Disabled,
     StaticSubPointerConstant {
         ty: String,
     },
@@ -288,7 +271,6 @@ impl EncodeDecline {
             Self::Synthesized => "encode.synthesized",
             Self::Invalid { .. } => "encode.invalid",
             Self::Codec { .. } => "encode.codec",
-            Self::Disabled => "encode.disabled",
             Self::AtStatement { reason, .. } | Self::AtTerminator { reason, .. } => reason.code(),
             Self::SpreadNotTuple => "encode.spread-not-tuple",
             Self::SpreadTooLarge => "encode.spread-too-large",
@@ -394,7 +376,6 @@ impl EncodeDecline {
                 ty: ty(),
             },
             EncodeDecline::EnumTagWidth { ty: ty() },
-            EncodeDecline::Disabled,
             EncodeDecline::StaticSubPointerConstant { ty: ty() },
         ]
     }
@@ -404,7 +385,6 @@ impl fmt::Display for EncodeDecline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Synthesized => f.write_str("the item is synthesized and has no typed MIR body"),
-            Self::Disabled => f.write_str("`-Cllvm-args=js-jir=off`: no JIR body was encoded"),
             Self::Invalid { message } | Self::Codec { message } => f.write_str(message),
             Self::AtStatement {
                 block,
@@ -524,7 +504,6 @@ impl fmt::Display for EncodeDecline {
 /// Merging duplicate definitions across objects.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MergeDecline {
-    Conflict,
     BodyChoice {
         chosen: u128,
         rejected: u128,
@@ -539,7 +518,6 @@ pub enum MergeDecline {
 impl MergeDecline {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Conflict => "merge.conflict",
             Self::BodyChoice { .. } => "merge.body-choice",
             Self::Header { .. } => "merge.header",
         }
@@ -547,7 +525,6 @@ impl MergeDecline {
 
     pub fn catalog() -> Vec<MergeDecline> {
         vec![
-            MergeDecline::Conflict,
             MergeDecline::BodyChoice {
                 chosen: 1,
                 rejected: 2,
@@ -564,9 +541,6 @@ impl MergeDecline {
 impl fmt::Display for MergeDecline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Conflict => {
-                f.write_str("identical JavaScript definitions carried conflicting JIR bodies")
-            }
             Self::BodyChoice { chosen, rejected } => write!(
                 f,
                 "duplicate JIR bodies differ; kept {chosen:032x} over {rejected:032x}"
@@ -725,7 +699,7 @@ mod tests {
                 decline.code()
             );
         }
-        assert!(catalog.len() >= 70, "catalog has {} entries", catalog.len());
+        assert!(catalog.len() >= 65, "catalog has {} entries", catalog.len());
     }
 
     #[test]

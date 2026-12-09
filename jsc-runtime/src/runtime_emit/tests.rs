@@ -678,9 +678,9 @@ fn minified_minimal_shim_prunes_dead_feature_branches_and_unreachable_tables() {
 }
 
 #[test]
-fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_str_memo() {
+fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_bstr_memo() {
     let dir = temp_dir("pruned_lexical_owner");
-    let direct = set(&["str_bytes", "bytes_str", "ptr_eq"]);
+    let direct = set(&["bstr_bytes", "bstr_of", "ptr_eq"]);
     let emitted = emit_minimal_shim_from(
         runtime_shim::shim(),
         &direct,
@@ -689,8 +689,8 @@ fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_str_memo() {
     )
     .expect("emit pruned inline prelude");
     assert!(
-        emitted.names.iter().any(|n| n == "_str_memo_clear"),
-        "pruning must retain `_str_memo_clear` (owner of `_arm_str_memo`): {:?}",
+        emitted.names.iter().any(|n| n == "_bstr_memo"),
+        "pruning must retain `_bstr_memo` (owner of `_arm_bstr_memo` / `_bstr_memo_put`): {:?}",
         emitted.names
     );
     let check_path = dir.join("check.mjs");
@@ -698,9 +698,9 @@ fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_str_memo() {
         &check_path,
         format!(
             "{}\n\
-             const rec = __rt.str_bytes('hello world');\n\
+             const rec = __rt.bstr_bytes('hello world');\n\
              if (rec.$l !== 11) throw new Error('bad len: ' + rec.$l);\n\
-             const back = __rt.bytes_str(rec.$b, 0, rec.$l);\n\
+             const back = __rt.bstr_of(rec.$b, 0, rec.$l);\n\
              if (back !== 'hello world') throw new Error('bad roundtrip: ' + back);\n",
             emitted.source,
         ),

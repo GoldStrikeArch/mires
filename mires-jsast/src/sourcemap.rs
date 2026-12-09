@@ -1026,7 +1026,7 @@ mod tests {
             linkage: rcgjs_object::item::Linkage::internal(),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
-            order: None,
+            synthesized: None,
             map,
             dts: None,
             optimization: Default::default(),

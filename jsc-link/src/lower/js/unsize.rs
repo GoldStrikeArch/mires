@@ -2487,7 +2487,7 @@ mod type_id_tests {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let lowered = function::lower(&input, func, &plan, region).expect("lowering failed");

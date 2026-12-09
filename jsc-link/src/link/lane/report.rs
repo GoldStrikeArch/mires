@@ -8,47 +8,12 @@ use crate::diag::Sink;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::summary::ItemClass;
-use crate::lane_report::{push_string, ItemLane};
+use rcgjs_object::ident::push_json_string as push_string;
 
 /// The schema of `<out>.lane.json`. Bumped when a key changes meaning.
-///
-/// 1 → 2: the lane runs the optimizer, so a row carries `bytes_min` and the `alloc` block, and
-/// the run carries `passes`, `abi` and `plan_retries`.
-/// 2 → 3: `passes` splits into `would_apply` and `applied`, and `abi` carries `applied`, so
-/// `js-opt=report` can say what `js-opt=on` would do while printing what `js-opt=off` prints.
-/// 3 → 4: the run carries `repr`, the representation plan's accounting:
-/// candidate/legal/cost-positive/committed counts, the per-region decisions, and the
-/// adapter/version/helper spend. `null` when the `native-representations` analysis did not run.
-/// 4 → 5: the run carries the O group's accounting: `summaries`
-/// (`items`/`validated`/`top`), `inline` (`applied`/`declined_budget`/`bytes_before`/
-/// `bytes_after`), `devirt` (`applied`), `range` (`asserts_removed`), and `witnesses`
-/// (`recorded`/`failed`); `passes.would_apply`/`applied` gain `inline` and `devirt` counts.
-/// 5 -> 6: `repr` separates `planned`, `validated`, and `final_emitted`; final JavaScript literal
-/// allocation accounting is added per item.
-/// 6 -> 7: `physical` publishes the report-only `ValueShape`, `CallAbi`, `StoragePlan`, and
-/// `DropPlan` selected by the existing ABI and representation machinery.
-/// 7 -> 8: final-JavaScript loop sites name their originating JIR value and site, Rust type,
-/// physical shape, and materialization boundary; range reporting counts aligned-prefix
-/// comparisons separately from removed asserts.
-/// 8 -> 9: `physical.decisions` records a selected state or explicit reason for every
-/// aggregate-bearing item considered by the physical ABI planner.
-/// 9 -> 10: every physical decision carries validated cross-crate summary and caller evidence.
-/// 10 -> 11: physical decisions carry exact profile-aware minified, gzip, Brotli, and allocation
-/// economics for planned, validated, and final-emitted programs.
-/// 11 -> 12: `physical` records report-only exact numeric storage and executable cleanup choices,
-/// and `async` records versioned post-transform coroutine facts.
-/// 12 -> 13: storage distinguishes constant initial reservation from proven final length, the
-/// physical mode names compiler-link artifact economics, and async suspension counts are
-/// explicitly estimated with their derivation.
-/// 13 -> 14: `slice_iter.loops_lowered` counts exact standard slice-adapter loops replaced by
-/// checked scalar cursors.
-/// 14 -> 15: `slice_iter` separates verified opportunities from loops retained in final output,
-/// globally and per item.
-/// 15 -> 16: each item reports fixed host argument-pack opportunities, retention, and declines.
-/// 16 -> 17: inlining reports cross-object sites and semantic, metadata, and cost declines.
-const LANE_SIDECAR_SCHEMA: u32 = 17;
+const LANE_SIDECAR_SCHEMA: u32 = 18;
 
-/// Whether the JIR lowering succeeded or fell back with a decline reason.
+/// Whether the JIR lowering succeeded or was declined.
 #[derive(Clone, Debug)]
 pub(crate) enum LaneDisposition {
     /// Lowered and installed on the JIR lane.
@@ -57,24 +22,12 @@ pub(crate) enum LaneDisposition {
         bytes_jir: usize,
         /// The bytes the item takes printed compact (`jsast::Style::Compact`) with its locals
         /// shortened (`minify::shorten_locals_for_measurement`), always measured.
-        ///
-        /// A size claim about ONE item otherwise needs `js-minify` on the whole build, which
-        /// changes every other item too. The shortening is done on a clone and is never what a
-        /// build prints.
         bytes_min: usize,
-        /// Whether the lowering reaches exactly what the baseline reached — the linkable subset of
-        /// `refs`. `false` means the lowering proved something dead (or spells a prepared name
-        /// the baseline spelled another way), and the link step walks reachability again
-        /// ([`LaneRun::references_changed`]).
+        /// Whether the lowering reaches the same linkable set as the initial summary `refs`.
         refs_equal: bool,
     },
-    /// Declined during lowering or refused during installation.
-    Fallback {
-        decline: Decline,
-        /// `false` on a refused lowering whose refs disagreed; `true` when lowering declined before
-        /// installation.
-        refs_equal: bool,
-    },
+    /// Declined during lowering or refused during installation (hard link error).
+    Declined { decline: Decline, refs_equal: bool },
 }
 
 /// What the driver did with one item it offered to the lowerer.
@@ -83,10 +36,9 @@ pub(crate) struct LaneOutcome {
     pub name: JsName,
     pub class: ItemClass,
     pub disposition: LaneDisposition,
-    pub bytes_baseline: usize,
     /// The item's alloc-site accounting as JSON, when the analysis ran.
     pub alloc_json: Option<String>,
-    /// Fresh literals in the final lowered JavaScript AST (schema 11).
+    /// Fresh literals in the final lowered JavaScript AST.
     pub js_alloc_json: Option<String>,
     /// Exact slice-adapter loops verified on the optimizer's working function.
     pub host_args: crate::opt::host_args::HostArgsStats,
@@ -96,10 +48,10 @@ pub(crate) struct LaneOutcome {
 }
 
 impl LaneOutcome {
-    pub(crate) fn lane(&self) -> ItemLane {
+    pub(crate) fn status_str(&self) -> &'static str {
         match self.disposition {
-            LaneDisposition::Jir { .. } => ItemLane::Jir,
-            LaneDisposition::Fallback { .. } => ItemLane::Fallback,
+            LaneDisposition::Jir { .. } => "jir",
+            LaneDisposition::Declined { .. } => "declined",
         }
     }
 
@@ -110,33 +62,33 @@ impl LaneOutcome {
     pub(crate) fn decline(&self) -> Option<&Decline> {
         match &self.disposition {
             LaneDisposition::Jir { .. } => None,
-            LaneDisposition::Fallback { decline, .. } => Some(decline),
+            LaneDisposition::Declined { decline, .. } => Some(decline),
         }
     }
 
     pub(crate) fn refs_equal(&self) -> bool {
         match self.disposition {
             LaneDisposition::Jir { refs_equal, .. }
-            | LaneDisposition::Fallback { refs_equal, .. } => refs_equal,
+            | LaneDisposition::Declined { refs_equal, .. } => refs_equal,
         }
     }
 
     pub(crate) fn bytes_jir(&self) -> usize {
         match self.disposition {
             LaneDisposition::Jir { bytes_jir, .. } => bytes_jir,
-            LaneDisposition::Fallback { .. } => 0,
+            LaneDisposition::Declined { .. } => 0,
         }
     }
 
     pub(crate) fn bytes_min(&self) -> usize {
         match self.disposition {
             LaneDisposition::Jir { bytes_min, .. } => bytes_min,
-            LaneDisposition::Fallback { .. } => 0,
+            LaneDisposition::Declined { .. } => 0,
         }
     }
 }
 
-/// How many items each pass changed. One half of the sidecar's `passes` block.
+/// How many items each pass changed.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PassCounts {
     pub(super) sroa: usize,
@@ -145,12 +97,9 @@ pub(crate) struct PassCounts {
     pub(super) devirt: usize,
 }
 
-/// The sidecar's `passes` block: what the passes *would* do and what they did.
-///
-/// The two are equal under `js-opt=on`. Under `js-opt=off` nothing runs and both are zero.
+/// The sidecar's `passes` block: how many items each pass changed under `js-opt=on`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Passes {
-    pub(super) would_apply: PassCounts,
     pub(super) applied: PassCounts,
 }
 
@@ -309,53 +258,19 @@ impl ReprDecision {
     }
 }
 
-/// One exported slot's published representation: the sidecar's `repr.exports` row (an outside
-/// caller owes the published carrier; `baseline` where the slot did not commit).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ReprExport {
-    /// The slot, named by its value node: `<item>/<slot>[.path]`.
-    pub subject: String,
-    /// The committed carrier the export answers with.
-    pub chosen: String,
-}
-
 /// The sidecar's `repr` block: whole-program representation plan accounting.
-///
-/// Reports three stages: `planned` describes the graph and approximate min-cut proposal;
-/// `validated` describes regions that passed exact whole-program measurement and transactional
-/// commit; `final_emitted` is recomputed after final reachability and is zero in report mode.
-/// A *candidate* is one maximal same-family value region with at least one candidate-typed value,
-/// and *legal* has at least one finite native labeling.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReprBlock {
-    /// How many solve families ran (`carrier`, `vec`, `string`).
     pub families: u32,
     pub candidates: u32,
     pub legal: u32,
     pub cost_positive: u32,
     pub committed: u32,
-    /// Regions the approximate min-cut proposed before exact whole-program validation.
     pub planned: u32,
-    /// Validated regions that survive in the final reachable output. Zero in report mode.
     pub applied: u32,
     pub decisions: Vec<ReprDecision>,
-    /// How many `Convert` adapters the committed labelings spelled at edges.
-    pub adapters: u32,
-    /// How many `$n` native version clones the commit added.
-    pub versions: u32,
-    /// The shim-member bytes the committed labels newly reach (`plan::cost::helper_bytes`).
-    pub helper_bytes: u64,
-    /// Regions blocked only by item-boundary pins (`unknown-call`), which a `$n` native version
-    /// clone could bypass.
-    pub pinned_cost_positive: u32,
-    /// The published export-representation contract, one row per exported candidate slot.
-    pub exports: Vec<ReprExport>,
-    /// Exact whole-program compact emitted bytes and total weighted scores.
     pub bytes_before: u64,
     pub bytes_after: u64,
-    pub score_before: u64,
-    pub score_after: u64,
-    /// Whether this block belongs to the program being emitted (`on`) or a report-only proposal.
     pub emits: bool,
 }
 
@@ -369,26 +284,17 @@ impl ReprBlock {
         };
         let _ = write!(
             out,
-            "{{\"families\":{},\"planned\":{{\"candidates\":{},\"legal\":{},\
-             \"would_commit\":{},\"pinned_cost_positive\":{}}},\
-             \"validated\":{{\"cost_positive\":{},\"would_commit\":{},\"adapters\":{},\
-             \"versions\":{},\"helper_bytes\":{},\"bytes_before\":{},\"bytes_after\":{},\
-             \"score_before\":{},\"score_after\":{}}},\
+            "{{\"families\":{},\"planned\":{{\"candidates\":{},\"legal\":{},\"would_commit\":{}}},\
+             \"validated\":{{\"cost_positive\":{},\"would_commit\":{},\"bytes_before\":{},\"bytes_after\":{}}},\
              \"final_emitted\":{{\"applied\":{},\"bytes\":{}}},\"decisions\":[",
             self.families,
             self.candidates,
             self.legal,
             self.planned,
-            self.pinned_cost_positive,
             self.cost_positive,
             self.committed,
-            self.adapters,
-            self.versions,
-            self.helper_bytes,
             self.bytes_before,
             self.bytes_after,
-            self.score_before,
-            self.score_after,
             self.applied,
             emitted_bytes,
         );
@@ -414,17 +320,6 @@ impl ReprBlock {
                 Some(decline) => push_string(out, decline),
                 None => out.push_str("null"),
             }
-            out.push('}');
-        }
-        out.push_str("],\"exports\":[");
-        for (index, export) in self.exports.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"subject\":");
-            push_string(out, &export.subject);
-            out.push_str(",\"chosen\":");
-            push_string(out, &export.chosen);
             out.push('}');
         }
         out.push_str("]}");
@@ -505,16 +400,22 @@ impl LaneRun {
     }
 
     /// Number of offered items the lowerer declined.
-    pub(crate) fn fallback_count(&self) -> usize {
+    pub(crate) fn declined_count(&self) -> usize {
         self.outcomes
             .values()
             .filter(|outcome| !outcome.is_jir())
             .count()
     }
 
-    /// The row for `name`, for the lane report's `lane` field.
+    /// The row for `name`, when offered to the JIR lane.
+    #[cfg(test)]
     pub(crate) fn outcome(&self, name: &JsName) -> Option<&LaneOutcome> {
         self.outcomes.get(name)
+    }
+
+    /// Representation-plan accounting, when native-type lowering ran.
+    pub(crate) fn repr(&self) -> Option<&ReprBlock> {
+        self.repr.as_ref()
     }
 
     /// Drops the rows of items that are no longer in the program.
@@ -577,8 +478,7 @@ impl LaneRun {
         let _ = write!(out, "{{\"schema\":{LANE_SIDECAR_SCHEMA},\"lane\":\"jir\"");
         let _ = write!(
             out,
-            ",\"fallback_count\":{},\"passes\":{{\
-             \"would_apply\":{{\"sroa\":{},\"ast_dce\":{},\"inline\":{},\"devirt\":{}}},\
+            ",\"declined_count\":{},\"passes\":{{\
              \"applied\":{{\"sroa\":{},\"ast_dce\":{},\"inline\":{},\"devirt\":{}}}}},\
              \"summaries\":{{\"items\":{},\"validated\":{},\"top\":{}}},\
              \"inline\":{{\"applied\":{},\"cross_object_applied\":{},\"declined\":{},\"declined_budget\":{},\"bytes_before\":{},\
@@ -587,12 +487,8 @@ impl LaneRun {
              \"range\":{{\"asserts_removed\":{},\"comparisons_folded\":{}}},\
              \"slice_iter\":{{\"would_lower\":{},\"final_emitted\":{}}},\
              \"witnesses\":{{\"recorded\":{},\"failed\":{}}},\
-             \"plan_retries\":{},\"abi\":{},\"physical\":null,\"async\":null,\"repr\":",
-            self.fallback_count(),
-            self.passes.would_apply.sroa,
-            self.passes.would_apply.ast_dce,
-            self.passes.would_apply.inline,
-            self.passes.would_apply.devirt,
+             \"plan_retries\":{},\"abi\":{},\"repr\":",
+            self.declined_count(),
             self.passes.applied.sroa,
             self.passes.applied.ast_dce,
             self.passes.applied.inline,
@@ -635,7 +531,7 @@ impl LaneRun {
                 push_string(&mut out, name);
             }
             out.push_str("],\"lane\":");
-            push_string(&mut out, outcome.lane().as_str());
+            push_string(&mut out, outcome.status_str());
             out.push_str(",\"decline\":");
             match outcome.decline() {
                 Some(decline) => push_string(&mut out, decline.code()),
@@ -643,11 +539,10 @@ impl LaneRun {
             }
             let _ = write!(
                 out,
-                ",\"refs_equal\":{},\"bytes_baseline\":{},\"bytes_jir\":{},\"bytes_min\":{},\
+                ",\"refs_equal\":{},\"bytes_jir\":{},\"bytes_min\":{},\
                  \"slice_iter\":{{\"would_lower\":{},\"final_emitted\":{}}},\
                  \"host_args\":{},\"alloc\":{},\"js_alloc\":{}}}",
                 outcome.refs_equal(),
-                outcome.bytes_baseline,
                 outcome.bytes_jir(),
                 outcome.bytes_min(),
                 outcome.slice_iterator_would_lower,

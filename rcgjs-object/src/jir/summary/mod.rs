@@ -39,7 +39,7 @@ use crate::jir::semantic::{
     OperandKind, Rvalue, StatementKind, Terminator, Unwind,
 };
 use crate::jir::types::{TypeKind, TypeTable};
-use crate::object::{BlobRef, ItemKind, Linkage, SourceOrder};
+use crate::object::{BlobRef, ItemKind, Linkage};
 
 /// What two objects have to agree on for their items to be the same item.
 ///
@@ -117,15 +117,8 @@ pub struct ItemSummary {
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
-    pub order: Option<SourceOrder>,
     /// Whether the item carries a TypeScript signature (in S4).
     pub dts: bool,
-    /// The item's baseline JavaScript in the text section (`offset` from the start of the object,
-    /// `len` bytes; `ulen == len`).
-    pub fallback: BlobRef,
-    /// The size of the printed baseline text, which is what a size report attributes to the item
-    /// until a lane replaces it.
-    pub estimated_bytes: u32,
 }
 
 impl ItemSummary {
@@ -150,10 +143,7 @@ impl ItemSummary {
             deps: Vec::new(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            order: None,
             dts: false,
-            fallback: BlobRef::default(),
-            estimated_bytes: 0,
         }
     }
 
@@ -168,10 +158,7 @@ impl ItemSummary {
             deps: Vec::new(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            order: None,
             dts: false,
-            fallback: BlobRef::default(),
-            estimated_bytes: 0,
         }
     }
 

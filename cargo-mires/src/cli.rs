@@ -2167,7 +2167,7 @@ mod tests {
             "cli",
             "--release",
             "--profile",
-            "release-balanced",
+            "release-speed",
             "--features",
             "extra",
             "--all-features",
@@ -2350,10 +2350,7 @@ mod tests {
         assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
         assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
-        assert_eq!(
-            Profile::parse("release-balanced"),
-            Some(Profile::ReleaseSpeed)
-        );
+        assert_eq!(Profile::parse("release-balanced"), None);
         assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
         assert_eq!(Profile::parse("report"), None);
 

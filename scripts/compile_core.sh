@@ -20,29 +20,20 @@
 # it for the HOST, and a directory holding host rlibs beside it offers those for
 # the target too and reports the wrong triple.
 #
-# The difference from scripts/compile.sh is the whole point of the milestone:
-#
-#   * `--sysroot build/sysroot` puts our own `core` on the search path, so the
-#     source is an ordinary `no_std` crate rather than a `no_core` one;
+#   * `--sysroot` puts our own `core` on the search path, so the source is an
+#     ordinary `#![no_std]` crate;
 #   * `--crate-type cdylib` means rustc runs `CodegenBackend::link`, which is
-#     where whole-program dead code elimination and zombie reporting happen.
-#     The `--emit=obj` path scripts/compile.sh uses can only ever see one crate.
+#     where whole-program dead code elimination and zombie reporting happen;
 #   * `--remap-path-prefix` makes the `#[track_caller]` locations `core` builds —
 #     which a `#[panic_handler]` can print — repository relative, so a test's
-#     expected output does not depend on where the checkout lives.
+#     expected output does not depend on where the checkout lives;
 #   * `JSC_REMAP_ROOT`, when set, gives an additional source tree stable relative
 #     paths. Package builders use it for sources outside this compiler checkout.
 #
 # Everything reachable from a `#[no_mangle]` item in this crate is emitted;
 # everything else — which is nearly all of `core` — is dropped.
 #
-# $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`, exactly as
-# scripts/compile.sh does. An option that changes what the backend *emits* has
-# to be passed to scripts/build_sysroot.sh as well, or this crate's items and
-# `core`'s disagree; see CONTRACT.md. Options that only change this crate's own
-# output (`js-comments`, `js-line-comments`, `js-source-map`) are safe to pass
-# here alone — they are per item, and an item is emitted by whichever crate
-# codegenned it.
+# $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`.
 #
 # $JSC_RUST_MIR_INLINE=on adds `-Zinline-mir` to this crate. The sysroot is
 # always built with it, so this only adds the app-crate half: a `core` body

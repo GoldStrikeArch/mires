@@ -58,7 +58,7 @@ use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, ValueId}
 use crate::jir::semantic::{BinaryOp, CallSemantic};
 use crate::jir::types::{EnumRepr, PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
-use crate::lane_report::push_string;
+use rcgjs_object::ident::push_json_string as push_string;
 
 /// What one site allocates.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

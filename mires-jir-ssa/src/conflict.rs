@@ -25,7 +25,7 @@ use rcgjs_object::jir::origin::OriginTable;
 use rcgjs_object::jir::semantic::{BasicBlock, Statement, Terminator};
 use rcgjs_object::jir::summary::NormalizedBody;
 
-use crate::lane_report::push_string;
+use rcgjs_object::ident::push_json_string as push_string;
 
 /// The schema of the document [`write()`] produces.
 pub const CONFLICT_REPORT_SCHEMA: u32 = 1;

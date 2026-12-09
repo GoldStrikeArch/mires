@@ -1748,7 +1748,7 @@ fn synth_soa_helper(name: &JsName, kind: ItemKind, refs: Vec<JsName>, js: String
         linkage: Linkage::internal(),
         debug_path: "SoA Vec runtime helper".to_owned(),
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),

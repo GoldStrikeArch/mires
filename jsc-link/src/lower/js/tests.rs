@@ -559,7 +559,7 @@ fn lower_retargeted(
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     match function::lower(&input, func, plan, region) {
@@ -1799,7 +1799,7 @@ fn a_hoisting_lowering_names_its_bigint_constants_and_widens_constant_shift_amou
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         match function::lower(&input, &func, &plan, straight(&func)) {
@@ -5354,7 +5354,7 @@ fn flat_abi_i64_pair_param_with_param_cell_declares_box_instead_of_rebinding_mis
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
@@ -5647,9 +5647,9 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
         &super::unsize::EMPTY_VTABLES,
     );
     assert_eq!(
-        js1.matches("__rt.str_bytes(").count(),
+        js1.matches("__rt.bstr_bytes(").count(),
         1,
-        "str_bytes must be evaluated once:\n{js1}"
+        "bstr_bytes must be evaluated once:\n{js1}"
     );
     assert!(
         js1.contains(".$o") && !js1.contains("$o: 0"),
@@ -5740,7 +5740,6 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
     let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        str_repr: crate::opts::StrRepr::Utf16,
         ..crate::opts::LinkOpts::default()
     });
     let name = JsName::new("sb_len".to_owned());
@@ -5761,16 +5760,14 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,
         nested_clone: crate::lower::NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let lowered = function::lower(&input, &func, &plan, straight(&func)).expect("lowers");
     let js = jsast::stmt_to_string(&lowered.decl);
     assert!(
-        !js.contains("__rt.bytes_str")
-            && !js.contains("__rt.str_len")
-            && !js.contains("__rt.str_bytes"),
-        "expected fuse_local_bytes_str to eliminate bytes_str/str_len/str_bytes roundtrip:\n{js}"
+        !js.contains("__rt.bstr_of") && !js.contains("__rt.bstr_bytes"),
+        "expected fuse_local_bytes_str to eliminate bstr_of/length/bstr_bytes roundtrip:\n{js}"
     );
     assert!(
         js.contains(".$l"),
@@ -6089,9 +6086,9 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
     use mires_jsast::jsast::{ArrowBody, AssignTarget, BinOp, Expr, Stmt};
     use std::collections::HashSet;
 
-    let bytes_str_call = |buf: &str| {
+    let bstr_of_call = |buf: &str| {
         jsast::call(
-            jsast::member(jsast::id("__rt"), "bytes_str"),
+            jsast::member(jsast::id("__rt"), "bstr_of"),
             vec![Expr::Ident(buf.to_owned()), Expr::Num(0.0), Expr::Num(4.0)],
         )
     };
@@ -6101,18 +6098,19 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
             vec![Expr::Ident(var.to_owned())],
         )
     };
+    let str_len_expr = |var: &str| jsast::member(Expr::Ident(var.to_owned()), "length");
 
-    // 1. Buffer mutation between `bytes_str` and `str_bytes` must prevent lazy slice reuse.
+    // 1. Buffer mutation between `bstr_of` and `bstr_bytes` must prevent lazy slice reuse.
     let mut mut_body = vec![
         Stmt::ExprStmt(Expr::Assign(
             AssignTarget::ident("x"),
-            Box::new(bytes_str_call("b")),
+            Box::new(bstr_of_call("b")),
         )),
         Stmt::ExprStmt(Expr::Assign(
             AssignTarget::index(Expr::Ident("b".to_owned()), Expr::Num(0.0)),
             Box::new(Expr::Num(90.0)),
         )),
-        Stmt::Return(Some(str_call("str_bytes", "x"))),
+        Stmt::Return(Some(str_call("bstr_bytes", "x"))),
     ];
     let locals: HashSet<String> = ["x".to_owned()].into_iter().collect();
     function::fuse_local_bytes_str(&mut mut_body, &locals);
@@ -6122,22 +6120,22 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        mut_js.contains("__rt.bytes_str(") && mut_js.contains("__rt.str_bytes(x)"),
-        "mutation before str_bytes must prevent fusion:\n{mut_js}"
+        mut_js.contains("__rt.bstr_of(") && mut_js.contains("__rt.bstr_bytes(x)"),
+        "mutation before bstr_bytes must prevent fusion:\n{mut_js}"
     );
 
-    // 2. Call between `bytes_str` and `str_bytes` must prevent lazy slice reuse,
-    //    whereas a call between `bytes_str` and pure `str_len` is safe.
+    // 2. Call between `bstr_of` and `bstr_bytes` must prevent lazy slice reuse,
+    //    whereas a call between `bstr_of` and pure `.length` is safe.
     let mut call_before_bytes = vec![
         Stmt::ExprStmt(Expr::Assign(
             AssignTarget::ident("x"),
-            Box::new(bytes_str_call("b")),
+            Box::new(bstr_of_call("b")),
         )),
         Stmt::ExprStmt(Expr::Call(
             Box::new(Expr::Ident("mutate_b".to_owned())),
             Vec::new(),
         )),
-        Stmt::Return(Some(str_call("str_bytes", "x"))),
+        Stmt::Return(Some(str_call("bstr_bytes", "x"))),
     ];
     function::fuse_local_bytes_str(&mut call_before_bytes, &locals);
     let call_bytes_js = call_before_bytes
@@ -6146,20 +6144,20 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        call_bytes_js.contains("__rt.bytes_str(") && call_bytes_js.contains("__rt.str_bytes(x)"),
-        "call before str_bytes must prevent fusion:\n{call_bytes_js}"
+        call_bytes_js.contains("__rt.bstr_of(") && call_bytes_js.contains("__rt.bstr_bytes(x)"),
+        "call before bstr_bytes must prevent fusion:\n{call_bytes_js}"
     );
 
     let mut call_before_len = vec![
         Stmt::ExprStmt(Expr::Assign(
             AssignTarget::ident("x"),
-            Box::new(bytes_str_call("b")),
+            Box::new(bstr_of_call("b")),
         )),
         Stmt::ExprStmt(Expr::Call(
             Box::new(Expr::Ident("mutate_b".to_owned())),
             Vec::new(),
         )),
-        Stmt::Return(Some(str_call("str_len", "x"))),
+        Stmt::Return(Some(str_len_expr("x"))),
     ];
     function::fuse_local_bytes_str(&mut call_before_len, &locals);
     let call_len_js = call_before_len
@@ -6168,8 +6166,8 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !call_len_js.contains("__rt.bytes_str") && call_len_js.contains("x.$l"),
-        "call before str_len should still fuse scalar len:\n{call_len_js}"
+        !call_len_js.contains("__rt.bstr_of") && call_len_js.contains("x.$l"),
+        "call before .length should still fuse scalar len:\n{call_len_js}"
     );
 
     // 3. Non-dominating conditional write must prevent fusion.
@@ -6178,11 +6176,11 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
             Expr::Ident("c".to_owned()),
             vec![Stmt::ExprStmt(Expr::Assign(
                 AssignTarget::ident("x"),
-                Box::new(bytes_str_call("b")),
+                Box::new(bstr_of_call("b")),
             ))],
             None,
         ),
-        Stmt::Return(Some(str_call("str_len", "x"))),
+        Stmt::Return(Some(str_len_expr("x"))),
     ];
     function::fuse_local_bytes_str(&mut cond_body, &locals);
     let cond_js = cond_body
@@ -6191,7 +6189,7 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        cond_js.contains("__rt.bytes_str(") && cond_js.contains("__rt.str_len(x)"),
+        cond_js.contains("__rt.bstr_of(") && cond_js.contains("x.length"),
         "non-dominating write must prevent fusion:\n{cond_js}"
     );
 
@@ -6200,15 +6198,15 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         Stmt::FunctionDecl {
             name: "inner".to_owned(),
             params: Vec::new(),
-            body: vec![Stmt::Return(Some(str_call("str_len", "x")))],
+            body: vec![Stmt::Return(Some(str_len_expr("x")))],
         },
         Stmt::ExprStmt(Expr::Assign(
             AssignTarget::ident("x"),
-            Box::new(bytes_str_call("b")),
+            Box::new(bstr_of_call("b")),
         )),
         Stmt::Return(Some(Expr::Binary(
             BinOp::Add,
-            Box::new(str_call("str_len", "x")),
+            Box::new(str_len_expr("x")),
             Box::new(Expr::Call(
                 Box::new(Expr::Ident("inner".to_owned())),
                 Vec::new(),
@@ -6222,7 +6220,7 @@ fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        fn_decl_js.contains("__rt.bytes_str(") && fn_decl_js.contains("__rt.str_len(x)"),
+        fn_decl_js.contains("__rt.bstr_of(") && fn_decl_js.contains("x.length"),
         "nested FunctionDecl reading outer local must prevent fusion:\n{fn_decl_js}"
     );
 
@@ -8645,7 +8643,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
         "function as_mut_ptr(s) {\n  return { $b: s.$b, $o: s.$o };\n}\n"
     );
 
-    // 4. Reborrow &*s on s: &mut str decodes via __rt.bytes_str.
+    // 4. Reborrow &*s on s: &mut str converts via __rt.bstr_of.
     let mut b = FuncBuilder::new(item(4), signature(vec![MUT_STR], STR_REF));
     let s = b.param(MUT_STR, NO_ORIGIN);
     let out = b.op(
@@ -8664,7 +8662,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "reborrow_const", &[], &body, &f, &p, straight(&f)),
-        "function reborrow_const(s) {\n  return __rt.bytes_str(s.$b, s.$o, s.$l);\n}\n"
+        "function reborrow_const(s) {\n  return __rt.bstr_of(s.$b, s.$o, s.$l);\n}\n"
     );
 
     // 5. PtrMetadata(*mut str) reads .len directly.
@@ -8872,7 +8870,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
         "function nn_new(p) {\n  return p;\n}\n"
     );
 
-    // 2. &str -> *const str (`NonNull::from_ref`) converts Str -> FatSlice via __rt.str_bytes.
+    // 2. &str -> *const str (`NonNull::from_ref`) converts Str -> FatSlice via __rt.bstr_bytes.
     let mut b = FuncBuilder::new(item(2), signature(vec![STR_REF], RAW_CONST_STR));
     let s = b.param(STR_REF, NO_ORIGIN);
     let out = b.op(
@@ -8900,11 +8898,11 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
             &pl,
             straight(&f)
         ),
-        "function str_to_const_ptr(s) {\n  return __rt.str_bytes(s);\n}\n"
+        "function str_to_const_ptr(s) {\n  return __rt.bstr_bytes(s);\n}\n"
     );
 
     // 3. &mut *b on Box<str> (and ElaborateBoxDerefs `*const str`) preserves live FatSlice;
-    //    &*b decodes via __rt.bytes_str.
+    //    &*b converts via __rt.bstr_of.
     let mut b = FuncBuilder::new(item(3), signature(vec![RAW_CONST_STR], MUT_STR));
     let bx = b.param(RAW_CONST_STR, NO_ORIGIN);
     let out = b.op(
@@ -8944,7 +8942,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "box_deref", &[], &body, &f, &pl, straight(&f)),
-        "function box_deref(b) {\n  return __rt.bytes_str(b.$b, b.$o, b.$l);\n}\n"
+        "function box_deref(b) {\n  return __rt.bstr_of(b.$b, b.$o, b.$l);\n}\n"
     );
 
     // 4. NonNull<str> -> *mut u8 cast detaches memoized `&str` views while preserving live heap
@@ -10646,8 +10644,7 @@ fn smi_u32_struct_fields_store_and_compare_signed_i32_and_cast_back_to_u32() {
         ..crate::opts::LinkOpts::default()
     });
     let fuse_plan = crate::lower::fuse::plan(&f, None, &interns.types, &interns, &opts);
-    let structured =
-        crate::lower::structure::structure(&f, &fuse_plan, &interns.types, false).unwrap();
+    let structured = crate::lower::structure::structure(&f, &fuse_plan, &interns.types).unwrap();
     let sum = summary(&[]);
     let body = body_of(fn_body_kind(), f.sig.clone());
     let js_name = JsName::new("smi_node_test".to_owned());
@@ -10853,8 +10850,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
         ..crate::opts::LinkOpts::default()
     });
     let fuse_u = crate::lower::fuse::plan(&f_u, None, &interns.types, &interns, &opts);
-    let struct_u =
-        crate::lower::structure::structure(&f_u, &fuse_u, &interns.types, false).unwrap();
+    let struct_u = crate::lower::structure::structure(&f_u, &fuse_u, &interns.types).unwrap();
     let sum = summary(&[]);
     let body_u = body_of(fn_body_kind(), f_u.sig.clone());
     let js_name_u = JsName::new("unsigned_pow2".to_owned());
@@ -10944,8 +10940,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
     bs.terminate(e, RTerm::Return(Some(sout)));
     let f_s = bs.finish();
     let fuse_s = crate::lower::fuse::plan(&f_s, None, &interns.types, &interns, &opts);
-    let struct_s =
-        crate::lower::structure::structure(&f_s, &fuse_s, &interns.types, false).unwrap();
+    let struct_s = crate::lower::structure::structure(&f_s, &fuse_s, &interns.types).unwrap();
     let body_s = body_of(fn_body_kind(), f_s.sig.clone());
     let js_name_s = JsName::new("signed_pow2".to_owned());
     let input_s = LowerInput {
@@ -13248,7 +13243,7 @@ fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbou
     });
     let lower_with_opts = |name: &str, f: &Func, opts: &Opts| -> String {
         let pl = super::super::fuse::plan(f, None, &interns.types, &interns, opts);
-        let region = super::super::structure::structure(f, &pl, &interns.types, false)
+        let region = super::super::structure::structure(f, &pl, &interns.types)
             .expect("region")
             .region;
         let js_name = JsName::new(name.to_owned());

@@ -1,23 +1,9 @@
-"""Verify generic cleanup transport, incremental edits, and producer identity.
+"""Verify cross-crate cleanup transport, incremental edits, and metadata-only builds.
 
-Usage: cleanup-transport-test.py [WORK SYSROOT off|report|on]
-The sysroot must have matching cleanup-enabled, minified ES2018 emit options. Without arguments the
-test runs `on` in build/cleanup-transport against the `js-profile=release-balanced` sysroot, which
-it builds when missing (the backend itself must already be built).
-
-The metadata cases compile a crate against its dependency's `.rmeta` alone, the way cargo compiles
-the sysroot's `alloc` against `core`: its copy of the dependency's generic must still come from the
-cleanup MIR in the rlib beside that `.rmeta`, and without that rlib the compilation must fail.
-`guarded::<fn() -> u32>` is instantiated in two crates, so two objects carry a copy and the kept
-copy must have cleanup edges. The sysroot's own `alloc` copy of `core::iter::adapters::try_process`
-must have them too.
-
-Under JSC_PANIC=unwind (the unwind build mode, scripts/sysroot-cache.sh) every crate is compiled for
-targets/mires32-unwind.json with -Cpanic=unwind and js-cleanup=off: rustc's optimized MIR, which
-every rlib and `.rmeta` carries, keeps the unwind edges, and no cleanup MIR member exists. The rows
-that test that member (its producer identity, checksum and version, its import into a metadata-only
-consumer, and the refusal when its rlib is missing) are skipped there with their reason printed;
-every row that compiles, links or runs a program still runs.
+Usage: cleanup-transport-test.py [WORK SYSROOT off|on]
+Without arguments the test runs `on` in build/cleanup-transport against the
+`js-profile=release-speed` sysroot, building it when missing (the backend itself must already be
+built).
 """
 
 import hashlib
@@ -42,8 +28,6 @@ def skip(name, reason):
     print(name, "SKIP", reason, flush=True)
 
 
-NO_MEMBER = "JSC_PANIC=unwind: no cleanup MIR member exists (js-cleanup=off; rustc's optimized MIR " \
-            "in the rlib and .rmeta carries the unwind edges)"
 if len(sys.argv) == 1:
     work = root / "build/cleanup-transport"
     shutil.rmtree(work, ignore_errors=True)
@@ -52,13 +36,13 @@ if len(sys.argv) == 1:
     built = subprocess.run(["bash", "scripts/build_sysroot.sh"], cwd=root, check=True,
                            capture_output=True, text=True,
                            env=dict(os.environ, SKIP_BUILD="1",
-                                    JS_EXTRA_ARGS="js-profile=release-balanced"))
+                                    JS_EXTRA_ARGS="js-profile=release-speed"))
     sysroot = Path(re.findall(r"^==> (?:reusing )?sysroot: (.+)$", built.stdout, re.MULTILINE)[-1])
     mode = "on"
 else:
     work, sysroot = (Path(value).resolve() for value in sys.argv[1:3])
     mode = sys.argv[3]
-assert mode in ["off", "report", "on"]
+assert mode in ["off", "on"]
 work.mkdir()
 suffix = ".dylib" if platform.system() == "Darwin" else ".so"
 backend = root / ("target/release/librustc_codegen_mires" + suffix)
@@ -76,7 +60,7 @@ subprocess.run(["node", "scripts/make-esm-shim.mjs", str(work / "shim.mjs")], cw
 checker = root / "scripts/active-poll-cleanup-check.mjs"
 changed_checker = work / "changed-check.mjs"
 changed_checker.write_text(re.sub(r"\b80\b", "180", checker.read_text()))
-flags = f"js-opt={mode} js-minify=on js-ecma-target=2018 js-cleanup={'off' if unwind else 'on'}"
+flags = f"js-opt={mode} js-minify=on js-ecma-target=2018"
 target = ["--target=" + str(root / "targets/mires32-unwind.json"), "-Zunstable-options"] if unwind \
     else ["--target=wasm32-unknown-unknown"]
 base = [
@@ -99,7 +83,7 @@ provider_command = base + dependencies + [
 ]
 client_command = base + dependencies + [
     "--crate-type=cdylib", "--crate-name=cleanup_client", "--extern", "cleanup_provider=" + str(archive),
-    "-Cllvm-args=" + flags + " js-lane=jir js-lane-sidecar=on js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
+    "-Cllvm-args=" + flags + " js-lane-sidecar=on js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
     "-o", str(program), str(client),
 ]
 rows = []
@@ -125,7 +109,7 @@ def run(name, command, error=None, extra_env=None):
 def check(name, changed=False):
     run(name + "-runtime", ["node", str(changed_checker if changed else checker), str(program)])
     report = json.loads(program.with_suffix(".mjs.lane.json").read_text())
-    assert report["fallback_count"] == 0
+    assert report["declined_count"] == 0
     run(name + "-map", ["node", "scripts/check-sourcemap.js", str(program)])
     for extension in [".mjs", ".mjs.map", ".mjs.lane.json"]:
         shutil.copyfile(program.with_suffix(extension), work / (name + extension))
@@ -151,41 +135,7 @@ for stage in ["cold", "warm", "changed", "changed-warm"]:
         check(stage + "-relinked", stage.startswith("changed"))
 
 original = (work / "cold-provider.rlib").read_bytes()
-magic = b"RCGJS-MIR-3\0"
-if unwind:
-    assert magic not in original, "unwind mode must not write a cleanup MIR member"
-    for name in ["producer-mismatch", "checksum-mismatch", "old-version"]:
-        skip(name, NO_MEMBER)
-start = -1 if unwind else original.index(magic)
-assert unwind or original.find(magic, start + 1) == -1
-offset = 8
-end = None
-while not unwind and offset < len(original):
-    size = int(original[offset + 48:offset + 58])
-    data = offset + 60
-    if data <= start < data + size:
-        end = data + size
-        break
-    offset = data + size + size % 2
-assert unwind or end is not None
-payload_start = start + len(magic) + 32
-for name, error in [] if unwind else [
-    ("producer-mismatch", "cleanup MIR archive producer binary identity mismatch"),
-    ("checksum-mismatch", "cleanup MIR archive checksum mismatch"),
-    ("old-version", "invalid cleanup MIR archive header or size"),
-]:
-    data = bytearray(original)
-    if name == "old-version":
-        data[start + len(magic) - 2] = ord("2")
-    else:
-        data[payload_start] ^= 1
-        if name == "producer-mismatch":
-            data[start + len(magic):payload_start] = hashlib.sha256(data[payload_start:end]).digest()
-    archive.write_bytes(data)
-    shutil.copyfile(archive, work / (name + ".rlib"))
-    program.unlink(missing_ok=True)
-    run(name, client_command, error)
-    assert not program.exists()
+assert b"RCGJS-MIR-3\0" not in original, "rlib must not carry legacy cleanup MIR members"
 
 archive.write_bytes(original)
 producer.rename(work / "removed-provider.rs")
@@ -208,7 +158,7 @@ run("runtime-only-client", client_command)
 run("runtime-only-execute", ["node", "--input-type=module", "-e",
     "import {calc} from " + json.dumps(program.as_uri()) +
     "; if (calc() !== 42) throw Error('wrong result'); console.log(42);"])
-assert json.loads(program.with_suffix(".mjs.lane.json").read_text())["fallback_count"] == 0
+assert json.loads(program.with_suffix(".mjs.lane.json").read_text())["declined_count"] == 0
 
 metadata = work / "metadata"
 metadata.mkdir()
@@ -230,17 +180,13 @@ def middle(name, provider, error=None):
 
 
 middle("metadata-middle", metadata)
-if unwind:
-    skip("metadata-middle-import", NO_MEMBER)
-else:
-    assert "cleanup-mir-import: " in (work / "metadata-middle.log").read_text()
 metadata_program = metadata / "program.js"
-lane_report = metadata / "lane.json"
+lane_sidecar = metadata / "program.js.lane.json"
 run("metadata-client", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
     "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
-    "-Ldependency=" + str(metadata), "-Cllvm-args=js-lane=jir js-lane-report=" + str(lane_report),
+    "-Ldependency=" + str(metadata), "-Cllvm-args=js-lane-sidecar=on",
     "-o", str(metadata_program), str(fixtures / "cleanup_metadata_client.rs")])
 run("metadata-execute", ["node", "-e", r"""
 const fs = require('node:fs')
@@ -277,22 +223,23 @@ console.log('metadata transport: destructors run on host throws')
 # `try_fold` directly into `utf16le_probe` and remove those standalone items before the lane report
 # is written. Link once more with link-time inlining disabled so the lane report exposes `alloc`'s
 # transported `core` generic items alongside the two `guarded` copies.
-lane_report_no_inline = metadata / "lane-no-inline.json"
+metadata_program_no_inline = metadata / "program-no-inline.js"
+lane_sidecar_no_inline = metadata / "program-no-inline.js.lane.json"
 run("metadata-client-no-inline", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
     "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
     "-Ldependency=" + str(metadata),
-    "-Cllvm-args=js-lane=jir js-lane-report=" + str(lane_report_no_inline),
-    "-o", str(metadata / "program-no-inline.js"), str(fixtures / "cleanup_metadata_client.rs")],
+    "-Cllvm-args=js-lane-sidecar=on",
+    "-o", str(metadata_program_no_inline), str(fixtures / "cleanup_metadata_client.rs")],
     extra_env={"RCGJS_JIR_PASSES": "constprop,pea,dce,slice-iter,range,devirt,host-args"})
 opt_guarded = [
-    row for row in json.loads(lane_report.read_text())["items"]
+    row for row in json.loads(lane_sidecar.read_text())["items"]
     if row["name"].startswith("cleanup_metadata_provider$guarded$")
 ]
 assert len(opt_guarded) == 2 and all("unwind" in row["class"] for row in opt_guarded), opt_guarded
 rows_by_prefix = {}
-for row in json.loads(lane_report_no_inline.read_text())["items"]:
+for row in json.loads(lane_sidecar_no_inline.read_text())["items"]:
     for prefix in [
         "cleanup_metadata_provider$guarded$",
         "core$iter$adapters$try_process$",
@@ -308,16 +255,7 @@ assert (
 for rows in rows_by_prefix.values():
     for row in rows:
         assert "unwind" in row["class"], row
-print("metadata-lane-report PASS", flush=True)
-metadata_only = work / "metadata-only"
-metadata_only.mkdir()
-shutil.copyfile(metadata / "libcleanup_metadata_provider.rmeta",
-                metadata_only / "libcleanup_metadata_provider.rmeta")
-if unwind:
-    skip("metadata-rlib-absent", NO_MEMBER + "; the .rmeta alone is a complete dependency")
-else:
-    middle("metadata-rlib-absent", metadata_only,
-           "cleanup MIR of `cleanup_metadata_provider` is unavailable")
+print("metadata-lane-sidecar PASS", flush=True)
 
 (work / "result.json").write_text(json.dumps(dict(
     passed=True, mode=mode, panic=panic_mode, skipped=skipped, runtimeCases=141,

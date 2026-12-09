@@ -11,14 +11,9 @@ use crate::lower::semantic_ops::{self, LowerCx};
 
 use super::{json_string, write_strings};
 
-pub(super) fn write_registry(out: &mut String, opts: &crate::opts::Opts) {
+pub(super) fn write_registry(out: &mut String, _opts: &crate::opts::Opts) {
     out.push('[');
-    // The `str` call-site identities exist only for `js-str=bytes`; every other mode forgets
-    // them at decode and does not list them.
-    for (index, operation) in StandardOperation::iter_all()
-        .filter(|operation| !operation.is_str() || crate::lower::bstr::enabled_for(opts))
-        .enumerate()
-    {
+    for (index, operation) in StandardOperation::iter_all().enumerate() {
         if index != 0 {
             out.push(',');
         }
@@ -275,21 +270,13 @@ mod tests {
         write_registry(&mut registry, &crate::opts::Opts::default());
         let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
         let rows = registry.as_array().unwrap();
-        assert_eq!(rows.len(), 186);
+        assert_eq!(rows.len(), 185);
         assert_eq!(
             rows.iter()
                 .filter(|row| row["native_lowering"] == true)
                 .count(),
             40
         );
-        let mut utf16_registry = String::new();
-        let utf16_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
-            str_repr: crate::opts::StrRepr::Utf16,
-            ..crate::opts::LinkOpts::default()
-        });
-        write_registry(&mut utf16_registry, &utf16_opts);
-        let utf16_registry: serde_json::Value = serde_json::from_str(&utf16_registry).unwrap();
-        assert_eq!(utf16_registry.as_array().unwrap().len(), 165);
         for (semantic, decline) in [
             (BodySemantic::Ordinary, "NotAStandardOperation"),
             (
@@ -331,7 +318,6 @@ mod tests {
                 body,
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(Interns::default()),
-                crate::opts::StrRepr::Bytes,
             );
             let mut out = String::new();
             write_item(&mut out, &jir);

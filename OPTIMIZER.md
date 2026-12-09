@@ -15,30 +15,31 @@ When enabled (`js-opt=on`), the optimizer may change internal value layouts (suc
 
 Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `scripts/mires.mjs`):
 
-| Profile | Optimizer | Minification | String repr | Purpose |
+| Profile | Optimizer | Minification | Syntax ceiling | Purpose |
 | --- | --- | --- | --- | --- |
-| `dev` | `off` | off | UTF-16 | Fast compiles, unoptimized readable JS |
-| `report` | `report` | off | UTF-16 | Measures what `on` would rewrite while emitting `off` output |
-| `release-size` | `on` | `on` (locals + items) | `bytes` (`ByteStr`) | Smallest minified and compressed bundle size, ES2018 syntax ceiling |
-| `release-balanced` | `on` | `on` (locals + items) | `bytes` (`ByteStr`) | Balanced size and speed, ES2018 syntax ceiling |
-| `release-speed` | `on` | `locals` (item names kept) | `bytes` (`ByteStr`) | Maximum runtime throughput, aggressive inlining, ES2018 syntax ceiling |
+| `dev` | `off` | `off` | `latest` | Fast compiles (uses `fast_dev` lowering), unoptimized readable JS |
+| `release-size` | `on` | `on` (locals + items) | `2018` | Smallest minified and compressed bundle size, all passes enabled |
+| `release-speed` (alias `release`) | `on` | `on` (locals + items) | `latest` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
+| `release-fast` (alias `fast-release`) | `on` | `locals` | `2018` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
 Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
 
 | Option | Effect |
 | --- | --- |
-| `js-opt=off\|report\|on` | Disable passes (`off`, default without a profile), simulate passes on clones and report stats (`report`), or emit optimized code (`on`). |
+| `js-opt=off\|on` | Disable passes (`off`, default without a profile) or emit optimized code (`on`). |
 | `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `future-poller`, `native-representations`, `link-dedup`. |
-| `js-str=utf16\|bytes` | String representation (`bytes` enables `ByteStr` UTF-8 byte-slice lowering; default on release profiles). |
-| `js-ecma-target=2018\|latest` | Syntax ceiling for the JS printer (`2018` on release profiles). |
+| `js-ecma-target=2018\|latest` | Syntax ceiling for the JS printer. |
 | `js-minify=off\|locals\|on` | Rename local variables only (`locals`) or both locals and internal item names (`on`). |
+| `js-thin-lto=auto\|on\|off` | Partitioned ThinLTO linking (default `auto`: enabled on `release-fast`). |
+| `js-fast-dev=on\|off` | Fast dev lowering path (default `on` when `js-opt=off`). |
+| `js-dev-modules=on\|off` | Unbundled per-partition ESM dev output (default `off`). |
 | `js-jir-flat-abi=on\|off` | Toggle flat direct-call ABI planning (default `on`; useful for bisecting). |
 | `js-opt-report=PATH` | Write the version-6 whole-program JSON size and optimization report. |
 | `js-opt-warnings=on\|off` | Emit warnings for rejected optimization opportunities in workspace source (default `on`). |
 | `js-workspace-root=PATH` | Restrict optimization warnings to files inside this directory. |
-| `js-lane-report=PATH` | Write the per-item JIR lane availability report. |
+| `js-lane-sidecar=on\|off` | Write the `<out>.lane.json` per-item JIR lane telemetry sidecar. |
 
-`js-opt`, `js-opt-passes`, `js-ecma-target`, and `js-minify` are emit-affecting and key the sysroot cache (`scripts/sysroot-cache.sh`), so the application crate, dependencies, and sysroot must match. Link-only flags such as `js-jir-flat-abi`, `js-str`, and `js-opt-report` reuse an existing sysroot.
+All valid `-Cllvm-args` options are link-only and share one cached sysroot (`scripts/sysroot-cache.sh`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.
 
 `mires-build` exposes profile and emit controls through `Crate` and `SingleFile` (`profile`, `release`, `release_size`, `debug_names`, `profile_from_cargo`, `panic_mode`, `source_map`).
 
@@ -58,7 +59,7 @@ For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset o
      - **Structure-of-Arrays `Vec` (`plan/soa_vec/`, `lower/js/soa.rs`):** Splits non-escaping `Vec<FlatStruct, Global>` into parallel `TypedArray` columns (for example, `Float64Array` / `Int32Array` per field) so tight geometry and tree loops avoid object allocations.
 3. **Phase C (per-function optimization, JS lowering, & post-passes):**
    - **Per-function JIR-R pipeline (`opt/pipeline.rs`):** Alternates `dce` (constant folding, discriminant jump-threading, trivial block-param cleanup) with partial escape analysis (`opt/partial_escape/`, scalarizing non-escaping aggregates and unboxing local cells), followed by `opt/host_args.rs`, `opt/slice_iter/` (checked index cursors for raw-pointer slice loops), `opt/slice_forward.rs`, `opt/range/` (monotone-arena and induction-variable bounds-check elimination, bitmask bounds, exact allocation-length propagation), and trailing `dce`.
-   - **JS lowering & AST post-passes (`lower/js/`):** Lowers JIR-R + structured control flow (`structurizer`) to JS AST, including universal `NativeString` (`{ text, cap, len }`) and `NativeVec` (`TypedArray` / packed JS `Array`) operations, `ByteStr` UTF-8 ops (`lower/bstr/`), selective `{ $b, $o, $l }` fat-slice `&str` lowering when demanded by `analysis/str_provenance/`, layout-driven POD codecs and zero-copy byte/stride views (`lower/js/pod_codec.rs`, `lower/js/byte_view.rs`), unified `BoundaryKind` + `MarshalPool` zero-macro `#[js_export]` wrappers (`lower/js/export_boundary/`, emitting deduplicated `$m_in_N`/`$m_out_N` helpers with zero recursion depth ceiling), monomorphic 4-arg `i64` pair arithmetic (`lower/js/i64_pair/`), monomorphic Future pollers, loop hoisting and induction optimizations (`lower/js/loop_opt/`), and JS AST cleanup/dominated guard elision (`lower/js/post_opt/`).
+   - **JS lowering & AST post-passes (`lower/js/`):** Lowers JIR-R + structured control flow (`structurizer`) to JS AST, including universal `NativeString` (`{ s, cap }`) and `NativeVec` (`TypedArray` / packed JS `Array`) operations, `ByteStr` UTF-8 ops (`lower/bstr/`), selective `{ $b, $o, $l }` fat-slice `&str` lowering when demanded by `analysis/str_provenance/`, layout-driven POD codecs and zero-copy byte/stride views (`lower/js/pod_codec.rs`, `lower/js/byte_view.rs`), unified `BoundaryKind` + `MarshalPool` zero-macro `#[js_export]` wrappers (`lower/js/export_boundary/`, emitting deduplicated `$m_in_N`/`$m_out_N` helpers with zero recursion depth ceiling), monomorphic 4-arg `i64` pair arithmetic (`lower/js/i64_pair/`), monomorphic Future pollers, loop hoisting and induction optimizations (`lower/js/loop_opt/`), and JS AST cleanup/dominated guard elision (`lower/js/post_opt/`).
    - **Link-time dedup (`link_dedup.rs`):** Merges reachable functions that print identical JavaScript under different monomorphized names and updates all references (skipped when source maps are requested).
 
 If a Phase C function declines after Phase B reshaped its ABI, the driver retries cleanly with an empty ABI plan so callers and callees never get out of sync.
@@ -75,5 +76,4 @@ If a Phase C function declines after Phase B reshaped its ABI, the driver retrie
 bash scripts/check.sh
 RCGJS_WITNESS_CHECK=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/test.sh --require-core
 bash scripts/prune-invoke-test.sh
-bash scripts/bstr-probes.sh
 ```

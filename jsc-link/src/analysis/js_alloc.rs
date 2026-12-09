@@ -14,8 +14,8 @@ use crate::jir::semantic::CastKind;
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::Interns;
 use crate::jsast::{self, ArrowBody, Expr, Stmt};
-use crate::lane_report::push_string;
 use crate::lower::plan::Plan;
+use rcgjs_object::ident::push_json_string as push_string;
 
 /// The JIR value and boundary behind one JavaScript allocation expression.
 #[derive(Clone, Debug, PartialEq)]

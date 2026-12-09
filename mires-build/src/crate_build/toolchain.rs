@@ -228,7 +228,6 @@ pub(super) fn resolve_toolchain_root(configured: Option<&Path>) -> Option<PathBu
     resolve_toolchain_root_from(
         configured,
         env::var_os(TOOLCHAIN_ROOT_ENV).as_deref(),
-        env::var_os("JSC_SPIKE_ROOT").as_deref(),
         &checkout_root(),
     )
 }
@@ -236,16 +235,12 @@ pub(super) fn resolve_toolchain_root(configured: Option<&Path>) -> Option<PathBu
 pub(super) fn resolve_toolchain_root_from(
     configured: Option<&Path>,
     mires_root_env: Option<&OsStr>,
-    legacy_root_env: Option<&OsStr>,
     checkout: &Path,
 ) -> Option<PathBuf> {
     if let Some(root) = configured {
         return Some(root.to_path_buf());
     }
-    if let Some(env_root) = mires_root_env
-        .filter(|value| !value.is_empty())
-        .or_else(|| legacy_root_env.filter(|value| !value.is_empty()))
-    {
+    if let Some(env_root) = mires_root_env.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(env_root));
     }
     is_mires_root(checkout).then(|| checkout.to_path_buf())

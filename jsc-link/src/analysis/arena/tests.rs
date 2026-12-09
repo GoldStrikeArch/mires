@@ -274,7 +274,6 @@ fn make_link_item(
         body,
         crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
         std::sync::Arc::new(interns),
-        crate::opts::StrRepr::Bytes,
     );
     LinkItem {
         name: JsName::new(name.to_owned()),
@@ -285,7 +284,7 @@ fn make_link_item(
         refs: BTreeSet::new(),
         zombies: Vec::new(),
         linkage,
-        order: None,
+        synthesized: None,
         map: Default::default(),
         dts: None,
         optimization: Default::default(),

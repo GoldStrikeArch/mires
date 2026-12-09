@@ -83,10 +83,10 @@ jobs:
       - name: Build sysroots and seed SSA corpus
         run: |
           SKIP_BUILD=1 bash scripts/build_sysroot.sh
-          SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/build_sysroot.sh
+          SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/build_sysroot.sh
           mkdir -p build/corpus
           for fixture in 60_virtual_struct_merge 77_pea_merge_materialize 81_bounds_range; do
-            JS_EXTRA_ARGS='js-lane=jir js-opt=on' \
+            JS_EXTRA_ARGS='js-opt=on' \
               bash scripts/compile_core.sh "examples/core-tests/$fixture.rs" \
               "build/corpus/$fixture.js" >/dev/null
           done
@@ -146,7 +146,6 @@ jobs:
           SKIP_BUILD=1 bash scripts/cleanup-smoke.sh
           SKIP_BUILD=1 bash scripts/noop-landing-pads-test.sh
           python3 scripts/cleanup-transport-test.py
-          bash scripts/cleanup-admission-test.sh
           SKIP_BUILD=1 bash scripts/unwind-mode-test.sh
 
   compiler-abort-es2018:
@@ -174,8 +173,8 @@ jobs:
         run: npm ci --prefix scripts/es2018-parser
       - name: Build abort + ES2018 sysroot and run core-tests (.maxbytes / .no_bigint / .late_bigint)
         run: |
-          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-lane=jir js-opt=on js-ecma-target=2018' bash scripts/build_sysroot.sh
-          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-lane=jir js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
+          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/build_sysroot.sh
+          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
       - name: Run ES2018 strict syntax & BigInt compatibility suite
         run: SKIP_BUILD=1 bash scripts/es2018-test.sh
       - name: Run unwind-mode fixtures under JSC_PANIC=abort

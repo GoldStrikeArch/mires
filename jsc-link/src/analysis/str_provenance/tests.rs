@@ -275,7 +275,6 @@ impl FixtureBuilder {
             body,
             crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
             std::sync::Arc::new(self.interns.clone()),
-            crate::opts::StrRepr::Bytes,
         );
         let item = LinkItem {
             name: js_name.clone(),
@@ -286,7 +285,7 @@ impl FixtureBuilder {
             linkage,
             debug_path: name.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: OptimizationInfo::default(),
@@ -2262,7 +2261,6 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
         vt_body,
         crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
         std::sync::Arc::new(fb.interns.clone()),
-        crate::opts::StrRepr::Bytes,
     );
     let vt_item = LinkItem {
         name: vtable_name.clone(),
@@ -2273,7 +2271,7 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
         linkage: Linkage::internal(),
         debug_path: vtable_name.as_str().to_owned(),
         crate_name: "user".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: OptimizationInfo::default(),
@@ -2535,7 +2533,6 @@ fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static()
                 body,
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
             LinkItem {
                 name: name.clone(),
@@ -2546,7 +2543,7 @@ fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static()
                 linkage: Linkage::internal(),
                 debug_path: name.as_str().to_owned(),
                 crate_name: "user".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: OptimizationInfo::default(),

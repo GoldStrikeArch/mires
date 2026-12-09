@@ -14,13 +14,9 @@
 # $JS_EXTRA_ARGS, and it is keyed apart from every default sysroot (see
 # `jsc_panic` in scripts/sysroot-cache.sh).
 #
-# $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`, exactly as
-# scripts/compile.sh does. Any option that changes what the backend emits has to
-# be given to BOTH this script and the crate build that uses the sysroot, or the
-# same instantiation comes out spelled two ways and link.rs rejects the program
-# as two different definitions of one item. `js-names` and `js-structure` are the
-# ones that bite; see CONTRACT.md. The sysroot is rebuilt from scratch whenever
-# these change, because cargo's fingerprint covers rustflags.
+# $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`. The sysroot is
+# rebuilt from scratch whenever backend options change, because cargo's
+# fingerprint covers rustflags.
 #
 # What it does
 # ------------
@@ -171,7 +167,7 @@ fi
 
 activate_legacy_default() {
 	[ "$jsc_panic_mode" = unwind ] || return 0
-	[ "$JS_EXTRA_ARGS" = "js-cleanup=off" ] || return 0
+	[ -z "$JS_EXTRA_ARGS" ] || return 0
 	[ -z "${JSC_RUST_OPT_LEVEL:-}" ] || return 0
 	local legacy="$root/build/sysroot"
 	local link="$root/build/.sysroot-link.$$"
@@ -461,12 +457,8 @@ fi
 
 elapsed=$(($(date +%s) - start))
 
-# The backend options this sysroot was built with, for scripts/test.sh to compare
-# against its own $JS_EXTRA_ARGS. An option that changes the JavaScript an item
-# prints — js-minify, js-structure, js-queue — has to be the same for every object
-# in a program: a generic instantiation codegenned both here and in the crate
-# linking against it must come out spelled identically, or link.rs reports the two
-# spellings as two different definitions of one item.
+# The backend options this sysroot was built with, for scripts/test.sh to record alongside the
+# sysroot metadata. JIR-S objects are representation-independent of link-only flags.
 printf '%s' "${JS_EXTRA_ARGS:-}" >"$install/.js-args"
 printf '%s' "${JSC_RUST_OPT_LEVEL:-}" >"$install/.rust-opt-level"
 printf '%s' "$key" >"$install/.cache-key"

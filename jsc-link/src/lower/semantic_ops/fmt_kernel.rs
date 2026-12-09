@@ -233,23 +233,11 @@ pub(crate) enum DisplayKind {
 /// One formatted argument of a site.
 #[derive(Clone, Debug)]
 pub(crate) struct DisplayArg {
-    pub kind: DisplayKind,
     pub format: ArgFormat,
-    pub spec: PlaceholderSpec,
     /// The `Argument::new_*` call's (or MIR-inlined `rt::Argument` aggregate's) result.
     pub value: ValueId,
     /// The `&T` reference operand consumed by the rewritten `FormatArgumentNew*` op.
     pub reference: ValueId,
-    /// The place the formatted value is loaded from, all further derefs appended.
-    pub root: Root,
-    pub path: Vec<Proj>,
-}
-
-impl DisplayArg {
-    /// The canonical [`ShimHelper`] required to format this argument, if any.
-    pub(crate) fn required_helper(&self) -> Option<ShimHelper> {
-        required_runtime_helper(self.format, self.kind, self.spec)
-    }
 }
 
 fn supported_arg_spec(format: ArgFormat, kind: DisplayKind, spec: PlaceholderSpec) -> bool {
@@ -280,41 +268,11 @@ fn can_inline_unsigned_hex(signed: bool, bits: u32, spec: PlaceholderSpec) -> bo
     !signed && bits <= 32 && !spec.alternate && (spec.width.is_none() || spec.zero_pad)
 }
 
-fn required_runtime_helper(
-    format: ArgFormat,
-    kind: DisplayKind,
-    spec: PlaceholderSpec,
-) -> Option<ShimHelper> {
-    match (format, kind) {
-        (ArgFormat::Display, DisplayKind::F64) => Some(if spec.precision.is_some() {
-            ShimHelper::FmtFloatFixed
-        } else {
-            ShimHelper::NativeF64ToString
-        }),
-        (ArgFormat::Display, DisplayKind::F32) => Some(if spec.precision.is_some() {
-            ShimHelper::FmtFloatFixed
-        } else {
-            ShimHelper::NativeF32ToString
-        }),
-        (ArgFormat::Display, DisplayKind::Integer { .. }) if !spec.is_default() => {
-            Some(ShimHelper::FmtIntDec)
-        }
-        (ArgFormat::LowerHex | ArgFormat::UpperHex, DisplayKind::Integer { signed, bits }) => {
-            if can_inline_unsigned_hex(signed, bits, spec) {
-                None
-            } else {
-                Some(ShimHelper::FmtIntHex)
-            }
-        }
-        _ => None,
-    }
-}
-
 /// What the consumer call is, and the value its native labeling is judged by.
 #[derive(Clone, Debug)]
 pub(crate) enum SiteKind {
-    /// `alloc::fmt::format(args) -> String`: `result` is the destination value.
-    ToString { result: ValueId },
+    /// `alloc::fmt::format(args) -> String`.
+    ToString,
     /// `String::write_fmt(&mut s, args)`: `receiver` is the `&mut String` argument value.
     WriteFmt {
         receiver: ValueId,
@@ -337,12 +295,7 @@ pub(crate) struct Site {
     /// `(block id, op index)` of each `Argument::new_*` call or MIR-inlined `rt::Argument` aggregate.
     pub display_calls: Vec<(RBlockId, usize)>,
     /// The single-use `Copy`/`Move` renames between a constructor call's result and the operand
-    /// that consumes it, each beside the result it renames: the `Arguments` operand of the
-    /// consumer back to `args_value`, and each argument-array element back to its
-    /// `new_display` result. The runtime MIR `js-cleanup=on` prepares (rustc-cleanup: drop
-    /// elaboration without the optimization passes) keeps them where optimized MIR's copy
-    /// propagation would not; the commit gives each the mark of the value it renames, so the
-    /// whole spine carries the native text the use-once check promised.
+    /// that consumes it, each beside the result it renames.
     pub renames: Vec<(ValueId, ValueId)>,
     /// Single-use `OpKind::Deref(BorrowView(Value(args), []))` values peeled between a MIR-inlined
     /// `Arguments` aggregate and a `format_inner` consumer; bypassed by rewriting the consumer's
@@ -352,20 +305,9 @@ pub(crate) struct Site {
     /// `alloc::fmt::format` entry block; removed along with their incoming edge arguments once
     /// 0-use so the original `BorrowView(Value(args), [])` is swept cleanly.
     pub dead_block_params: Vec<(RBlockId, ValueId)>,
-    /// The static template pieces; always `args.len() + 1` of them.
-    pub pieces: Vec<String>,
     pub args: Vec<DisplayArg>,
     /// The linked machinery items the site's calls resolve to.
     pub callees: BTreeSet<ItemId>,
-}
-
-/// Every proven site of one function. Empty when the item's format commit declines.
-#[derive(Debug, Default)]
-pub(crate) struct Analysis {
-    pub sites: Vec<Site>,
-    /// The machinery items every identified call to which is part of a proven site — the
-    /// references a committed rewrite stops printing.
-    pub elidable: BTreeSet<ItemId>,
 }
 
 /// A read-only view of one function for the def chases, shared by the planner and the emitter.
@@ -1404,10 +1346,10 @@ fn analyze_universal(
             continue;
         };
         let (kind, arguments_operand) = if consumer_kind == 0 {
-            let (Some(result), [arguments]) = (op.result, args.as_slice()) else {
+            let (Some(_result), [arguments]) = (op.result, args.as_slice()) else {
                 continue;
             };
-            (SiteKind::ToString { result }, *arguments)
+            (SiteKind::ToString, *arguments)
         } else {
             let [receiver, arguments] = args.as_slice() else {
                 continue;
@@ -1714,7 +1656,7 @@ pub(crate) fn commit_universal_native_string_sites<S>(
                         {
                             if !site.dead_derefs.is_empty() {
                                 let arg_pos = match site.kind {
-                                    SiteKind::ToString { .. } => 0,
+                                    SiteKind::ToString => 0,
                                     SiteKind::WriteFmt { .. } => 1,
                                 };
                                 if let Some(slot) = call_args.get_mut(arg_pos) {
@@ -1727,7 +1669,7 @@ pub(crate) fn commit_universal_native_string_sites<S>(
                                 }
                             }
                             *semantic = CallSemantic::Standard(match site.kind {
-                                SiteKind::ToString { .. } => StandardOperation::FormatArgsToString,
+                                SiteKind::ToString => StandardOperation::FormatArgsToString,
                                 SiteKind::WriteFmt { .. } => StandardOperation::StringFmtWriteFmt,
                             });
                         }
@@ -1946,7 +1888,7 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
             }
             _ => return None,
         };
-        let (root, path, kind) = view.display_source(reference)?;
+        let (_, _, kind) = view.display_source(reference)?;
         if let Some(self_ty) = inlined_self {
             if !self_ty.matches(kind) {
                 return None;
@@ -1956,13 +1898,9 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
             return None;
         }
         args.push(DisplayArg {
-            kind,
             format,
-            spec,
             value,
             reference,
-            root,
-            path,
         });
         display_calls.push(display_call);
     }
@@ -1996,7 +1934,6 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
         renames,
         dead_derefs,
         dead_block_params,
-        pieces,
         args,
         callees,
     })
@@ -3082,7 +3019,6 @@ mod tests {
                 body,
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(ins),
-                crate::opts::StrRepr::Bytes,
             );
             LinkItem {
                 name: JsName::new(sym.to_owned()),
@@ -3093,7 +3029,7 @@ mod tests {
                 linkage: ItemLinkage::internal(),
                 debug_path: debug_path.to_owned(),
                 crate_name: "test".to_owned(),
-                order: None,
+                synthesized: None,
                 map: Default::default(),
                 dts: None,
                 optimization: Default::default(),

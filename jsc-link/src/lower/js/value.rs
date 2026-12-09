@@ -1728,6 +1728,7 @@ pub fn clone_expr_with(
 /// Like [`clone_expr_with`], parameterized by [`ClonePolicy`] so `ReleaseSize` can outline
 /// repeated medium-enum and large/nested-struct deep clones into shared per-type helpers while
 /// keeping `ReleaseSpeed` inline thresholds unchanged.
+#[cfg(test)]
 pub fn clone_expr_with_policy(
     table: &TypeTable,
     interns: &Interns,
@@ -2452,6 +2453,7 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
     out
 }
 
+#[cfg(test)]
 pub fn needed_enum_clone_lowerings(
     work_table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -2713,6 +2715,7 @@ pub fn fresh_container_for_with_pod_flat(
     }
 }
 
+#[cfg(test)]
 pub fn fresh_container_for(
     table: &TypeTable,
     interns: &Interns,
@@ -2743,10 +2746,6 @@ pub fn uninit_with_pod_flat(
         }
         _ => jsast::undefined(),
     }
-}
-
-pub fn uninit(table: &TypeTable, ty: TypeId) -> Expr {
-    uninit_with_pod_flat(table, ty, None)
 }
 
 /// The size of `ty` in bytes, or `None` when it has no layout or no statically known size.
@@ -3003,15 +3002,6 @@ pub fn zero_value_for_heap(
     native_vec: bool,
 ) -> Option<Expr> {
     zero_value_for_heap_with_pod_flat(table, interns, ty, native_string, native_vec, None)
-}
-
-pub fn zero_value_for_heap_plan(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    heap: &crate::analysis::heap::HeapPlan,
-) -> Option<Expr> {
-    zero_value_for_heap_plan_with_pod_flat(table, interns, ty, heap, None)
 }
 
 #[expect(

@@ -723,7 +723,7 @@ fn closure_thunk_parts(
     };
 
     let convert_params = || -> Res<Vec<Expr>> {
-        if cx.str_host_mode().is_none() || !convert_params_in {
+        if !convert_params_in {
             return Ok(params.iter().cloned().map(jsast::id).collect());
         }
         params
@@ -740,7 +740,7 @@ fn closure_thunk_parts(
             .collect()
     };
     let convert_result = |call_expr: Expr| -> Res<Expr> {
-        if cx.str_host_mode().is_none() || !convert_result_out {
+        if !convert_result_out {
             return Ok(call_expr);
         }
         match result_ty {
@@ -865,7 +865,7 @@ fn closure_item(
     let arity = params
         .saturating_sub(usize::from(has_environment))
         .saturating_sub(usize::from(entry.caller_location));
-    if cx.str_host_mode().is_none() || (!convert_params_in && !convert_result_out) {
+    if !convert_params_in && !convert_result_out {
         return Ok((entry.name.clone(), arity, Vec::new(), None, has_environment));
     }
     let mut result_ty = entry.result;
@@ -1095,7 +1095,7 @@ fn future_driver(
 /// UTF-8 encoded into its byte string, wherever it sits in the value (`bstr::host_convert`), or
 /// the lowering declines with the reason when it cannot be rebuilt exactly.
 fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
-    if cx.str_host_mode().is_some() && crate::lower::bstr::reaches_str(cx.table, ty) {
+    if crate::lower::bstr::reaches_str(cx.table, ty) {
         return crossing(cx, ty, value, crate::lower::bstr::Crossing::In);
     }
     Ok(match value::float_bits(cx.table, ty) {
@@ -1104,13 +1104,11 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     })
 }
 
-/// What the host is handed for the Rust value `arg`, spelled `value`. Under `js-str=bytes` or
-/// selective fat-slice `&str`, every `str` it reaches — or a `String` the plan keeps as its host
-/// string — is decoded to host UTF-16 text; everything else crosses as it is.
+/// What the host is handed for the Rust value `arg`, spelled `value`. Every `str` it reaches — or
+/// a `String` the plan keeps as its host string — is decoded to host UTF-16 text; everything else
+/// crosses as it is.
 fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    let Some(mode) = cx.str_host_mode() else {
-        return Ok(value);
-    };
+    let mode = cx.str_host_mode();
     if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
         return Ok(value);
     }
@@ -1148,9 +1146,7 @@ pub(super) fn crossing(
     value: Expr,
     direction: crate::lower::bstr::Crossing,
 ) -> Res<Expr> {
-    let mode = cx
-        .str_host_mode()
-        .unwrap_or(crate::lower::bstr::StrHostMode::Bytes);
+    let mode = cx.str_host_mode();
     crate::lower::bstr::host_convert_for(cx.table, cx.interns, ty, value, direction, mode).map_err(
         |why| {
             decline(
@@ -1194,12 +1190,10 @@ fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<E
             jsast::call(jsast::arrow(params, jsast::raw_expr(block.text)), captures?)
         }
     };
-    // The block's value is host JavaScript: a `str` result is host text (`js-str=bytes` / fat-str).
+    // The block's value is host JavaScript: a `str` result is host text.
     match op.result {
-        Some(result) if cx.str_host_mode().is_some() => {
-            boundary_value(cx, cx.ty_of(result)?, value)
-        }
-        _ => Ok(value),
+        Some(result) => boundary_value(cx, cx.ty_of(result)?, value),
+        None => Ok(value),
     }
 }
 
@@ -1293,7 +1287,7 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
             ),
         ],
     );
-    if cx.str_host_mode().is_some() && crate::lower::bstr::reaches_str(cx.table, elem_ty) {
+    if crate::lower::bstr::reaches_str(cx.table, elem_ty) {
         let elem_param = "$s";
         let elem_id = jsast::id(elem_param);
         let converted = crossing(
@@ -2013,7 +2007,6 @@ mod tests {
         assert!(is_async_marker("spawn"));
         assert!(is_async_marker("spawnscoped"));
         assert!(is_async_marker("futurepromise"));
-        assert!(is_async_marker("futurenativepromise"));
         assert!(!is_async_marker("invoke"));
         assert!(!is_async_marker("callback0"));
     }
@@ -2511,10 +2504,7 @@ mod tests {
         );
 
         let summary = empty_summary();
-        let opts_bytes = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
-            ..LinkOpts::default()
-        });
+        let opts_bytes = Opts::default();
 
         let cases = [
             (
@@ -2922,10 +2912,7 @@ mod tests {
             case_opts.opts,
             &summary,
             ProgramPlans {
-                str_repr: crate::lower::StrWireRepr::from_opts_and_fat(
-                    case_opts.opts,
-                    case_opts.fat_str,
-                ),
+                str_repr: crate::lower::StrWireRepr::from_fat(case_opts.fat_str),
                 ..ProgramPlans::default()
             },
         );
@@ -3003,16 +2990,9 @@ mod tests {
     #[test]
     fn js_extern_variadic_lowers_all_call_shapes_and_argument_kinds() {
         let (mut interns, ids) = variadic_interns();
-        let opts_utf16 = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Utf16,
-            ..LinkOpts::default()
-        });
-        let opts_bytes = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
-            ..LinkOpts::default()
-        });
+        let opts = Opts::default();
         let react_create_element = format!(
-            "{}(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))",
+            "$t0 = __rt.bstr_out(tag), {}($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l))",
             mires_jsast::host::extern_import_name("react", "createElement")
         );
 
@@ -3025,8 +3005,8 @@ mod tests {
                     ("props", ids.js_val),
                     ("children", ids.ref_slice_js_val),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
-                "createElement(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
+                ExternCaseOpts::plain(&opts),
+                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
             ),
             (
                 "3.cv.-.5,13.reactcreateElement",
@@ -3035,7 +3015,7 @@ mod tests {
                     ("props", ids.js_val),
                     ("children", ids.wrapped_slice_js_val),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 react_create_element,
             ),
             (
@@ -3045,25 +3025,25 @@ mod tests {
                     ("props", ids.js_val),
                     ("children", ids.js_array),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
-                "createElement(tag, props, ...children)".to_owned(),
+                ExternCaseOpts::plain(&opts),
+                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children)".to_owned(),
             ),
             (
                 "3.cv.-.0,1.f",
                 vec![("items", ids.arr2_js_val)],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "f(...items)".to_owned(),
             ),
             (
                 "3.cv.-.0,1.f",
                 vec![("items", ids.arr0_js_val)],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "f(...[])".to_owned(),
             ),
             (
                 "3.sv.-.0,4.push",
                 vec![("arr", ids.js_val), ("items", ids.js_array)],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "arr.push(...items)".to_owned(),
             ),
             (
@@ -3073,19 +3053,19 @@ mod tests {
                     ("start", ids.js_val),
                     ("items", ids.ref_slice_js_val),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "arr.splice(start, ...items.$b.slice(items.$o, items.$o + items.$l))".to_owned(),
             ),
             (
                 "3.nv.-.0,3.Foo",
                 vec![("a", ids.js_val), ("rest", ids.ref_slice_js_val)],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "new Foo(a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
             ),
             (
                 "3.nv.-.0,3.Foo",
                 vec![("a", ids.js_val), ("rest", ids.js_val)],
-                ExternCaseOpts::plain(&opts_utf16),
+                ExternCaseOpts::plain(&opts),
                 "new Foo(a, ...rest)".to_owned(),
             ),
             (
@@ -3096,8 +3076,8 @@ mod tests {
                     ("a", ids.js_val),
                     ("rest", ids.ref_slice_js_val),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
-                "obj[k](a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
+                ExternCaseOpts::plain(&opts),
+                "$t0 = __rt.bstr_out(k), obj[$t0](a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
             ),
             (
                 "3.mv.-.0,0.",
@@ -3106,8 +3086,8 @@ mod tests {
                     ("k", ids.ref_str),
                     ("rest", ids.js_array),
                 ],
-                ExternCaseOpts::plain(&opts_utf16),
-                "obj[k](...rest)".to_owned(),
+                ExternCaseOpts::plain(&opts),
+                "$t0 = __rt.bstr_out(k), obj[$t0](...rest)".to_owned(),
             ),
             (
                 "3.cv.-.0,13.createElement",
@@ -3116,14 +3096,14 @@ mod tests {
                     ("props", ids.js_val),
                     ("children", ids.ref_slice_str),
                 ],
-                ExternCaseOpts::plain(&opts_bytes),
+                ExternCaseOpts::plain(&opts),
                 "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l).map(($s) => __rt.bstr_out($s)))".to_owned(),
             ),
             (
                 "3.cv.-.0,6.concat",
                 vec![("parts", ids.ref_slice_str)],
                 ExternCaseOpts {
-                    opts: &opts_utf16,
+                    opts: &opts,
                     fat_str: true,
                     last_carrier: None,
                 },
@@ -3204,14 +3184,7 @@ mod tests {
         const RUNTIME: &str = include_str!("../../../../runtime/shim.js");
 
         let (mut interns, ids) = variadic_interns();
-        let opts_utf16 = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Utf16,
-            ..LinkOpts::default()
-        });
-        let opts_bytes = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
-            ..LinkOpts::default()
-        });
+        let opts = Opts::default();
 
         let js_call_slice = lower_extern_case(
             &mut interns,
@@ -3222,7 +3195,7 @@ mod tests {
                 ("children", ids.ref_slice_js_val),
             ],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_utf16),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_call_array = lower_extern_case(
@@ -3234,7 +3207,7 @@ mod tests {
                 ("children", ids.js_array),
             ],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_utf16),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_method = lower_extern_case(
@@ -3242,7 +3215,7 @@ mod tests {
             "3.sv.-.0,4.push",
             &[("arr", ids.js_val), ("items", ids.ref_slice_js_val)],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_utf16),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_new = lower_extern_case(
@@ -3250,7 +3223,7 @@ mod tests {
             "3.nv.-.0,3.Foo",
             &[("a", ids.js_val), ("rest", ids.ref_slice_js_val)],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_utf16),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_computed = lower_extern_case(
@@ -3263,7 +3236,7 @@ mod tests {
                 ("rest", ids.ref_slice_js_val),
             ],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_utf16),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_bstr = lower_extern_case(
@@ -3275,7 +3248,7 @@ mod tests {
                 ("children", ids.ref_slice_str),
             ],
             ids.js_val,
-            ExternCaseOpts::plain(&opts_bytes),
+            ExternCaseOpts::plain(&opts),
         )
         .unwrap();
         let js_fstr = lower_extern_case(
@@ -3284,13 +3257,13 @@ mod tests {
             &[("parts", ids.ref_slice_str)],
             ids.js_val,
             ExternCaseOpts {
-                opts: &opts_utf16,
+                opts: &opts,
                 fat_str: true,
                 last_carrier: None,
             },
         )
         .unwrap();
-        let js_once = lower_variadic_side_effect_slice(&mut interns, &ids, &opts_utf16);
+        let js_once = lower_variadic_side_effect_slice(&mut interns, &ids, &opts);
         assert_eq!(
             js_once,
             "$t0 = getSlice(), collectArgs(...$t0.$b.slice($t0.$o, $t0.$o + $t0.$l))"
@@ -3300,6 +3273,7 @@ mod tests {
             r#"'use strict';
 {RUNTIME}
 const assert = require('node:assert/strict');
+let $t0;
 function createElement(tag, props, ...children) {{
   return {{ tag, props, children }};
 }}
@@ -3318,15 +3292,15 @@ class Foo {{
   const tag = "div";
   const props = {{ id: "root" }};
   let children = {{ $b: ["skip", "c1", "c2", "tail"], $o: 1, $l: 2 }};
-  assert.deepEqual({js_call_slice}, {{ tag: "div", props, children: ["c1", "c2"] }});
+  assert.deepEqual(({js_call_slice}), {{ tag: "div", props, children: ["c1", "c2"] }});
   children = {{ $b: ["ignored"], $o: 0, $l: 0 }};
-  assert.deepEqual({js_call_slice}, {{ tag: "div", props, children: [] }});
+  assert.deepEqual(({js_call_slice}), {{ tag: "div", props, children: [] }});
 }}
 {{
   const tag = "span";
   const props = null;
   const children = ["a", 2, true];
-  assert.deepEqual({js_call_array}, {{ tag: "span", props: null, children: ["a", 2, true] }});
+  assert.deepEqual(({js_call_array}), {{ tag: "span", props: null, children: ["a", 2, true] }});
 }}
 
 // 2. Shape::Method with &[JsValue]
@@ -3359,7 +3333,7 @@ class Foo {{
   const k = "combine";
   const a = 1;
   const rest = {{ $b: [9, 2, 3, 9], $o: 1, $l: 2 }};
-  assert.deepEqual({js_computed}, ["receiver", 1, 2, 3]);
+  assert.deepEqual(({js_computed}), ["receiver", 1, 2, 3]);
 }}
 
 // 5. &[&str] under js-str=bytes (non-ASCII UTF-8 byte strings decoded via __rt.bstr_out)
@@ -3859,10 +3833,7 @@ console.log("HOST_MAP_UNBOX_OK");
             .collect();
 
         let summary = empty_summary();
-        let opts = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Utf16,
-            ..LinkOpts::default()
-        });
+        let opts = Opts::default();
         let mut cx = JsCx::new(
             &func,
             &plan,
@@ -3890,7 +3861,7 @@ console.log("HOST_MAP_UNBOX_OK");
         );
         assert_eq!(
             lowered[2],
-            "$t0 = {}, $t0.className = v0, $t0[dyn_k] = v1, $t0"
+            "$t0 = {}, $t0.className = v0, $t0[__rt.bstr_out(dyn_k)] = v1, $t0"
         );
         assert_eq!(lowered[3], "[]");
         assert_eq!(lowered[4], "[v0, v1, v2]");
@@ -3898,10 +3869,10 @@ console.log("HOST_MAP_UNBOX_OK");
         assert_eq!(lowered[6], "obj[idx] = v0");
         assert_eq!(lowered[7], "obj.__p");
         assert_eq!(lowered[8], "obj[\"data-testid\"]");
-        assert_eq!(lowered[9], "obj[dyn_k]");
+        assert_eq!(lowered[9], "obj[__rt.bstr_out(dyn_k)]");
         assert_eq!(lowered[10], "obj.current = v0");
         assert_eq!(lowered[11], "obj[\"data-testid\"] = v1");
-        assert_eq!(lowered[12], "obj[dyn_k] = v2");
+        assert_eq!(lowered[12], "obj[__rt.bstr_out(dyn_k)] = v2");
 
         for bad_op in &calls[13..] {
             assert!(
@@ -3937,32 +3908,10 @@ console.log("HOST_MAP_UNBOX_OK");
             "static object/property keys must not emit dead hoisted fat-str constants"
         );
 
-        // Under `js-str=bytes`, dynamic `&str` keys cross through `__rt.bstr_out`, while static
-        // keys stay literal property names.
-        let opts_bytes = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Bytes,
-            ..LinkOpts::default()
-        });
-        let mut cx_bytes = JsCx::new(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts_bytes,
-            &summary,
-            None,
-        );
-        assert_eq!(
-            jsast::expr_to_string(&lower_call(&mut cx_bytes, calls[2]).unwrap()),
-            "$t0 = {}, $t0.className = v0, $t0[__rt.bstr_out(dyn_k)] = v1, $t0"
-        );
-        assert_eq!(
-            jsast::expr_to_string(&lower_call(&mut cx_bytes, calls[9]).unwrap()),
-            "obj[__rt.bstr_out(dyn_k)]"
-        );
-
+        const RUNTIME: &str = include_str!("../../../../runtime/shim.js");
         let script = format!(
             r#"'use strict';
+{RUNTIME}
 const assert = require('node:assert/strict');
 let $t0;
 const v0 = "card", v1 = "row-7", v2 = true, dyn_k = "customKey", idx = 1;
@@ -4159,10 +4108,7 @@ console.log("FAST_AST_MARKERS_OK");
         let mut plan = Plan::default();
         plan.names.insert(p_vec, "v".to_owned());
         plan.names.insert(p_ta, "ta".to_owned());
-        let opts = Opts::from_link(LinkOpts {
-            str_repr: rcgjs_object::opts::StrRepr::Utf16,
-            ..LinkOpts::default()
-        });
+        let opts = Opts::default();
         let summary = empty_summary();
 
         // Without native_vec_enabled, vecarr does NOT intercept (uses Rust fallback).

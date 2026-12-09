@@ -3404,7 +3404,6 @@ mod tests {
                 body,
                 crate::jir::origin::OriginTable::empty(rcgjs_object::jir::StrId(0)),
                 std::sync::Arc::new(interns),
-                crate::opts::StrRepr::Bytes,
             );
             let mut table = BTreeMap::new();
             table.insert(
@@ -3418,7 +3417,7 @@ mod tests {
                     refs: BTreeSet::new(),
                     zombies: Vec::new(),
                     linkage,
-                    order: None,
+                    synthesized: None,
                     map: Default::default(),
                     dts: None,
                     optimization: Default::default(),

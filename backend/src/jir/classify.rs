@@ -517,9 +517,6 @@ fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         if call.has_diag("rcgjs_fmt_write_fmt") {
             return Some(StandardOperation::StringFmtWriteFmt);
         }
-        if call.has_diag("rcgjs_fmt_spec_write_fmt") {
-            return Some(StandardOperation::StringFmtSpecWriteFmt);
-        }
         if call.has_trait_diag("FmtWrite") {
             return match name {
                 "write_str" => Some(StandardOperation::StringFmtWriteStr),

@@ -2130,7 +2130,7 @@ mod tests {
                 // canonical BodySemantic tags, never symbol/path substrings.
                 debug_path: "user::unrelated_name".to_owned(),
                 crate_name: "app".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: OptimizationInfo::default(),
@@ -2143,7 +2143,6 @@ mod tests {
                     body,
                     OriginTable::empty(path_id),
                     std::sync::Arc::clone(&interns_arc),
-                    crate::opts::StrRepr::Bytes,
                 ),
             }
         };

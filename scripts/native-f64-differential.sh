@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Differentially checks native f64 formatting against Rust's Display implementation: the shim's
-# shortest writer itself, and every call shape the compiler routes to it in a `js-cleanup=on`
-# build (examples/native-tests/301_f64_format_paths.rs), compiled with the settings the idiomatic
-# FingerprintJS port ships with and proven to have taken the native route.
+# shortest writer itself, and every call shape the compiler routes to it
+# (examples/native-tests/301_f64_format_paths_js.rs), compiled with release-speed and proven to
+# have taken the native route.
 #
 # Set SKIP_BUILD=1 to reuse an already-built compiler.
 
@@ -10,9 +10,7 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# `301_f64_format_paths_js.rs` exercises the `js-cleanup=on` format-kernel route; default
-# `JSC_PANIC` to `abort` (preserving any pre-existing `build/sysroot` symlink on exit) so
-# `sysroot-cache.sh` does not override `js-profile=release-balanced` with `js-cleanup=off`.
+# Default `JSC_PANIC` to `abort` (preserving any pre-existing `build/sysroot` symlink on exit).
 export JSC_PANIC="${JSC_PANIC:-abort}"
 prev_sysroot_link=""
 if [ -L "$root/build/sysroot" ]; then
@@ -45,9 +43,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-# The idiomatic FingerprintJS port's settings: release-balanced (js-cleanup=on), the JIR lane,
-# MIR inlining off.
-args="js-profile=release-balanced js-lane=jir"
+args="js-profile=release-speed"
 JS_EXTRA_ARGS="$args" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
 JS_EXTRA_ARGS="$args js-opt-warnings=off js-opt-report=$work/paths.report.json" \
 	"$script_dir/compile_core.sh" "$fixture" "$work/paths.js" >/dev/null

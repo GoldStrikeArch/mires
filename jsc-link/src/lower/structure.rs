@@ -34,20 +34,33 @@ use crate::jir::types::{TypeKind, TypeTable};
 
 use super::plan::{encode, BlockPayload, Plan, RScrut, Structured};
 
-/// Structures `func` under `plan`. `force_dispatch` forces the `js-structure=trampoline` flat
-/// dispatch form; otherwise the structurizer uses its default options.
-pub fn structure(
+/// Structures `func` under `plan` using default structurizer options.
+pub fn structure(func: &Func, plan: &Plan, table: &TypeTable) -> Result<Structured, Decline> {
+    structure_with_options(func, plan, table, &Options::default())
+}
+
+#[cfg(test)]
+pub fn structure_with_dispatch(
     func: &Func,
     plan: &Plan,
     table: &TypeTable,
     force_dispatch: bool,
 ) -> Result<Structured, Decline> {
-    let cfg = build_cfg(func, plan, table)?;
     let options = Options {
         force_dispatch,
         ..Options::default()
     };
-    structurizer::structure(cfg, &options)
+    structure_with_options(func, plan, table, &options)
+}
+
+fn structure_with_options(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    options: &Options,
+) -> Result<Structured, Decline> {
+    let cfg = build_cfg(func, plan, table)?;
+    structurizer::structure(cfg, options)
         .map(|structured| Structured {
             region: structured.region,
             stats: structured.stats,

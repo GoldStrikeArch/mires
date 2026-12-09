@@ -30,15 +30,18 @@ enum StrViewCall {
 }
 
 fn str_view_call_target(expr: &Expr) -> Option<(StrViewCall, &str)> {
-    match rt_shim_call(expr) {
-        Some((ShimHelper::StrBytes, [ArgOrElem::Value(Expr::Ident(arg))])) => {
-            Some((StrViewCall::StrBytes, arg.as_str()))
-        }
-        Some((ShimHelper::StrLen, [ArgOrElem::Value(Expr::Ident(arg))])) => {
-            Some((StrViewCall::StrLen, arg.as_str()))
-        }
-        _ => None,
+    if let Some((ShimHelper::BstrBytes, [ArgOrElem::Value(Expr::Ident(arg))])) = rt_shim_call(expr)
+    {
+        return Some((StrViewCall::StrBytes, arg.as_str()));
     }
+    if let Expr::Member(obj, prop) = expr {
+        if prop == "length" {
+            if let Expr::Ident(arg) = obj.as_ref() {
+                return Some((StrViewCall::StrLen, arg.as_str()));
+            }
+        }
+    }
+    None
 }
 
 fn is_bytes_str_rhs(expr: &Expr) -> bool {
@@ -50,7 +53,7 @@ fn is_bytes_str_rhs(expr: &Expr) -> bool {
         matches!(
             rt_shim_call(t),
             Some((
-                ShimHelper::BytesStr,
+                ShimHelper::BstrOf,
                 [
                     ArgOrElem::Value(_),
                     ArgOrElem::Value(_),
@@ -251,7 +254,7 @@ fn rewrite_bytes_str_rhs(expr: &mut Expr) {
         }
         other => (Vec::new(), other),
     };
-    let slice = match super::super::ptr::bytes_str_args(tail) {
+    let slice = match super::super::ptr::bstr_of_args(tail) {
         Ok((b, o, l)) => ptr::fat_slice(b, o, l),
         Err(other) => other,
     };
@@ -432,10 +435,7 @@ pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
             walk_expr_mut(self, expr);
             if !matches!(
                 rt_shim_call(expr),
-                Some((
-                    ShimHelper::StrBytes | ShimHelper::BstrBytes,
-                    [ArgOrElem::Value(_)]
-                ))
+                Some((ShimHelper::BstrBytes, [ArgOrElem::Value(_)]))
             ) {
                 return;
             }
@@ -1299,7 +1299,7 @@ mod tests {
             name: "f".to_owned(),
             params: vec!["x".to_owned()],
             body: vec![Stmt::Return(Some(call_rt(
-                ShimHelper::StrBytes,
+                ShimHelper::BstrBytes,
                 vec![call_rt(ShimHelper::BstrIn, vec![jsast::id("x")])],
             )))],
         };

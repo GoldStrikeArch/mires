@@ -47,7 +47,7 @@ const ECO_FULLSTACK_MANIFEST = path.join(ECO_FULLSTACK_DIR, "Cargo.toml");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
 const DEFAULT_PROFILES = ["release-speed"];
-const ALL_PROFILES = ["release-speed", "release-size", "release-balanced"];
+const ALL_PROFILES = ["release-speed", "release-size"];
 const VALID_ENGINES = ["node", "bun", "deno"];
 
 const WORKLOADS = [

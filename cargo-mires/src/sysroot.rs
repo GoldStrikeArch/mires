@@ -242,18 +242,11 @@ fn ensure_from_installed_bundle(
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
     let explicit_key = mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
-    let profile_key = mires_config::legacy_prebuilt_sysroot_key(req.profile, req.panic);
     let lookup_entry = if !req.clean {
         manifest
             .prebuilt_sysroots
             .get(&explicit_key)
             .map(|rel| (explicit_key.as_str(), rel))
-            .or_else(|| {
-                (req.panic_fmt == PanicFmt::default_for_profile(req.profile))
-                    .then(|| manifest.prebuilt_sysroots.get(&profile_key))
-                    .flatten()
-                    .map(|rel| (profile_key.as_str(), rel))
-            })
     } else {
         None
     };
@@ -455,7 +448,7 @@ profile = \"minimal\"
         .unwrap_or_else(|| read_pinned_channel(&checkout_root));
         let mut prebuilt = BTreeMap::new();
         prebuilt.insert(
-            "dev:unwind".to_owned(),
+            "dev:unwind:full".to_owned(),
             mires_config::SafeRelPath::parse("sysroots/dev-unwind").unwrap(),
         );
         let manifest = ToolchainManifest {

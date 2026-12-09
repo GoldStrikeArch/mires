@@ -97,20 +97,13 @@ impl ReprOutcome {
     pub fn emptied(&self) -> ReprOutcome {
         let mut block = self.block.clone();
         block.committed = 0;
-        block.adapters = 0;
-        block.versions = 0;
-        block.helper_bytes = 0;
         block.applied = 0;
         block.emits = true;
         block.bytes_after = block.bytes_before;
-        block.score_after = block.score_before;
         for decision in &mut block.decisions {
             decision.rollback_to_baseline(
                 "version.carrier-commit-rollback a phase-C decline emptied the plan",
             );
-        }
-        for export in &mut block.exports {
-            export.chosen = ReprChoice::BASELINE_LABEL.to_owned();
         }
         ReprOutcome {
             block,
@@ -194,7 +187,6 @@ impl MapPlanEntry {
 pub(crate) fn clone_link_item(mut source: LinkItem, name: &JsName) -> LinkItem {
     source.name = name.clone();
     source.linkage = crate::item::Linkage::internal();
-    source.order = None;
     source.dts = None;
     source.debug_path = format!("{} [native version]", source.debug_path);
     source
@@ -3542,7 +3534,7 @@ fn validate_collection_items(
     element_glue: Option<&JsName>,
     cx: &ReprCx<'_>,
 ) -> Result<Vec<(JsName, NativeBody)>, String> {
-    let bstr = crate::lower::bstr::enabled_for(cx.opts);
+    let bstr = true;
     let needs_key = kind == NativeCollectionKind::BTreeMap
         && items_for_map.iter().any(|name| {
             into_iter_drop_glues.contains(name)
@@ -3745,7 +3737,7 @@ mod tests {
     use crate::item::Linkage as ItemLinkage;
     use crate::jir::semantic::{DropGlueLoop, FnBody};
     use crate::lower::js::host::DropGlueIndex;
-    use crate::opts::{Opts, StrRepr};
+    use crate::opts::Opts;
     use mires_jir_ssa::repr::{FuncBuilder, RTerm, Root};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
@@ -3882,7 +3874,7 @@ mod tests {
             },
             debug_path: name.to_owned(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: Default::default(),
             dts: None,
             optimization: Default::default(),
@@ -3913,7 +3905,6 @@ mod tests {
                 }),
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(interns.clone()),
-                StrRepr::Bytes,
             ),
         }
     }
@@ -4210,10 +4201,7 @@ mod tests {
             fat_str: false,
             ..HeapPlan::default()
         };
-        let opts_bstr = Opts::from_link(crate::opts::LinkOpts {
-            str_repr: StrRepr::Bytes,
-            ..crate::opts::LinkOpts::default()
-        });
+        let opts_bstr = Opts::default();
         let cx_ok = ReprCx {
             opts: &opts_bstr,
             drop_glue: &drop_glue,
@@ -4250,21 +4238,7 @@ mod tests {
             "ordered OwnedString map must preserve original key in [v, k]:\n{insert_js}"
         );
 
-        // 2. Under UTF-16 mode: declines cleanly (0 rewritten bodies)!
-        let opts_utf16 = Opts::from_link(crate::opts::LinkOpts {
-            str_repr: StrRepr::Utf16,
-            ..crate::opts::LinkOpts::default()
-        });
-        let cx_utf16 = ReprCx {
-            opts: &opts_utf16,
-            drop_glue: &drop_glue,
-            heap: &heap,
-        };
-        let out_utf16 = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_utf16);
-        assert!(!out_utf16.has_native_map());
-        assert!(out_utf16.bodies.is_empty());
-
-        // 3. Under fat_str = true: declines cleanly!
+        // 2. Under fat_str = true: declines cleanly!
         let heap_fat = HeapPlan {
             native_string_enabled: false,
             fat_str: true,
@@ -4288,10 +4262,7 @@ mod tests {
             native_string_enabled: true,
             ..HeapPlan::default()
         };
-        let opts = Opts::from_link(crate::opts::LinkOpts {
-            str_repr: StrRepr::Bytes,
-            ..crate::opts::LinkOpts::default()
-        });
+        let opts = Opts::default();
         let cx = ReprCx {
             opts: &opts,
             drop_glue: &drop_glue,

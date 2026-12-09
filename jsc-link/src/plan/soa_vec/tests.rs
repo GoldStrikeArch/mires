@@ -471,7 +471,7 @@ fn make_link_item(name: &str, interns: Interns, exported: bool) -> LinkItem {
         linkage,
         debug_path: name.to_owned(),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -1453,8 +1453,8 @@ fn end_to_end_soa_lowering_executes_in_node_with_zero_node_allocs() {
     assert!(soa.layouts.contains_key(&f.t_node));
 
     let plan_fn = crate::lower::fuse::plan(&func, None, &f.interns.types, &f.interns, &opts);
-    let structured = crate::lower::structure::structure(&func, &plan_fn, &f.interns.types, false)
-        .expect("structure");
+    let structured =
+        crate::lower::structure::structure(&func, &plan_fn, &f.interns.types).expect("structure");
     let summary = ItemSummary::synthetic_available(JsName::from("run_soa"), None);
     let mut cx = JsCx::new(
         &func,
@@ -1572,7 +1572,6 @@ fn unrelated_static_vtable_const_and_declined_fn_in_same_crate_do_not_disqualify
                 body,
                 crate::jir::origin::OriginTable::empty(StrId(0)),
                 std::sync::Arc::new(f.interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
         }
         item
@@ -1801,7 +1800,6 @@ fn oncelock_like_static_does_not_poison_soa_while_exported_or_nonempty_static_do
             body,
             crate::jir::origin::OriginTable::empty(StrId(0)),
             std::sync::Arc::new(f.interns.clone()),
-            crate::opts::StrRepr::Bytes,
         );
         item
     };
@@ -2868,8 +2866,8 @@ fn nested_flat_struct_flattening_lowers_and_executes_zero_alloc_in_node() {
 
     // Lower to JS and execute in Node!
     let plan_fn = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-    let structured = crate::lower::structure::structure(&func, &plan_fn, &interns.types, false)
-        .expect("structure");
+    let structured =
+        crate::lower::structure::structure(&func, &plan_fn, &interns.types).expect("structure");
     let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(
         JsName::from("run_nested_soa"),
         None,

@@ -162,7 +162,7 @@ fn emit(
                 None => body.kind_str().to_owned(),
             }),
             "signature": signature, "typeIds": types.into_iter().map(|id| format!("{:032x}", id.0)).collect::<Vec<_>>(),
-            "dependencySymbols": item.deps, "calls": calls, "baselineBytes": item.estimated_bytes,
+            "dependencySymbols": item.deps, "calls": calls,
             "itemPath": origins.as_ref().and_then(|table| interns.str(table.item_path)),
             "location": location(interns, origins.as_ref().and_then(|table| table.root)),
             "selectedCarrier": Value::Null,

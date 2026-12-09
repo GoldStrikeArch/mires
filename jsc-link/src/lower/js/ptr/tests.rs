@@ -3004,6 +3004,10 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fixture verifying PodFlat pointer casts, FlatSub places, and Proxy elision"
+)]
 fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::place::JsPlace;
@@ -3375,6 +3379,10 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fixture contrasting non-arithmetic vs arithmetic offset-0 struct pointer casts"
+)]
 fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keeps_it() {
     use crate::lower::js::{JsCx, ProgramPlans};
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};

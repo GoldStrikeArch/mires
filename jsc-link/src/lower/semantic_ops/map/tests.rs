@@ -832,11 +832,8 @@ struct OrderedFixture {
     usize_ty: TypeId,
     bool_ty: TypeId,
     key_ty: TypeId,
-    key_ref: TypeId,
     lookup_ref: TypeId,
     val_ty: TypeId,
-    val_ref: TypeId,
-    val_mut_ref: TypeId,
     map_ty: TypeId,
     map_ref: TypeId,
     map_mut_ref: TypeId,
@@ -844,10 +841,8 @@ struct OrderedFixture {
     iter_ref: TypeId,
     iter_mut_ref: TypeId,
     keys_ty: TypeId,
-    keys_ref: TypeId,
     keys_mut_ref: TypeId,
     values_ty: TypeId,
-    values_ref: TypeId,
     values_mut_ref: TypeId,
     into_iter_ty: TypeId,
     into_iter_ref: TypeId,
@@ -1054,11 +1049,9 @@ fn build_ordered_fixture(key_desc: TypeDescriptor, val_desc: TypeDescriptor) -> 
     let iter_mut_ref = mk_ref_desc(&mut interns, 22, iter_ty, true);
 
     let keys_ty = mk_iter_struct(&mut interns, 23, 201, key_ty, val_ty);
-    let keys_ref = mk_ref_desc(&mut interns, 24, keys_ty, false);
     let keys_mut_ref = mk_ref_desc(&mut interns, 25, keys_ty, true);
 
     let values_ty = mk_iter_struct(&mut interns, 26, 202, key_ty, val_ty);
-    let values_ref = mk_ref_desc(&mut interns, 27, values_ty, false);
     let values_mut_ref = mk_ref_desc(&mut interns, 28, values_ty, true);
 
     let into_iter_ty = mk_iter_struct(&mut interns, 29, 203, key_ty, val_ty);
@@ -1102,11 +1095,8 @@ fn build_ordered_fixture(key_desc: TypeDescriptor, val_desc: TypeDescriptor) -> 
         usize_ty,
         bool_ty,
         key_ty,
-        key_ref,
         lookup_ref,
         val_ty,
-        val_ref,
-        val_mut_ref,
         map_ty,
         map_ref,
         map_mut_ref,
@@ -1114,10 +1104,8 @@ fn build_ordered_fixture(key_desc: TypeDescriptor, val_desc: TypeDescriptor) -> 
         iter_ref,
         iter_mut_ref,
         keys_ty,
-        keys_ref,
         keys_mut_ref,
         values_ty,
-        values_ref,
         values_mut_ref,
         into_iter_ty,
         into_iter_ref,

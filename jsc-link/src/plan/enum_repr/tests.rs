@@ -171,7 +171,6 @@ fn dummy_item(name: &str, interns: Arc<Interns>, arg_ty: TypeId, exported: bool)
         body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         interns,
-        crate::opts::StrRepr::Bytes,
     );
     LinkItem {
         name: js_name,
@@ -182,7 +181,7 @@ fn dummy_item(name: &str, interns: Arc<Interns>, arg_ty: TypeId, exported: bool)
         linkage,
         debug_path: name.to_owned(),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -423,7 +422,6 @@ fn custom_item(
         body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         interns,
-        crate::opts::StrRepr::Bytes,
     );
     LinkItem {
         name: JsName::new(name.to_owned()),
@@ -434,7 +432,7 @@ fn custom_item(
         linkage: Linkage::internal(),
         debug_path: name.to_owned(),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -472,11 +470,9 @@ fn opaque_runtime_allowlist_covers_audited_helpers_and_rejects_boundary_helpers(
         "t_realloc_ta_checked",
         "t_dealloc_maybe",
         "t_box_new_tracked",
-        "_put_plain",
         "_put_tracked",
         "rc_alloc_slice",
         "arc_alloc_slice",
-        "typed_alloc_arr",
         "nstr_into_vec",
         "nstr_ascii_lower",
         "bstr_in",
@@ -524,7 +520,6 @@ fn opaque_runtime_allowlist_covers_audited_helpers_and_rejects_boundary_helpers(
         "nv_zeroed_i32",
         "nv_zeroed_f32",
         "nv_zeroed_f64",
-        "nv_resize_zero_ta",
     ] {
         let id = interns.intern_str(sym);
         assert!(
@@ -2240,7 +2235,6 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
         const_use_body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         shared,
-        crate::opts::StrRepr::Bytes,
     );
     table.insert(
         fn_name.clone(),
@@ -2253,7 +2247,7 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2473,7 +2467,6 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
         body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         shared,
-        crate::opts::StrRepr::Bytes,
     );
     table.insert(
         fn_name.clone(),
@@ -2486,7 +2479,7 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2784,7 +2777,6 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
         body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         shared,
-        crate::opts::StrRepr::Bytes,
     );
     table.insert(
         fn_name.clone(),
@@ -2797,7 +2789,7 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2943,7 +2935,7 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -3209,7 +3201,6 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
         body,
         rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
         shared,
-        crate::opts::StrRepr::Bytes,
     );
     table.insert(
         fn_name.clone(),
@@ -3222,7 +3213,7 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -3607,7 +3598,6 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
             body,
             rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
             Arc::clone(&shared),
-            crate::opts::StrRepr::Bytes,
         );
         LinkItem {
             js: String::new(),
@@ -3618,7 +3608,7 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -3984,7 +3974,6 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
             body,
             rcgjs_object::jir::origin::OriginTable::empty(StrId(0)),
             Arc::clone(&shared),
-            crate::opts::StrRepr::Bytes,
         );
         LinkItem {
             js: String::new(),
@@ -3995,7 +3984,7 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
             linkage,
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),

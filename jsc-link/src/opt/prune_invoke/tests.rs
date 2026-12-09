@@ -86,7 +86,7 @@ fn test_item(name: &str, interns: Interns) -> LinkItem {
         linkage: Linkage::internal(),
         debug_path: name.to_owned(),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: item_map(Vec::new()),
         dts: None,
         optimization: Default::default(),
@@ -2623,7 +2623,6 @@ fn prunes_invoke_calling_semantic_panic_impl_even_when_it_throws_host_value() {
         panic_body,
         crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
         std::sync::Arc::new(panic_interns),
-        crate::opts::StrRepr::Bytes,
     );
 
     let mut table = BTreeMap::new();
@@ -2667,8 +2666,6 @@ fn prunes_map_markers_and_abort_host_op_and_rejects_unknown_map_marker() {
         ("clear", true),
         ("has", true),
         ("set", true),
-        ("get", true),
-        ("getmut", true),
         ("del", true),
         ("keys", true),
         ("evil_unknown", false),
@@ -2793,7 +2790,6 @@ fn audited_sysroot_bstr_and_ptr_helpers_prune_while_throwing_bstr_helpers_stay_p
         "array_ref",
         "map_new",
         "map_has",
-        "map_get",
         "map_set",
         "map_del",
         "map_len",
@@ -3497,7 +3493,6 @@ fn monomorphic_typed_array_nv_helpers_prune_with_witness_parity() {
         "nv_zeroed_i32",
         "nv_zeroed_f32",
         "nv_zeroed_f64",
-        "nv_resize_zero_ta",
     ];
     for sym in nv_helpers {
         let mut drop_interns = Interns::new();
@@ -3599,7 +3594,6 @@ fn preserves_invoke_calling_panic_impl_that_reaches_js_panic_error() {
         panic_body,
         crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
         std::sync::Arc::new(panic_interns),
-        crate::opts::StrRepr::Bytes,
     );
     let caller_item = test_item("caller", caller_interns);
     let caller_interns_ref = caller_item.jir.interns().unwrap().clone();

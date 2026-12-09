@@ -297,6 +297,7 @@ pub(crate) fn classify_pod_with_pod_flat(
     classify_pod_at(table, interns, ty, policy, 0, pod_flat)
 }
 
+#[cfg(test)]
 pub(crate) fn classify_pod(
     table: &TypeTable,
     interns: &Interns,
@@ -2035,6 +2036,7 @@ pub(crate) fn classify_pod_byte_dag_with_pod_flat(
     Some((kind, total_size, jsast::array(builder.nodes)))
 }
 
+#[cfg(test)]
 pub(crate) fn classify_pod_byte_dag(
     table: &TypeTable,
     interns: &Interns,
@@ -2449,6 +2451,7 @@ pub(crate) fn classify_pod_elem_dag_auto_with_pod_flat(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn classify_pod_elem_dag_auto(
     table: &TypeTable,
     interns: &Interns,

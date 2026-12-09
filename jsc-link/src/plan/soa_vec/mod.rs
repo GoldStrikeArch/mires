@@ -455,6 +455,7 @@ impl CandidateSet {
 }
 
 /// Computes the whole-program fail-closed SoA plan over `table` and post-rewrite `funcs`.
+#[cfg(test)]
 pub fn plan<F: std::borrow::Borrow<Func>, V>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,

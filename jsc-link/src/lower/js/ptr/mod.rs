@@ -39,7 +39,7 @@ pub(super) use read_write::{
     flat_byte_buf_guard, le_byte_load_32, le_byte_load_64_pair, le_byte_store_stmts, offset_plus,
     scalar_int_le_spec,
 };
-pub(super) use str_hybrid::bytes_str_args;
+pub(super) use str_hybrid::bstr_of_args;
 pub(super) use use_index::PtrUseIndex;
 pub(super) use window::{parse_slice_literal, parse_slot_literal, SlotLiteralKind};
 #[expect(

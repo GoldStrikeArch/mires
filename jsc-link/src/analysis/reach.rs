@@ -278,7 +278,6 @@ impl InterceptedOpPolicy {
             | S::SliceSwap
             | S::StringFmtWriteStr
             | S::StringFmtWriteChar
-            | S::StringFmtSpecWriteFmt
             | S::F64SpecToString
             | S::IntToString
             | S::BoolToString

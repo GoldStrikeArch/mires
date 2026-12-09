@@ -1953,7 +1953,6 @@ mod tests {
                 body,
                 crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
                 std::sync::Arc::new(t.interns.clone()),
-                crate::opts::StrRepr::Bytes,
             );
             LinkItem {
                 name: JsName::from(name),
@@ -1964,7 +1963,7 @@ mod tests {
                 refs: BTreeSet::new(),
                 zombies: Vec::new(),
                 linkage,
-                order: None,
+                synthesized: None,
                 map: Default::default(),
                 dts: None,
                 optimization: Default::default(),

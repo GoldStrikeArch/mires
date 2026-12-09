@@ -128,7 +128,7 @@ pub(crate) fn lower_float_from_str(
     };
     let parse_arg = if input.str_repr.is_fat() {
         jsast::rt_call(
-            ShimHelper::BytesStr.name(),
+            ShimHelper::BstrOf.name(),
             vec![
                 ptr::slot_buf(param_expr.clone()),
                 ptr::slot_off(param_expr.clone()),

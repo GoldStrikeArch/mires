@@ -2842,7 +2842,6 @@ impl CallerWorker<'_, '_, '_> {
         if speed
             && self.config.allow_std_post_repr
             && !self.config.fat_str
-            && self.config.str_repr == crate::opts::StrRepr::Bytes
             && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT
             && lookup
                 .func(callee)
@@ -3193,7 +3192,6 @@ mod tests {
                     profile: Some(crate::opts::Profile::ReleaseSpeed),
                     call_retargets: None,
                     fat_str: false,
-                    str_repr: crate::opts::StrRepr::default(),
                 },
             );
             let remaining = count_calls(funcs[&caller_name].as_ref().unwrap());
@@ -3482,7 +3480,6 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(stats.applied, 4);
@@ -3625,7 +3622,6 @@ mod tests {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(stats.applied, 6, "all 6 tiny leaves should commit");

@@ -3,7 +3,7 @@
 # The cheap pre-landing check every workstream runs before it reports done:
 # formatting, clippy with warnings denied, and the workspace unit tests. The
 # fixture suites (test.sh, emit-test.sh, ...) are separate because they need
-# sysroots. This one needs cargo and the one `js-lane=jir js-opt=on` sysroot
+# sysroots. This one needs cargo and the one `js-opt=on` sysroot
 # it builds itself for the property-test corpus, which is also what the small
 # chunk suite at the end (scripts/chunk-test.sh) links against.
 #
@@ -22,9 +22,9 @@ cd "$root"
 # tests can all report success after examining zero functions.
 if ! find build/corpus -type f -name '*.o' -print -quit 2>/dev/null | grep -q .; then
 	scripts/build.sh >/dev/null
-	JS_EXTRA_ARGS='js-lane=jir js-opt=on' SKIP_BUILD=1 scripts/build_sysroot.sh >/dev/null
+	JS_EXTRA_ARGS='js-opt=on' SKIP_BUILD=1 scripts/build_sysroot.sh >/dev/null
 	for fixture in 60_virtual_struct_merge 77_pea_merge_materialize 81_bounds_range; do
-		JS_EXTRA_ARGS='js-lane=jir js-opt=on' \
+		JS_EXTRA_ARGS='js-opt=on' \
 			scripts/compile_core.sh "examples/core-tests/$fixture.rs" \
 			"build/corpus/$fixture.js" >/dev/null
 	done
@@ -45,4 +45,4 @@ bash scripts/noop-landing-pads-test.sh
 # the corpus above uses. What a split can get wrong -- a chunk declaring a name it also imports, a
 # cycle of statics printed as plain `let`s, a split that has to be refused -- shows only when the
 # program is split, and no other suite here splits one. About a minute.
-JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/chunk-test.sh
+JS_EXTRA_ARGS='js-opt=on' bash scripts/chunk-test.sh

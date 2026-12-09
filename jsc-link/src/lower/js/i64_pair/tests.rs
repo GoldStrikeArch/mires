@@ -933,8 +933,7 @@ mod workstream_b_tests {
             ..LinkOpts::default()
         });
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
-        let structured =
-            structure::structure(func, &plan, &interns.types, false).expect("structure");
+        let structured = structure::structure(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let body = Body::Function(FnBody {
             item: func.item,
@@ -960,7 +959,7 @@ mod workstream_b_tests {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let item = function::lower(&input, func, &plan, structured.region)

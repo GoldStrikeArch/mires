@@ -8,8 +8,6 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::opts::StrRepr;
-
 /// A JavaScript identifier the backend owns: the name of a top-level item.
 ///
 /// Distinct from a plain `String` so that reachability, linkage, and summaries cannot confuse an
@@ -230,11 +228,21 @@ pub fn extern_import_name(module: &str, name: &str) -> String {
 
 /// Appends a quoted JavaScript string literal for `s` to `out`.
 ///
-/// Under [`StrRepr::Bytes`] a Rust `str` literal is a byte string, every unit below `U+0100`;
-/// non-ASCII units in `0x80..0x100` are written `\xNN`, which is the same JavaScript value as the
-/// raw character.
-pub fn write_js_string(out: &mut String, s: &str, str_repr: StrRepr) {
-    let bytes = str_repr == StrRepr::Bytes;
+/// Escapes non-ASCII Latin-1 code units (`0x80..0x100`) as `\xNN` so byte-string literals stay
+/// pure ASCII in emitted JavaScript while preserving identical runtime UTF-16 code units.
+pub fn write_js_string(out: &mut String, s: &str) {
+    write_js_string_inner(out, s, true);
+}
+
+/// Appends a quoted JavaScript host UTF-16 string literal for `s` to `out`.
+///
+/// Leaves non-ASCII characters unescaped (except JS line separators `\u2028`/`\u2029`) for host
+/// string literals such as object keys, variant tags, and host error text.
+pub fn write_utf16_js_string(out: &mut String, s: &str) {
+    write_js_string_inner(out, s, false);
+}
+
+fn write_js_string_inner(out: &mut String, s: &str, escape_latin1: bool) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -251,7 +259,7 @@ pub fn write_js_string(out: &mut String, s: &str, str_repr: StrRepr) {
             '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20
                 || c as u32 == 0x7f
-                || (bytes && (0x80..0x100).contains(&(c as u32))) =>
+                || (escape_latin1 && (0x80..0x100).contains(&(c as u32))) =>
             {
                 out.push_str("\\x");
                 out.push(hex_digit((c as u32) >> 4));
@@ -329,11 +337,11 @@ mod tests {
     #[test]
     fn js_and_json_string_escaping() {
         let mut js = String::new();
-        write_js_string(&mut js, "a\"b\\c\n\u{2028}caf\u{e9}", StrRepr::Bytes);
+        write_js_string(&mut js, "a\"b\\c\n\u{2028}caf\u{e9}");
         assert_eq!(js, "\"a\\\"b\\\\c\\n\\u2028caf\\xe9\"");
 
         let mut js_utf16 = String::new();
-        write_js_string(&mut js_utf16, "caf\u{e9}", StrRepr::Utf16);
+        write_utf16_js_string(&mut js_utf16, "caf\u{e9}");
         assert_eq!(js_utf16, "\"caf\u{e9}\"");
 
         let mut json = String::new();

@@ -490,26 +490,22 @@ mod identity_tests {
         let write = |body: &Body, crate_name: &str| {
             let mut interns = Interns::new();
             interns.intern_str("path::to::f");
-            let mut writer = object::Writer::new(object::test_header(crate_name), "", interns);
+            let mut writer = object::Writer::new(object::test_header(crate_name), interns);
             let origins = origins(body);
-            writer.push_item(
-                "function f(a){return a}",
-                ItemInput {
-                    key: SemanticKey {
-                        link_name: crate::ident::JsName::new("f".to_owned()),
-                        item: Some(item(1)),
-                    },
-                    body: object::ItemInputBody::Available {
-                        body,
-                        origins: &origins,
-                    },
-                    deps: Vec::new(),
-                    kind: ItemKind::Fn,
-                    linkage: ObjectLinkage::internal(),
-                    order: None,
-                    dts: false,
+            writer.push_item(ItemInput {
+                key: SemanticKey {
+                    link_name: crate::ident::JsName::new("f".to_owned()),
+                    item: Some(item(1)),
                 },
-            );
+                body: object::ItemInputBody::Available {
+                    body,
+                    origins: &origins,
+                },
+                deps: Vec::new(),
+                kind: ItemKind::Fn,
+                linkage: ObjectLinkage::internal(),
+                dts: false,
+            });
             writer.finish(&[], &std::collections::BTreeMap::new())
         };
 

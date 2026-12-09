@@ -142,12 +142,12 @@ pub(in crate::link) fn rewrite_bstr_location_const_item(js: &str) -> Option<Stri
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage, SourceOrder};
+    use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 
     use super::{collect_ascii_const_names, is_ascii_const_decl};
     use crate::jsast;
 
-    fn make_item(name: &str, kind: ItemKind, order: Option<SourceOrder>, js: &str) -> LinkItem {
+    fn make_item(name: &str, kind: ItemKind, js: &str) -> LinkItem {
         LinkItem {
             name: JsName::new(name.to_owned()),
             kind,
@@ -157,61 +157,45 @@ mod tests {
             linkage: Linkage::internal(),
             crate_name: String::new(),
             debug_path: String::new(),
-            order,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
+            synthesized: None,
             jir: Default::default(),
         }
     }
 
     #[test]
-    fn collects_immutable_const_statics_and_ordered_consts_but_rejects_mutable_let() {
+    fn collects_immutable_const_statics_and_consts_but_rejects_mutable_let() {
         let mut table = BTreeMap::new();
         table.insert(
             JsName::new("$H".to_owned()),
             make_item(
                 "$H",
                 ItemKind::Static,
-                None,
                 "// promoted &str\nconst $H = [\"MultiSelectHash\"];",
             ),
         );
         table.insert(
             JsName::new("$O".to_owned()),
-            make_item(
-                "$O",
-                ItemKind::Const,
-                Some(SourceOrder {
-                    file: "jmespath.rs".to_owned(),
-                    line: 1,
-                    col: 1,
-                    within: 3,
-                }),
-                "const $O=[\"OrExpression\"];",
-            ),
+            make_item("$O", ItemKind::Const, "const $O=[\"OrExpression\"];"),
         );
         table.insert(
             JsName::new("$S".to_owned()),
-            make_item("$S", ItemKind::Static, None, "const $S = \"Field\";"),
+            make_item("$S", ItemKind::Static, "const $S = \"Field\";"),
         );
         table.insert(
             JsName::new("$mut".to_owned()),
-            make_item(
-                "$mut",
-                ItemKind::Static,
-                None,
-                "let $mut = [\"OrExpression\"];",
-            ),
+            make_item("$mut", ItemKind::Static, "let $mut = [\"OrExpression\"];"),
         );
         table.insert(
             JsName::new("$utf8".to_owned()),
-            make_item("$utf8", ItemKind::Static, None, "const $utf8 = [\"café\"];"),
+            make_item("$utf8", ItemKind::Static, "const $utf8 = [\"café\"];"),
         );
         table.insert(
             JsName::new("$fn".to_owned()),
-            make_item("$fn", ItemKind::Fn, None, "const $fn = [\"Fake\"];"),
+            make_item("$fn", ItemKind::Fn, "const $fn = [\"Fake\"];"),
         );
 
         let names = collect_ascii_const_names(&table);

@@ -168,8 +168,7 @@ pub fn rust_entry() {
     let getter = mires_js::callback(|| {
         report("lazy-getter", true);
         JsValue::erase("lazy-value")
-    })
-    .as_value();
+    });
     let descriptor = object();
     set_get(descriptor, getter);
     set_enumerable(descriptor, true);

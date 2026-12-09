@@ -736,13 +736,7 @@ define_runtime_registry! {
         // -----------------------------------------------------------------------------------------
         // String, byte-string, StringBuilder, sorting, formatting, and parsing helpers
         // -----------------------------------------------------------------------------------------
-        StrBytes => ("str_bytes", READ_ALLOC, true, arity!(1)),
-        StrBytesMut => ("str_bytes_mut", READ_WRITE_ALLOC, true, arity!(1)),
         DetachStrMemo => ("detach_str_memo", WRITE, true, arity!(1)),
-        BytesStr => ("bytes_str", READ_ALLOC, true, arity!(3)),
-        StrLen => ("str_len", READ, true, arity!(1)),
-        StrToLowercase => ("str_to_lowercase", READ_ALLOC, true, arity!(1)),
-        StrToUppercase => ("str_to_uppercase", READ_ALLOC, true, arity!(1)),
         NstrWithCap => ("nstr_with_cap", ALLOC_DIVERGE, true, arity!(1)),
         NstrReserve => ("nstr_reserve", READ_WRITE_DIVERGE, true, arity!(2)),
         NstrIntoVec => ("nstr_into_vec", READ_ALLOC, true, arity!(1)),
@@ -1126,11 +1120,7 @@ mod tests {
         "unwindow",
         "unwindow_slice",
         "byte_slice_ref",
-        "str_bytes",
-        "str_bytes_mut",
         "detach_str_memo",
-        "bytes_str",
-        "str_len",
         "bstr_in",
         "bstr_out",
         "fstr_out",
@@ -1489,9 +1479,9 @@ mod tests {
             .chain(MATH_HELPERS.iter())
             .copied()
             .collect();
-        assert_eq!(LEGACY_NON_THROWING_SYSROOT_MEMBERS.len(), 185);
+        assert_eq!(LEGACY_NON_THROWING_SYSROOT_MEMBERS.len(), 181);
         assert_eq!(MATH_HELPERS.len(), 15);
-        assert_eq!(legacy.len(), 200);
+        assert_eq!(legacy.len(), 196);
 
         for &name in &legacy {
             assert!(

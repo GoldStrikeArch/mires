@@ -31,7 +31,6 @@ const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "js-ffi");
 
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
-  "release-balanced": "release-speed",
   release: "release-speed",
 };
 const VALID_ENGINES = ["node", "bun", "deno"];
@@ -95,7 +94,7 @@ function parseArgs(argv) {
 
 Options:
   --tier <fast|full>         Suite tier (default: fast; fast=dev+release-speed, full=dev+release-size+release-speed)
-  --profiles <p1,p2,...>     Explicit profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
+  --profiles <p1,p2,...>     Explicit profiles: ${CANONICAL_PROFILES.join(", ")}
   --engines <auto|e1,e2,...> Engines: auto (default) or subset of ${VALID_ENGINES.join(",")}
   --require-engines <csv>    Fail if any listed engine is not installed
   --require-tsc              Fail if TypeScript compiler (tsc) is not found
@@ -123,7 +122,7 @@ Options:
     const p = normalizeProfile(raw);
     if (!CANONICAL_PROFILES.includes(p)) {
       throw new Error(
-        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")}`,
       );
     }
     if (!selectedProfiles.includes(p)) {

@@ -20,12 +20,10 @@ extern crate rustc_index;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
-extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
-extern crate rustc_type_ir;
 
 // Linking against rustc_driver prevents duplicating functions and statics that are already part of
 // the host rustc process (cg_clif src/lib.rs:29-31).
@@ -220,9 +218,10 @@ impl CodegenBackend for JsCodegenBackend {
                 Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3],
                 _ => vec![sym::neon],
             },
-            // The backend's own target (scripts/compile.sh). WebAssembly has no ABI-required
-            // features — `Target::abi_required_features` returns nothing for it — and every wasm
-            // feature is a pure code generation choice we never make, so the set is empty.
+            // The backend's default target (`wasm32-unknown-unknown`). WebAssembly has no
+            // ABI-required features — `Target::abi_required_features` returns nothing for it —
+            // and every wasm feature is a pure code generation choice we never make, so the set
+            // is empty.
             Arch::Wasm32 | Arch::Wasm64 => vec![],
             _ => vec![],
         };
@@ -251,15 +250,6 @@ impl CodegenBackend for JsCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        if link::is_standalone_object(tcx.sess) && tcx.sess.codegen_units().as_usize() > 1 {
-            // More than one CGU still codegens fine, but in standalone `--emit=obj` mode rustc
-            // refuses to copy several object files onto a single `-o` path, so the .js output
-            // would go missing.
-            tcx.dcx().warn(
-                "rustc_codegen_js expects `-Ccodegen-units=1`; with more than one codegen unit \
-                 rustc will not copy the emitted JavaScript to the `-o` path",
-            );
-        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(
             driver::JsDriver,
             tcx,
@@ -270,22 +260,13 @@ impl CodegenBackend for JsCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        outputs: &OutputFilenames,
+        _outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        let (modules, work_products) = ongoing_codegen
+        ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::JsDriver>>()
             .unwrap()
-            .join(sess, crate_info);
-
-        // `--emit=obj` with no link step never reaches `CodegenBackend::link`, but the object it
-        // leaves behind *is* the program `scripts/compile.sh` runs. Prune it here, so the one
-        // crate case gets the same dead-code elimination and zombie reporting as a real link.
-        if link::is_standalone_object(sess) {
-            link::prune_objects(sess, outputs, &modules);
-        }
-
-        (modules, work_products)
+            .join(sess, crate_info)
     }
 
     fn link(

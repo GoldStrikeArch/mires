@@ -20,7 +20,7 @@ use super::driver::{
 use super::o_group::o_group_with_mode;
 use super::report::{
     sidecar_path, LaneDisposition, LaneOutcome, LaneRun, PassCounts, Passes, ReprBlock,
-    ReprDecision, ReprExport,
+    ReprDecision,
 };
 
 #[test]
@@ -43,7 +43,7 @@ fn item(name: &str, refs: &[&str]) -> LinkItem {
         linkage: Linkage::internal(),
         debug_path: format!("test::{name}"),
         crate_name: "test".to_owned(),
-        order: None,
+        synthesized: None,
         map: ItemMap::default(),
         dts: None,
         optimization: Default::default(),
@@ -85,7 +85,7 @@ fn an_item_without_a_body_is_never_offered() {
     table.insert(one.name.clone(), one);
     let reachable = vec![JsName::new("one$h1".to_owned())];
     let run = run(&dcx, &mut table, &reachable, &crate::opts::Opts::default());
-    assert_eq!(run.fallback_count(), 0);
+    assert_eq!(run.declined_count(), 0);
     assert!(run.outcome(&JsName::new("one$h1".to_owned())).is_none());
     assert_eq!(dcx.errors(), 0);
 }
@@ -135,7 +135,7 @@ fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
 
     let mut with_telemetry = item("one$h1", &["two$h2"]);
     let on_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
-        lane_report: Some("lane.json".to_owned()),
+        lane_sidecar: true,
         ..crate::opts::LinkOpts::default()
     });
     let applied_on = apply(
@@ -237,7 +237,6 @@ fn a_run_reports_a_reference_change_only_for_an_item_it_kept() {
         name: JsName::new("one$h1".to_owned()),
         class: ItemClass::empty(),
         disposition,
-        bytes_baseline: 1,
         alloc_json: None,
         js_alloc_json: None,
         host_args: Default::default(),
@@ -264,7 +263,7 @@ fn a_run_reports_a_reference_change_only_for_an_item_it_kept() {
         refs_equal: true,
     }))
     .references_changed());
-    assert!(!run(row(LaneDisposition::Fallback {
+    assert!(!run(row(LaneDisposition::Declined {
         decline: fallback_decline,
         refs_equal: false,
     }))
@@ -433,19 +432,12 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
         Some("fn one(a: u32) -> u32")
     );
     assert_eq!(one.kind, ItemKind::Fn);
-    assert!(one.order.is_none());
 }
 
 #[test]
 fn the_sidecar_is_the_shape_the_shadow_script_reads() {
     let run = LaneRun {
         passes: Passes {
-            would_apply: PassCounts {
-                sroa: 1,
-                ast_dce: 2,
-                inline: 1,
-                devirt: 0,
-            },
             applied: PassCounts {
                 sroa: 1,
                 ast_dce: 2,
@@ -468,7 +460,6 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
                         bytes_min: 28,
                         refs_equal: true,
                     },
-                    bytes_baseline: 40,
                     alloc_json: Some("{\"materialize\":1}".to_owned()),
                     js_alloc_json: Some("{\"object\":1}".to_owned()),
                     host_args: Default::default(),
@@ -481,14 +472,13 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
                 LaneOutcome {
                     name: JsName::new("b$h2".to_owned()),
                     class: ItemClass::REFS.union(ItemClass::UNWIND),
-                    disposition: LaneDisposition::Fallback {
+                    disposition: LaneDisposition::Declined {
                         decline: Decline::Lower(LowerDecline::Other {
                             op: OpClass::Other,
                             detail: "jir lowering not implemented".to_owned(),
                         }),
                         refs_equal: true,
                     },
-                    bytes_baseline: 90,
                     alloc_json: None,
                     js_alloc_json: None,
                     host_args: Default::default(),
@@ -499,12 +489,11 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
         ]),
         ..LaneRun::default()
     };
-    assert_eq!(run.fallback_count(), 1);
+    assert_eq!(run.declined_count(), 1);
     assert_eq!(
         run.render(),
-        "{\"schema\":17,\"lane\":\"jir\",\"fallback_count\":1,\
-         \"passes\":{\"would_apply\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0},\
-         \"applied\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0}},\
+        "{\"schema\":18,\"lane\":\"jir\",\"declined_count\":1,\
+         \"passes\":{\"applied\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0}},\
          \"summaries\":{\"items\":0,\"validated\":0,\"top\":0},\
          \"inline\":{\"applied\":0,\"cross_object_applied\":0,\"declined\":{},\"declined_budget\":0,\"bytes_before\":0,\"bytes_after\":0},\
          \"devirt\":{\"applied\":0},\
@@ -512,15 +501,15 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
          \"slice_iter\":{\"would_lower\":3,\"final_emitted\":2},\
          \"witnesses\":{\"recorded\":0,\"failed\":0},\
          \"plan_retries\":0,\
-         \"abi\":{\"applied\":true,\"registers\":0},\"physical\":null,\"async\":null,\
+         \"abi\":{\"applied\":true,\"registers\":0},\
          \"repr\":null,\"items\":[\
          {\"name\":\"a$h1\",\"class\":[\"scalar-leaf\"],\"lane\":\"jir\",\"decline\":null,\
-         \"refs_equal\":true,\"bytes_baseline\":40,\"bytes_jir\":36,\"bytes_min\":28,\
+         \"refs_equal\":true,\"bytes_jir\":36,\"bytes_min\":28,\
          \"slice_iter\":{\"would_lower\":2,\"final_emitted\":2},\
          \"host_args\":{\"declines\":{},\"final_emitted\":0,\"would_lower\":0},\
          \"alloc\":{\"materialize\":1},\"js_alloc\":{\"object\":1}},\
-         {\"name\":\"b$h2\",\"class\":[\"refs\",\"unwind\"],\"lane\":\"fallback\",\
-         \"decline\":\"lower.other\",\"refs_equal\":true,\"bytes_baseline\":90,\
+         {\"name\":\"b$h2\",\"class\":[\"refs\",\"unwind\"],\"lane\":\"declined\",\
+         \"decline\":\"lower.other\",\"refs_equal\":true,\
          \"bytes_jir\":0,\"bytes_min\":0,\
          \"slice_iter\":{\"would_lower\":1,\"final_emitted\":0},\
          \"host_args\":{\"declines\":{},\"final_emitted\":0,\"would_lower\":0},\
@@ -528,7 +517,7 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
     );
 }
 
-/// The `repr` block renders its stable sidecar schema, decisions and exports included.
+/// The `repr` block renders its stable sidecar schema and decisions.
 #[test]
 fn the_repr_block_is_the_shape_the_gate_reads() {
     let run = LaneRun {
@@ -558,18 +547,8 @@ fn the_repr_block_is_the_shape_the_gate_reads() {
                     items: [JsName::new("b$h2".to_owned())].into_iter().collect(),
                 },
             ],
-            adapters: 1,
-            versions: 1,
-            helper_bytes: 512,
-            pinned_cost_positive: 1,
-            exports: vec![ReprExport {
-                subject: "give$h3/ret".to_owned(),
-                chosen: "host-string".to_owned(),
-            }],
             bytes_before: 1_000,
             bytes_after: 900,
-            score_before: 1_100,
-            score_after: 950,
             emits: true,
         }),
         ..LaneRun::default()
@@ -578,17 +557,15 @@ fn the_repr_block_is_the_shape_the_gate_reads() {
     assert!(
         rendered.contains(
             "\"repr\":{\"families\":3,\"planned\":{\"candidates\":4,\"legal\":3,\
-             \"would_commit\":2,\"pinned_cost_positive\":1},\
-             \"validated\":{\"cost_positive\":2,\"would_commit\":2,\"adapters\":1,\
-             \"versions\":1,\"helper_bytes\":512,\"bytes_before\":1000,\
-             \"bytes_after\":900,\"score_before\":1100,\"score_after\":950},\
+             \"would_commit\":2},\
+             \"validated\":{\"cost_positive\":2,\"would_commit\":2,\"bytes_before\":1000,\
+             \"bytes_after\":900},\
              \"final_emitted\":{\"applied\":2,\"bytes\":900},\"decisions\":[\
              {\"subject\":\"a$h1/v3\",\"family\":\"string\",\"chosen\":\"host-string\",\
              \"alternatives\":[\"host-string\",\"string-builder\"],\"decline\":null},\
              {\"subject\":\"b$h2/v1\",\"family\":\"carrier\",\"chosen\":\"baseline\",\
              \"alternatives\":[\"baseline\",\"native-vec\"],\
-             \"decline\":\"cost.no-improvement before=120 after=140\"}],\
-             \"exports\":[{\"subject\":\"give$h3/ret\",\"chosen\":\"host-string\"}]}"
+             \"decline\":\"cost.no-improvement before=120 after=140\"}]}"
         ),
         "{rendered}"
     );
@@ -609,7 +586,6 @@ fn a_row_whose_item_stopped_being_printed_is_dropped() {
                     bytes_min: 1,
                     refs_equal: true,
                 },
-                bytes_baseline: 1,
                 alloc_json: None,
                 js_alloc_json: None,
                 host_args: Default::default(),
@@ -637,7 +613,6 @@ fn rename_keeps_outcome_lookup_and_render_order_valid() {
                     bytes_min: 8,
                     refs_equal: true,
                 },
-                bytes_baseline: 12,
                 alloc_json: None,
                 js_alloc_json: None,
                 host_args: Default::default(),
@@ -1088,72 +1063,56 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
             root: None,
         }
     };
-    let stub_decl =
-        |name: &str| jsast::function(name.to_owned(), Vec::new(), vec![jsast::Stmt::Return(None)]);
     let caller_name_str = interns.intern_str("caller$h1");
-    let caller_decl = jsast::function(
-        "caller$h1".to_owned(),
-        vec!["x".to_owned()],
-        vec![jsast::Stmt::Return(Some(jsast::binary(
-            jsast::BinOp::Add,
-            jsast::call(
-                jsast::Expr::Ident("vec_push$h3".to_owned()),
-                vec![jsast::Expr::Ident("x".to_owned())],
-            ),
-            jsast::call(
-                jsast::Expr::Ident("flat_callee$h2".to_owned()),
-                vec![jsast::Expr::Array(vec![])],
-            ),
-        )))],
-    );
 
     let caller_origins = body_origins(caller_name_str, &caller_body);
     let flat_origins = body_origins(flat_name, &flat_body);
     let push_origins = body_origins(push_name, &vec_push_body);
 
     let js_items = vec![
-        jsast::js_item_from_stmt(
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("caller$h1".to_owned()),
             ItemKind::Fn,
-            &caller_decl,
+            BTreeSet::from([
+                JsName::new("flat_callee$h2".to_owned()),
+                JsName::new("vec_push$h3".to_owned()),
+            ]),
             Vec::new(),
             Linkage::exported("caller$h1".into()),
             "test::caller$h1".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: caller_body,
-            origins: caller_origins,
-        }),
-        jsast::js_item_from_stmt(
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: caller_body,
+                origins: caller_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("flat_callee$h2".to_owned()),
             ItemKind::Fn,
-            &stub_decl("flat_callee$h2"),
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "test::flat_callee$h2".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: flat_body,
-            origins: flat_origins,
-        }),
-        jsast::js_item_from_stmt(
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: flat_body,
+                origins: flat_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("vec_push$h3".to_owned()),
             ItemKind::Fn,
-            &stub_decl("vec_push$h3"),
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "test::vec_push$h3".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: vec_push_body,
-            origins: push_origins,
-        }),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: vec_push_body,
+                origins: push_origins,
+            }),
+        ),
     ];
 
     let obj_bytes = write_object(
-        "",
         &js_items,
-        true,
         "test",
         &ObjectIdentity::default(),
         interns,
@@ -1456,70 +1415,50 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         item_path,
         root: None,
     };
-    let stub_decl =
-        |name: &str| jsast::function(name.to_owned(), Vec::new(), vec![jsast::Stmt::Return(None)]);
-    let caller_decl = jsast::function(
-        "caller$h1".to_owned(),
-        Vec::new(),
-        vec![jsast::Stmt::Return(Some(jsast::call(
-            jsast::Expr::Ident("wrapper$h2".to_owned()),
-            Vec::new(),
-        )))],
-    );
-    let wrapper_decl = jsast::function(
-        "wrapper$h2".to_owned(),
-        Vec::new(),
-        vec![jsast::Stmt::Return(Some(jsast::call(
-            jsast::Expr::Ident("empty_drop$h3".to_owned()),
-            Vec::new(),
-        )))],
-    );
     let caller_origins = make_origins(caller_str, &caller_body);
     let wrapper_origins = make_origins(wrapper_str, &wrapper_body);
     let empty_origins = make_origins(empty_str, &empty_body);
 
     let js_items = vec![
-        jsast::js_item_from_stmt(
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("caller$h1".to_owned()),
             ItemKind::Fn,
-            &caller_decl,
+            BTreeSet::from([JsName::new("wrapper$h2".to_owned())]),
             Vec::new(),
             Linkage::exported("caller$h1".into()),
             "test::caller$h1".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: caller_body,
-            origins: caller_origins,
-        }),
-        jsast::js_item_from_stmt(
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: caller_body,
+                origins: caller_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("wrapper$h2".to_owned()),
             ItemKind::Fn,
-            &wrapper_decl,
+            BTreeSet::from([JsName::new("empty_drop$h3".to_owned())]),
             Vec::new(),
             Linkage::internal(),
             "test::wrapper$h2".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: wrapper_body,
-            origins: wrapper_origins,
-        }),
-        jsast::js_item_from_stmt(
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: wrapper_body,
+                origins: wrapper_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
             JsName::new("empty_drop$h3".to_owned()),
             ItemKind::Fn,
-            &stub_decl("empty_drop$h3"),
+            BTreeSet::new(),
             Vec::new(),
             Linkage::internal(),
             "test::empty_drop$h3".to_owned(),
-        )
-        .with_jir(JirItem {
-            body: empty_body,
-            origins: empty_origins,
-        }),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: empty_body,
+                origins: empty_origins,
+            }),
+        ),
     ];
     let obj_bytes = write_object(
-        "",
         &js_items,
-        true,
         "test",
         &ObjectIdentity::default(),
         interns,

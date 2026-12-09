@@ -2003,7 +2003,7 @@ fn cse_unwindow_block(
                             drop_stmt = true;
                             changed = true;
                         } else {
-                            *rhs = Box::new(Expr::Ident(bound));
+                            **rhs = Expr::Ident(bound);
                             if local_names.contains(dst) {
                                 dup_targets.insert(dst.clone());
                             }

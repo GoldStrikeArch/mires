@@ -251,7 +251,6 @@ impl SiteCollector<'_> {
                             | crate::jir::semantic::StandardOperation::SliceSortCmp
                     )
                     && !(!self.config.fat_str
-                        && self.config.str_repr == crate::opts::StrRepr::Bytes
                         && matches!(
                             std_op,
                             crate::jir::semantic::StandardOperation::StringAsStr
@@ -318,7 +317,6 @@ impl SiteCollector<'_> {
                 .and_then(|pt| base_types.get(pt))
                 .is_some_and(|d| {
                     (!self.config.fat_str
-                        && self.config.str_repr == crate::opts::StrRepr::Bytes
                         && d.candidate()
                             == rcgjs_object::jir::types::RepresentationCandidate::String)
                         || (d.candidate() == rcgjs_object::jir::types::RepresentationCandidate::Vec
@@ -370,7 +368,6 @@ impl SiteCollector<'_> {
         args: &[ValueId],
     ) -> bool {
         if self.config.fat_str
-            || self.config.str_repr != crate::opts::StrRepr::Bytes
             || callee_func.sig.abi.caller_location
             || !self
                 .config
@@ -408,7 +405,6 @@ impl SiteCollector<'_> {
                     || op.is_native_vec()
                     || (!self.config.fat_str && op.is_fast_str_op())
                     || (!self.config.fat_str
-                        && self.config.str_repr == crate::opts::StrRepr::Bytes
                         && matches!(
                             op,
                             crate::jir::semantic::StandardOperation::StrToLowercase

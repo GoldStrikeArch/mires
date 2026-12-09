@@ -40,7 +40,7 @@ use crate::jir::repr::{
 use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, HostPayload, TypeId, UnaryOp};
 use crate::jir::types::{EnumRepr, PointerForm, TypeKind, TypeTable};
 use crate::jsast;
-use crate::opts::{NameStyle, Opts};
+use crate::opts::Opts;
 
 use super::plan::{
     origin_opt, CopyOperand, EdgeCopy, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
@@ -1250,9 +1250,6 @@ impl<'a> Planner<'a> {
 
     /// The user's name for a value or cell with origin `id`, rescued into a JavaScript name.
     fn user_name(&self, id: Option<OriginId>) -> Option<(String, String)> {
-        if self.opts.emit.names == NameStyle::Mangled {
-            return None;
-        }
         let origin = self.origin(id)?;
         let raw = self.interns.str(origin.local_name?)?;
         rescue(raw).map(|name| (name, raw.to_owned()))

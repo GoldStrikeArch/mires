@@ -27,7 +27,7 @@ pub(super) fn dedup(
     items: Vec<LinkItem>,
     conflicts: &mut Vec<ConflictRecord>,
 ) -> BTreeMap<JsName, LinkItem> {
-    dedup_with_rlib_start(dcx, items, usize::MAX, conflicts)
+    dedup_with_rlib_start(dcx, items, usize::MAX, Some(conflicts))
 }
 
 /// Deduplicates items like [`dedup`], preferring immutable `.rlib` backing objects (indices
@@ -39,7 +39,7 @@ pub(super) fn dedup_with_rlib_start(
     dcx: &Sink,
     items: Vec<LinkItem>,
     rlib_start: usize,
-    conflicts: &mut Vec<ConflictRecord>,
+    mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> BTreeMap<JsName, LinkItem> {
     let mut table: BTreeMap<JsName, (LinkItem, bool)> = BTreeMap::new();
     for (idx, item) in items.into_iter().enumerate() {
@@ -50,6 +50,13 @@ pub(super) fn dedup_with_rlib_start(
         };
         match (existing.jir.summary(), item.jir.summary()) {
             (Some(left), Some(right)) => {
+                if existing.synthesized.is_some()
+                    && item.synthesized.is_some()
+                    && existing.synthesized != item.synthesized
+                {
+                    report_collision(dcx, existing, &item);
+                    continue;
+                }
                 let decision = crate::jir::summary::merge_duplicates(left, right);
                 apply_duplicate(
                     dcx,
@@ -58,7 +65,7 @@ pub(super) fn dedup_with_rlib_start(
                     item,
                     item_from_rlib,
                     decision,
-                    conflicts,
+                    conflicts.as_deref_mut(),
                 );
             }
             // No summary on one side (for example, a link-synthesized item): fall back to printed
@@ -140,7 +147,7 @@ fn apply_duplicate(
     item: LinkItem,
     item_from_rlib: bool,
     decision: MergeDecision,
-    conflicts: &mut Vec<ConflictRecord>,
+    conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
     if !matches!(decision, MergeDecision::Error(_)) {
         let owes = |item: &LinkItem| declined_cleanup(item) || cleanup_body(item);
@@ -180,7 +187,9 @@ fn apply_duplicate(
             *existing_from_rlib = item_from_rlib;
         }
         MergeDecision::Choose { keep, .. } => {
-            conflicts.push(duplicate_conflict(existing, &item));
+            if let Some(conflicts) = conflicts {
+                conflicts.push(duplicate_conflict(existing, &item));
+            }
             existing.merge_duplicate_metadata(&item);
             if keep == Side::Right {
                 adopt_body(existing, item);
@@ -203,6 +212,7 @@ fn adopt_body(existing: &mut LinkItem, winner: LinkItem) {
     existing.refs = winner.refs;
     existing.map = winner.map;
     existing.zombies = winner.zombies;
+    existing.synthesized = winner.synthesized;
     existing.jir = winner.jir;
     if existing.dts.is_none() {
         existing.dts = winner.dts;

@@ -28,7 +28,7 @@ use rcgjs_object::jir::types::{
     JsFacts, LayoutFacts, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor,
     TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
 };
-use rcgjs_object::opts::{EcmaTarget, LinkOpts, MinifyMode, OptimizerConfig, Opts, StrRepr};
+use rcgjs_object::opts::{EcmaTarget, LinkOpts, MinifyMode, OptimizerConfig, Opts};
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
@@ -752,7 +752,7 @@ fn run_both_ex(
             linkage: Linkage::Internal,
             debug_path: format!("crate::{name}"),
             crate_name: "test_crate".to_owned(),
-            order: None,
+            synthesized: None,
             map: Default::default(),
             dts: None,
             optimization: Default::default(),
@@ -799,11 +799,7 @@ fn run_both_ex(
     }
 
     let body = Body::Function(fn_body.clone());
-    let str_repr = if fat_str {
-        StrWireRepr::FatSlice
-    } else {
-        StrWireRepr::from_opts(opts)
-    };
+    let str_repr = StrWireRepr::from_fat(fat_str);
     let mut lowered = lower_item(&LowerInput {
         name: &js_name,
         summary: &summary,
@@ -827,7 +823,7 @@ fn run_both_ex(
         track_panic_unwind,
     })
     .expect("full lower_item must succeed");
-    if !fat_str && crate::lower::bstr::enabled_for(opts) {
+    if !fat_str {
         let empty = BTreeSet::new();
         let _ = crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, &empty);
     }
@@ -2275,126 +2271,113 @@ fn diff_strings_bytes_and_utf16_and_hoisting() {
         long_utf8_str,
     ));
 
-    // Test both StrRepr::Bytes and StrRepr::Utf16 for literal + PtrMetadata(len) + hoisted strings.
-    for str_repr in [StrRepr::Bytes, StrRepr::Utf16] {
-        let opts = Opts::from_link(LinkOpts {
-            str_repr,
-            ..LinkOpts::default()
-        });
-        let str_len_fn = make_fn(
-            vec![],
-            USIZE,
-            vec![REF_STR],
-            vec![BasicBlock {
-                cleanup: false,
-                statements: vec![
-                    stmt_assign(
-                        pl(1, REF_STR),
-                        Rvalue::Use(Operand {
-                            ty: REF_STR,
-                            kind: OperandKind::Constant(Constant::String(short_utf8)),
-                        }),
-                    ),
-                    stmt_assign(
-                        pl(0, USIZE),
-                        Rvalue::Unary {
-                            op: UnaryOp::PtrMetadata,
-                            value: op_copy(1, REF_STR),
-                        },
-                    ),
-                ],
-                terminator: Terminator::Return,
-            }],
-        );
-        let (fast, ref_js) = run_both(
-            "str_len_lit",
-            &str_len_fn,
-            &interns,
-            None,
-            &opts,
-            false,
-            vec![],
-        );
-        if str_repr == StrRepr::Bytes {
-            assert!(
-                !fast.refs.contains("__rt"),
-                "js-str=bytes must use .length, never __rt.str_len"
-            );
-            assert!(!fast.js.contains("__rt.str_len"));
-        } else {
-            assert!(fast.refs.contains("__rt"));
-        }
-        run_node_diff("str_len_lit", &fast.js, &ref_js, "", "check();");
-
-        // Hoisted >= 32 byte ASCII and non-ASCII strings
-        let hoisted_fn = make_fn(
-            vec![BOOL],
-            REF_STR,
-            vec![],
-            vec![
-                BasicBlock {
-                    cleanup: false,
-                    statements: vec![],
-                    terminator: Terminator::Switch {
-                        discriminant: op_copy(1, BOOL),
-                        targets: vec![(0, rcgjs_object::jir::semantic::BlockId(2))],
-                        otherwise: rcgjs_object::jir::semantic::BlockId(1),
+    // Test ByteStr literal + PtrMetadata(len) + hoisted strings.
+    let opts = Opts::default();
+    let str_len_fn = make_fn(
+        vec![],
+        USIZE,
+        vec![REF_STR],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt_assign(
+                    pl(1, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(short_utf8)),
+                    }),
+                ),
+                stmt_assign(
+                    pl(0, USIZE),
+                    Rvalue::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        value: op_copy(1, REF_STR),
                     },
-                },
-                BasicBlock {
-                    cleanup: false,
-                    statements: vec![stmt_assign(
-                        pl(0, REF_STR),
-                        Rvalue::Use(Operand {
-                            ty: REF_STR,
-                            kind: OperandKind::Constant(Constant::String(long_ascii_id)),
-                        }),
-                    )],
-                    terminator: Terminator::Return,
-                },
-                BasicBlock {
-                    cleanup: false,
-                    statements: vec![stmt_assign(
-                        pl(0, REF_STR),
-                        Rvalue::Use(Operand {
-                            ty: REF_STR,
-                            kind: OperandKind::Constant(Constant::String(long_utf8_id)),
-                        }),
-                    )],
-                    terminator: Terminator::Return,
-                },
+                ),
             ],
-        );
-        let deps = vec![s_ascii_hoist.clone(), s_utf8_hoist.clone()];
-        let (fast, ref_js) = run_both(
-            "hoisted_str",
-            &hoisted_fn,
-            &interns,
-            None,
-            &opts,
-            false,
-            deps,
-        );
-        assert!(fast.refs.contains(&s_ascii_hoist));
-        if str_repr == StrRepr::Bytes {
-            assert!(fast.refs.contains(&bs_utf8_hoist));
-        } else {
-            assert!(fast.refs.contains(&s_utf8_hoist));
-        }
-        let prelude = format!(
-            "const {sa} = 'A'; const {su} = 'U'; const {bsu} = 'B';",
-            sa = s_ascii_hoist.as_str(),
-            su = s_utf8_hoist.as_str(),
-            bsu = bs_utf8_hoist.as_str(),
-        );
-        run_node_diff(
-            "hoisted_str",
-            &fast.js,
-            &ref_js,
-            &prelude,
-            "check(true); check(false);",
-        );
-    }
+            terminator: Terminator::Return,
+        }],
+    );
+    let (fast, ref_js) = run_both(
+        "str_len_lit",
+        &str_len_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        vec![],
+    );
+    assert!(
+        !fast.refs.contains("__rt"),
+        "ByteStr must use .length, never a runtime helper"
+    );
+    assert!(!fast.js.contains("__rt.str_len"));
+    run_node_diff("str_len_lit", &fast.js, &ref_js, "", "check();");
+
+    // Hoisted >= 32 byte ASCII and non-ASCII strings
+    let hoisted_fn = make_fn(
+        vec![BOOL],
+        REF_STR,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, BOOL),
+                    targets: vec![(0, rcgjs_object::jir::semantic::BlockId(2))],
+                    otherwise: rcgjs_object::jir::semantic::BlockId(1),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(long_ascii_id)),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![stmt_assign(
+                    pl(0, REF_STR),
+                    Rvalue::Use(Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(long_utf8_id)),
+                    }),
+                )],
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    let deps = vec![s_ascii_hoist.clone(), s_utf8_hoist.clone()];
+    let (fast, ref_js) = run_both(
+        "hoisted_str",
+        &hoisted_fn,
+        &interns,
+        None,
+        &opts,
+        false,
+        deps,
+    );
+    assert!(fast.refs.contains(&s_ascii_hoist));
+    assert!(fast.refs.contains(&bs_utf8_hoist));
+    let prelude = format!(
+        "const {sa} = 'A'; const {su} = 'U'; const {bsu} = 'B';",
+        sa = s_ascii_hoist.as_str(),
+        su = s_utf8_hoist.as_str(),
+        bsu = bs_utf8_hoist.as_str(),
+    );
+    run_node_diff(
+        "hoisted_str",
+        &fast.js,
+        &ref_js,
+        &prelude,
+        "check(true); check(false);",
+    );
 }
 
 #[test]
@@ -5744,6 +5727,100 @@ if (fr !== rr || fr !== 113) throw new Error(`virt_dispatch mismatch: ${fr} vs $
                 cleanup: false,
                 statements: vec![],
                 terminator: Terminator::Call(Call {
+                    callee: c_uninhab.clone(),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_abort.clone(),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: c_unreach.clone(),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Runtime {
+                        member: rt_abort,
+                        sysroot: false,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: REF_STR,
+                        kind: OperandKind::Constant(Constant::String(file_id)),
+                    }],
+                    destination: pl(0, UNIT),
+                    target: None,
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+        ],
+    );
+    // Under ByteStr, Callee::Runtime receiving &str must fail closed.
+    let empty_items = ItemIndex::new();
+    let empty_dg = DropGlueIndex::new();
+    let empty_lt = BTreeMap::new();
+    let bstr_diverge = try_lower_fn(&FastDevInput {
+        name: &JsName::new("diverge_ops_bstr".to_owned()),
+        body: &diverge_fn,
+        interns: &interns,
+        origins: None,
+        table: &interns.types,
+        items: &empty_items,
+        drop_glue: &empty_dg,
+        opts: &opts,
+        fat_str: false,
+        track_panic_unwind: false,
+        link_table: &empty_lt,
+    });
+    assert!(matches!(bstr_diverge, FastDevOutcome::Fallback));
+
+    // Modes 0..=2 (uninhabited / abort / unreachable) lower cleanly in fast_dev under ByteStr.
+    let diverge_no_str = make_fn(
+        vec![I32],
+        UNIT,
+        vec![],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Switch {
+                    discriminant: op_copy(1, I32),
+                    targets: vec![(0, bb(1)), (1, bb(2))],
+                    otherwise: bb(3),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
                     callee: c_uninhab,
                     semantic: CallSemantic::Ordinary,
                     arguments: vec![],
@@ -5779,67 +5856,26 @@ if (fr !== rr || fr !== 113) throw new Error(`virt_dispatch mismatch: ${fr} vs $
                     track_caller: CallerLocation::NotTracked,
                 }),
             },
-            BasicBlock {
-                cleanup: false,
-                statements: vec![],
-                terminator: Terminator::Call(Call {
-                    callee: Callee::Runtime {
-                        member: rt_abort,
-                        sysroot: false,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: vec![Operand {
-                        ty: REF_STR,
-                        kind: OperandKind::Constant(Constant::String(file_id)),
-                    }],
-                    destination: pl(0, UNIT),
-                    target: None,
-                    unwind: Unwind::Continue,
-                    track_caller: CallerLocation::NotTracked,
-                }),
-            },
         ],
     );
-    let utf16_opts = Opts::from_link(LinkOpts {
-        str_repr: StrRepr::Utf16,
-        ..LinkOpts::default()
-    });
     let (fast, ref_js) = run_both(
         "diverge_ops",
-        &diverge_fn,
+        &diverge_no_str,
         &interns,
         None,
-        &utf16_opts,
+        &opts,
         false,
         vec![],
     );
     assert!(fast.refs.contains("__rt"));
     assert!(fast.refs.contains("Error"));
-    // Under bstr (StrRepr::Bytes), Callee::Runtime receiving &str must fail closed.
-    let empty_items = ItemIndex::new();
-    let empty_dg = DropGlueIndex::new();
-    let empty_lt = BTreeMap::new();
-    let bstr_diverge = try_lower_fn(&FastDevInput {
-        name: &JsName::new("diverge_ops_bstr".to_owned()),
-        body: &diverge_fn,
-        interns: &interns,
-        origins: None,
-        table: &interns.types,
-        items: &empty_items,
-        drop_glue: &empty_dg,
-        opts: &opts,
-        fat_str: false,
-        track_panic_unwind: false,
-        link_table: &empty_lt,
-    });
-    assert!(matches!(bstr_diverge, FastDevOutcome::Fallback));
     run_node_diff(
         "diverge_ops",
         &fast.js,
         &ref_js,
         "",
         r#"
-for (const mode of [0, 1, 2, 3]) {
+for (const mode of [0, 1, 2]) {
   let fe, re;
   try { fast_fn(mode); } catch (e) { fe = e; }
   try { ref_fn(mode); } catch (e) { re = e; }

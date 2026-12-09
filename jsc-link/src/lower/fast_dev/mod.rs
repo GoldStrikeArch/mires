@@ -16,7 +16,9 @@ use std::fmt::Write as _;
 
 use mires_jsast::jsast::{Loc, Mapping};
 use mires_jsast::sourcemap::item_map;
-use rcgjs_object::ident::{is_plain_ident, is_reserved, sanitize_ident, write_js_string};
+use rcgjs_object::ident::{
+    is_plain_ident, is_reserved, sanitize_ident, write_js_string, write_utf16_js_string,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, ItemMap, JsName, LinkItem};
 use rcgjs_object::jir::interns::Interns;
@@ -30,7 +32,7 @@ use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
     TypeTable,
 };
-use rcgjs_object::opts::{EcmaTarget, Opts, StrRepr};
+use rcgjs_object::opts::{EcmaTarget, Opts};
 
 use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
 use crate::lower::js::emit::names_lang_fn;
@@ -134,7 +136,6 @@ pub(super) struct Analysis {
     pub(super) assert_plans: BTreeMap<rcgjs_object::jir::semantic::BlockId, AssertPlan>,
     pub(super) call_loc_plans: BTreeMap<rcgjs_object::jir::semantic::BlockId, LocArg>,
     pub(super) location_keys: Option<LocationKeys>,
-    pub(super) bstr_enabled: bool,
 }
 
 /// Direct string emitter holding output buffers, outgoing references, temps, and source mappings.
@@ -161,16 +162,6 @@ impl<'a> Emitter<'a> {
             raw_maps: Vec::new(),
             last_loc: None,
         }
-    }
-
-    #[inline]
-    pub(super) fn bstr_enabled(&self) -> bool {
-        self.analysis.bstr_enabled
-    }
-
-    #[inline]
-    pub(super) fn str_repr(&self) -> StrRepr {
-        self.input.opts.link.str_repr
     }
 
     #[inline]
@@ -475,7 +466,7 @@ struct LocalUsage {
 fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
     let body = input.body;
     let table = input.table;
-    let opts = input.opts;
+    let _opts = input.opts;
 
     let semantic_ok = match body.semantic {
         BodySemantic::Ordinary | BodySemantic::DropGlue { .. } | BodySemantic::StdContainerDrop => {
@@ -532,7 +523,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         }
     }
 
-    let bstr_enabled = !input.fat_str && crate::lower::bstr::enabled_for(opts);
+    let bstr_enabled = !input.fat_str;
     let (reachable, has_self_loop, has_unwind_cleanup) = cfg::compute_reachable(body)?;
 
     // Block-major statement base offsets for OriginTable::statements indexing.
@@ -639,7 +630,6 @@ fn analyze_and_screen(input: &FastDevInput<'_>) -> Option<Analysis> {
         assert_plans,
         call_loc_plans,
         location_keys,
-        bstr_enabled,
     })
 }
 
@@ -1460,7 +1450,7 @@ fn screen_const_tree(
     let table = input.table;
     let interns = input.interns;
     let deps = summary_deps(input);
-    let bstr_enabled = !input.fat_str && crate::lower::bstr::enabled_for(input.opts);
+    let bstr_enabled = !input.fat_str;
     let mut stack: Vec<(&ConstTree, TypeId, usize)> = vec![(root_tree, root_ty, 0)];
 
     while let Some((tree, ty, depth)) = stack.pop() {
@@ -3252,8 +3242,12 @@ fn is_temp_like(s: &str) -> bool {
 // Low-level JS formatting utilities
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn write_quoted_str(out: &mut String, text: &str, str_repr: StrRepr) {
-    write_js_string(out, text, str_repr);
+pub(super) fn write_quoted_bstr(out: &mut String, text: &str) {
+    write_js_string(out, text);
+}
+
+pub(super) fn write_quoted_host_str(out: &mut String, text: &str) {
+    write_utf16_js_string(out, text);
 }
 
 pub(super) fn write_prop_access(out: &mut String, base: &str, key: &str) {
@@ -3263,7 +3257,7 @@ pub(super) fn write_prop_access(out: &mut String, base: &str, key: &str) {
         out.push_str(key);
     } else {
         out.push('[');
-        write_quoted_str(out, key, StrRepr::Utf16);
+        write_quoted_host_str(out, key);
         out.push(']');
     }
 }
@@ -3272,7 +3266,7 @@ pub(super) fn write_prop_key(out: &mut String, key: &str) {
     if is_plain_ident(key) {
         out.push_str(key);
     } else {
-        write_quoted_str(out, key, StrRepr::Utf16);
+        write_quoted_host_str(out, key);
     }
 }
 

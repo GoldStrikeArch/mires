@@ -143,13 +143,9 @@ impl MarshalEmitter<'_, '_> {
             });
 
         let decode = |buf: Expr, off: Expr, len: Expr| -> Expr {
-            if self.cx.str_repr.is_bytes() {
-                ByteStrExpr::from_slice_parts(buf, off, len)
-                    .decode_to_host()
-                    .into_expr()
-            } else {
-                rt_call(ShimHelper::BytesStr, vec![buf, off, len])
-            }
+            ByteStrExpr::from_slice_parts(buf, off, len)
+                .decode_to_host()
+                .into_expr()
         };
 
         self.bind_once(vec_expr, "sv", |this, v| {
@@ -1261,7 +1257,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            str_repr: crate::lower::StrWireRepr::Utf16,
+            str_repr: crate::lower::StrWireRepr::Bytes,
         };
 
         let custom_fn = jsast::function(

@@ -1671,7 +1671,7 @@ fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
         linkage: Linkage::internal(),
         debug_path,
         crate_name: "generated".to_owned(),
-        order: None,
+        synthesized: None,
         map: item_map(mappings),
         dts: None,
         optimization: Default::default(),

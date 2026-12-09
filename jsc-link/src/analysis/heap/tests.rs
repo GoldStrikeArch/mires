@@ -89,7 +89,6 @@ fn make_item(
             body,
             crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
             std::sync::Arc::new(interns),
-            crate::opts::StrRepr::Bytes,
         )
     } else {
         LinkJir::default()
@@ -103,7 +102,7 @@ fn make_item(
         refs: BTreeSet::new(),
         zombies: Vec::new(),
         linkage,
-        order: None,
+        synthesized: None,
         map: Default::default(),
         dts: None,
         optimization: Default::default(),
@@ -2701,7 +2700,6 @@ fn decoupled_fat_str_preserves_native_string_only_when_string_prov_unobserved() 
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        str_repr: crate::opts::StrRepr::Bytes,
         ..crate::opts::LinkOpts::default()
     });
     let bv = ByteViewPlan::default();
@@ -2971,7 +2969,6 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
         let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..crate::opts::LinkOpts::default()
         });
         analyze_reachable_with_str_prov_ex(
@@ -3203,7 +3200,6 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
         let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..crate::opts::LinkOpts::default()
         });
         analyze_reachable_with_str_prov_ex(
@@ -3418,7 +3414,6 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
         let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..crate::opts::LinkOpts::default()
         });
         let analysis = analyze_reachable_with_str_prov_ex(
@@ -4158,7 +4153,6 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..crate::opts::LinkOpts::default()
         });
         (
@@ -5346,7 +5340,6 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
         let opts = Opts::from_link(crate::opts::LinkOpts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..crate::opts::LinkOpts::default()
         });
         let analysis = analyze_reachable_with_str_prov_ex(

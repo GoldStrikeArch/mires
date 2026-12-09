@@ -74,16 +74,14 @@ impl JsCx<'_> {
                         jsast::string(crate::lower::bstr::byte_string(ch.encode_utf8(&mut buf)))
                     } else {
                         self.hold_str_atom(
-                            crate::lower::bstr::char_text_for(
-                                Expr::Num(point),
-                                self.bstr_enabled(),
-                            ),
+                            crate::lower::bstr::ByteStrExpr::from_char(Expr::Num(point))
+                                .into_expr(),
                             prelude,
                         )
                     }
                 }
                 point => self.hold_str_atom(
-                    crate::lower::bstr::char_text_for(point, self.bstr_enabled()),
+                    crate::lower::bstr::ByteStrExpr::from_char(point).into_expr(),
                     prelude,
                 ),
             }));
@@ -195,15 +193,10 @@ impl JsCx<'_> {
         None
     }
 
-    /// Resolves a constant `&str` / `str` value to its JS string representation (`byte_string`
-    /// under `js-str=bytes`, raw UTF-8 otherwise).
+    /// Resolves a constant `&str` / `str` value to its ByteStr JS string representation.
     pub(super) fn const_str_value(&self, v: ValueId) -> Option<String> {
         let text = self.const_utf8_str(v)?;
-        Some(if self.bstr_enabled() {
-            crate::lower::bstr::byte_string(text)
-        } else {
-            text.to_owned()
-        })
+        Some(crate::lower::bstr::byte_string(text))
     }
 }
 

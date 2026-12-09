@@ -19,13 +19,13 @@ use crate::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, TypeId, UnaryOp,
 };
 use crate::jir::summary::{self, ItemClass};
-use crate::jir::types::TypeTable;
-use crate::lane_report::push_string;
+use crate::jir::types::{TypeKind, TypeTable};
 use crate::lower::js::emit::spill_name;
 use crate::opt::candidates;
 use crate::opts::Opts;
 use crate::plan::bstr_abi::{self, BstrAugmentCx};
 use crate::plan::names::{synthesized_static_item, NamePool};
+use rcgjs_object::ident::push_json_string as push_string;
 
 use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
 use super::shapes::{
@@ -1987,6 +1987,7 @@ fn filter_param_shapes<F: Borrow<Func>>(
     cx: &CandidateBuildCx<'_, F>,
     name: &JsName,
     func: &Func,
+    types: &TypeTable,
     shapes: &mut [Option<FlatParam>],
     mut result_flag: ResultKindFlag,
     uses: &[ParamUse],
@@ -2014,6 +2015,45 @@ fn filter_param_shapes<F: Borrow<Func>>(
                 .is_some_and(|shape| shape.is_scalar_ref() || shape.is_mut_enum());
         if unflattened_shared_scalar || unflattened_loop_entry_by_ref {
             *shape = None;
+        }
+    }
+
+    // Copy-back on a written `&mut T` defers writes until return, so a live unflattened raw
+    // pointer or same-pointee reference parameter in the same callee could observe stale storage.
+    loop {
+        let mut changed = false;
+        for i in 0..shapes.len() {
+            let written = matches!(
+                uses.get(i),
+                Some(ParamUse::FieldOnly { access, .. }) if access.is_written()
+            );
+            let Some(pointee_ty) = shapes[i]
+                .as_ref()
+                .filter(|shape| shape.by_ref() && shape.mutable() && written)
+                .map(|shape| types.peeled(shape.ty))
+            else {
+                continue;
+            };
+            let has_aliasing_unflattened =
+                func.sig.arguments.iter().enumerate().any(|(j, &arg_ty)| {
+                    if j == i || shapes.get(j).and_then(Option::as_ref).is_some() {
+                        return false;
+                    }
+                    match types.get(types.peeled(arg_ty)).map(|d| &d.kind) {
+                        Some(TypeKind::RawPointer { .. }) => true,
+                        Some(TypeKind::Reference { pointee, .. }) => {
+                            types.peeled(*pointee) == pointee_ty
+                        }
+                        _ => false,
+                    }
+                });
+            if has_aliasing_unflattened {
+                shapes[i] = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -2247,11 +2287,18 @@ fn finalize_pending_candidate<F: Borrow<Func>>(
 
     let mut shapes = entry.shapes.clone();
     let result_flag = ResultKindFlag::of(entry.eval_res.result.as_ref());
-    let clear_result =
-        match filter_param_shapes(cx, entry.name, entry.func, &mut shapes, result_flag, &uses) {
-            Ok(clear_result) => clear_result,
-            Err(decline) => return FinalizedPending::Decline(decline),
-        };
+    let clear_result = match filter_param_shapes(
+        cx,
+        entry.name,
+        entry.func,
+        entry.types,
+        &mut shapes,
+        result_flag,
+        &uses,
+    ) {
+        Ok(clear_result) => clear_result,
+        Err(decline) => return FinalizedPending::Decline(decline),
+    };
 
     let has_tagged_param = shapes
         .iter()
@@ -3973,7 +4020,6 @@ mod unit_tests {
         Signature, Terminator,
     };
     use rcgjs_object::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
-    use rcgjs_object::opts::StrRepr;
 
     use super::*;
 
@@ -4022,18 +4068,12 @@ mod unit_tests {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test_crate".to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
-            jir: LinkJir::from_decoded(
-                sum,
-                body,
-                OriginTable::empty(StrId(0)),
-                Arc::new(interns),
-                StrRepr::Bytes,
-            ),
+            jir: LinkJir::from_decoded(sum, body, OriginTable::empty(StrId(0)), Arc::new(interns)),
         }
     }
 

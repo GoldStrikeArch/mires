@@ -35,7 +35,6 @@ const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "adversarial-safe
 
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
-  "release-balanced": "release-speed",
   release: "release-speed",
 };
 const VALID_ENGINES = ["node", "bun", "deno"];

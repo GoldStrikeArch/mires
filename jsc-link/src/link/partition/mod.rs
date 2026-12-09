@@ -18,7 +18,7 @@ use rcgjs_object::jir::semantic::{
     BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, HostPayload,
     Terminator,
 };
-use rcgjs_object::jir::summary::ItemClass;
+use rcgjs_object::jir::summary::{ItemClass, ItemSummary};
 use rcgjs_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::{ItemKind, Object, SectionId};
 
@@ -81,13 +81,11 @@ pub(crate) struct GlobalPlanSlice {
 pub(crate) enum BaselineItemOutcome {
     Applied {
         class: ItemClass,
-        bytes_baseline: usize,
         bytes_jir: usize,
         refs_changed: bool,
     },
     Declined {
         class: ItemClass,
-        bytes_baseline: usize,
         decline: Decline,
         refs_equal: bool,
     },
@@ -184,11 +182,7 @@ pub(crate) fn env_cache_dir() -> Option<PathBuf> {
 }
 
 fn disk_cache_bypassed(opts: &Opts) -> bool {
-    if !opts.link.lane_only.is_empty() {
-        return true;
-    }
     let wants_detailed_lane_telemetry = opts.link.lane_sidecar
-        || opts.link.lane_report.is_some()
         || opts.link.optimization_report.is_some()
         || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1");
     if wants_detailed_lane_telemetry {
@@ -380,10 +374,8 @@ pub(crate) fn partition_items(
     parts
 }
 
-pub(crate) fn is_offered_item(item: &LinkItem, opts: &Opts) -> bool {
-    item.jir
-        .summary()
-        .is_some_and(|s| s.has_body() && opts.link.lane_classes.contains(s.class()))
+pub(crate) fn is_offered_item(item: &LinkItem, _opts: &Opts) -> bool {
+    item.jir.summary().is_some_and(ItemSummary::has_body)
 }
 
 fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
@@ -432,19 +424,12 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
 /// printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v2\0");
-    let emit_bytes = postcard::to_allocvec(&opts.emit)
-        .expect("postcard serialization of EmitOpts is infallible");
-    hash_bytes(&mut hasher, &emit_bytes);
+    hasher.write(b"mires.partition.opts.v4\0");
     let link_tuple = (
-        opts.link.structure,
-        opts.link.queue,
         opts.link.comments,
         opts.link.source_map,
         opts.link.minify,
         opts.link.ecma_target,
-        opts.link.str_repr,
-        opts.link.lane_classes,
         opts.link.profile,
         opts.link.boundary_checks,
         opts.link.optimizer,
@@ -646,12 +631,8 @@ pub(crate) fn compute_full_key(
 
 fn compute_program_strprov_key(partition_keys: &[(PartitionId, Hash128)], opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.strprov.v1\0");
+    hasher.write(b"mires.partition.strprov.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
-    hasher.write(&[match opts.link.str_repr {
-        crate::opts::StrRepr::Utf16 => 0,
-        crate::opts::StrRepr::Bytes => 1,
-    }]);
     let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
     hasher.write(&(roots.len() as u64).to_le_bytes());
@@ -1091,7 +1072,7 @@ impl<'a> PartitionedSession<'a> {
             None
         };
         let bigint_prefix = bigint_names.as_ref().map(BigIntNames::ok);
-        let bstr_bytes_enabled = crate::lower::bstr::enabled_for(self.opts);
+        let bstr_bytes_enabled = true;
 
         let mut raw_partitions: Vec<(PartitionId, Vec<JsName>)> =
             partition_items(self.table, &self.reachable)
@@ -1857,7 +1838,6 @@ fn splice_hit_partitions(
                         continue;
                     };
                     let class = item.jir.summary().map(|s| s.class()).unwrap_or_default();
-                    let bytes_baseline = item.js.len();
                     let bytes_jir = item_cache.js.len();
                     let refs_set: BTreeSet<JsName> = item_cache.refs.into_iter().collect();
                     for r in &refs_set {
@@ -1877,7 +1857,6 @@ fn splice_hit_partitions(
                         item_cache.name,
                         BaselineItemOutcome::Applied {
                             class,
-                            bytes_baseline,
                             bytes_jir,
                             refs_changed: item_cache.refs_changed,
                         },
@@ -1905,7 +1884,7 @@ fn splice_hit_partitions(
                                 linkage: Linkage::internal(),
                                 debug_path: synth.debug_path,
                                 crate_name: "generated".to_owned(),
-                                order: None,
+                                synthesized: None,
                                 map: synth.map,
                                 dts: None,
                                 optimization: Default::default(),
@@ -2173,7 +2152,7 @@ pub(crate) fn prepare_bstr_const_items(
     fat_str: bool,
 ) -> Vec<LinkItem> {
     let mut bstr_const_items = Vec::new();
-    if !fat_str && crate::lower::bstr::enabled_for(opts) && !PassGroup::BstrOpt.is_disabled() {
+    if !fat_str && !PassGroup::BstrOpt.is_disabled() {
         for (name, item) in table.iter_mut() {
             if item.kind == ItemKind::Const
                 && name.as_str().starts_with("loc$h")
@@ -2216,7 +2195,6 @@ pub(crate) fn decode_name_set(
     names: &[JsName],
     opts: &Opts,
 ) {
-    let str_repr = opts.link.str_repr;
     let load_origins = needs_origins(opts);
     let mut to_decode_names: Vec<JsName> = Vec::new();
     let mut seen: BTreeSet<JsName> = BTreeSet::new();
@@ -2226,11 +2204,7 @@ pub(crate) fn decode_name_set(
         };
         let needs_decode = match &item.jir {
             LinkJir::Encoded { summary, .. } => summary.has_body(),
-            LinkJir::Decoded {
-                str_repr: prev,
-                origins,
-                ..
-            } => *prev != str_repr || (load_origins && origins.is_none()),
+            LinkJir::Decoded { origins, .. } => load_origins && origins.is_none(),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => false,
         };
         if needs_decode && seen.insert(name.clone()) {
@@ -2249,7 +2223,7 @@ pub(crate) fn decode_name_set(
             })
             .collect();
         let decoded = crate::par::map_owned(to_decode, |(name, mut jir)| {
-            let res = jir.decode_for_with_origins(str_repr, load_origins);
+            let res = jir.decode_with_origins(load_origins);
             (name, jir, res)
         });
         for (name, jir, res) in decoded {
@@ -2268,7 +2242,7 @@ pub(crate) fn decode_name_set(
             let Some(item) = table.get_mut(&name) else {
                 continue;
             };
-            if let Err(err) = item.jir.decode_for_with_origins(str_repr, load_origins) {
+            if let Err(err) = item.jir.decode_with_origins(load_origins) {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
                      (`scripts/build_sysroot.sh --clean`)"
@@ -2445,7 +2419,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -2615,11 +2589,11 @@ mod tests {
         assert_ne!(key_v1, key_v2);
 
         // 2. Lowering-affecting option change invalidates `content_key`.
-        let mut opts_utf16 = opts;
-        opts_utf16.link.str_repr = crate::opts::StrRepr::Utf16;
-        let key_utf16 =
-            compute_content_key(&pid, &names, &table, &opts_utf16, opts_hash(&opts_utf16));
-        assert_ne!(key_v1, key_utf16);
+        let mut opts_es2018 = opts;
+        opts_es2018.link.ecma_target = EcmaTarget::Es2018;
+        let key_es2018 =
+            compute_content_key(&pid, &names, &table, &opts_es2018, opts_hash(&opts_es2018));
+        assert_ne!(key_v1, key_es2018);
 
         // 3. `fat_str` / `track_panic_unwind` change invalidates `full_key`.
         let plan_prim = GlobalPlan::Baseline(BaselinePlan {
@@ -2751,7 +2725,7 @@ mod tests {
                 linkage: Linkage::internal(),
                 debug_path: debug_path.to_owned(),
                 crate_name: emitting_crate.to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),

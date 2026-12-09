@@ -1,12 +1,12 @@
 //! JavaScript pretty-printer, compact emitter, and source-map offset resolver.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use rcgjs_object::ident::write_js_string;
-use rcgjs_object::item::{ItemKind, JsItem, JsName, Linkage, Zombie};
-use rcgjs_object::opts::{EcmaTarget, Opts, StrRepr};
+use rcgjs_object::item::ItemKind;
+use rcgjs_object::opts::{EcmaTarget, Opts};
 
 use super::ast::{
     ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Mapping,
@@ -38,7 +38,6 @@ pub enum Style {
 pub struct PrintOptions {
     pub style: Style,
     pub target: EcmaTarget,
-    pub str_repr: StrRepr,
 }
 
 impl Default for PrintOptions {
@@ -46,7 +45,6 @@ impl Default for PrintOptions {
         Self {
             style: Style::Readable,
             target: EcmaTarget::Latest,
-            str_repr: StrRepr::Bytes,
         }
     }
 }
@@ -61,7 +59,6 @@ impl PrintOptions {
                 Style::Readable
             },
             target: opts.link.ecma_target,
-            str_repr: opts.link.str_repr,
         }
     }
 }
@@ -86,24 +83,7 @@ pub fn program_to_string_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> String {
-    program_to_string_with_str_repr(items, style, target, StrRepr::Bytes)
-}
-
-/// Renders a program in the requested style, JavaScript syntax target, and string representation.
-pub fn program_to_string_with_str_repr(
-    stmts: &[Stmt],
-    style: Style,
-    target: EcmaTarget,
-    str_repr: StrRepr,
-) -> String {
-    program_to_string_with_options(
-        stmts,
-        PrintOptions {
-            style,
-            target,
-            str_repr,
-        },
-    )
+    program_to_string_with_options(items, PrintOptions { style, target })
 }
 
 /// Renders a program using explicit [`PrintOptions`].
@@ -114,13 +94,12 @@ pub fn program_to_string_with_options(stmts: &[Stmt], options: PrintOptions) -> 
 }
 
 /// Returns the exact compact UTF-8 byte length of a single top-level declaration (matching
-/// `program_to_string_with_str_repr(std::slice::from_ref(decl), Style::Compact, target, str_repr).len()`),
+/// `program_to_string_styled_for_target(std::slice::from_ref(decl), Style::Compact, target).len()`),
 /// without cloning `decl` or allocating an output buffer.
-pub fn decl_compact_len_with_str_repr(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> usize {
+pub fn decl_compact_len(decl: &Stmt, target: EcmaTarget) -> usize {
     let mut printer = Printer::new_counting(PrintOptions {
         style: Style::Compact,
         target,
-        str_repr,
     });
     print_program(&mut printer, std::slice::from_ref(decl));
     printer.out.len()
@@ -161,31 +140,20 @@ pub fn program_to_string_mapped_styled(
         PrintOptions {
             style,
             target: EcmaTarget::Latest,
-            str_repr: StrRepr::Bytes,
         },
     )
 }
 
-/// Renders a mapped program with explicit source-map names, starting location, style, syntax target,
-/// and string representation.
+/// Renders a mapped program with explicit source-map names, starting location, style, and syntax
+/// target.
 pub fn program_to_string_mapped_for(
     items: &[Stmt],
     names: BTreeMap<String, String>,
     at: Option<Loc>,
     style: Style,
     target: EcmaTarget,
-    str_repr: StrRepr,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(
-        items,
-        names,
-        at,
-        PrintOptions {
-            style,
-            target,
-            str_repr,
-        },
-    )
+    render_mapped(items, names, at, PrintOptions { style, target })
 }
 
 /// Renders one top-level declaration and its source-map entries using `opts`.
@@ -209,27 +177,6 @@ pub fn render_item_mapped(
     } else {
         render_mapped(std::slice::from_ref(decl), names, loc, print_opts)
     }
-}
-
-/// Builds a wire [`JsItem`] from a JavaScript [`Stmt`] by printing it in readable form and
-/// collecting its free identifiers as outgoing `refs`. Primarily useful in linker tests that
-/// serialize synthetic object files.
-pub fn js_item_from_stmt(
-    name: JsName,
-    kind: ItemKind,
-    decl: &Stmt,
-    zombies: Vec<Zombie>,
-    linkage: Linkage,
-    debug_path: String,
-) -> JsItem {
-    let mut refs = BTreeSet::new();
-    super::visit::visit_free_idents(decl, &mut |ident| {
-        if ident != name.as_str() {
-            refs.insert(JsName::new(ident.to_owned()));
-        }
-    });
-    let js = stmt_to_string(decl);
-    JsItem::new_raw(name, kind, js, refs, zombies, linkage, debug_path)
 }
 
 fn render_mapped<S: Borrow<Stmt>>(
@@ -300,11 +247,7 @@ pub fn stmt_to_string_styled(stmt: &Stmt, style: Style) -> String {
 
 /// Renders a statement in the requested style and JavaScript syntax target.
 pub fn stmt_to_string_styled_for_target(stmt: &Stmt, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(PrintOptions {
-        style,
-        target,
-        str_repr: StrRepr::Bytes,
-    });
+    let mut printer = Printer::new(PrintOptions { style, target });
     printer.stmt(stmt);
     printer.out
 }
@@ -321,11 +264,7 @@ pub fn expr_to_string_styled(expr: &Expr, style: Style) -> String {
 
 /// Renders an expression in the requested style and JavaScript syntax target.
 pub fn expr_to_string_styled_for_target(expr: &Expr, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(PrintOptions {
-        style,
-        target,
-        str_repr: StrRepr::Bytes,
-    });
+    let mut printer = Printer::new(PrintOptions { style, target });
     printer.expr(expr, 0);
     printer.out
 }
@@ -365,7 +304,7 @@ trait PrintSink: fmt::Write {
 
     fn push_str(&mut self, s: &str);
     fn push_char(&mut self, c: char);
-    fn push_js_string(&mut self, s: &str, str_repr: StrRepr);
+    fn push_js_string(&mut self, s: &str);
     fn ends_with_newline(&self) -> bool;
     fn pop_if_semi(&mut self);
 
@@ -401,8 +340,8 @@ impl PrintSink for String {
     }
 
     #[inline]
-    fn push_js_string(&mut self, s: &str, str_repr: StrRepr) {
-        write_js_string(self, s, str_repr);
+    fn push_js_string(&mut self, s: &str) {
+        write_js_string(self, s);
     }
 
     #[inline]
@@ -627,9 +566,8 @@ impl PrintSink for CountingSink {
     }
 
     #[inline]
-    fn push_js_string(&mut self, s: &str, str_repr: StrRepr) {
+    fn push_js_string(&mut self, s: &str) {
         self.push_char('"');
-        let bytes = str_repr == StrRepr::Bytes;
         let inner_len: usize = if s.is_ascii() {
             s.as_bytes()
                 .iter()
@@ -646,7 +584,7 @@ impl PrintSink for CountingSink {
                     '\u{2028}' | '\u{2029}' => 6,
                     c if (c as u32) < 0x20
                         || c as u32 == 0x7f
-                        || (bytes && (0x80..0x100).contains(&(c as u32))) =>
+                        || (0x80..0x100).contains(&(c as u32)) =>
                     {
                         4
                     }
@@ -734,7 +672,6 @@ struct Printer<W: PrintSink = String> {
     maps: Option<MapState>,
     style: Style,
     target: EcmaTarget,
-    str_repr: StrRepr,
 }
 
 impl Printer<String> {
@@ -745,7 +682,6 @@ impl Printer<String> {
             maps: None,
             style: options.style,
             target: options.target,
-            str_repr: options.str_repr,
         }
     }
 }
@@ -758,7 +694,6 @@ impl Printer<CountingSink> {
             maps: None,
             style: options.style,
             target: options.target,
-            str_repr: options.str_repr,
         }
     }
 }
@@ -908,7 +843,7 @@ impl<W: PrintSink> Printer<W> {
         match expr {
             Expr::Num(n) => write_number(&mut self.out, *n),
             Expr::BigInt(digits) => self.bigint_expr(digits),
-            Expr::Str(s) => self.out.push_js_string(s, self.str_repr),
+            Expr::Str(s) => self.out.push_js_string(s),
             // `!0`/`!1` are the shortest spellings of the booleans, and `void 0` of `undefined`,
             // which is also how this backend spells unit and every zero sized type.
             Expr::Bool(b) => self.out.push_str(match (self.compact(), b) {
@@ -964,7 +899,7 @@ impl<W: PrintSink> Printer<W> {
     fn bigint_expr(&mut self, digits: &str) {
         if self.target == EcmaTarget::Es2018 {
             self.out.push_str("BigInt(");
-            self.out.push_js_string(digits, self.str_repr);
+            self.out.push_js_string(digits);
             self.out.push_char(')');
         } else {
             self.out.push_str(digits);
@@ -979,7 +914,7 @@ impl<W: PrintSink> Printer<W> {
             self.out.push_str(name);
         } else {
             self.out.push_char('[');
-            self.out.push_js_string(name, self.str_repr);
+            self.out.push_js_string(name);
             self.out.push_char(']');
         }
     }
@@ -1082,7 +1017,7 @@ impl<W: PrintSink> Printer<W> {
             } else if is_plain_ident(key) {
                 self.out.push_str(key);
             } else {
-                self.out.push_js_string(key, self.str_repr);
+                self.out.push_js_string(key);
             }
             self.spaced(":");
             self.expr(value, PREC_ASSIGN);
@@ -1460,7 +1395,7 @@ impl<W: PrintSink> Printer<W> {
         if !self.compact() {
             self.out.push_char(' ');
         }
-        self.out.push_js_string(source, self.str_repr);
+        self.out.push_js_string(source);
         self.end_stmt();
     }
 
@@ -1808,7 +1743,7 @@ fn write_number<W: PrintSink>(out: &mut W, n: f64) {
 }
 
 #[cfg(test)]
-mod str_repr_tests {
+mod print_tests {
     use super::*;
     use crate::jsast;
 
@@ -1890,25 +1825,11 @@ mod str_repr_tests {
     }
 
     #[test]
-    fn explicit_str_repr_controls_latin1_escaping() {
+    fn byte_string_printer_escapes_latin1_bytes() {
         let stmts = [jsast::let_("s", jsast::string("caf\u{e9} \u{1f600}"))];
         assert_eq!(
-            program_to_string_with_str_repr(
-                &stmts,
-                Style::Readable,
-                EcmaTarget::Latest,
-                StrRepr::Bytes,
-            ),
+            program_to_string_styled_for_target(&stmts, Style::Readable, EcmaTarget::Latest),
             "let s = \"caf\\xe9 \u{1f600}\";\n"
-        );
-        assert_eq!(
-            program_to_string_with_str_repr(
-                &stmts,
-                Style::Readable,
-                EcmaTarget::Latest,
-                StrRepr::Utf16,
-            ),
-            "let s = \"caf\u{e9} \u{1f600}\";\n"
         );
 
         let (mapped_bytes, _) = program_to_string_mapped_for(
@@ -1917,19 +1838,8 @@ mod str_repr_tests {
             None,
             Style::Compact,
             EcmaTarget::Es2018,
-            StrRepr::Bytes,
         );
         assert_eq!(mapped_bytes, "let s=\"caf\\xe9 \u{1f600}\";\n");
-
-        let (mapped_utf16, _) = program_to_string_mapped_for(
-            &stmts,
-            BTreeMap::new(),
-            None,
-            Style::Compact,
-            EcmaTarget::Es2018,
-            StrRepr::Utf16,
-        );
-        assert_eq!(mapped_utf16, "let s=\"caf\u{e9} \u{1f600}\";\n");
     }
 
     #[test]
@@ -1937,46 +1847,39 @@ mod str_repr_tests {
         let assert_exact_all_modes = |stmts: &[Stmt]| {
             for style in [Style::Readable, Style::Compact] {
                 for target in [EcmaTarget::Es2018, EcmaTarget::Latest] {
-                    for str_repr in [StrRepr::Bytes, StrRepr::Utf16] {
-                        let opts = PrintOptions {
-                            style,
-                            target,
-                            str_repr,
-                        };
-                        let printed = program_to_string_with_options(stmts, opts);
-                        let mut counter = Printer::new_counting(opts);
-                        print_program(&mut counter, stmts);
-                        let counted = counter.out.len();
+                    let opts = PrintOptions { style, target };
+                    let printed = program_to_string_with_options(stmts, opts);
+                    let mut counter = Printer::new_counting(opts);
+                    print_program(&mut counter, stmts);
+                    let counted = counter.out.len();
+                    assert_eq!(
+                        counted,
+                        printed.len(),
+                        "program len mismatch for {opts:?}:\n{printed}"
+                    );
+                    for stmt in stmts {
+                        let mut s_printer = Printer::new(opts);
+                        s_printer.stmt(stmt);
+                        let s_printed = s_printer.out;
+                        let mut s_counter = Printer::new_counting(opts);
+                        s_counter.stmt(stmt);
+                        let s_counted = s_counter.out.len();
                         assert_eq!(
-                            counted,
-                            printed.len(),
-                            "program len mismatch for {opts:?}:\n{printed}"
+                            s_counted,
+                            s_printed.len(),
+                            "stmt len mismatch for {opts:?}:\n{s_printed}"
                         );
-                        for stmt in stmts {
-                            let mut s_printer = Printer::new(opts);
-                            s_printer.stmt(stmt);
-                            let s_printed = s_printer.out;
-                            let mut s_counter = Printer::new_counting(opts);
-                            s_counter.stmt(stmt);
-                            let s_counted = s_counter.out.len();
-                            assert_eq!(
-                                s_counted,
-                                s_printed.len(),
-                                "stmt len mismatch for {opts:?}:\n{s_printed}"
+                        if style == Style::Compact {
+                            let d_printed = program_to_string_styled_for_target(
+                                std::slice::from_ref(stmt),
+                                Style::Compact,
+                                target,
                             );
-                            if style == Style::Compact {
-                                let d_printed = program_to_string_with_str_repr(
-                                    std::slice::from_ref(stmt),
-                                    Style::Compact,
-                                    target,
-                                    str_repr,
-                                );
-                                assert_eq!(
-                                    decl_compact_len_with_str_repr(stmt, target, str_repr),
-                                    d_printed.len(),
-                                    "decl_compact_len mismatch for {opts:?}:\n{d_printed}"
-                                );
-                            }
+                            assert_eq!(
+                                decl_compact_len(stmt, target),
+                                d_printed.len(),
+                                "decl_compact_len mismatch for {opts:?}:\n{d_printed}"
+                            );
                         }
                     }
                 }

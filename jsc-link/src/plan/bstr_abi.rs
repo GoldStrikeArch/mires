@@ -181,11 +181,7 @@ pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
-    if !cx.opts.is_optimized()
-        || cx.fat_str
-        || !crate::lower::bstr::enabled_for(cx.opts)
-        || crate::link::is_chunked(cx.opts, cx.table)
-    {
+    if !cx.opts.is_optimized() || cx.fat_str || crate::link::is_chunked(cx.opts, cx.table) {
         return;
     }
 

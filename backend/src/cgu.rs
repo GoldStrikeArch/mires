@@ -22,7 +22,6 @@ use crate::driver::JsModule;
 use crate::item::{JsItem, JsName, ObjectIdentity};
 use crate::jir::types::TypeCx;
 use crate::naming::Namer;
-use crate::opts::Opts;
 
 pub(crate) struct CguCx<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
@@ -45,10 +44,10 @@ pub(crate) struct CguCx<'tcx> {
 }
 
 impl<'tcx> CguCx<'tcx> {
-    pub(crate) fn new(tcx: TyCtxt<'tcx>, opts: &'static Opts) -> CguCx<'tcx> {
+    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> CguCx<'tcx> {
         CguCx {
             tcx,
-            namer: Namer::new(tcx, opts.emit.names),
+            namer: Namer::new(tcx),
             items: Vec::new(),
             extra: Vec::new(),
             pending_defaults: Vec::new(),
@@ -131,7 +130,6 @@ impl<'tcx> CguCx<'tcx> {
     /// use of a hollowed-out `CguCx` a compile error.
     pub(crate) fn finish(
         mut self,
-        cgu_name: &str,
         crate_name: &str,
         identity: ObjectIdentity,
         mut codegen_default: impl FnMut(&mut Self, Instance<'tcx>) -> JsItem,
@@ -156,7 +154,6 @@ impl<'tcx> CguCx<'tcx> {
             }
         }
         JsModule {
-            cgu_name: cgu_name.to_owned(),
             crate_name: crate_name.to_owned(),
             items: self.items,
             identity,

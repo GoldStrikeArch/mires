@@ -159,13 +159,8 @@ console.log(checks);
                         .cloned()
                         .map(|decl| {
                             let (decl, _) = optimizer::optimize_tracked(decl, mode);
-                            let (mut decl, _) = sroa::optimize_jir_for_speed_tracked(
-                                decl,
-                                mode,
-                                target,
-                                rcgjs_object::opts::StrRepr::Bytes,
-                                false,
-                            );
+                            let (mut decl, _) =
+                                sroa::optimize_jir_for_speed_tracked(decl, mode, target, false);
                             if mode != OptimizerMode::On {
                                 assert!(original.contains(&decl));
                             }

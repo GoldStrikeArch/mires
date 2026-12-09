@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
+use crate::lower::js::value::{self, TAG};
 use rcgjs_object::jir::semantic::{
     AggregateKind, BinaryOp, BorrowKind, CastKind, ConstTree, Constant, GlobalReference, LocalId,
     Operand, OperandKind, Place, Projection, Rvalue, Statement, StatementKind, UnaryOp,
@@ -10,14 +12,10 @@ use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
     TypeTable,
 };
-use rcgjs_object::opts::StrRepr;
-
-use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
-use crate::lower::js::value::{self, TAG};
 
 use super::{
     format_int_lit, format_u64_bigint_lit, write_f64_literal, write_prop_access, write_prop_key,
-    write_quoted_str, Emitter,
+    write_quoted_bstr, write_quoted_host_str, Emitter,
 };
 
 /// A lowered JavaScript storage location produced by walking a JIR-S [`Place`].
@@ -528,7 +526,7 @@ pub(super) fn emit_borrow_place(
                     out.push_str("{ $b: ");
                     out.push_str(&base);
                     out.push_str(", $o: ");
-                    write_quoted_str(&mut out, &key, StrRepr::Utf16);
+                    write_quoted_host_str(&mut out, &key);
                     out.push_str(" }");
                     Some(out)
                 }
@@ -563,11 +561,7 @@ pub(super) fn emit_raw_ptr_place(
                 return None;
             }
             em.record_rt();
-            if em.bstr_enabled() {
-                Some(format!("__rt.bstr_bytes({expr})"))
-            } else {
-                Some(format!("__rt.str_bytes({expr})"))
-            }
+            Some(format!("__rt.bstr_bytes({expr})"))
         }
         JsPlace::FatSlice { ptr, .. }
         | JsPlace::FatDyn(ptr)
@@ -594,7 +588,7 @@ pub(super) fn emit_raw_ptr_place(
                     let key_expr = match key {
                         FieldKey::Name(id) => {
                             let mut s = String::new();
-                            write_quoted_str(&mut s, em.input.interns.str(id)?, StrRepr::Utf16);
+                            write_quoted_host_str(&mut s, em.input.interns.str(id)?);
                             s
                         }
                         FieldKey::Index(i) => i.to_string(),
@@ -619,7 +613,7 @@ pub(super) fn emit_raw_ptr_place(
                         out.push_str("{ $b: ");
                         out.push_str(&base);
                         out.push_str(", $o: ");
-                        write_quoted_str(&mut out, &key, StrRepr::Utf16);
+                        write_quoted_host_str(&mut out, &key);
                         out.push_str(", $f: 1 }");
                         Some(out)
                     }
@@ -634,7 +628,7 @@ pub(super) fn emit_raw_ptr_place(
                         out.push_str("{ $b: ");
                         out.push_str(&base);
                         out.push_str(", $o: ");
-                        write_quoted_str(&mut out, &key, StrRepr::Utf16);
+                        write_quoted_host_str(&mut out, &key);
                         out.push_str(" }");
                         Some(out)
                     }
@@ -809,7 +803,7 @@ fn emit_clone_expr(
                 for var in variants {
                     let vname = value::variant_name(interns, var);
                     let mut tag_lit = String::new();
-                    write_quoted_str(&mut tag_lit, vname, StrRepr::Utf16);
+                    write_quoted_host_str(&mut tag_lit, vname);
                     let mut obj = format!("{{ {TAG}: {tag_lit}");
                     for f in &var.fields {
                         if matches!(f.key, FieldKey::Transparent) {
@@ -880,11 +874,10 @@ pub(super) fn emit_constant(
 }
 
 pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
-    let bytes = em.bstr_enabled();
     if text.len() >= HOIST_STRING_BYTES {
         let s_name = hoisted_name("s", text);
         if em.summary_deps().iter().any(|d| d.as_str() == s_name) {
-            let sym = if !bytes || text.is_ascii() {
+            let sym = if text.is_ascii() {
                 s_name
             } else {
                 hoisted_name("bs", text)
@@ -894,12 +887,8 @@ pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
         }
     }
     let mut out = String::with_capacity(text.len() + 2);
-    if bytes {
-        let encoded = crate::lower::bstr::byte_string(text);
-        write_quoted_str(&mut out, &encoded, StrRepr::Bytes);
-    } else {
-        write_quoted_str(&mut out, text, em.str_repr());
-    }
+    let encoded = crate::lower::bstr::byte_string(text);
+    write_quoted_bstr(&mut out, &encoded);
     out
 }
 
@@ -1255,21 +1244,13 @@ pub(super) fn emit_enum_value(
         EnumRepr::Tag { fieldless: true } => {
             let vdesc = table.variants(peeled).get(variant as usize)?;
             let mut out = String::new();
-            write_quoted_str(
-                &mut out,
-                value::variant_name(interns, vdesc),
-                StrRepr::Utf16,
-            );
+            write_quoted_host_str(&mut out, value::variant_name(interns, vdesc));
             Some(out)
         }
         EnumRepr::Tag { fieldless: false } => {
             let vdesc = table.variants(peeled).get(variant as usize)?;
             let mut tag = String::new();
-            write_quoted_str(
-                &mut tag,
-                value::variant_name(interns, vdesc),
-                StrRepr::Utf16,
-            );
+            write_quoted_host_str(&mut tag, value::variant_name(interns, vdesc));
             let mut out = format!("{{ {TAG}: {tag}");
             for (k, v) in fields {
                 out.push_str(", ");
@@ -1405,14 +1386,7 @@ pub(super) fn emit_rvalue(
                     let pt = table.peeled(pointee);
                     match &table.get(pt)?.kind {
                         TypeKind::Slice(_) => Some(format!("({v}).$l")),
-                        TypeKind::Str => {
-                            if em.bstr_enabled() {
-                                Some(format!("({v}).length"))
-                            } else {
-                                em.record_rt();
-                                Some(format!("__rt.str_len({v})"))
-                            }
-                        }
+                        TypeKind::Str => Some(format!("({v}).length")),
                         _ => Some("undefined".to_owned()),
                     }
                 }
@@ -2194,11 +2168,7 @@ fn emit_discriminant(
                     break;
                 }
                 let mut tag_lit = String::new();
-                write_quoted_str(
-                    &mut tag_lit,
-                    value::variant_name(interns, vdesc),
-                    StrRepr::Utf16,
-                );
+                write_quoted_host_str(&mut tag_lit, value::variant_name(interns, vdesc));
                 let discr = table.logical_discriminant(peeled, i as u32)?;
                 prefix.push((tag_lit, format_int_lit(discr_repr, discr)));
             }
@@ -2240,21 +2210,13 @@ pub(super) fn emit_statement(em: &mut Emitter<'_>, indent: &str, stmt: &Statemen
                 EnumRepr::Tag { fieldless: true } => {
                     let vdesc = table.variants(peeled).get(*variant as usize)?;
                     let mut lit = String::new();
-                    write_quoted_str(
-                        &mut lit,
-                        value::variant_name(em.input.interns, vdesc),
-                        StrRepr::Utf16,
-                    );
+                    write_quoted_host_str(&mut lit, value::variant_name(em.input.interns, vdesc));
                     emit_write_place(em, indent, place, lit)
                 }
                 EnumRepr::Tag { fieldless: false } => {
                     let vdesc = table.variants(peeled).get(*variant as usize)?;
                     let mut tag = String::new();
-                    write_quoted_str(
-                        &mut tag,
-                        value::variant_name(em.input.interns, vdesc),
-                        StrRepr::Utf16,
-                    );
+                    write_quoted_host_str(&mut tag, value::variant_name(em.input.interns, vdesc));
                     let js_place = walk_place(em, indent, place)?;
                     let is_fieldless_var = vdesc
                         .fields

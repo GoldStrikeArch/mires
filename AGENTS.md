@@ -53,7 +53,7 @@ Prefer idiomatic Rust types that make illegal states unrepresentable—**never**
 - **Pre-warm keyed sysroots:** Before running `SKIP_BUILD=1 scripts/test.sh --require-core`, run `SKIP_BUILD=1 JS_EXTRA_ARGS='<same args>' bash scripts/build_sysroot.sh` once per mode.
 - **Fast local pre-push gate:** `bash scripts/fast-gate.sh` (diff-aware: runs dual-workspace `fmt`, `clippy -D warnings`, targeted unit tests with `RCGJS_WITNESS_CHECK=1`, runtime tests, round2 checks, and fast fuzz smoke). Full workspace check: `bash scripts/check.sh`.
 - **Dual-workspace CI check:** Whenever touching shared/macro/ecosystem crates, check both `Cargo.toml` and `--manifest-path ecosystem/Cargo.toml` (`fmt`, `clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps`, `test`).
-- **Multi-mode verification:** Default `scripts/test.sh` runs `js-opt=off`; pass `JS_EXTRA_ARGS='js-lane=jir js-opt=on'` (and do not assume `.maxbytes` waivers). For compiler/optimizer changes, also probe `release-size`/`release-speed`, `JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z`, `JSC_PANIC=abort` + `js-ecma-target=2018`, and `RCGJS_WITNESS_CHECK=1`.
+- **Multi-mode verification:** Default `scripts/test.sh` runs `js-opt=off`; pass `JS_EXTRA_ARGS='js-opt=on'` (and do not assume `.maxbytes` waivers). For compiler/optimizer changes, also probe `release-size`/`release-speed`, `JSC_RUST_MIR_INLINE=on JSC_RUST_OPT_LEVEL=z`, `JSC_PANIC=abort` + `js-ecma-target=2018`, and `RCGJS_WITNESS_CHECK=1`.
 - **Verify macro output on expansion:** Never verify what a proc macro emits by grepping its source or test inputs—inspect `-Zunpretty=expanded` or MIR.
 
 ## Rules & Git Hygiene

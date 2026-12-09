@@ -469,7 +469,7 @@ fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
             nested_clone: NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func
@@ -727,7 +727,7 @@ fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
             nested_clone: NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func
@@ -1061,7 +1061,7 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
             nested_clone: NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = func
@@ -1540,6 +1540,10 @@ fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_na
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture constructing nested PodFlat structs and checking offset-ordered lowering"
+)]
 fn pod_flat_aggregate_respects_offsets_and_field_order() {
     use crate::lower::js::{ItemSummary, Plan, ProgramPlans};
     use crate::opts::Opts;

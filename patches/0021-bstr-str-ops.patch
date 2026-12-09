@@ -37,8 +37,8 @@
      }
  }
  
---- a/library/core/src/str/pattern.rs	2026-11-23 23:53:26
-+++ b/library/core/src/str/pattern.rs	2026-11-23 23:59:27
+--- a/library/core/src/str/pattern.rs
++++ b/library/core/src/str/pattern.rs
 @@ -38,7 +38,6 @@
      issue = "27721"
  )]
@@ -47,10 +47,13 @@
  use crate::slice::memchr;
  use crate::{cmp, fmt};
  
-@@ -397,6 +396,134 @@
-     }
- }
- 
+@@ -394,9 +393,137 @@
+ impl CharSearcher<'_> {
+     fn utf8_size(&self) -> usize {
+         self.utf8_size.into()
++    }
++}
++
 +#[doc(hidden)]
 +#[inline(never)]
 +#[rustc_diagnostic_item = "rcgjs_str_find_char"]
@@ -135,7 +138,7 @@
 +fn rcgjs_str_contains(haystack: &str, needle: &str) -> bool {
 +    if needle.is_empty() {
 +        return true;
-+    }
+     }
 +    if needle.len() > haystack.len() {
 +        return false;
 +    }
@@ -143,8 +146,8 @@
 +        return needle == haystack;
 +    }
 +    rcgjs_str_find_str(haystack, 0, haystack.len(), needle) != usize::MAX
-+}
-+
+ }
+ 
 +#[doc(hidden)]
 +#[inline(never)]
 +#[rustc_diagnostic_item = "rcgjs_str_find_str"]
@@ -182,7 +185,7 @@
  unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
      #[inline]
      fn haystack(&self) -> &'a str {
-@@ -431,59 +558,13 @@
+@@ -431,44 +558,13 @@
      }
      #[inline]
      fn next_match(&mut self) -> Option<(usize, usize)> {
@@ -213,25 +216,10 @@
 -                self.finger += index + 1;
 -                if self.finger >= self.utf8_size() {
 -                    let found_char = self.finger - self.utf8_size();
--                    let matched = match self
--                        .haystack
--                        .as_bytes()
--                        .get(found_char..self.finger)
--                    {
--                        Some([_]) => true,
--                        Some([a, _]) => *a == self.utf8_encoded[0],
--                        Some([a, b, _]) => {
--                            *a == self.utf8_encoded[0] && *b == self.utf8_encoded[1]
+-                    if let Some(slice) = self.haystack.as_bytes().get(found_char..self.finger) {
+-                        if slice == &self.utf8_encoded[0..self.utf8_size()] {
+-                            return Some((found_char, self.finger));
 -                        }
--                        Some([a, b, c, _]) => {
--                            *a == self.utf8_encoded[0]
--                                && *b == self.utf8_encoded[1]
--                                && *c == self.utf8_encoded[2]
--                        }
--                        _ => false,
--                    };
--                    if matched {
--                        return Some((found_char, self.finger));
 -                    }
 -                }
 -            } else {
@@ -249,7 +237,7 @@
          }
      }
  
-@@ -513,51 +594,13 @@
+@@ -498,51 +594,13 @@
      }
      #[inline]
      fn next_match_back(&mut self) -> Option<(usize, usize)> {
@@ -308,7 +296,7 @@
          }
      }
  
-@@ -596,12 +639,7 @@
+@@ -581,12 +639,7 @@
  
      #[inline]
      fn is_contained_in(self, haystack: &str) -> bool {
@@ -322,26 +310,24 @@
      }
  
      #[inline]
-@@ -628,13 +666,11 @@
+@@ -612,7 +665,15 @@
+     where
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
-         let mut buffer = [0u8; 4];
--        let encoded = self.encode_utf8(&mut buffer).as_bytes();
--        if encoded.len() > haystack.len() {
--            return None;
--        }
--        let start = haystack.len() - encoded.len();
--        if haystack.as_bytes().get(start..) == Some(encoded) {
--            haystack.get(..start)
+-        self.encode_utf8(&mut [0u8; 4]).strip_suffix_of(haystack)
++        let mut buffer = [0u8; 4];
 +        let encoded = self.encode_utf8(&mut buffer);
 +        if rcgjs_str_ends_with(haystack, encoded) {
 +            let start = haystack.len() - encoded.len();
 +            // SAFETY: suffix was just verified to exist at a char boundary.
 +            unsafe { Some(haystack.get_unchecked(..start)) }
-         } else {
-             None
-         }
-@@ -1004,37 +1040,13 @@
++        } else {
++            None
++        }
+     }
+ 
+     #[inline]
+@@ -979,37 +1040,13 @@
      /// Checks whether the pattern matches at the front of the haystack.
      #[inline]
      fn is_prefix_of(self, haystack: &str) -> bool {
@@ -381,7 +367,7 @@
      }
  
      /// Removes the pattern from the front of haystack, if it matches.
-@@ -1042,7 +1054,7 @@
+@@ -1017,7 +1054,7 @@
      fn strip_prefix_of(self, haystack: &str) -> Option<&str> {
          if self.is_prefix_of(haystack) {
              // SAFETY: prefix was just verified to exist.
@@ -390,7 +376,7 @@
          } else {
              None
          }
-@@ -1054,7 +1066,7 @@
+@@ -1029,7 +1066,7 @@
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
@@ -399,7 +385,7 @@
      }
  
      /// Removes the pattern from the back of haystack, if it matches.
-@@ -1064,7 +1076,7 @@
+@@ -1039,7 +1076,7 @@
          Self::Searcher<'a>: ReverseSearcher<'a>,
      {
          if self.is_suffix_of(haystack) {
@@ -408,7 +394,7 @@
              // SAFETY: suffix was just verified to exist.
              unsafe { Some(haystack.get_unchecked(..i)) }
          } else {
-@@ -1203,21 +1215,18 @@
+@@ -1178,21 +1215,18 @@
                  }
              },
              StrSearcherImpl::TwoWay(ref mut searcher) => {
@@ -441,7 +427,7 @@
                  }
              }
          }
-@@ -1282,20 +1291,21 @@
+@@ -1257,20 +1291,21 @@
                  }
              },
              StrSearcherImpl::TwoWay(ref mut searcher) => {

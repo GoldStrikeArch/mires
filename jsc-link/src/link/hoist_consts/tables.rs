@@ -2505,7 +2505,6 @@ pub(super) fn compact_const_tables(
             continue;
         };
         if t_item.kind != ItemKind::Const
-            || t_item.order.is_some()
             || t_item.linkage.is_exported()
             || t_item.linkage.fixed_name().is_some()
             || !t_item.refs.is_empty()
@@ -2739,7 +2738,6 @@ pub(super) fn pool_small_slice_consts(
             continue;
         };
         if t_item.kind != ItemKind::Const
-            || t_item.order.is_some()
             || t_item.linkage.is_exported()
             || t_item.linkage.fixed_name().is_some()
             || !t_item.refs.is_empty()

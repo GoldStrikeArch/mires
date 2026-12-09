@@ -38,7 +38,6 @@ const ALL_SUITES = [
 ];
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
-  "release-balanced": "release-speed",
   release: "release-speed",
 };
 
@@ -206,7 +205,7 @@ function parseArgs(argv) {
 Options:
   --tier <fast|full>         Oracle tier (default: fast)
   --only <s1,s2,...>         Subset of suites: ${ALL_SUITES.join(",")}
-  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
+  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")}
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
   -v, --verbose              Stream full cargo-mires output
@@ -233,7 +232,7 @@ Options:
     const p = normalizeProfile(raw);
     if (!CANONICAL_PROFILES.includes(p)) {
       throw new Error(
-        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")}`,
       );
     }
     if (!selectedProfiles.includes(p)) {

@@ -4,6 +4,8 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
+# shellcheck source=sysroot-cache.sh
+source "$script_dir/sysroot-cache.sh"
 parser_root=$script_dir/es2018-parser
 parser=${ES2018_PARSER:-$parser_root/node_modules/acorn/dist/acorn.mjs}
 work=$root/build/es2018
@@ -18,6 +20,16 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
+jsc_select_mode "$root" || exit 2
+case "$(uname -s)" in
+Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
+*) dylib="$root/target/release/librustc_codegen_mires.so" ;;
+esac
+sysroot=$(jsc_resolve_sysroot "$root" "$jsc_target_name" "$dylib") || exit 1
+if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
+	JS_EXTRA_ARGS="$(jsc_sysroot_args)" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
+fi
+
 rm -rf "$work"
 mkdir -p "$work"
 
@@ -26,22 +38,22 @@ module=$work/bigint-module.js
 compact=$work/bigint-compact.js
 chunks=$work/chunks.js
 
-JS_EXTRA_ARGS='js-ecma-target=2018' "$script_dir/compile.sh" \
-	"$root/examples/tests/12_bigint.rs" "$script"
-JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-source-map=on' "$script_dir/compile.sh" \
-	"$root/examples/tests/12_bigint.rs" "$module"
-JS_EXTRA_ARGS='js-ecma-target=2018 js-minify=on' "$script_dir/compile.sh" \
-	"$root/examples/tests/12_bigint.rs" "$compact"
+JS_EXTRA_ARGS='js-ecma-target=2018' "$script_dir/compile_core.sh" \
+	"$script_dir/fixtures/es2018_bigint.rs" "$script"
+JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-source-map=on' "$script_dir/compile_core.sh" \
+	"$script_dir/fixtures/es2018_bigint.rs" "$module"
+JS_EXTRA_ARGS='js-ecma-target=2018 js-minify=on' "$script_dir/compile_core.sh" \
+	"$script_dir/fixtures/es2018_bigint.rs" "$compact"
 JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-chunk=a:__island_a js-chunk=b:__island_b js-chunk-shared=shared' \
-	"$script_dir/compile.sh" "$script_dir/fixtures/es2018_chunks.rs" "$chunks"
+	"$script_dir/compile_core.sh" "$script_dir/fixtures/es2018_chunks.rs" "$chunks"
 
 cat "$root/runtime/shim.js" "$script" "$script_dir/entry.js" | node - >"$work/script.actual"
-diff -u "$root/examples/tests/12_bigint.expected" "$work/script.actual"
+diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/script.actual"
 cat "$root/runtime/shim.js" "$compact" "$script_dir/entry.js" | node - >"$work/compact.actual"
-diff -u "$root/examples/tests/12_bigint.expected" "$work/compact.actual"
+diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/compact.actual"
 "$script_dir/run-esm.sh" "$module" es2018-bigint >"$work/module.actual"
-diff -u "$root/examples/tests/12_bigint.expected" "$work/module.actual"
-node "$script_dir/check-sourcemap.js" "$module" 12_bigint.rs >/dev/null
+diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/module.actual"
+node "$script_dir/check-sourcemap.js" "$module" es2018_bigint.rs >/dev/null
 "$script_dir/run-chunks.sh" "$chunks" es2018-chunks a:__island_a b:__island_b >"$work/chunks.actual"
 diff -u "$script_dir/fixtures/es2018_chunks.expected" "$work/chunks.actual"
 

@@ -1,5 +1,4 @@
 use std::{
-    env,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -9,29 +8,10 @@ pub use mires_config::{
     Profile, RuntimeMode, Sha256Hex,
 };
 
-use crate::{BuildError, Result};
-
 /// Environment variable overriding the Mires toolchain checkout or bundle root.
 pub const TOOLCHAIN_ROOT_ENV: &str = "MIRES_ROOT";
-/// Legacy alias for [`TOOLCHAIN_ROOT_ENV`].
-pub const SPIKE_ROOT_ENV: &str = TOOLCHAIN_ROOT_ENV;
-/// Environment variable selecting the build mode: unset (or `unwind`) is the default
-/// `-Cpanic=unwind` build, `abort` the `-Cpanic=abort` override.
-pub const PANIC_ENV: &str = "JSC_PANIC";
 /// Environment variable enabling automatic toolchain download in `cargo-mires`.
 pub const AUTO_INSTALL_ENV: &str = "MIRES_AUTO_INSTALL";
-
-/// Read the [`PanicMode`] selected by [`PANIC_ENV`] in this process's environment.
-///
-/// # Errors
-///
-/// Returns `Err` when [`PANIC_ENV`] is set to anything but `abort` or `unwind`.
-pub fn panic_mode_from_env() -> Result<PanicMode> {
-    let value = env::var(PANIC_ENV).ok();
-    PanicMode::parse_env(value.as_deref()).ok_or_else(|| BuildError::PanicMode {
-        value: value.unwrap_or_default(),
-    })
-}
 
 /// The parent directory of this package's manifest, which is the Mires checkout
 /// root when built directly from a local repository checkout.
@@ -42,7 +22,7 @@ pub(crate) fn checkout_root() -> PathBuf {
 
 /// The codegen backend dylib's file name on supported platforms.
 pub(crate) fn dylib_filename() -> Option<&'static str> {
-    mires_config::dylib_filename_for_os(env::consts::OS)
+    mires_config::dylib_filename_for_os(std::env::consts::OS)
 }
 
 /// Drop the environment Cargo set for this build script.
@@ -80,10 +60,7 @@ mod tests {
             assert_eq!(Profile::parse(name), Some(profile));
         }
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
-        assert_eq!(
-            Profile::parse("release-balanced"),
-            Some(Profile::ReleaseSpeed)
-        );
+        assert_eq!(Profile::parse("release-balanced"), None);
         assert_eq!(Profile::parse("report"), None);
         assert_eq!(Profile::parse("unknown"), None);
     }

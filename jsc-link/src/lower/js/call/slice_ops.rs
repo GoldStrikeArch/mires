@@ -995,7 +995,7 @@ mod tests {
                 byte_views: bv,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             let carriers = crate::opt::observed_carriers(&func);
@@ -1250,7 +1250,7 @@ mod tests {
                 byte_views: bv,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             let verified = func

@@ -367,7 +367,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: String::new(),
-            order: None,
+            synthesized: None,
             map: item_map(Vec::new()),
             dts: None,
             optimization: Default::default(),
@@ -485,7 +485,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
             linkage: Linkage::internal(),
             debug_path: String::new(),
             crate_name: String::new(),
-            order: None,
+            synthesized: None,
             map: item_map(Vec::new()),
             dts: None,
             optimization: Default::default(),
@@ -806,7 +806,6 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
             body,
             rcgjs_object::jir::origin::OriginTable::empty(rcgjs_object::jir::interns::StrId(0)),
             std::sync::Arc::new(interns.clone()),
-            rcgjs_object::opts::StrRepr::Bytes,
         );
         table.insert(
             name.clone(),
@@ -819,7 +818,7 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
                 linkage: Linkage::internal(),
                 debug_path: String::new(),
                 crate_name: String::new(),
-                order: None,
+                synthesized: None,
                 map: item_map(Vec::new()),
                 dts: None,
                 optimization: Default::default(),
@@ -1456,7 +1455,7 @@ fn make_link_item(name: &str, kind: ItemKind, js: &str) -> LinkItem {
         linkage: Linkage::internal(),
         debug_path: String::new(),
         crate_name: String::new(),
-        order: None,
+        synthesized: None,
         map: item_map(Vec::new()),
         dts: None,
         optimization: Default::default(),
@@ -2176,7 +2175,6 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
 fn collect_ascii_const_names_and_location_bstr_bytes_const() {
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        str_repr: rcgjs_object::opts::StrRepr::Bytes,
         ..crate::opts::LinkOpts::default()
     });
     let mut table = BTreeMap::new();
@@ -2193,7 +2191,7 @@ fn collect_ascii_const_names_and_location_bstr_bytes_const() {
                 linkage: Linkage::internal(),
                 crate_name: String::new(),
                 debug_path: String::new(),
-                order: None,
+                synthesized: None,
                 map: rcgjs_object::item::ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -2257,7 +2255,7 @@ fn collect_ascii_const_names_and_location_bstr_bytes_const() {
     let loc_expr = Expr::Object(vec![
         (
             "filename".to_owned(),
-            jsast::rt_call("str_bytes", vec![jsast::string("src/main.rs")]),
+            jsast::rt_call("bstr_bytes", vec![jsast::string("src/main.rs")]),
         ),
         ("line".to_owned(), Expr::Num(42.0)),
         ("col".to_owned(), Expr::Num(5.0)),
@@ -2820,7 +2818,7 @@ fn deduplicates_shared_location_filenames_into_single_fn_const() {
         Expr::Object(vec![
             (
                 "filename".to_owned(),
-                jsast::rt_call("str_bytes", vec![jsast::string(path)]),
+                jsast::rt_call("bstr_bytes", vec![jsast::string(path)]),
             ),
             ("line".to_owned(), Expr::Num(line)),
             ("col".to_owned(), Expr::Num(col)),
@@ -2838,7 +2836,6 @@ fn deduplicates_shared_location_filenames_into_single_fn_const() {
     );
     let opts = Opts::from_link(crate::opts::LinkOpts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        str_repr: rcgjs_object::opts::StrRepr::Bytes,
         ..crate::opts::LinkOpts::default()
     });
     let (table, lowered, defined, live, added) = test_run(opts, vec![("panic_sites", fn_sites)]);
@@ -3460,7 +3457,6 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
         }),
         rcgjs_object::jir::origin::OriginTable::empty(rcgjs_object::jir::interns::StrId(0)),
         std::sync::Arc::new(Interns::default()),
-        rcgjs_object::opts::StrRepr::Bytes,
     );
     add_item(
         "STATIC_MUT",

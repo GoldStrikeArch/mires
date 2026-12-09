@@ -20,20 +20,6 @@ use crate::opts::Opts;
 
 use super::SHIM_NAMESPACE;
 
-/// How a `#[track_caller]` `Location`'s filename field is represented on the Rust side of an
-/// export facade.
-#[derive(Clone, Copy)]
-enum LocationFilenameMode {
-    /// Default UTF-16 `str`: plain JS string unless `Location::filename` is `NonNull<str>`
-    /// (real `core`), which stores a `FatSlice` built by `__rt.str_bytes`.
-    Utf16,
-    /// `js-str=bytes`: `Uint8Array` (or `FatSlice` over `Uint8Array` when `filename` is
-    /// `NonNull<str>`).
-    Bytes,
-    /// Fat-slice `str`: always a `FatSlice` built by `__rt.str_bytes`.
-    FatSlice,
-}
-
 /// Resolved field keys and representation of `core::panic::Location`.
 struct PanicLocationKeys {
     file: String,
@@ -139,10 +125,7 @@ fn panic_location_field_keys(
 /// The emitted expression defaults omitted/`null` arguments to a synthetic `<host>:0:1` location
 /// and converts plain host string filenames into the target Rust representation while leaving
 /// already-converted Rust `Location` objects untouched.
-fn build_caller_location_arg(
-    keys: PanicLocationKeys,
-    mode: LocationFilenameMode,
-) -> (String, jsast::Expr) {
+fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrHostMode) -> (String, jsast::Expr) {
     let loc_param = "a_loc".to_owned();
     let loc_id = jsast::id(loc_param.clone());
     let file_member = jsast::member(loc_id.clone(), keys.file.clone());
@@ -168,17 +151,17 @@ fn build_caller_location_arg(
         )
     };
     let (default_file, wrapped_loc) = match (mode, keys.file_is_mut_str) {
-        (LocationFilenameMode::Bytes, true) => {
-            let default_file =
-                jsast::rt_call("bstr_bytes", vec![bstr::literal_for("<host>", true)]);
-            let converted_file = jsast::rt_call(
-                "bstr_bytes",
-                vec![jsast::rt_call("bstr_in", vec![file_member.clone()])],
-            );
+        (StrHostMode::Bytes, true) | (StrHostMode::FatSlice, _) => {
+            let default_file = bstr::ByteStrExpr::literal("<host>")
+                .into_fat_slice()
+                .into_expr();
+            let converted_file = bstr::HostStrExpr::from_host(file_member.clone())
+                .encode_to_fat_slice()
+                .into_expr();
             (default_file, wrap_string_field(converted_file, file_member))
         }
-        (LocationFilenameMode::Bytes, false) => {
-            let default_file = bstr::literal_for("<host>", true);
+        (StrHostMode::Bytes, false) => {
+            let default_file = bstr::ByteStrExpr::literal("<host>").into_expr();
             let loc_spec = jsast::object_of(vec![
                 ("k", jsast::string("o")),
                 (
@@ -189,12 +172,6 @@ fn build_caller_location_arg(
             let wrapped = jsast::rt_call("bstr_ref_in", vec![loc_id.clone(), loc_spec]);
             (default_file, wrapped)
         }
-        (LocationFilenameMode::FatSlice, _) | (LocationFilenameMode::Utf16, true) => {
-            let default_file = jsast::rt_call("str_bytes", vec![jsast::string("<host>")]);
-            let converted_file = jsast::rt_call("str_bytes", vec![file_member.clone()]);
-            (default_file, wrap_string_field(converted_file, file_member))
-        }
-        (LocationFilenameMode::Utf16, false) => (jsast::string("<host>"), loc_id.clone()),
     };
     let default_loc = jsast::object(vec![
         (keys.file, default_file),
@@ -223,12 +200,8 @@ pub(super) fn js_export_facades(
     opts: &Opts,
     fat_str: bool,
 ) -> Vec<(JsName, JsName)> {
-    let str_repr = crate::lower::StrWireRepr::from_opts_and_fat(opts, fat_str);
-    let loc_mode = match str_repr {
-        crate::lower::StrWireRepr::FatSlice => LocationFilenameMode::FatSlice,
-        crate::lower::StrWireRepr::Bytes => LocationFilenameMode::Bytes,
-        crate::lower::StrWireRepr::Utf16 => LocationFilenameMode::Utf16,
-    };
+    let str_repr = crate::lower::StrWireRepr::from_fat(fat_str);
+    let loc_mode = str_repr.host_mode();
     let mut recorder = MarshalRecorder::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
         .with_boundary_checks(opts.link.boundary_checks);
     let mut eligible = Vec::new();
@@ -356,7 +329,7 @@ pub(super) fn js_export_facades(
                 linkage: Linkage::internal(),
                 debug_path: format!("{helper_name} (js_export marshal helper)"),
                 crate_name: "generated".to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: Default::default(),
@@ -391,10 +364,7 @@ pub(super) fn byte_string_facades(
     opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
     let is_fat = mode == StrHostMode::FatSlice;
-    let loc_mode = match mode {
-        StrHostMode::FatSlice => LocationFilenameMode::FatSlice,
-        StrHostMode::Bytes => LocationFilenameMode::Bytes,
-    };
+    let loc_mode = mode;
     let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
     let mut facades = Vec::new();
     for name in reachable.iter() {
@@ -507,74 +477,10 @@ pub(super) fn byte_string_facades(
         if is_fat {
             "fat-str facade"
         } else {
-            "js-str=bytes facade"
+            "bstr facade"
         },
         opts,
     )
-}
-
-/// Under default UTF-16 `str` mode, exported `#[track_caller]` functions whose `Location` stores
-/// `filename: NonNull<str>` (real `core`) accept either a Rust `Location` (already carrying a
-/// `FatSlice` `filename`) or a host-constructed `{ filename: "...", line, col }` object (or
-/// omitted/`null` location). Wrap only those exported `#[track_caller]` entries so Rust-to-Rust
-/// calls stay zero-overhead and JS hosts keep passing plain string filenames.
-pub(super) fn track_caller_location_facades(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    reachable: &mut Vec<JsName>,
-    opts: &Opts,
-) -> Vec<(JsName, JsName)> {
-    let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
-    let mut facades = Vec::new();
-    for name in reachable.iter() {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if !item.linkage.is_exported() {
-            continue;
-        }
-        let s = name.as_str();
-        if s == "rust_begin_unwind" || s.ends_with("17rust_begin_unwind") {
-            continue;
-        }
-        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
-            continue;
-        };
-        let Some(fn_body) = body.as_fn() else {
-            continue;
-        };
-        let signature = &fn_body.signature;
-        if !signature.abi.caller_location
-            || signature.abi.spread.is_some()
-            || usize::from(signature.abi.parameters) != signature.arguments.len() + 1
-        {
-            continue;
-        }
-        let keys = panic_location_field_keys(
-            &interns.types,
-            interns,
-            Some(body),
-            &global_loc_defs,
-            &core_crate_ids,
-        );
-        if !keys.file_is_mut_str {
-            continue;
-        }
-        let inner = JsName::new(format!("{}$loc", name.as_str()));
-        if table.contains_key(&inner) {
-            continue;
-        }
-        let mut params: Vec<String> = (0..signature.arguments.len())
-            .map(|i| format!("a{i}"))
-            .collect();
-        let mut arguments: Vec<jsast::Expr> = params.iter().cloned().map(jsast::id).collect();
-        let (loc_param, loc_expr) = build_caller_location_arg(keys, LocationFilenameMode::Utf16);
-        params.push(loc_param);
-        arguments.push(loc_expr);
-        let call = jsast::call(jsast::id(inner.as_str().to_owned()), arguments);
-        let decl = jsast::function(name.as_str().to_owned(), params, vec![jsast::ret(call)]);
-        facades.push((name.clone(), inner, decl));
-    }
-    install_export_facades(table, reachable, facades, "track_caller facade", opts)
 }
 
 fn install_export_facades(
@@ -638,7 +544,7 @@ fn install_export_facades(
             linkage: body.linkage.clone(),
             debug_path: format!("{} ({label})", body.debug_path),
             crate_name: body.crate_name.clone(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: body.dts.take(),
             optimization: Default::default(),
@@ -652,25 +558,4 @@ fn install_export_facades(
         reachable.push(inner);
     }
     moved
-}
-
-/// `js-str=bytes`: no item the program prints may still call a UTF-16 `str` helper — a verbatim
-/// fragment the byte-string rewrite cannot see, or synthesized text that predates it.
-pub(super) fn refuse_hybrid_strings(
-    dcx: &Sink,
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-) {
-    for name in reachable {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if let Some(helper) = bstr::leftover_helper(&item.js) {
-            dcx.err(format!(
-                "rustc_codegen_js: `js-str=bytes`, but `{}` still calls the UTF-16 helper \
-                 `__rt.{helper}`",
-                name.as_str()
-            ));
-        }
-    }
 }

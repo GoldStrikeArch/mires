@@ -33,7 +33,7 @@ baseline=$(JS_EXTRA_ARGS='' key)
 # Single-sysroot invariant: all valid profiles and all link-only options share ONE cache key
 # because JIR-S object contents do not depend on optimization, minification, ECMA target, string
 # representation, or lane/report flags.
-for profile in dev release release-speed release-size release-balanced; do
+for profile in dev release release-fast fast-release release-speed release-size; do
 	[ "$(JS_EXTRA_ARGS="js-profile=$profile" key)" = "$baseline" ]
 done
 
@@ -49,46 +49,23 @@ for link_only in \
 	'js-minify=on' \
 	'js-ecma-target=2018' \
 	'js-ecma-target=latest' \
-	'js-cleanup=on' \
-	'js-cleanup=off' \
-	'js-jir=on' \
-	'js-lane=jir' \
 	'js-lane-sidecar=on' \
-	'js-lane-report=/tmp/lane.json' \
 	'js-jir-dump-conflicts=/tmp/c.json' \
 	'js-opt-weight-alloc=40' \
-	'js-str=bytes' \
 	'js-comments=off js-source-map=on js-modules=esm' \
-	'js-profile=release-speed js-minify=locals js-opt=off js-ecma-target=latest js-cleanup=off'; do
+	'js-profile=release-speed js-minify=locals js-opt=off js-ecma-target=latest'; do
 	[ "$(JS_EXTRA_ARGS="$link_only" key)" = "$baseline" ]
 done
 
-# `js-names` is the sole emit-affecting option and busts the cache, with whitespace normalization
-# and last-value-wins semantics.
-mangled=$(JS_EXTRA_ARGS='js-names=mangled' key)
-readable=$(JS_EXTRA_ARGS='js-names=readable' key)
-[ "$mangled" != "$baseline" ]
-[ "$readable" != "$mangled" ]
-
-reordered=$(JS_EXTRA_ARGS='  js-minify=on   js-names=mangled  js-opt=on ' key)
-[ "$mangled" = "$reordered" ]
-
-last_mangled=$(JS_EXTRA_ARGS='js-names=readable js-names=mangled' key)
-last_readable=$(JS_EXTRA_ARGS='js-names=mangled js-names=readable' key)
-[ "$last_mangled" = "$mangled" ]
-[ "$last_readable" = "$readable" ]
-
-selected=$(JSC_SYSROOT_ARGS='js-names=mangled' JS_EXTRA_ARGS='js-comments=off' key)
-[ "$selected" = "$mangled" ]
-selected_profile=$(JSC_SYSROOT_ARGS='js-profile=release-balanced js-opt=on' key)
+selected_profile=$(JSC_SYSROOT_ARGS='js-profile=release-speed js-opt=on' key)
 [ "$selected_profile" = "$baseline" ]
 
 # Unknown profiles keep a key of their own rather than quietly sharing the default sysroot.
 bad_profile=$(JS_EXTRA_ARGS='js-profile=bogus' key)
 [ "$bad_profile" != "$baseline" ]
-[ "$bad_profile" != "$mangled" ]
 removed_profile=$(JS_EXTRA_ARGS='js-profile=report' key)
 [ "$removed_profile" != "$baseline" ]
+[ "$(JS_EXTRA_ARGS='js-profile=release-balanced' key)" != "$baseline" ]
 
 opt_one=$(JS_EXTRA_ARGS='js-profile=release-speed' JSC_RUST_OPT_LEVEL=1 key)
 [ "$opt_one" != "$baseline" ]
@@ -121,20 +98,19 @@ rustc_b=$(FAKE_RUSTC_COMMIT=bbb JS_EXTRA_ARGS='' key)
 target_b=$(JSC_TARGET=test-target JS_EXTRA_ARGS='' key)
 [ "$target_b" != "$baseline" ]
 
-path=$(JS_EXTRA_ARGS='js-names=mangled' \
+path=$(JSC_RUST_OPT_LEVEL=1 JS_EXTRA_ARGS='' \
 	jsc_sysroot_path "$work/root" wasm32-unknown-unknown "$work/root/target/release/backend")
-[ "$path" = "$work/root/build/sysroots/$mangled" ]
+[ "$path" = "$work/root/build/sysroots/$opt_one" ]
 
 resolve_sysroot() {
 	jsc_resolve_sysroot "$work/root" wasm32-unknown-unknown "$work/root/target/release/backend"
 }
 mkdir -p "$path/lib/rustlib/wasm32-unknown-unknown/lib"
-[ "$(JS_EXTRA_ARGS='js-names=mangled' resolve_sysroot)" = "$path" ]
+[ "$(JSC_RUST_OPT_LEVEL=1 JS_EXTRA_ARGS='' resolve_sysroot)" = "$path" ]
 [ ! -e "$work/root/build/sysroot" ]
 mkdir -p "$work/root/build/sysroot/lib/rustlib/wasm32-unknown-unknown/lib"
 [ "$(JS_EXTRA_ARGS='' resolve_sysroot)" = "$work/root/build/sysroot" ]
 [ "$(JS_EXTRA_ARGS='js-opt=on js-profile=release-speed' resolve_sysroot)" = "$work/root/build/sysroot" ]
-[ "$(JS_EXTRA_ARGS='js-names=mangled' resolve_sysroot)" != "$work/root/build/sysroot" ]
 [ "$(JS_EXTRA_ARGS='' JSC_RUST_OPT_LEVEL=1 resolve_sysroot)" != "$work/root/build/sysroot" ]
 mv "$work/root/build/sysroot" "$work/root/build/old-default"
 ln -s "$path" "$work/root/build/sysroot"
@@ -168,8 +144,8 @@ printf 'sysroot cache key checks passed\n'
 
 # The unwind build mode (unset or `JSC_PANIC=unwind`, the default) is keyed apart from every
 # abort sysroot (`JSC_PANIC=abort`): its panic strategy, its target and the target spec's content
-# join the key. All valid profiles and link-only flags share one unwind sysroot, while `js-names`
-# and unknown profiles still bust it. `abort` is the opt-in override, and anything else is refused.
+# join the key. All valid profiles and link-only flags share one unwind sysroot, while unknown
+# profiles still bust it. `abort` is the opt-in override, and anything else is refused.
 unset JSC_PANIC
 mkdir -p "$work/root/targets"
 printf 'spec-a' >"$work/root/targets/mires32-unwind.json"
@@ -179,19 +155,15 @@ unwind=$(JS_EXTRA_ARGS='' unwind_key)
 [ "$unwind" = "$(JSC_PANIC=unwind JS_EXTRA_ARGS='' unwind_key)" ]
 [ "$unwind" != "$baseline" ]
 [ "$unwind" != "$(JSC_PANIC=unwind JS_EXTRA_ARGS='' key)" ]
-for profile in dev release release-speed release-size release-balanced; do
+for profile in dev release release-fast fast-release release-speed release-size; do
 	[ "$(JS_EXTRA_ARGS="js-profile=$profile" unwind_key)" = "$unwind" ]
 done
-[ "$(JS_EXTRA_ARGS='js-opt=on js-minify=on js-cleanup=on' unwind_key)" = "$unwind" ]
-[ "$(JS_EXTRA_ARGS='js-names=mangled' unwind_key)" != "$unwind" ]
+[ "$(JS_EXTRA_ARGS='js-opt=on js-minify=on' unwind_key)" = "$unwind" ]
 [ "$(JS_EXTRA_ARGS='js-profile=bogus' unwind_key)" != "$unwind" ]
-[ "$(JS_EXTRA_ARGS='js-profile=release-balanced js-cleanup=on' jsc_sysroot_args)" = '' ]
-[ "$(JSC_PANIC=unwind JS_EXTRA_ARGS='js-profile=release-balanced js-cleanup=on' jsc_sysroot_args)" = '' ]
-[ "$(JSC_SYSROOT_ARGS='js-cleanup=on' JS_EXTRA_ARGS='js-opt=on' jsc_sysroot_args)" = '' ]
+[ "$(JS_EXTRA_ARGS='js-profile=release-speed' jsc_sysroot_args)" = '' ]
+[ "$(JSC_PANIC=unwind JS_EXTRA_ARGS='js-profile=release-speed' jsc_sysroot_args)" = '' ]
 [ "$(JS_EXTRA_ARGS='' jsc_sysroot_args)" = '' ]
-[ "$(JS_EXTRA_ARGS='js-profile=release-speed js-names=mangled' jsc_sysroot_args)" = 'js-names=mangled' ]
-[ "$(jsc_mode_backend_args 'js-profile=release-balanced js-lane=jir')" = \
-	'js-profile=release-balanced js-lane=jir js-cleanup=off' ]
+[ "$(jsc_mode_backend_args 'js-profile=release-speed')" = 'js-profile=release-speed' ]
 [ "$(JSC_PANIC=abort jsc_mode_backend_args '  js-opt=on ')" = '  js-opt=on ' ]
 printf 'spec-b' >"$work/root/targets/mires32-unwind.json"
 [ "$(JS_EXTRA_ARGS='' unwind_key)" != "$unwind" ]

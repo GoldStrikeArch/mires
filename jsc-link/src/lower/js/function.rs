@@ -112,12 +112,8 @@ pub(crate) fn lower_func_with_erased_targets<S>(
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan(func, input.origins, input.table, input.interns, input.opts)
     });
-    let force_dispatch = matches!(
-        input.opts.link.structure,
-        crate::opts::Structure::Trampoline
-    );
     let structured = crate::profile::time("lower.structure", || {
-        crate::lower::structure::structure(func, &plan, input.table, force_dispatch)
+        crate::lower::structure::structure(func, &plan, input.table)
     })?;
     crate::profile::time("lower.js_emit", || {
         lower_with_pass_plans_and_erased_targets(
@@ -783,7 +779,7 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             },
         );
     }
-    if input.opts.link.queue && !lowered_body.declarations.is_empty() {
+    if !lowered_body.declarations.is_empty() {
         retain_used_declarations(&mut lowered_body.declarations, &lowered_body.body);
     }
 }
@@ -1423,7 +1419,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
 /// Returns `Some(false)` for bare `&str` or `Some(true)` for NativeString (`alloc::string::String`
 /// when `native_string_enabled`) under `js-str=bytes` (`!fat_str`), where every JS string code
 /// unit is an unsigned UTF-8 byte so direct `<` comparison is 100% spec-identical to Rust
-/// `Ord::lt`. Rejects `StrRepr::Utf16`, `fat_str`, and transparent newtypes over `&str`, `str`, or
+/// `Ord::lt`. Rejects `fat_str` and transparent newtypes over `&str`, `str`, or
 /// `String` (which may define custom `Ord`).
 fn str_slice_sort_kind(
     input: &LowerInput<'_>,
@@ -1676,14 +1672,12 @@ fn finish(
                 decl,
                 input.opts.optimizer_mode(),
                 input.opts.link.ecma_target,
-                input.opts.link.str_repr,
                 speed_priority,
             ),
             LoweringPhase::CostTrial { .. } => mires_jsast::sroa::optimize_jir_for_probe_tracked(
                 decl,
                 input.opts.optimizer_mode(),
                 input.opts.link.ecma_target,
-                input.opts.link.str_repr,
                 speed_priority,
             ),
             LoweringPhase::InlineSizingProbe => {
@@ -1691,7 +1685,6 @@ fn finish(
                     decl,
                     input.opts.optimizer_mode(),
                     input.opts.link.ecma_target,
-                    input.opts.link.str_repr,
                     speed_priority,
                 )
             }
@@ -2141,7 +2134,7 @@ mod tests {
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: None,
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
@@ -2366,7 +2359,6 @@ mod tests {
     )]
     fn slice_sort_dispatches_specialized_val_ind_and_str_helpers() {
         use rcgjs_object::jir::types::RepresentationCandidate;
-        use rcgjs_object::opts::StrRepr;
 
         const UNIT: TypeId = TypeId(1);
         const ELEM: TypeId = TypeId(2);
@@ -2393,7 +2385,6 @@ mod tests {
         };
 
         struct CaseCfg {
-            str_repr: StrRepr,
             fat_str: bool,
             native_string: bool,
             custom_closure: bool,
@@ -2600,10 +2591,7 @@ mod tests {
                 blocks: IndexVec::new(),
                 semantic: BodySemantic::Standard(StandardOperation::SliceSort),
             });
-            let opts = Opts::from_link(crate::opts::LinkOpts {
-                str_repr: cfg.str_repr,
-                ..crate::opts::LinkOpts::default()
-            });
+            let opts = Opts::default();
             let mut heap_plan = crate::analysis::heap::DEFAULT_HEAP_PLAN.clone();
             heap_plan.native_string_enabled = cfg.native_string;
             let drop_glue = DropGlueIndex::default();
@@ -2628,7 +2616,7 @@ mod tests {
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: Some(&heap_plan),
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts_and_fat(&opts, cfg.fat_str),
+                str_repr: crate::lower::StrWireRepr::from_fat(cfg.fat_str),
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
@@ -2673,7 +2661,6 @@ mod tests {
         let js_ind = run_case(
             string_desc(RepresentationCandidate::None),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: true,
                 custom_closure: false,
@@ -2688,7 +2675,6 @@ mod tests {
         let js_str = run_case(
             ref_str_desc(STR_TY),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: false,
                 custom_closure: false,
@@ -2703,7 +2689,6 @@ mod tests {
         let js_nstr = run_case(
             string_desc(RepresentationCandidate::String),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: true,
                 custom_closure: false,
@@ -2718,7 +2703,6 @@ mod tests {
         let js_fat = run_case(
             ref_str_desc(STR_TY),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: true,
                 native_string: false,
                 custom_closure: false,
@@ -2729,26 +2713,10 @@ mod tests {
             "fat_str &str must fall back to slice_sort_val:\n{js_fat}"
         );
 
-        // 5. Negative: `&str` with StrRepr::Utf16 must NOT use slice_sort_str (UTF-16 != UTF-8 order).
-        let js_utf16 = run_case(
-            ref_str_desc(STR_TY),
-            CaseCfg {
-                str_repr: StrRepr::Utf16,
-                fat_str: false,
-                native_string: false,
-                custom_closure: false,
-            },
-        );
-        assert!(
-            js_utf16.contains("__rt.slice_sort_val(") && !js_utf16.contains("slice_sort_str"),
-            "Utf16 &str must fall back to slice_sort_val:\n{js_utf16}"
-        );
-
-        // 6. Negative: `String` with native_string_enabled=false must use slice_sort_ind.
+        // 5. Negative: `String` with native_string_enabled=false must use slice_sort_ind.
         let js_non_native = run_case(
             string_desc(RepresentationCandidate::String),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: false,
                 custom_closure: false,
@@ -2764,7 +2732,6 @@ mod tests {
         let js_wrap_str = run_case(
             ref_str_desc(WRAP_STR_TY),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: true,
                 custom_closure: false,
@@ -2785,7 +2752,6 @@ mod tests {
         let js_wrap_string = run_case(
             wrap_string,
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: true,
                 custom_closure: false,
@@ -2801,7 +2767,6 @@ mod tests {
         let js_custom = run_case(
             ref_str_desc(STR_TY),
             CaseCfg {
-                str_repr: StrRepr::Bytes,
                 fat_str: false,
                 native_string: true,
                 custom_closure: true,
@@ -3003,7 +2968,7 @@ mod tests {
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: None,
                 nested_clone: NestedClone::default(),
-                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+                str_repr: crate::lower::StrWireRepr::Bytes,
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)

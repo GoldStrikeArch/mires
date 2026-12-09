@@ -3,12 +3,15 @@
 use crate::borrow::{Borrow, Cow, ToOwned};
 use crate::boxed::Box;
 use crate::cmp::Ordering;
+use crate::collections::TryReserveError;
 use crate::convert::Infallible;
 use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::ops::{Deref, DerefMut};
+use crate::rc::Rc;
 use crate::str::FromStr;
 use crate::string::String;
+use crate::sync::Arc;
 
 /// Borrowed reference to an OS string (UTF-8-backed on JS targets).
 #[repr(transparent)]
@@ -235,10 +238,35 @@ impl OsString {
         self.inner.reserve_exact(additional);
     }
 
+    /// Tries to reserve capacity for at least `additional` more bytes.
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+
+    /// Tries to reserve the minimum capacity for at least `additional` more bytes.
+    #[inline]
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+
     /// Shrinks the capacity of the `OsString` to match its length.
     #[inline]
     pub fn shrink_to_fit(&mut self) {
         self.inner.shrink_to_fit();
+    }
+
+    /// Shrinks the capacity of the `OsString` with a lower bound.
+    #[inline]
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity);
+    }
+
+    /// Consumes and leaks the `OsString`, returning a mutable reference to its contents.
+    #[must_use]
+    #[inline]
+    pub fn leak<'a>(self) -> &'a mut OsStr {
+        Box::leak(self.into_boxed_os_str())
     }
 
     /// Consumes the `OsString` and returns the underlying bytes.
@@ -420,19 +448,43 @@ impl PartialEq<&str> for OsString {
     }
 }
 
-impl PartialEq<OsStr> for OsString {
-    #[inline]
-    fn eq(&self, other: &OsStr) -> bool {
-        self.as_os_str() == other
-    }
+macro_rules! impl_cmp {
+    ($lhs:ty, $rhs:ty) => {
+        impl PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <OsStr as PartialEq>::eq(self, other)
+            }
+        }
+
+        impl PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <OsStr as PartialEq>::eq(self, other)
+            }
+        }
+
+        impl PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <OsStr as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+
+        impl PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <OsStr as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+    };
 }
 
-impl PartialEq<&OsStr> for OsString {
-    #[inline]
-    fn eq(&self, other: &&OsStr) -> bool {
-        self.as_os_str() == *other
-    }
-}
+impl_cmp!(OsString, OsStr);
+impl_cmp!(OsString, &OsStr);
+impl_cmp!(Cow<'_, OsStr>, OsStr);
+impl_cmp!(Cow<'_, OsStr>, &OsStr);
+impl_cmp!(Cow<'_, OsStr>, OsString);
 
 impl<P: AsRef<OsStr>> Extend<P> for OsString {
     fn extend<T: IntoIterator<Item = P>>(&mut self, iter: T) {
@@ -504,5 +556,79 @@ impl Default for Box<OsStr> {
     #[inline]
     fn default() -> Box<OsStr> {
         OsString::new().into_boxed_os_str()
+    }
+}
+
+impl From<&OsStr> for Arc<OsStr> {
+    #[inline]
+    fn from(s: &OsStr) -> Arc<OsStr> {
+        let arc: Arc<str> = Arc::from(&s.inner);
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`.
+        unsafe { Arc::from_raw(Arc::into_raw(arc) as *const OsStr) }
+    }
+}
+
+impl From<&mut OsStr> for Arc<OsStr> {
+    #[inline]
+    fn from(s: &mut OsStr) -> Arc<OsStr> {
+        Arc::from(&*s)
+    }
+}
+
+impl From<OsString> for Arc<OsStr> {
+    #[inline]
+    fn from(s: OsString) -> Arc<OsStr> {
+        Arc::from(s.as_os_str())
+    }
+}
+
+impl From<&OsStr> for Rc<OsStr> {
+    #[inline]
+    fn from(s: &OsStr) -> Rc<OsStr> {
+        let rc: Rc<str> = Rc::from(&s.inner);
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `str`.
+        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const OsStr) }
+    }
+}
+
+impl From<&mut OsStr> for Rc<OsStr> {
+    #[inline]
+    fn from(s: &mut OsStr) -> Rc<OsStr> {
+        Rc::from(&*s)
+    }
+}
+
+impl From<OsString> for Rc<OsStr> {
+    #[inline]
+    fn from(s: OsString) -> Rc<OsStr> {
+        Rc::from(s.as_os_str())
+    }
+}
+
+impl<'a> From<&'a OsStr> for Cow<'a, OsStr> {
+    #[inline]
+    fn from(s: &'a OsStr) -> Cow<'a, OsStr> {
+        Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<OsString> for Cow<'a, OsStr> {
+    #[inline]
+    fn from(s: OsString) -> Cow<'a, OsStr> {
+        Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a OsString> for Cow<'a, OsStr> {
+    #[inline]
+    fn from(s: &'a OsString) -> Cow<'a, OsStr> {
+        Cow::Borrowed(s.as_os_str())
+    }
+}
+
+impl<'a> From<Cow<'a, OsStr>> for OsString {
+    #[inline]
+    fn from(s: Cow<'a, OsStr>) -> OsString {
+        s.into_owned()
     }
 }

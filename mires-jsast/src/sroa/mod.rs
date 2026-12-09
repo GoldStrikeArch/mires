@@ -32,7 +32,7 @@ mod tests;
 use std::ops::ControlFlow;
 
 use crate::jsast::{self, try_walk_expr, try_walk_stmt, AssignTarget, Expr, Stmt, TryVisit};
-use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
+use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
 
 use self::alias::{forward_stable_aliases_in_place, rewrite_stmt, FreshAllocations};
 use self::analyze::TryCatchOpaqueCache;
@@ -55,10 +55,9 @@ pub fn optimize_jir_for_speed_tracked(
     decl: Stmt,
     mode: OptimizerMode,
     target: EcmaTarget,
-    str_repr: StrRepr,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_mode(decl, mode, target, str_repr, speed_priority, SroaMode::Full)
+    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::Full)
 }
 
 /// Fast single-round SROA variant for throwaway cost-pricing probes (`!final_lowering`): skips
@@ -68,17 +67,9 @@ pub fn optimize_jir_for_probe_tracked(
     decl: Stmt,
     mode: OptimizerMode,
     target: EcmaTarget,
-    str_repr: StrRepr,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_mode(
-        decl,
-        mode,
-        target,
-        str_repr,
-        speed_priority,
-        SroaMode::Probe,
-    )
+    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::Probe)
 }
 
 /// Ultra-lightweight single-round SROA variant for throwaway inline-sizing probes: skips AST
@@ -88,17 +79,9 @@ pub fn optimize_jir_for_inline_probe_tracked(
     decl: Stmt,
     mode: OptimizerMode,
     target: EcmaTarget,
-    str_repr: StrRepr,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_mode(
-        decl,
-        mode,
-        target,
-        str_repr,
-        speed_priority,
-        SroaMode::InlineProbe,
-    )
+    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::InlineProbe)
 }
 
 const INLINE_PROBE_MAX_SPLIT_LANES: usize = 4;
@@ -360,7 +343,6 @@ fn optimize_jir_with_mode(
     decl: Stmt,
     mode: OptimizerMode,
     target: EcmaTarget,
-    str_repr: StrRepr,
     speed_priority: bool,
     sroa_mode: SroaMode,
 ) -> (Stmt, bool) {
@@ -387,7 +369,6 @@ fn optimize_jir_with_mode(
         let alias_outcome = forward_stable_aliases_in_place(
             &mut rewritten,
             target,
-            str_repr,
             sroa_mode.allow_copy_components(),
             &mut try_cache,
             &mut snapshot,
@@ -425,7 +406,7 @@ fn optimize_jir_with_mode(
         }
         let (start_cost, cur_best_cost, saved_decl) = match (best, snapshot) {
             (BestState::Initial, SnapshotSink::Captured(prev)) => {
-                let cost = sroa_cost(&prev, target, str_repr);
+                let cost = sroa_cost(&prev, target);
                 (cost, cost, prev)
             }
             (BestState::CurrentBest { start, best }, SnapshotSink::Captured(prev)) => {
@@ -437,7 +418,7 @@ fn optimize_jir_with_mode(
                 break;
             }
         };
-        let next_cost = sroa_cost(&rewritten, target, str_repr);
+        let next_cost = sroa_cost(&rewritten, target);
         if is_better_sroa_cost(next_cost, cur_best_cost, start_cost, speed_priority) {
             best = BestState::CurrentBest {
                 start: start_cost,
@@ -485,30 +466,30 @@ struct SroaCost {
     in_loop: u64,
 }
 
-fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget) -> u64 {
     crate::minify::shorten_locals_for_measurement(&mut decl);
-    jsast::decl_compact_len_with_str_repr(&decl, target, str_repr) as u64
+    jsast::decl_compact_len(&decl, target) as u64
 }
 
-pub(super) fn sroa_compact_len_consumed(decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+pub(super) fn sroa_compact_len_consumed(decl: Stmt, target: EcmaTarget) -> u64 {
     if let Some(delta) = crate::minify::shorten_locals_len_delta(&decl, target) {
-        let raw_len = jsast::decl_compact_len_with_str_repr(&decl, target, str_repr) as isize;
+        let raw_len = jsast::decl_compact_len(&decl, target) as isize;
         return (raw_len + delta).max(0) as u64;
     }
-    sroa_compact_len_owned(decl, target, str_repr)
+    sroa_compact_len_owned(decl, target)
 }
 
-pub(super) fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+pub(super) fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget) -> u64 {
     if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
-        let raw_len = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
+        let raw_len = jsast::decl_compact_len(decl, target) as isize;
         return (raw_len + delta).max(0) as u64;
     }
-    sroa_compact_len_owned(decl.clone(), target, str_repr)
+    sroa_compact_len_owned(decl.clone(), target)
 }
 
-fn sroa_cost(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> SroaCost {
+fn sroa_cost(decl: &Stmt, target: EcmaTarget) -> SroaCost {
     SroaCost {
-        compact: sroa_compact_len_ref(decl, target, str_repr),
+        compact: sroa_compact_len_ref(decl, target),
         in_loop: FreshAllocations::of(decl).in_loop,
     }
 }

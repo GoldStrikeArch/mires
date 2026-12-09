@@ -1,23 +1,12 @@
 #!/usr/bin/env bash
 #
-# Builds the backend, compiles every test to JavaScript, runs it under node and
-# diffs stdout against the matching .expected file.
+# Builds the backend, compiles every test in `examples/core-tests/` to
+# JavaScript against the real `core` sysroot, runs it under node, and diffs
+# stdout against the matching .expected file.
 #
 #   scripts/test.sh                  # run every test
-#   scripts/test.sh --require-core   # explicitly require core (the default)
-#   REQUIRE_CORE=0 scripts/test.sh   # explicitly allow missing core prerequisites
+#   scripts/test.sh --require-core   # explicit (always required)
 #   scripts/test.sh 03_structs       # run one test (name, file name or path)
-#
-# Two suites run, in this order:
-#
-#   examples/tests/       `#![no_core]` crates against examples/mini_core.rs,
-#                         compiled with scripts/compile.sh (single crate,
-#                         `--emit=obj`).
-#   examples/core-tests/  `#![no_std]` crates against the REAL `core`, compiled
-#                         with scripts/compile_core.sh against the sysroot that
-#                         scripts/build_sysroot.sh builds for the selected options.
-#                         Missing prerequisites fail unless REQUIRE_CORE=0 explicitly
-#                         allows a partial suite. A named core test always requires core.
 #
 # A core test may also name `mires_js`, the host collections crate, which this
 # script builds through the backend into an rlib and offers to every one of them
@@ -28,20 +17,11 @@
 # Per test companion files, all optional except the first:
 #
 #   NN.expected     exact expected stdout (required for a normal test)
-#   NN.jir.maxbytes a byte budget that replaces NN.maxbytes when $JS_EXTRA_ARGS
-#                   asks for `js-lane=jir`, for a fixture whose size the JIR
-#                   lowering moves. Absent for nearly every fixture, and that is
-#                   the interesting case: the lane is held to the baseline's
-#                   budget unless somebody wrote down why it may not be.
 #   NN.maxbytes     a byte budget for the emitted .js; catches size regressions
 #                   from a lost dead-code elimination. Defaults to
-#                   $DEFAULT_MAXBYTES below. NOT enforced when $JS_EXTRA_ARGS
-#                   asks for `js-line-comments`, `js-source-map` or `js-minify`:
-#                   the first two add output whose whole point is to be there
-#                   and the third removes output on purpose, the budgets are
-#                   baselined against the default mode, and a budget that has to
-#                   be moved to fit another mode stops catching the regressions
-#                   it exists for. Sizes are still reported.
+#                   $DEFAULT_CORE_MAXBYTES below. NOT enforced when $JS_EXTRA_ARGS
+#                   asks for `js-source-map` or `js-minify` or under unwind mode.
+#                   Sizes are still reported.
 #   NN.absent       one grep -F pattern per line; none may appear in the .js.
 #                   This is how a "the dead item is really gone" test is written.
 #   NN.expect_fail  marks a test that MUST fail to compile; every non-empty line
@@ -49,32 +29,25 @@
 #                   test is never run under node and has no .expected.
 #   NN.expect_abort marks a test that MUST compile, print its .expected and then
 #                   exit non-zero: a panic that reaches the `#[panic_handler]`.
-#                   A clean exit is a failure. (core suite only)
+#                   A clean exit is a failure.
 #   NN.unwind_only  marks a test that requires `-Cpanic=unwind` (e.g. Drop guards
 #                   running across core panics via patches/unwind/*). Skipped when
-#                   `JSC_PANIC=abort`. (core suite only)
+#                   `JSC_PANIC=abort`.
 #   NN.no_bigint    the program runs a second time on an engine without `BigInt`:
 #                   the global is deleted before anything loads. Its stdout must be
 #                   this file's lines up to an optional last line `-- throws [<text>]`;
 #                   with that line the run must exit non-zero, with <text> in its
 #                   stderr when a text is given; without it the run must exit 0.
-#                   Only for ES2018 output (`js-ecma-target=2018`, what the release
-#                   profiles select): an engine without `BigInt` cannot parse the
-#                   `123n` the default target prints. (core suite only)
+#                   Only for ES2018 output (`js-ecma-target=2018`).
 #   NN.late_bigint  the same, except that after the program has loaded and before
 #                   its entry runs the host defines `globalThis.BigInt = Number`, a
 #                   stand-in whose zero-argument call returns instead of throwing.
-#                   Script mode only: an ES module program and its entry load as one
-#                   module graph, with no point in between. (core suite only)
+#                   Script mode only.
 #
 # With `JS_EXTRA_ARGS='js-modules=esm'` every program is an ES module, so it runs
 # through scripts/run-esm.sh instead of the concatenation above: the shim is
 # imported rather than prepended, and `rust_entry` is imported by name rather than
 # called out of the surrounding scope. Nothing else about the run changes.
-#
-# $PENDING below names the tests that are known to fail because the feature they
-# cover has not landed yet. They are reported as PENDING and do not fail the
-# suite. Delete a name from the list in the same change that makes it pass.
 
 set -uo pipefail
 
@@ -105,7 +78,6 @@ esac
 : "${RCGJS_WITNESS_CHECK:=1}"
 export RCGJS_WITNESS_CHECK
 
-tests_dir="$root/examples/tests"
 core_dir="$root/examples/core-tests"
 build_dir="$root/build"
 # Logs and captured output live beside, not inside, the directory rustc emits
@@ -114,26 +86,8 @@ log_dir="$build_dir/logs"
 shim="$root/runtime/shim.js"
 entry="$script_dir/entry.js"
 
-# Nothing is pending: every test in both suites is expected to pass.
+# Nothing is pending: every test is expected to pass.
 PENDING=""
-
-# The lane the caller asked for, which decides one thing here: which byte budget applies. The JIR
-# lane prints an item from its JIR-S body rather than from v1's text, so a fixture whose size moves
-# may carry `NN.jir.maxbytes` beside `NN.maxbytes`; without one the baseline budget is enforced, so
-# a lane that quietly grew a fixture is still a failure.
-lane_suffix=""
-case " ${JS_EXTRA_ARGS:-} " in
-*" js-lane=jir "*) lane_suffix=".jir" ;;
-esac
-
-# budget_file <directory> <name>: the budget a fixture is held to on this lane.
-budget_file() {
-	if [ -n "$lane_suffix" ] && [ -f "$1/$2$lane_suffix.maxbytes" ]; then
-		printf '%s' "$1/$2$lane_suffix.maxbytes"
-	else
-		printf '%s' "$1/$2.maxbytes"
-	fi
-}
 
 # How a compiled program is run, which is the one thing `js-modules` decides here.
 case " ${JS_EXTRA_ARGS:-} " in
@@ -151,13 +105,13 @@ run_program() {
 }
 
 # The ECMAScript target the programs are printed for, which decides whether NN.no_bigint applies:
-# a release profile selects 2018, and an explicit `js-ecma-target=` overrides a profile wherever it
+# release-size selects 2018, and an explicit `js-ecma-target=` overrides a profile wherever it
 # is written (the backend expands a profile in front of the explicit options).
 ecma_target=latest
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in
 	js-profile=release-size) ecma_target=2018 ;;
-	js-profile=dev | js-profile=release | js-profile=release-speed | js-profile=release-balanced)
+	js-profile=dev | js-profile=release | js-profile=release-speed | js-profile=fast-release)
 		ecma_target=latest
 		;;
 	esac
@@ -215,7 +169,7 @@ check_without_bigint() {
 # the .maxbytes note in the header.
 enforce_budgets=1
 case " ${JS_EXTRA_ARGS:-} " in
-*js-line-comments* | *js-source-map* | *js-minify* | *js-structure=trampoline* | *js-queue=off*) enforce_budgets=0 ;;
+*js-source-map* | *js-minify*) enforce_budgets=0 ;;
 esac
 if [ "$jsc_panic_mode" = unwind ]; then
 	enforce_budgets=0
@@ -224,12 +178,8 @@ elif [ "$enforce_budgets" -eq 0 ]; then
 	echo "note: byte budgets are not enforced under JS_EXTRA_ARGS='${JS_EXTRA_ARGS:-}'"
 fi
 
-# Generous enough that no current test is near it, tight enough that losing
-# dead-code elimination (which alone costs ~60 KB per test) fails the suite.
-DEFAULT_MAXBYTES=24576
-
-# A core test carries whatever slice of the real `core` it reaches, so the
-# default is looser; each test pins its own budget in NN.maxbytes anyway.
+# A core test carries whatever slice of the real `core` it reaches; each test pins
+# its own budget in NN.maxbytes when tighter bounds matter.
 DEFAULT_CORE_MAXBYTES=131072
 
 mkdir -p "$build_dir" "$log_dir"
@@ -257,31 +207,23 @@ all_core_sources() {
 }
 
 selected=${1:-}
-sources=""
 core_sources=""
 if [ -n "$selected" ]; then
 	name=$(basename -- "$selected")
 	name=${name%.rs}
-	if [ -f "$tests_dir/$name.rs" ]; then
-		sources=$tests_dir/$name.rs
-	elif [ -f "$core_dir/$name.rs" ] && [ "$name" != prelude ]; then
+	if [ -f "$core_dir/$name.rs" ] && [ "$name" != prelude ]; then
 		core_sources=$core_dir/$name.rs
 		require_core=1
 	else
 		echo "test.sh: no such test: $name" >&2
 		echo "test.sh: available:" >&2
-		{ ls "$tests_dir"/*.rs 2>/dev/null; all_core_sources; } | while read -r f; do
+		all_core_sources | while read -r f; do
 			echo "  $(basename -- "${f%.rs}")" >&2
 		done
 		exit 2
 	fi
 else
-	sources=$(ls "$tests_dir"/*.rs 2>/dev/null | sort)
 	core_sources=$(all_core_sources)
-	if [ -z "$sources" ]; then
-		echo "test.sh: no tests found in $tests_dir" >&2
-		exit 1
-	fi
 	if [ "$require_core" = 1 ] && [ -z "$core_sources" ]; then
 		echo "test.sh: no core tests found in $core_dir" >&2
 		exit 1
@@ -306,125 +248,6 @@ record() {
 	fi
 	results="$results$1 $result $3"$'\n'
 }
-
-for src in $sources; do
-	name=$(basename -- "${src%.rs}")
-	out="$build_dir/$name.js"
-	expected="$tests_dir/$name.expected"
-	expect_fail="$tests_dir/$name.expect_fail"
-	maxbytes_file=$(budget_file "$tests_dir" "$name")
-	absent="$tests_dir/$name.absent"
-	actual="$log_dir/$name.actual"
-	compile_log="$log_dir/$name.compile.log"
-	run_log="$log_dir/$name.run.log"
-	diff_log="$log_dir/$name.diff"
-	total=$((total + 1))
-
-	echo "==> $name"
-
-	# ---------------------------------------------------------------------
-	# Expected-failure tests: the compiler has to reject this, and say why.
-	# ---------------------------------------------------------------------
-	if [ -f "$expect_fail" ]; then
-		if "$script_dir/compile.sh" "$src" "$out" >"$compile_log" 2>&1; then
-			echo "    compiled, but was expected to fail"
-			record "$name" FAIL unexpected-success
-			continue
-		fi
-
-		missing=""
-		while IFS= read -r pattern; do
-			[ -z "$pattern" ] && continue
-			if ! grep -qF -- "$pattern" "$compile_log"; then
-				missing="$missing$pattern"$'\n'
-			fi
-		done <"$expect_fail"
-
-		if [ -n "$missing" ]; then
-			echo "    failed as expected, but the message is missing:"
-			printf '%s' "$missing" | sed 's/^/      /'
-			echo "    actual output:"
-			sed 's/^/      /' "$compile_log"
-			record "$name" FAIL wrong-message
-		else
-			echo "    ok (failed as expected)"
-			record "$name" PASS expected-failure
-		fi
-		continue
-	fi
-
-	# ---------------------------------------------------------------------
-	# Normal tests: compile, run, diff, then check the size and absence rules.
-	# ---------------------------------------------------------------------
-	if [ ! -f "$expected" ]; then
-		echo "    missing expectation: $expected"
-		record "$name" FAIL no-.expected-file
-		continue
-	fi
-
-	if ! "$script_dir/compile.sh" "$src" "$out" >"$compile_log" 2>&1; then
-		if [ "$jsc_panic_mode" = unwind ] && [ -z "$lane_suffix" ] &&
-			grep -q 'requires semantic cleanup lowering' "$compile_log"; then
-			echo "    SKIP (JSC_PANIC=unwind: the baseline lane cannot build a program with cleanup)"
-			record "$name" SKIP baseline-lane-refuses-cleanup
-			skipped=$((skipped + 1))
-			total=$((total - 1))
-			continue
-		fi
-		echo "    compile failed:"
-		sed 's/^/    /' "$compile_log"
-		record "$name" FAIL compile-error
-		continue
-	fi
-
-	if ! run_program "$out" "$name" "$actual" "$run_log"; then
-		echo "    runtime error:"
-		sed 's/^/    /' "$run_log"
-		record "$name" FAIL runtime-error
-		continue
-	fi
-
-	if ! diff -u "$expected" "$actual" >"$diff_log"; then
-		echo "    output mismatch (- expected, + actual):"
-		sed 's/^/    /' "$diff_log"
-		record "$name" FAIL output-mismatch
-		continue
-	fi
-
-	size=$(wc -c <"$out" | tr -d ' ')
-	budget=$DEFAULT_MAXBYTES
-	if [ -f "$maxbytes_file" ]; then
-		budget=$(tr -dc '0-9' <"$maxbytes_file")
-	fi
-	if [ "$enforce_budgets" -eq 1 ] && [ "$size" -gt "$budget" ]; then
-		echo "    over budget: $size bytes > $budget (see $maxbytes_file)"
-		record "$name" FAIL "over-budget-$size"
-		continue
-	fi
-
-	if [ -f "$absent" ]; then
-		present=""
-		while IFS= read -r pattern; do
-			[ -z "$pattern" ] && continue
-			if grep -qF -- "$pattern" "$out"; then
-				present="$present$pattern"$'\n'
-			fi
-		done <"$absent"
-		if [ -n "$present" ]; then
-			echo "    these should have been eliminated, but are in the output:"
-			printf '%s' "$present" | sed 's/^/      /'
-			record "$name" FAIL not-eliminated
-			continue
-		fi
-	fi
-
-	echo "    ok ($size bytes)"
-	record "$name" PASS "$size bytes"
-done
-
-# -------------------------------------------------------------------------
-# The core suite: the same crates, but against the real `core`.
-# -------------------------------------------------------------------------
 
 if [ -n "$core_sources" ]; then
 	case "$(uname -s)" in
@@ -458,14 +281,9 @@ fi
 core_build_dir="$build_dir/core"
 mkdir -p "$core_build_dir"
 
-# `mires-js` is compiled by THIS backend into an rlib and offered to every core test, exactly as
-# scripts/dom-test.sh does with `view-abi`. A test that never names it links nothing: `--extern`
-# only puts the crate on the search path, so the budgets of the other tests do not move.
-#
-# It is built with the emit-affecting options the sysroot was built with, for the reason the
-# sysroot check above gives: an option that changes the JavaScript an item prints would make a
-# generic instantiation that both crates codegen come out spelled two ways, and link.rs reports
-# that as two definitions of one item.
+# `mires-js` is compiled by THIS backend into an rlib and offered to every core test.
+# A test that never names it links nothing: `--extern` only puts the crate on the search path,
+# so the budgets of the other tests do not move.
 mires_js_rlib="$core_build_dir/libmires_js.rlib"
 proc_macro_dir="$core_build_dir/proc-macro"
 if [ -n "$core_sources" ]; then
@@ -518,7 +336,7 @@ for src in $core_sources; do
 	expect_fail="$core_dir/$name.expect_fail"
 	expect_abort="$core_dir/$name.expect_abort"
 	unwind_only="$core_dir/$name.unwind_only"
-	maxbytes_file=$(budget_file "$core_dir" "$name")
+	maxbytes_file="$core_dir/$name.maxbytes"
 	absent="$core_dir/$name.absent"
 	actual="$log_dir/$name.actual"
 	compile_log="$log_dir/$name.compile.log"
@@ -537,12 +355,6 @@ for src in $core_sources; do
 
 	echo "==> $name (core)"
 
-	# ---------------------------------------------------------------------
-	# Expected-failure tests, same convention as the mini_core suite above.
-	# Against real `core` this is how the *quality* of a rejection is pinned:
-	# the zombie's message, and the `required by` chain back to the user's own
-	# code that made it reachable.
-	# ---------------------------------------------------------------------
 	if [ -f "$expect_fail" ]; then
 		if "$script_dir/compile_core.sh" "$src" "$out" "${core_externs[@]}" \
 			>"$compile_log" 2>&1; then
@@ -580,14 +392,6 @@ for src in $core_sources; do
 
 	if ! "$script_dir/compile_core.sh" "$src" "$out" "${core_externs[@]}" \
 		>"$compile_log" 2>&1; then
-		if [ "$jsc_panic_mode" = unwind ] && [ -z "$lane_suffix" ] &&
-			grep -q 'requires semantic cleanup lowering' "$compile_log"; then
-			echo "    SKIP (JSC_PANIC=unwind: the baseline lane cannot build a program with cleanup)"
-			record "core/$name" SKIP baseline-lane-refuses-cleanup
-			skipped=$((skipped + 1))
-			total=$((total - 1))
-			continue
-		fi
 		echo "    compile failed:"
 		sed 's/^/    /' "$compile_log"
 		record "core/$name" FAIL compile-error

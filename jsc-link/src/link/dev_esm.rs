@@ -30,7 +30,7 @@ use rcgjs_object::jir::hash::{Hash128, Hasher128};
 use crate::diag::Sink;
 use crate::item::{prologue, ItemKind, ItemMap, JsName, LinkItem, MapSegment};
 use crate::jslex::{self, Token, TokenKind};
-use crate::opts::{MinifyMode, Opts, RuntimeMode, StrRepr};
+use crate::opts::{MinifyMode, Opts, RuntimeMode};
 use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions};
 
 use super::classes::{synthesize_classes, ExportWireName};
@@ -1088,11 +1088,11 @@ fn slim_clone_item(orig: &LinkItem, js: String, map: ItemMap) -> LinkItem {
         linkage: orig.linkage.clone(),
         debug_path: orig.debug_path.clone(),
         crate_name: orig.crate_name.clone(),
-        order: orig.order.clone(),
         map,
         dts: None,
         optimization: Default::default(),
         allocator_provider: orig.allocator_provider,
+        synthesized: None,
         jir: crate::item::LinkJir::Synthesized,
     }
 }
@@ -1239,7 +1239,7 @@ fn build_entry_barrel<'a>(
     if uses_rt {
         let spec = format!("./{parts_dir_name}/runtime.mjs");
         js.push_str("import * as __rt from ");
-        write_js_string(&mut js, &spec, StrRepr::Bytes);
+        write_js_string(&mut js, &spec);
         js.push_str(";\n");
     }
 
@@ -1255,7 +1255,7 @@ fn build_entry_barrel<'a>(
     if has_globals && !imported_globals {
         let spec = format!("./{parts_dir_name}/globals.mjs");
         js.push_str("import ");
-        write_js_string(&mut js, &spec, StrRepr::Bytes);
+        write_js_string(&mut js, &spec);
         js.push_str(";\n");
     }
 
@@ -1312,7 +1312,7 @@ fn write_named_import<'a>(out: &mut String, names: impl Iterator<Item = &'a str>
         out.push_str(name);
     }
     out.push_str(" } from ");
-    write_js_string(out, specifier, StrRepr::Bytes);
+    write_js_string(out, specifier);
     out.push_str(";\n");
 }
 
@@ -1395,7 +1395,7 @@ fn write_runtime_module(
             let rebased =
                 rebase_relative_specifier(raw_spec).unwrap_or_else(|| raw_spec.to_owned());
             let mut body = String::from("export * from ");
-            write_js_string(&mut body, &rebased, StrRepr::Bytes);
+            write_js_string(&mut body, &rebased);
             body.push_str(";\n");
             let mut hasher = Hasher128::new();
             hasher.write(b"mires.dev_esm.runtime.v1\0");
@@ -1690,7 +1690,7 @@ mod tests {
             linkage,
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: Default::default(),

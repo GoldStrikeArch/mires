@@ -37,7 +37,6 @@ const CRATES_MANIFEST_PATH = path.join(__dirname, "crates", "Cargo.toml");
 
 const CANONICAL_PROFILES = ["dev", "release-size", "release-speed"];
 const PROFILE_ALIASES = {
-  "release-balanced": "release-speed",
   release: "release-speed",
 };
 
@@ -111,7 +110,7 @@ function parseArgs(argv) {
 Options:
   --tier <fast|full>         Suite tier (default: fast)
   --only <c1,c2,...>         Run only specific crate names from manifest.json
-  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")} (legacy alias: release-balanced -> release-speed)
+  --profiles <p1,p2,...>     Profiles: ${CANONICAL_PROFILES.join(", ")}
                              (default: dev for fast, dev,release-size,release-speed for full)
   --witness <0|1>            Set RCGJS_WITNESS_CHECK (default: 1)
   --jobs <N>                 Max concurrent crate workers per profile (default: ${jobs})
@@ -142,7 +141,7 @@ Options:
     const p = normalizeProfile(raw);
     if (!CANONICAL_PROFILES.includes(p)) {
       throw new Error(
-        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")} (or legacy alias 'release-balanced')`,
+        `Unsupported profile '${raw}'; expected one of: ${CANONICAL_PROFILES.join(", ")}`,
       );
     }
     if (!selectedProfiles.includes(p)) {

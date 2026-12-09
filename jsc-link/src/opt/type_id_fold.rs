@@ -972,7 +972,7 @@ mod tests {
             linkage: Linkage::internal(),
             debug_path: debug_path.to_owned(),
             crate_name: crate_name.to_owned(),
-            order: None,
+            synthesized: None,
             map: ItemMap::default(),
             dts: None,
             optimization: OptimizationInfo::default(),

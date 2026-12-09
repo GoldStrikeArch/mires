@@ -319,7 +319,7 @@ pub(super) fn emit_key(
             None,
             emit_rt_call(
                 helpers,
-                ShimHelper::BytesStr,
+                ShimHelper::BstrOf,
                 vec![
                     ptr::slot_buf(arg.clone()),
                     ptr::slot_off(arg.clone()),
@@ -332,7 +332,7 @@ pub(super) fn emit_key(
             let s = jsast::id("$nms");
             let expr = emit_rt_call(
                 helpers,
-                ShimHelper::BytesStr,
+                ShimHelper::BstrOf,
                 vec![
                     ptr::slot_buf(s.clone()),
                     ptr::slot_off(s.clone()),
@@ -348,7 +348,7 @@ pub(super) fn emit_key(
                 None,
                 emit_rt_call(
                     helpers,
-                    ShimHelper::BytesStr,
+                    ShimHelper::BstrOf,
                     vec![
                         jsast::member(vec_expr.clone(), "buf"),
                         jsast::num(0),
@@ -364,7 +364,7 @@ pub(super) fn emit_key(
                 None,
                 emit_rt_call(
                     helpers,
-                    ShimHelper::BytesStr,
+                    ShimHelper::BstrOf,
                     vec![
                         ptr::slot_buf(ptr_expr.clone()),
                         ptr::slot_off(ptr_expr),

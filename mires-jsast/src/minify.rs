@@ -1138,7 +1138,7 @@ mod tests {
             linkage: rcgjs_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: rcgjs_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1225,7 +1225,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             linkage: rcgjs_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: rcgjs_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1265,7 +1265,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             linkage: rcgjs_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: rcgjs_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1328,7 +1328,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             linkage: rcgjs_object::item::Linkage::internal(),
             debug_path: String::new(),
             crate_name: "test".to_owned(),
-            order: None,
+            synthesized: None,
             map: rcgjs_object::item::ItemMap::default(),
             dts: None,
             optimization: Default::default(),
@@ -1618,22 +1618,20 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                 },
             ],
         );
-        let raw = jsast::program_to_string_with_str_repr(
+        let raw = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             jsast::Style::Compact,
             EcmaTarget::Es2018,
-            rcgjs_object::opts::StrRepr::Bytes,
         )
         .len() as isize;
         let delta =
             shorten_locals_len_delta(&decl, EcmaTarget::Es2018).expect("no ES2018 logical assign");
         let mut cloned = decl;
         shorten_locals_for_measurement(&mut cloned);
-        let exact = jsast::program_to_string_with_str_repr(
+        let exact = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&cloned),
             jsast::Style::Compact,
             EcmaTarget::Es2018,
-            rcgjs_object::opts::StrRepr::Bytes,
         )
         .len() as isize;
         assert_eq!(raw + delta, exact);
@@ -1651,21 +1649,19 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             sum = jsast::binary(jsast::BinOp::Add, sum, jsast::id(name));
         }
         let decl = jsast::function("many$h1", vec![], vec![jsast::lets(decls), jsast::ret(sum)]);
-        let raw = jsast::program_to_string_with_str_repr(
+        let raw = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             jsast::Style::Compact,
             EcmaTarget::Latest,
-            rcgjs_object::opts::StrRepr::Bytes,
         )
         .len() as isize;
         let delta = shorten_locals_len_delta(&decl, EcmaTarget::Latest).expect("delta");
         let mut cloned = decl;
         shorten_locals_for_measurement(&mut cloned);
-        let exact = jsast::program_to_string_with_str_repr(
+        let exact = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&cloned),
             jsast::Style::Compact,
             EcmaTarget::Latest,
-            rcgjs_object::opts::StrRepr::Bytes,
         )
         .len() as isize;
         assert_eq!(raw + delta, exact);
@@ -1745,21 +1741,19 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                 )),
             ],
         );
-        let raw_len = jsast::program_to_string_with_str_repr(
+        let raw_len = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             jsast::Style::Compact,
             EcmaTarget::Latest,
-            rcgjs_object::opts::StrRepr::Bytes,
         )
         .len() as isize;
         let delta = shorten_locals_len_delta(&decl, EcmaTarget::Latest).expect("delta");
 
         shorten_locals_in(&mut decl);
-        let compact = jsast::program_to_string_with_str_repr(
+        let compact = jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             jsast::Style::Compact,
             EcmaTarget::Latest,
-            rcgjs_object::opts::StrRepr::Bytes,
         );
         // Contiguous uninitialized runs before and after the initializers are sorted (`b,f,h` and
         // `c,d`), while `side1(a)` strictly precedes `side2(...)` in evaluation order, and adjacent

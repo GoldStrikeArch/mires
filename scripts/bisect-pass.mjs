@@ -49,8 +49,6 @@ Modes (supply one of --file or --cmd):
 Options:
   --profile <name>          Target profile to bisect (default: release-speed)
                             Common values: release-speed, release-size
-  --mode <auto|core|no-core>
-                            Compiler script for --file (default: auto-detect #![no_core])
   --expected <path>         Expected stdout file for --file (auto-detects <stem>.expected)
   --extra-args <args>       Extra JS_EXTRA_ARGS appended after js-profile=<profile>
   --extern <NAME=PATH>      Repeatable --extern forwarded to compile_core.sh
@@ -70,7 +68,6 @@ function parseArgs(argv) {
     file: null,
     cmd: null,
     profile: 'release-speed',
-    mode: 'auto',
     expected: null,
     extraArgs: '',
     externs: [],
@@ -104,12 +101,6 @@ function parseArgs(argv) {
         break;
       case '--profile':
         opts.profile = next();
-        break;
-      case '--mode':
-        opts.mode = next();
-        if (!['auto', 'core', 'no-core'].includes(opts.mode)) {
-          throw new Error(`invalid --mode: ${opts.mode} (expected auto, core, or no-core)`);
-        }
         break;
       case '--expected':
         opts.expected = next();
@@ -156,17 +147,8 @@ function parseArgs(argv) {
   return opts;
 }
 
-function detectCompileMode(srcPath, requestedMode) {
-  if (requestedMode !== 'auto') {
-    return requestedMode;
-  }
-  const src = readFileSync(srcPath, 'utf8');
-  return /^\s*#!\[no_core\]/m.test(src) ? 'no-core' : 'core';
-}
-
 function compileAndRunRustFile({
   srcPath,
-  mode,
   profile,
   extraArgs,
   externs,
@@ -186,15 +168,10 @@ function compileAndRunRustFile({
     env.RCGJS_WITNESS_CHECK = '1';
   }
 
-  const compileScript = path.join(
-    SCRIPT_DIR,
-    mode === 'no-core' ? 'compile.sh' : 'compile_core.sh',
-  );
+  const compileScript = path.join(SCRIPT_DIR, 'compile_core.sh');
   const compileArgs = [srcPath, outJs];
-  if (mode === 'core') {
-    for (const ext of externs) {
-      compileArgs.push('--extern', ext);
-    }
+  for (const ext of externs) {
+    compileArgs.push('--extern', ext);
   }
 
   const compiled = spawnSync('bash', [compileScript, ...compileArgs], {
@@ -417,7 +394,6 @@ function main() {
         console.error(`bisect-pass.mjs: source file not found: ${srcPath}`);
         process.exit(2);
       }
-      const mode = detectCompileMode(srcPath, opts.mode);
       workDir = opts.outDir
         ? path.resolve(opts.outDir)
         : mkdtempSync(path.join(tmpdir(), 'mires-bisect-'));
@@ -431,10 +407,9 @@ function main() {
         expectedStdout = readFileSync(autoExpected, 'utf8');
       }
 
-      log(`Checking baseline dev profile (${mode}) for ${opts.file}...`);
+      log(`Checking baseline dev profile for ${opts.file}...`);
       const devRun = compileAndRunRustFile({
         srcPath,
-        mode,
         profile: 'dev',
         extraArgs: opts.extraArgs,
         externs: opts.externs,
@@ -457,7 +432,6 @@ function main() {
       runProbe = (disabled, probeId) => {
         const res = compileAndRunRustFile({
           srcPath,
-          mode,
           profile: opts.profile,
           extraArgs: opts.extraArgs,
           externs: opts.externs,
@@ -478,9 +452,8 @@ function main() {
         }
         return res;
       };
-      const scriptName = mode === 'no-core' ? 'scripts/compile.sh' : 'scripts/compile_core.sh';
       reproHint = (culprits) =>
-        `JSC_DISABLE_PASSES=${culprits.join(',')} JS_EXTRA_ARGS="js-profile=${opts.profile}${opts.extraArgs ? ` ${opts.extraArgs}` : ''}" ${scriptName} ${opts.file} /tmp/out.js`;
+        `JSC_DISABLE_PASSES=${culprits.join(',')} JS_EXTRA_ARGS="js-profile=${opts.profile}${opts.extraArgs ? ` ${opts.extraArgs}` : ''}" scripts/compile_core.sh ${opts.file} /tmp/out.js`;
     }
 
     const result = bisectPasses(opts.passes, runProbe, log);
@@ -500,7 +473,7 @@ function main() {
         `Failure persists even with all ${opts.passes.length} JSC_DISABLE_PASSES disabled (${result.probes} probes).`,
       );
       console.log(
-        'Culprit is outside JSC_DISABLE_PASSES (check baseline lowering, JIR passes, js-str=bytes, or js-ecma-target=2018).',
+        'Culprit is outside JSC_DISABLE_PASSES (check baseline lowering, JIR passes, or js-ecma-target=2018).',
       );
     } else {
       console.log(

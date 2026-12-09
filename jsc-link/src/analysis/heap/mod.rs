@@ -661,8 +661,7 @@ pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
             .collect();
     }
 
-    let skip_fast_str_hooks = heap.typed_heap_enabled
-        && (!heap.fat_str || (opts.is_optimized() && crate::lower::bstr::enabled_for(opts)));
+    let skip_fast_str_hooks = heap.typed_heap_enabled && (!heap.fat_str || opts.is_optimized());
     let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str)
         .with_skip_fast_str_hooks(skip_fast_str_hooks);
     let mut policy = FilterReprPolicy {
@@ -812,10 +811,8 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
             acc.merge(item.allocator_provider)
         });
     let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
-    let bstr_enabled = crate::lower::bstr::enabled_for(opts);
     let mut typed_heap_enabled = default_opt;
-    let mut skip_native_string =
-        default_opt && (!fat_str || !string_provenance_observed) && bstr_enabled;
+    let mut skip_native_string = default_opt && (!fat_str || !string_provenance_observed);
     let mut skip_native_vec = typed_heap_enabled;
     // Remembers whether `verify_tier_a_isolation` observed a non-isolated Tier-A byte retype
     // while `typed_heap_enabled` was true, so dropping `typed_heap_enabled` to `false` on the
@@ -823,7 +820,7 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
     let mut observed_tier_a_byte_retype = false;
 
     loop {
-        let skip_fast_str_hooks = typed_heap_enabled && (!fat_str || bstr_enabled);
+        let skip_fast_str_hooks = typed_heap_enabled;
         let policy = InterceptedOpPolicy {
             typed_heap: typed_heap_enabled,
             native_string: skip_native_string,

@@ -881,9 +881,10 @@ mod tests {
         for profile in [
             "js-profile=dev",
             "js-profile=release",
+            "js-profile=release-fast",
+            "js-profile=fast-release",
             "js-profile=release-speed",
             "js-profile=release-size",
-            "js-profile=release-balanced",
         ] {
             assert_eq!(
                 normalize_sysroot_emit_args(profile, PanicMode::Unwind),
@@ -898,21 +899,10 @@ mod tests {
         }
         assert_eq!(
             normalize_sysroot_emit_args(
-                "js-opt=on js-minify=on js-cleanup=off js-opt-passes=link-dedup,sroa js-modules=esm",
+                "js-opt=on js-minify=on js-opt-passes=link-dedup,sroa js-modules=esm",
                 PanicMode::Abort
             ),
             ""
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args(
-                "js-profile=release-speed js-names=mangled js-opt=on",
-                PanicMode::Unwind
-            ),
-            "js-names=mangled"
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args("js-names=readable js-names=mangled", PanicMode::Abort),
-            "js-names=mangled"
         );
         assert_eq!(
             normalize_sysroot_emit_args("js-profile=unknown", PanicMode::Unwind),
@@ -959,12 +949,11 @@ mod tests {
                 None,
             ),
             (
-                "js-profile=release-balanced",
+                "js-profile=release-speed",
                 PanicMode::Abort,
                 PanicFmt::Full,
                 None,
             ),
-            ("js-names=mangled", PanicMode::Unwind, PanicFmt::Full, None),
             (
                 "js-profile=release-speed",
                 PanicMode::Abort,

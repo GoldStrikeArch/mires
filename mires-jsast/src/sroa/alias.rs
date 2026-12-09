@@ -7,7 +7,7 @@ use crate::jsast::{
     self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArgOrElem, ArrowBody, AssignTarget,
     BinOp, Expr, Stmt, Visit, VisitMut,
 };
-use rcgjs_object::opts::{EcmaTarget, StrRepr};
+use rcgjs_object::opts::EcmaTarget;
 
 use super::analyze::{
     collect_stmts_with_try_opaque, declared_locals, split_shapes, LocalUse, RawShape,
@@ -316,7 +316,6 @@ pub(super) fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
     forward_stable_aliases_in_place(
         &mut decl,
         EcmaTarget::Es2018,
-        StrRepr::Bytes,
         true,
         &mut try_cache,
         &mut SnapshotSink::Skip,
@@ -327,7 +326,6 @@ pub(super) fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
 pub(super) fn forward_stable_aliases_in_place(
     decl: &mut Stmt,
     target: EcmaTarget,
-    str_repr: StrRepr,
     allow_copy_components: bool,
     try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
@@ -454,12 +452,12 @@ pub(super) fn forward_stable_aliases_in_place(
 
     if !extra.is_empty() {
         let direct_cost = if forwarded.is_empty() {
-            sroa_compact_len_ref(decl, target, str_repr)
+            sroa_compact_len_ref(decl, target)
         } else {
             let Stmt::FunctionDecl { name, params, body } = &*decl else {
                 unreachable!("decl was matched as FunctionDecl above");
             };
-            alias_compact_cost(name, params, body, &forwarded, target, str_repr)
+            alias_compact_cost(name, params, body, &forwarded, target)
         };
         let mut with_components = forwarded.clone();
         with_components.extend(extra);
@@ -467,7 +465,7 @@ pub(super) fn forward_stable_aliases_in_place(
             let Stmt::FunctionDecl { name, params, body } = &*decl else {
                 unreachable!("decl was matched as FunctionDecl above");
             };
-            alias_compact_cost(name, params, body, &with_components, target, str_repr)
+            alias_compact_cost(name, params, body, &with_components, target)
         };
         // Small raw substitutions can grow once the complete artifact is compressed.
         if direct_cost >= component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
@@ -498,7 +496,6 @@ fn alias_compact_cost(
     body: &[Stmt],
     aliases: &BTreeMap<String, FixedPath>,
     target: EcmaTarget,
-    str_repr: StrRepr,
 ) -> u64 {
     let mut rewritten = body.to_vec();
     rewrite_alias_stmts_in_place(&mut rewritten, aliases);
@@ -507,7 +504,7 @@ fn alias_compact_cost(
         params: params.to_vec(),
         body: rewritten,
     };
-    sroa_compact_len_consumed(candidate, target, str_repr)
+    sroa_compact_len_consumed(candidate, target)
 }
 
 /// Finds additional locals (not already in `forwarded`) whose every write copies one value from

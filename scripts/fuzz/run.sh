@@ -52,9 +52,9 @@ Options:
   --family <a|b|c|d|e|f|g|h|i|j>     Restrict template generation to one family (default: seed % 10)
   --ast                              Use grammar/type-directed no_std AST generator (gen-ast.mjs) vs LLVM wasm32
   --std-ast                          Use grammar/type-directed std AST generator (gen-ast.mjs --mode std) vs native rustc
-  --verify-passes                    Emit js-lane-report/sidecar & assert targeted passes actually fire in the batch
-  --flag-matrix                      Cycle orthogonal flag-fuzzing presets per seed (opt-level, js-str, fat_str, panic, ecma)
-  --profile <name>                   Profile: dev | release-size | release-speed (legacy alias: release-balanced)
+  --verify-passes                    Emit js-lane-sidecar & assert targeted passes actually fire in the batch
+  --flag-matrix                      Cycle orthogonal flag-fuzzing presets per seed (opt-level, fat_str, panic, ecma)
+  --profile <name>                   Profile: dev | release-size | release-speed
   --profiles <p1,p2,...>             Comma-separated profile list
   --all-profiles                     Compare oracle vs dev, release-size, release-speed
   --mir-inline                       Also compare release-speed with JSC_RUST_MIR_INLINE=on
@@ -89,7 +89,7 @@ item_in_list() {
 
 normalize_profile() {
 	case "$1" in
-	release-balanced | release) printf '%s' 'release-speed' ;;
+	release) printf '%s' 'release-speed' ;;
 	*) printf '%s' "$1" ;;
 	esac
 }
@@ -172,7 +172,7 @@ profile_extra_args() {
 	dev | release-size | release-speed)
 		out="js-profile=$prof${base:+ $base}"
 		;;
-	release-balanced | release)
+	release)
 		out="js-profile=release-speed${base:+ $base}"
 		;;
 	release-speed-mir-inline)
@@ -204,19 +204,19 @@ flag_matrix_preset() {
 	if [ "$gen_mode" = "std-ast" ]; then
 		# `catch_unwind` requires unwind mode; omit JSC_PANIC=abort in std-ast.
 		case "$slot" in
-		0) printf 'bytes-latest||unwind|auto|js-str=bytes js-ecma-target=latest' ;;
-		1) printf 'utf16-es2018||unwind|auto|js-str=utf16 js-ecma-target=2018' ;;
-		2) printf 'fat-opt2|2|unwind|fat|js-str=bytes js-ecma-target=latest' ;;
-		3) printf 'opt2-es2018|2|unwind|auto|js-str=bytes js-ecma-target=2018' ;;
-		4) printf 'fat-utf16||unwind|fat|js-str=utf16 js-ecma-target=latest' ;;
+		0) printf 'latest||unwind|auto|js-ecma-target=latest' ;;
+		1) printf 'es2018||unwind|auto|js-ecma-target=2018' ;;
+		2) printf 'fat-opt2|2|unwind|fat|js-ecma-target=latest' ;;
+		3) printf 'opt2-es2018|2|unwind|auto|js-ecma-target=2018' ;;
+		4) printf 'fat-es2018||unwind|fat|js-ecma-target=2018' ;;
 		esac
 	else
 		case "$slot" in
-		0) printf 'bytes-latest||unwind|auto|js-str=bytes js-ecma-target=latest' ;;
-		1) printf 'utf16-es2018||unwind|auto|js-str=utf16 js-ecma-target=2018' ;;
-		2) printf 'fat-opt2|2|unwind|fat|js-str=bytes js-ecma-target=latest' ;;
-		3) printf 'abort-es2018||abort|auto|js-str=bytes js-ecma-target=2018' ;;
-		4) printf 'fat-utf16||unwind|fat|js-str=utf16 js-ecma-target=latest' ;;
+		0) printf 'latest||unwind|auto|js-ecma-target=latest' ;;
+		1) printf 'es2018||unwind|auto|js-ecma-target=2018' ;;
+		2) printf 'fat-opt2|2|unwind|fat|js-ecma-target=latest' ;;
+		3) printf 'abort-es2018||abort|auto|js-ecma-target=2018' ;;
+		4) printf 'fat-abort||abort|fat|js-ecma-target=latest' ;;
 		esac
 	fi
 }
@@ -303,7 +303,7 @@ compile_and_run_js() {
 		"JSC_STR_PROVENANCE=$str_prov"
 	)
 	if [ "$emit_pass_logs" -eq 1 ]; then
-		final_extra="${final_extra:+$final_extra }js-lane-report=$pdir/prog.lane-report.json"
+		final_extra="${final_extra:+$final_extra }js-lane-sidecar=on"
 		env_cmd=(
 			env
 			"JS_EXTRA_ARGS=$final_extra"
@@ -437,7 +437,7 @@ const rec = {
   fat_str,
   witnesses_recorded,
   witnesses_failed,
-  fallback_count: Number((lane && lane.fallback_count) || 0),
+  declined_count: Number((lane && lane.declined_count) || 0),
 }
 fs.writeFileSync(outJson, JSON.stringify(rec) + '\n', 'utf8')
 NODE
@@ -844,7 +844,7 @@ while [ "$#" -gt 0 ]; do
 		case "$profile" in
 		dev | release-size | release-speed) ;;
 		*)
-			echo "run.sh: --profile must be dev, release-size, or release-speed (legacy alias: release-balanced), got: ${2:-}" >&2
+			echo "run.sh: --profile must be dev, release-size, or release-speed, got: ${2:-}" >&2
 			exit 2
 			;;
 		esac
@@ -1005,11 +1005,8 @@ if ! MIRES_JS_ENGINE_BIN=$(resolve_engine_bin "$MIRES_JS_ENGINE"); then
 fi
 export MIRES_JS_ENGINE MIRES_JS_ENGINE_BIN
 
-# Compose base JS_EXTRA_ARGS (honoring caller's $JS_EXTRA_ARGS plus legacy --lane/--opt).
+# Compose base JS_EXTRA_ARGS (honoring caller's $JS_EXTRA_ARGS plus --opt).
 base_extra_args=${JS_EXTRA_ARGS:-}
-if [ -n "$lane" ]; then
-	base_extra_args="${base_extra_args:+$base_extra_args }js-lane=$lane"
-fi
 if [ -n "$opt" ]; then
 	base_extra_args="${base_extra_args:+$base_extra_args }js-opt=$opt"
 fi

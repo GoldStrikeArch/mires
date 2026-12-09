@@ -549,7 +549,6 @@ mod tests {
                 body,
                 OriginTable::empty(path),
                 std::sync::Arc::new(Interns::default()),
-                crate::opts::StrRepr::Bytes,
             );
             LinkItem {
                 name: JsName::new(name.to_owned()),
@@ -560,7 +559,7 @@ mod tests {
                 linkage: Linkage::internal(),
                 debug_path: name.to_owned(),
                 crate_name: crate_name.to_owned(),
-                order: None,
+                synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
                 optimization: OptimizationInfo::default(),

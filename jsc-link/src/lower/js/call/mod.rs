@@ -739,28 +739,27 @@ impl JsCx<'_> {
         // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
         // an argument reaches is decoded to the host text it encodes and every `str` the result
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
-        if let Some(mode) = self.str_host_mode() {
-            for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
-                if mode == crate::lower::bstr::StrHostMode::Bytes && self.is_known_ascii(*arg) {
-                    continue;
-                }
-                *argument = host::crossing(
-                    self,
-                    self.ty_of(*arg)?,
-                    argument.clone(),
-                    crate::lower::bstr::Crossing::Out,
-                )?;
+        let mode = self.str_host_mode();
+        for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
+            if mode == crate::lower::bstr::StrHostMode::Bytes && self.is_known_ascii(*arg) {
+                continue;
             }
+            *argument = host::crossing(
+                self,
+                self.ty_of(*arg)?,
+                argument.clone(),
+                crate::lower::bstr::Crossing::Out,
+            )?;
         }
         let call = jsast::rt_call(name, arguments);
         match op.result {
-            Some(result) if self.str_host_mode().is_some() => Ok(Lowered::value(host::crossing(
+            Some(result) => Ok(Lowered::value(host::crossing(
                 self,
                 self.ty_of(result)?,
                 call,
                 crate::lower::bstr::Crossing::In,
             )?)),
-            _ => Ok(Lowered::value(call)),
+            None => Ok(Lowered::value(call)),
         }
     }
 

@@ -128,7 +128,7 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
         byte_views: ByteViewPlan::ProxyFreeElideScalar,
         heap: None,
         nested_clone: NestedClone::default(),
-        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        str_repr: crate::lower::StrWireRepr::Bytes,
         track_panic_unwind: false,
     };
     let verified = func
@@ -825,7 +825,6 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         let opts = Opts::from_link(LinkOpts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            str_repr: crate::opts::StrRepr::Bytes,
             ..LinkOpts::default()
         });
         let vtables = unsize::VtableIndex::new();
@@ -845,7 +844,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
             nested_clone: NestedClone::default(),
-            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            str_repr: crate::lower::StrWireRepr::Bytes,
             track_panic_unwind: false,
         };
         let verified = f

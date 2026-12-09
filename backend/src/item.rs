@@ -18,29 +18,15 @@ pub(crate) struct ZombieLog {
 }
 
 impl ZombieLog {
-    /// Records a zombie and returns a formatted `__rt.js_abort("...")` poison expression.
-    pub(crate) fn record(
-        &self,
-        tcx: TyCtxt<'_>,
-        span: Span,
-        kind: ZombieKind,
-        message: String,
-    ) -> String {
+    /// Records a zombie attached to a synthesized item without a JIR encoder.
+    pub(crate) fn record(&self, tcx: TyCtxt<'_>, span: Span, kind: ZombieKind, message: String) {
         let loc = tcx.sess.source_map().span_to_diagnostic_string(span);
-        let mut expr = String::from("__rt.js_abort(");
-        rcgjs_object::ident::write_js_string(
-            &mut expr,
-            &message,
-            rcgjs_object::opts::StrRepr::Bytes,
-        );
-        expr.push(')');
         self.list.borrow_mut().push(Zombie {
             loc,
             message,
             span: Some(span_key(span)),
             kind,
         });
-        expr
     }
 
     pub(crate) fn take(&self) -> Vec<Zombie> {

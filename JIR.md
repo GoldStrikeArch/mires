@@ -47,10 +47,11 @@ Because the normalized form is still a valid `Body`, diagnostic tools can walk t
 - `body_hash` — hash of the raw postcard bytes for blob addressing and integrity verification in object section S3.
 - `semantic_hash` — hash of the normalized body (including `JIR_SCHEMA`), stored in the eagerly read S2 summary index so duplicate resolution never needs to inflate bodies just to compare them.
 
-## Current schema (`JIR_SCHEMA = 31`)
+## Current schema (`JIR_SCHEMA = 32`)
 
 `JIR_SCHEMA` (defined in [`rcgjs-object/src/jir/mod.rs`](rcgjs-object/src/jir/mod.rs)) versions every postcard-serialized JIR-S structure and is checked during object header merging (`merge_headers`) as well as hashed into `semantic_hash`. Key schema structures shared between the `rustc` encoder (`backend/src/jir/`) and the `rustc`-independent linker (`jsc-link/`):
 
+- **Pure-binary objects & ByteStr-only IR** (schema 32 / `FORMAT_VERSION = 35`, [`rcgjs-object/src/object.rs`](rcgjs-object/src/object.rs)): Objects begin directly at byte 0 with `RCGJS\0` and contiguous sections `S1..=S6` (no legacy UTF-8 JS text prefix or trailing footer). `S4 ItemMeta` carries structured `SynthesizedItem` descriptors (imports, allocator shims) rather than raw JS strings; `ByteStr` is the sole `str` wire representation (with selective `fat_str` promotion).
 - **Structured `Body` / `VtableBody` / `Call` / `ConstTree` wire invariants & canonical drop/`TypeId` semantics** (schema 31, [`rcgjs-object/src/jir/semantic.rs`](rcgjs-object/src/jir/semantic.rs)): `Body::{Function(FnBody), Static(StaticBody), Vtable(VtableBody)}` with a typed 3-slot `VtableBody` header (`drop_in_place`, `size`, `align: NonZeroU64`, `methods: Vec<VtableMethod>`), index-only `Local`/`BasicBlock` tables, `CallSemantic::Host(HostPayload)` and `Callee::Indirect { function, signature }`, unified `DirectItemRef`, dedicated `ConstTree::ConstSlot`, `StaticRef` + `NonEmpty<StaticStep>` static projections, and canonical `BodySemantic::{DropGlue { ty, loop_bound }, StdContainerDrop}` + `StandardOperation::{TypeIdEq, TypeIdPartialEq, TypeIdPartialNe}`.
 - **Core IR type-level invariants & dead-schema cleanup** (schemas 27 & 30, [`rcgjs-object/src/jir/`](rcgjs-object/src/jir/)): `InlineHint` enum on `AbiSignature`, `CallerLocation` enum replacing magic `SourceFactId` sentinels, private-backed `InternPool<Id, T>` with automatic index rebuild on deserialization, `SpillSlot(NonZeroU32)`, and removal of dead schema variants.
 - **Boundary & codec convergence** (schemas 28 & 29): `BodySemantic::{JsMarshalToJs, JsMarshalFromJs, JsCodecToJs, JsCodecFromJs}`, `TypeMeta::tag_key` for custom enum tag keys, `BoundaryKind::{JsObject, HostBox, DisposableCallback}`, and `Interns::export_schemas` carrying per-ADT variant/field rename, `skip`, `default`, and `skip_if_none` metadata for `#[derive(ToJs, FromJs)]`.
@@ -77,6 +78,6 @@ The tool checks object headers, groups items across objects by JS name, and clas
 
 ## Linker integration
 
-- `jsc-link/src/link.rs` validates headers once per object in `Read::extend`, resolves duplicate items via `merge_duplicates` in `dedup` (preserving entry-point linkage when adopting a body from an rlib), writes per-item availability to `-Cllvm-args=js-lane-report=<path>`, and optionally dumps conflict records via `-Cllvm-args=js-jir-dump-conflicts=<path>`.
+- `jsc-link/src/link.rs` validates headers once per object in `Read::extend`, resolves duplicate items via `merge_duplicates` in `dedup` (preserving entry-point linkage when adopting a body from an rlib), writes per-item telemetry to `<out>.lane.json` under `-Cllvm-args=js-lane-sidecar=on`, and optionally dumps conflict records via `-Cllvm-args=js-jir-dump-conflicts=<path>`.
 - `jsc-link/src/link_dedup.rs` calls `choose_alias_body` (`merge_aliases` plus conflict recording) when merging identical printed items. Source maps still disable `link_dedup` because map offsets refer to the original item text before reference rewriting.
 - `rcgjs-object/src/item.rs` keeps the winning body's positional `OriginTable` and unions non-positional diagnostic metadata around it.

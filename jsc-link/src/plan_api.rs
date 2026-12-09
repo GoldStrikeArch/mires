@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use rcgjs_object::manifest::{Manifest, Mode, MANIFEST_VERSION};
+use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 use rcgjs_object::opts::{
     is_chunk_name, MinifyMode, Modules, OptimizerMode, Opts, Profile, RawOpts, RuntimeMode,
 };
@@ -39,14 +39,10 @@ impl LinkPlan {
 
     /// Converts a deserialized compiler [`Manifest`] into a [`LinkPlan`].
     pub fn from_manifest(manifest: Manifest) -> Self {
-        let (output, rlibs) = match manifest.mode {
-            Mode::Program { output, rlibs, .. } => (output, rlibs),
-            Mode::Prune { first, .. } => (Some(first), Vec::new()),
-        };
         Self {
             objects: manifest.objects,
-            rlibs,
-            output,
+            rlibs: manifest.rlibs,
+            output: manifest.output,
             opts: manifest.opts,
             sources: manifest.sources.into_iter().collect(),
             test_main_crate: None,
@@ -130,11 +126,9 @@ impl LinkPlan {
             version: MANIFEST_VERSION,
             opts: self.opts.clone(),
             crate_name,
-            mode: Mode::Program {
-                crate_type: "cdylib".to_owned(),
-                output: self.output.clone(),
-                rlibs: self.rlibs.clone(),
-            },
+            crate_type: "cdylib".to_owned(),
+            output: self.output.clone(),
+            rlibs: self.rlibs.clone(),
             objects: self.objects.clone(),
             sources: self
                 .sources
@@ -612,9 +606,8 @@ mod tests {
 
     use mires_jsast::artifact::VerifiedManifest;
 
-    use crate::item::{write_object, JsItem, JsName, Linkage, ObjectIdentity};
-    use crate::jir::interns::Interns;
-    use crate::jsast;
+    use crate::item::{write_object, Linkage, ObjectIdentity};
+    use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
     use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
 
     use super::*;
@@ -631,25 +624,43 @@ mod tests {
         dir
     }
 
-    fn fn_item(name: &str, body: Vec<jsast::Stmt>, linkage: Linkage, debug_path: &str) -> JsItem {
-        jsast::js_item_from_stmt(
-            JsName::new(name.to_owned()),
-            ItemKind::Fn,
-            &jsast::function(name, vec![], body),
-            vec![],
+    fn const_fn_item<'a>(
+        name: &'a str,
+        val: i32,
+        linkage: Linkage,
+        debug_path: &'a str,
+    ) -> TestJirFnSpec<'a> {
+        TestJirFnSpec {
+            name,
+            kind: TestJirFnKind::Const(val),
             linkage,
-            debug_path.to_owned(),
-        )
+            debug_path,
+            dts: None,
+        }
     }
 
-    fn write_test_object(path: &Path, crate_name: &str, items: &[JsItem]) {
+    fn call_fn_item<'a>(
+        name: &'a str,
+        callee: &'a str,
+        linkage: Linkage,
+        debug_path: &'a str,
+    ) -> TestJirFnSpec<'a> {
+        TestJirFnSpec {
+            name,
+            kind: TestJirFnKind::Call(callee),
+            linkage,
+            debug_path,
+            dts: None,
+        }
+    }
+
+    fn write_test_object(path: &Path, crate_name: &str, specs: &[TestJirFnSpec<'_>]) {
+        let (items, interns) = test_jir_i32_object_items(specs);
         let bytes = write_object(
-            "",
-            items,
-            false,
+            &items,
             crate_name,
             &ObjectIdentity::default(),
-            Interns::new(),
+            interns,
             &BTreeMap::new(),
         );
         fs::write(path, bytes).expect("write test object");
@@ -671,30 +682,10 @@ mod tests {
         let unused_sym = "other$foo$h1111222233334444";
 
         let items = [
-            fn_item(
-                unused_sym,
-                vec![jsast::ret(jsast::num(0))],
-                Linkage::internal(),
-                "other::foo",
-            ),
-            fn_item(
-                nested_main_sym,
-                vec![jsast::ret(jsast::num(1))],
-                Linkage::internal(),
-                "my_pkg::sub::main",
-            ),
-            fn_item(
-                helper_sym,
-                vec![jsast::ret(jsast::num(42))],
-                Linkage::internal(),
-                "my_pkg::helper",
-            ),
-            fn_item(
-                main_sym,
-                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
-                Linkage::internal(),
-                "my_pkg::main",
-            ),
+            const_fn_item(unused_sym, 0, Linkage::internal(), "other::foo"),
+            const_fn_item(nested_main_sym, 1, Linkage::internal(), "my_pkg::sub::main"),
+            const_fn_item(helper_sym, 42, Linkage::internal(), "my_pkg::helper"),
+            call_fn_item(main_sym, helper_sym, Linkage::internal(), "my_pkg::main"),
         ];
         write_test_object(&obj_path, "my_pkg", &items);
 
@@ -754,18 +745,8 @@ mod tests {
         let main_sym = "crate_min$main$haabbccddeeff0011";
 
         let items = [
-            fn_item(
-                helper_sym,
-                vec![jsast::ret(jsast::num(99))],
-                Linkage::internal(),
-                "crate_min::compute",
-            ),
-            fn_item(
-                main_sym,
-                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
-                Linkage::internal(),
-                "crate_min::main",
-            ),
+            const_fn_item(helper_sym, 99, Linkage::internal(), "crate_min::compute"),
+            call_fn_item(main_sym, helper_sym, Linkage::internal(), "crate_min::main"),
         ];
         write_test_object(&obj_path, "crate_min", &items);
 
@@ -829,9 +810,9 @@ mod tests {
         let obj_path = dir.join("no_main.o");
         let out_path = dir.join("out.mjs");
 
-        let items = [fn_item(
+        let items = [const_fn_item(
             "demo$helper$h0123456789abcdef",
-            vec![jsast::ret(jsast::num(1))],
+            1,
             Linkage::internal(),
             "demo::helper",
         )];
@@ -880,19 +861,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            manifest.mode.rlibs(),
-            &[
+            manifest.rlibs,
+            vec![
                 PathBuf::from("libcore.rlib"),
                 PathBuf::from("liballoc.rlib")
             ]
         );
-        assert!(matches!(
-            manifest.mode,
-            Mode::Program {
-                output: Some(ref p),
-                ..
-            } if p == Path::new("dist/app.mjs")
-        ));
+        assert_eq!(manifest.output.as_deref(), Some(Path::new("dist/app.mjs")));
 
         let restored = LinkPlan::from_manifest(manifest);
         assert_eq!(restored.objects, plan.objects);
@@ -1024,15 +999,10 @@ mod tests {
 
         let helper_sym = "demo$add_one$h0000000000000003";
         let items = [
-            fn_item(
-                helper_sym,
-                vec![jsast::ret(jsast::num(7))],
-                Linkage::internal(),
-                "demo::add_one",
-            ),
-            fn_item(
+            const_fn_item(helper_sym, 7, Linkage::internal(), "demo::add_one"),
+            call_fn_item(
                 "entry",
-                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
+                helper_sym,
                 Linkage::exported("entry".into()),
                 "demo::entry",
             ),
@@ -1163,12 +1133,7 @@ mod tests {
         let esm_out = dir.join("plain.mjs");
         let script_out = dir.join("plain.js");
 
-        let plain_items = [fn_item(
-            "main",
-            vec![jsast::ret(jsast::num(123))],
-            Linkage::internal(),
-            "main",
-        )];
+        let plain_items = [const_fn_item("main", 123, Linkage::internal(), "main")];
         write_test_object(&plain_obj, "plain", &plain_items);
 
         let esm_opts = Opts::from_link(LinkOpts {
@@ -1197,9 +1162,9 @@ mod tests {
         write_test_object(
             &hashed_obj,
             "scr",
-            &[fn_item(
+            &[const_fn_item(
                 hashed_sym,
-                vec![jsast::ret(jsast::num(5))],
+                5,
                 Linkage::internal(),
                 "scr::main",
             )],

@@ -160,7 +160,6 @@ impl Prog {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         )
     }
@@ -652,7 +651,6 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(funcs[&g_name].as_ref().unwrap().as_func(), &g);
@@ -881,7 +879,6 @@ fn origin_invalid_uses_fallback_origin_on_import() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -1308,7 +1305,6 @@ fn sole_caller_negative_net_lifts_two_x_caller_limit() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(stats.applied, 1, "sole-caller net <= 0 lifts 2x entry cap");
@@ -1596,7 +1592,6 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -1838,7 +1833,6 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -1945,7 +1939,6 @@ fn shared_callee_footprint_up_to_96_bytes_inlines_when_shrinking() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(stats.applied, 1);
@@ -2357,7 +2350,6 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -2458,7 +2450,6 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -2544,7 +2535,6 @@ fn trivial_pure_leaf_wrapper_inlines_even_above_96_bytes() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -2644,7 +2634,6 @@ fn multi_site_sole_caller_batching_inlines_when_single_sites_have_positive_net()
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -2799,7 +2788,6 @@ fn track_caller_live_assert_inlines_and_imports_panic_dep_from_summary() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -3071,7 +3059,6 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -3511,7 +3498,6 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -3687,7 +3673,6 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -3827,7 +3812,6 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
     assert_eq!(
@@ -4132,7 +4116,6 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
             profile: None,
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
 
@@ -4399,7 +4382,6 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
 
@@ -4535,7 +4517,6 @@ fn speed_cold_batch_triggers_at_32_blocks_and_8_cold_sites() {
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             call_retargets: None,
             fat_str: false,
-            str_repr: crate::opts::StrRepr::default(),
         },
     );
 
@@ -4862,7 +4843,6 @@ fn speed_sole_caller_scalar_array_leaf_inlines_into_large_caller_and_stays_bound
                     profile: Some(profile),
                     call_retargets: None,
                     fat_str: false,
-                    str_repr: crate::opts::StrRepr::default(),
                 },
             )
         };
@@ -5128,7 +5108,6 @@ fn speed_loop_leaf_helper_within_loop_footprint_inlines_cleanly() {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         )
     };
@@ -5371,7 +5350,6 @@ fn repr_sole_exempt_bypasses_probe_budget_and_prioritizes_block_zero_over_cold_s
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         )
     };
@@ -5497,7 +5475,6 @@ fn sole_caller_batch_skips_duplicate_probe_after_full_same_callee_rejection() {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
         )
     };
@@ -5715,7 +5692,6 @@ fn dynamic_dag_scheduler_is_bit_for_bit_deterministic_across_worker_counts() {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
-                str_repr: crate::opts::StrRepr::default(),
             },
             workers,
         );

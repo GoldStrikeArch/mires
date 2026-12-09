@@ -12,8 +12,7 @@
 //!   already knows how to build one, so [`link`] hands it straight to `link_binary`.
 //! * which objects this crate just wrote, and which rlibs rustc resolved for it, in order
 //!   ([`each_linked_rlib`]).
-//! * where the output goes, and whether this compilation is the single-crate `--emit=obj` case
-//!   ([`is_standalone_object`]) whose object *is* the program.
+//! * where the output goes.
 //! * the text of this crate's own sources, which the source map embeds and which only lives in the
 //!   session's source map.
 //!
@@ -34,7 +33,7 @@ use rustc_session::config::{CrateType, OutFileName, OutputFilenames, OutputType}
 use rustc_session::output::out_filename;
 use rustc_session::Session;
 
-use rcgjs_object::manifest::{Manifest, Mode, MANIFEST_VERSION};
+use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
 /// The environment variable that names the `jsc-link` binary, for a build tree that does not keep
 /// it beside the dylib.
@@ -97,12 +96,17 @@ pub(crate) fn link(
                 OutFileName::Real(path) => Some(path),
                 OutFileName::Stdout => None,
             };
-            let mode = Mode::Program {
-                crate_type: format!("{crate_type}"),
-                output,
-                rlibs,
-            };
-            run(sess, outputs, manifest(sess, mode, objects.clone()));
+            run(
+                sess,
+                outputs,
+                manifest(
+                    sess,
+                    format!("{crate_type}"),
+                    output,
+                    rlibs,
+                    objects.clone(),
+                ),
+            );
         }
     }
 
@@ -118,9 +122,7 @@ pub(crate) fn link(
     let name = format!("{crate_name}.rcgjs-sources");
     let path = outputs.temp_path_for_cgu(OutputType::Object, &name);
     let bytes = crate::item::write_object(
-        "",
         &[],
-        false,
         crate_name,
         &crate::item::object_identity(sess),
         rcgjs_object::jir::interns::Interns::new(),
@@ -166,51 +168,14 @@ fn is_program(crate_type: &CrateType) -> bool {
     )
 }
 
-/// Prunes the objects a single-crate `--emit=obj` run just wrote.
-///
-/// The whole crate's items are gathered, the graph walk runs once, and the result replaces the
-/// first object's contents; any further object is emptied, because rustc only ever copies one of
-/// them onto the `-o` path.
-///
-/// The final `-o` path comes first in the candidate list on purpose: `join()` has already run
-/// `produce_final_output_artifacts`, which *renames* a single codegen unit's object onto it, so
-/// the temporary path the module still points at is usually gone by now.
-pub(crate) fn prune_objects(sess: &Session, outputs: &OutputFilenames, modules: &CompiledModules) {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let OutFileName::Real(path) = outputs.path(OutputType::Object) {
-        candidates.push(path);
-    }
-    for module in modules.modules.iter().chain(&modules.allocator_module) {
-        if let Some(path) = &module.object {
-            if !candidates.contains(path) {
-                candidates.push(path.clone());
-            }
-        }
-    }
-    candidates.retain(|path| path.exists());
-
-    let Some((first, rest)) = candidates.split_first() else {
-        return;
-    };
-    let mode = Mode::Prune {
-        first: first.clone(),
-        rest: rest.to_vec(),
-    };
-    run(sess, outputs, manifest(sess, mode, candidates.clone()));
-}
-
-/// Whether this compilation writes a standalone object that nothing will link afterwards.
-///
-/// `--emit=obj` alone is `scripts/compile.sh`'s mode: rustc copies the single codegen unit's
-/// object onto `-o` and stops. `--emit=link` (the default) means an rlib or a program is coming,
-/// and pruning has to wait for [`link`], which can see the whole program.
-pub(crate) fn is_standalone_object(sess: &Session) -> bool {
-    let types = &sess.opts.output_types;
-    types.contains_key(&OutputType::Object) && !types.contains_key(&OutputType::Exe)
-}
-
 /// Everything the consumer needs and cannot work out for itself.
-fn manifest(sess: &Session, mode: Mode, objects: Vec<PathBuf>) -> Manifest {
+fn manifest(
+    sess: &Session,
+    crate_type: String,
+    output: Option<PathBuf>,
+    rlibs: Vec<PathBuf>,
+    objects: Vec<PathBuf>,
+) -> Manifest {
     let opts = crate::opts::get().clone();
     let sources = if opts.link.source_map {
         source_texts(sess).into_iter().collect()
@@ -221,7 +186,9 @@ fn manifest(sess: &Session, mode: Mode, objects: Vec<PathBuf>) -> Manifest {
         version: MANIFEST_VERSION,
         opts,
         crate_name: sess.opts.crate_name.clone().unwrap_or_default(),
-        mode,
+        crate_type,
+        output,
+        rlibs,
         objects,
         sources,
     }

@@ -31,6 +31,11 @@ impl File {
         unsupported()
     }
 
+    /// Creates a new file in read-write mode; error if the file exists.
+    pub fn create_new<P: AsRef<Path>>(_path: P) -> io::Result<File> {
+        unsupported()
+    }
+
     /// Returns a new [`OpenOptions`] object.
     #[must_use]
     pub fn options() -> OpenOptions {
@@ -62,9 +67,51 @@ impl File {
         unsupported()
     }
 
+    /// Changes the timestamps of the underlying file.
+    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
+        unsupported()
+    }
+
+    /// Changes the modification time of the underlying file.
+    pub fn set_modified(&self, _time: SystemTime) -> io::Result<()> {
+        unsupported()
+    }
+
     /// Creates a new independently owned handle to the underlying file.
     pub fn try_clone(&self) -> io::Result<File> {
         unsupported()
+    }
+}
+
+/// Representation of the various timestamps on a file.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    /// Creates a new `FileTimes` with all timestamps omitted.
+    #[must_use]
+    pub const fn new() -> FileTimes {
+        FileTimes {
+            accessed: None,
+            modified: None,
+        }
+    }
+
+    /// Set the last access time of a file.
+    #[must_use]
+    pub fn set_accessed(mut self, t: SystemTime) -> FileTimes {
+        self.accessed = Some(t);
+        self
+    }
+
+    /// Set the last modification time of a file.
+    #[must_use]
+    pub fn set_modified(mut self, t: SystemTime) -> FileTimes {
+        self.modified = Some(t);
+        self
     }
 }
 

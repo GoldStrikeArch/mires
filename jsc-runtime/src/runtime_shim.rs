@@ -547,7 +547,7 @@ globalThis.__rt.caller = () => localHelper(7);\n";
             members.get("js_log_i32").copied(),
             Some("globalThis.__rt.js_log_i32 = (x) => console.log(x);".len() as u64)
         );
-        for member in ["js_abort", "str_bytes", "bytes_str", "native_f64_to_string"] {
+        for member in ["js_abort", "bstr_bytes", "bstr_of", "native_f64_to_string"] {
             assert!(
                 members.get(member).is_some_and(|bytes| *bytes > 0),
                 "missing or empty member {member}"
@@ -663,8 +663,8 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
         let mut directs = vec![
             BTreeSet::new(),
             set(&["js_log_i32", "js_abort"]),
-            set(&["str_bytes", "bytes_str", "native_f64_to_string"]),
-            set(&["not_a_member", "bytes_str"]),
+            set(&["bstr_bytes", "bstr_of", "native_f64_to_string"]),
+            set(&["not_a_member", "bstr_of"]),
             set(&["not_a_member"]),
             members.keys().cloned().collect(),
         ];
@@ -835,7 +835,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
     #[test]
     fn bstr_and_byte_store_closures_do_not_leak_unrelated_helpers() {
         let units = helper_closure(&BTreeSet::from(["_bstr_units".to_owned()]));
-        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+        for forbidden in ["fstr_out", "_decoder"] {
             assert!(
                 !units.contains(forbidden),
                 "`_bstr_units` unexpectedly pulled `{forbidden}`: {units:?}"
@@ -848,7 +848,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         );
 
         let bstr_in = helper_closure(&BTreeSet::from(["bstr_in".to_owned()]));
-        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+        for forbidden in ["fstr_out", "_decoder"] {
             assert!(
                 !bstr_in.contains(forbidden),
                 "`bstr_in` unexpectedly pulled `{forbidden}`: {bstr_in:?}"
@@ -868,7 +868,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         );
 
         let bstr_of = helper_closure(&BTreeSet::from(["bstr_of".to_owned()]));
-        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+        for forbidden in ["fstr_out", "_decoder"] {
             assert!(
                 !bstr_of.contains(forbidden),
                 "`bstr_of` unexpectedly pulled `{forbidden}`: {bstr_of:?}"
@@ -904,7 +904,8 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             closure
         };
 
-        const UTF16_HELPERS: &[&str] = &[
+        // Legacy UTF-16 string helpers must stay removed from `runtime/shim.js`.
+        for removed in [
             "str_bytes",
             "str_bytes_mut",
             "bytes_str",
@@ -912,7 +913,17 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "_ASCII_CHUNK",
             "_str_memo",
             "_str_memo_clear",
-        ];
+            "_utf8",
+            "_utf8_scratch",
+            "_str_wf",
+            "str_to_lowercase",
+            "str_to_uppercase",
+        ] {
+            assert!(
+                !shim.members.contains_key(removed),
+                "retired UTF-16 helper `{removed}` must not reappear in runtime/shim.js"
+            );
+        }
         const BYTE_VIEW_HELPERS: &[&str] = &[
             "_bv_enable",
             "_byte_view",
@@ -932,9 +943,9 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "_decoder",
         ];
 
-        // 1) Byte-string (`js-str=bytes`) helpers must never pull UTF-16, byte-view,
-        //    general heap, NativeVec, or Tier-A machinery, nor leak unrelated sibling codecs.
-        let units = assert_no_leaks("_bstr_units", UTF16_HELPERS);
+        // 1) Byte-string helpers must never pull byte-view, general heap, NativeVec, or
+        //    Tier-A machinery, nor leak unrelated sibling codecs.
+        let units = assert_no_leaks("_bstr_units", BYTE_VIEW_HELPERS);
         assert_eq!(units, BTreeSet::from(["_bstr_units".to_owned()]));
         assert!(
             !helper_program(&BTreeSet::from(["_bstr_units".to_owned()]))
@@ -950,7 +961,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "bstr_bytes",
             "bstr_utf8_bytes",
         ] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
             assert_no_leaks(seed, &["_nv_et", "_nv_ea", "t_alloc_arr"]);
@@ -990,10 +1000,10 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         );
 
         // 2) `_byte_store` must stay completely self-contained (separate `_fbuf_w` scratch).
-        let byte_store = assert_no_leaks("_byte_store", UTF16_HELPERS);
+        let byte_store = assert_no_leaks("_byte_store", BSTR_CODECS);
         assert_eq!(byte_store, BTreeSet::from(["_byte_store".to_owned()]));
 
-        // 3) Flat NativeVec (`nv_*`) helpers must stay isolated from UTF-16, byte-string,
+        // 3) Flat NativeVec (`nv_*`) helpers must stay isolated from byte-string,
         //    byte-view, general WeakMap heap, and sibling TypedArray element widths.
         for seed in [
             "nv_with_cap_u32",
@@ -1001,7 +1011,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "nv_grow_u32",
             "nv_reserve_u32",
         ] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BSTR_CODECS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
@@ -1017,7 +1026,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             );
         }
 
-        // 4) Native `{ s, cap }` String (`nstr_*`) helpers must stay isolated from UTF-16,
+        // 4) Native `{ s, cap }` String (`nstr_*`) helpers must stay isolated from
         //    byte-string codecs/memos, byte-views, and the general heap (with `nstr_into_vec`
         //    only referencing `_blocks` behind an elidable `!== null` guard for `!typed_heap`
         //    `String::into_bytes` soundness).
@@ -1029,13 +1038,11 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "nstr_ascii_upper",
             "nstr_repeat",
         ] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BSTR_CODECS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
             assert_no_leaks(seed, &["_boxes"]);
         }
-        assert_no_leaks("nstr_into_vec", UTF16_HELPERS);
         assert_no_leaks("nstr_into_vec", BSTR_CODECS);
         assert_no_leaks("nstr_into_vec", BYTE_VIEW_HELPERS);
         assert_no_leaks(
@@ -1060,7 +1067,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "t_realloc_ta",
             "t_realloc_arr",
         ] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BSTR_CODECS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
@@ -1071,7 +1077,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "t_alloc_ta_blk",
             "t_alloc_arr_blk",
         ] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BSTR_CODECS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, &["alloc", "dealloc", "realloc", "_addrs"]);
@@ -1094,7 +1099,6 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         );
         assert_eq!(sort_val, BTreeSet::from(["slice_sort_val".to_owned()]));
         for seed in ["slice_sort_ind", "slice_sort_str"] {
-            assert_no_leaks(seed, UTF16_HELPERS);
             assert_no_leaks(seed, BSTR_CODECS);
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(
@@ -1260,8 +1264,7 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "box",
             "slice_from_parts",
             "sfp",
-            "str_bytes",
-            "bytes_str",
+            "fstr_out",
             "bstr_in",
             "bstr_out",
             "bstr_of",

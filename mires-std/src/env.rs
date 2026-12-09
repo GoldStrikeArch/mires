@@ -228,3 +228,10 @@ pub fn current_exe() -> io::Result<PathBuf> {
 pub fn temp_dir() -> PathBuf {
     PathBuf::from("/tmp")
 }
+
+/// Returns the path of the current user's home directory (`None` on JS targets).
+#[must_use]
+#[inline]
+pub fn home_dir() -> Option<PathBuf> {
+    None
+}

@@ -475,7 +475,6 @@ pub enum StandardOperation {
     StringFmtWriteStr,
     StringFmtWriteChar,
     StringFmtWriteFmt,
-    StringFmtSpecWriteFmt,
     F64SpecToString,
     IntToString,
     BoolToString,
@@ -488,9 +487,7 @@ pub enum StandardOperation {
     FormatArgsToString,
     /// Compiler-generated drop glue for a default-allocator `Box<T>`.
     BoxDrop,
-    // The `str` call-site identities (`js-str=bytes`, experimental). The producer tags *calls*
-    // with them, never bodies; the link step reads them only under `js-str=bytes` and turns them
-    // back into `CallSemantic::Ordinary` otherwise ([`StandardOperation::is_str`]).
+    // `str` call-site identities tagged by the producer for direct ByteStr lowering.
     /// `str::len`.
     StrLen,
     /// `str::is_char_boundary`.
@@ -1133,21 +1130,6 @@ impl Body {
         match self {
             Self::Function(body) => Some(&mut body.blocks),
             Self::Static(_) | Self::Vtable(_) => None,
-        }
-    }
-
-    /// Turns every `str` call-site identity back into an ordinary call: what the link step does
-    /// unless it holds `str` as byte strings, so every other mode sees the bodies it always saw.
-    pub fn forget_str_calls(&mut self) {
-        if let Some(blocks) = self.function_blocks_mut() {
-            for block in blocks {
-                if let Terminator::Call(call) = &mut block.terminator {
-                    if matches!(call.semantic, CallSemantic::Standard(operation) if operation.is_str())
-                    {
-                        call.semantic = CallSemantic::Ordinary;
-                    }
-                }
-            }
         }
     }
 }

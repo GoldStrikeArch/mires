@@ -844,10 +844,7 @@ mod tests {
             overflow_checks: false,
             debug_assertions: false,
             codegen_units: 1,
-            emit_args: vec![
-                "js-profile=release-balanced".to_owned(),
-                "js-cleanup=off".to_owned(),
-            ],
+            emit_args: vec!["js-profile=release-speed".to_owned()],
             link_args: vec![
                 "js-modules=esm".to_owned(),
                 "js-runtime=inline".to_owned(),
@@ -1033,8 +1030,7 @@ mod tests {
         assert!(out_args.contains(&"-Coverflow-checks=off".to_owned()));
         assert!(out_args.contains(&"-Cdebug-assertions=off".to_owned()));
         assert!(out_args.contains(&"-Cdebuginfo=0".to_owned()));
-        assert!(out_args.contains(&"-Cllvm-args=js-profile=release-balanced".to_owned()));
-        assert!(out_args.contains(&"-Cllvm-args=js-cleanup=off".to_owned()));
+        assert!(out_args.contains(&"-Cllvm-args=js-profile=release-speed".to_owned()));
 
         // Link-only args NOT passed to rlib
         assert!(!out_args.contains(&"-Cllvm-args=js-modules=esm".to_owned()));

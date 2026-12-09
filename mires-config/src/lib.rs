@@ -40,10 +40,7 @@ pub enum Profile {
     #[cfg_attr(feature = "serde", serde(alias = "fast-release"))]
     ReleaseFast,
     /// Speed-oriented release policy (default for Cargo release builds).
-    #[cfg_attr(
-        feature = "serde",
-        serde(alias = "release", alias = "release-balanced")
-    )]
+    #[cfg_attr(feature = "serde", serde(alias = "release"))]
     ReleaseSpeed,
     /// Size-oriented release policy.
     ReleaseSize,
@@ -74,14 +71,14 @@ impl Profile {
 
     /// Parse a profile from its CLI or backend spelling.
     ///
-    /// Accepts `"fast-release"` as an alias for [`Profile::ReleaseFast`], and `"release"` and
-    /// legacy `"release-balanced"` as aliases for [`Profile::ReleaseSpeed`].
+    /// Accepts `"fast-release"` as an alias for [`Profile::ReleaseFast`], and `"release"`
+    /// as an alias for [`Profile::ReleaseSpeed`].
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
             "release-fast" | "fast-release" => Some(Self::ReleaseFast),
-            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
+            "release" | "release-speed" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
             _ => None,
         }
@@ -94,18 +91,6 @@ impl Profile {
             self,
             Self::ReleaseFast | Self::ReleaseSpeed | Self::ReleaseSize
         )
-    }
-
-    /// Emit-affecting options implied by this profile, in application order.
-    ///
-    /// All valid profiles expand to empty because JIR-S object files do not depend on link-only
-    /// profile flags (optimization, minification, ECMA syntax target, or string representation).
-    /// Must stay in lockstep with `scripts/sysroot-cache.sh`'s `jsc_profile_emit_args`.
-    #[must_use]
-    pub const fn emit_args(self) -> &'static [&'static str] {
-        match self {
-            Self::Dev | Self::ReleaseFast | Self::ReleaseSpeed | Self::ReleaseSize => &[],
-        }
     }
 }
 
@@ -648,20 +633,14 @@ pub fn prebuilt_sysroot_key(profile: Profile, panic: PanicMode, panic_fmt: Panic
     )
 }
 
-/// Legacy prebuilt sysroot manifest key omitting the profile-default panic formatting
-/// (`"<profile>:<panic>"`).
-#[must_use]
-pub fn legacy_prebuilt_sysroot_key(profile: Profile, panic: PanicMode) -> String {
-    format!("{}:{}", profile.as_str(), panic.as_str())
-}
-
 /// Backend `-Cllvm-args` option keys that can change what an emitted object file contains.
 ///
-/// Must stay in lockstep with `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args`.
-pub const EMIT_AFFECTING: &[&str] = &["js-names"];
+/// With JIR-S bodies lowered at link time, no valid `-Cllvm-args` option is emit-affecting; only
+/// unrecognized `js-profile=<value>` values survive normalization so typos cannot silently share
+/// a cached sysroot. Must stay in lockstep with `scripts/sysroot-cache.sh`.
+pub const EMIT_AFFECTING: &[&str] = &[];
 
-/// Normalize emit-affecting backend options into canonical spelling: `key=value` pairs sorted by
-/// key, the last value given for a key winning, and link-only options dropped.
+/// Normalize emit-affecting backend options into canonical spelling.
 ///
 /// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args` and `rcgjs-object`'s object
 /// header compatibility check.
@@ -678,39 +657,14 @@ pub fn normalized_emit_args_str(raw: &str) -> String {
 
 fn normalize_emit_tokens<'a, I>(tokens: I) -> String
 where
-    I: IntoIterator<Item = &'a str> + Clone,
+    I: IntoIterator<Item = &'a str>,
 {
     let mut by_key: BTreeMap<&'a str, &'a str> = BTreeMap::new();
-
-    // Profiles are aliases, not independent emit options. Apply every profile first, matching the
-    // option parser, so an explicit option wins wherever it appeared in the argument list.
-    // Unknown profiles remain in the key so typos do not silently share the default sysroot.
-    for arg in tokens.clone() {
-        let Some(value) = arg.strip_prefix("js-profile=") else {
-            continue;
-        };
-        match Profile::parse(value) {
-            Some(profile) => {
-                for expanded in profile.emit_args() {
-                    let (key, val) = expanded
-                        .split_once('=')
-                        .expect("profile emit arguments are key=value pairs");
-                    by_key.insert(key, val);
-                }
-            }
-            None => {
+    for arg in tokens {
+        if let Some(value) = arg.strip_prefix("js-profile=") {
+            if Profile::parse(value).is_none() {
                 by_key.insert("js-profile", value);
             }
-        }
-    }
-
-    for arg in tokens {
-        let (key, value) = match arg.split_once('=') {
-            Some((key, value)) => (key, value),
-            None => (arg, ""),
-        };
-        if EMIT_AFFECTING.contains(&key) {
-            by_key.insert(key, value);
         }
     }
 
@@ -988,15 +942,11 @@ mod tests {
             assert_eq!(profile.to_string(), name);
             assert_eq!(profile.backend_arg(), arg);
             assert_eq!(profile.is_release(), release);
-            assert_eq!(profile.emit_args(), &[] as &[&str]);
             assert_eq!(Profile::parse(name), Some(profile));
         }
         assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
-        assert_eq!(
-            Profile::parse("release-balanced"),
-            Some(Profile::ReleaseSpeed)
-        );
+        assert_eq!(Profile::parse("release-balanced"), None);
         assert_eq!(Profile::parse("report"), None);
         assert_eq!(Profile::parse(""), None);
     }
@@ -1111,14 +1061,10 @@ mod tests {
             prebuilt_sysroot_key(Profile::ReleaseSpeed, PanicMode::Abort, PanicFmt::Minimal),
             "release-speed:abort:minimal"
         );
-        assert_eq!(
-            legacy_prebuilt_sysroot_key(Profile::Dev, PanicMode::Unwind),
-            "dev:unwind"
-        );
     }
 
     #[test]
-    fn normalized_emit_args_keeps_emit_keys_and_unknown_profiles() {
+    fn normalized_emit_args_keeps_unknown_profiles() {
         assert_eq!(normalized_emit_args(&[]), "");
         for profile in [
             "dev",
@@ -1127,13 +1073,11 @@ mod tests {
             "fast-release",
             "release-speed",
             "release-size",
-            "release-balanced",
         ] {
             let args = vec![
                 "js-minify=on".to_owned(),
                 format!("js-profile={profile}"),
                 "js-opt=on".to_owned(),
-                "js-str=bytes".to_owned(),
                 "js-modules=esm".to_owned(),
             ];
             assert_eq!(normalized_emit_args(&args), "", "{profile}");
@@ -1144,19 +1088,9 @@ mod tests {
             );
         }
 
-        let overridden = vec![
-            "js-names=mangled".to_owned(),
-            "js-opt=on".to_owned(),
-            "js-names=readable".to_owned(),
-        ];
-        assert_eq!(normalized_emit_args(&overridden), "js-names=readable");
         assert_eq!(
-            normalized_emit_args_str("js-profile=release-speed js-names=mangled js-opt=on"),
-            "js-names=mangled"
-        );
-        assert_eq!(
-            normalized_emit_args_str("js-profile=unknown js-names=mangled"),
-            "js-names=mangled js-profile=unknown"
+            normalized_emit_args_str("js-profile=unknown js-opt=on"),
+            "js-profile=unknown"
         );
         assert_eq!(
             normalized_emit_args(&["js-profile=future".to_owned()]),

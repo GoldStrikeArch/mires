@@ -265,7 +265,7 @@ impl InlineStats {
             if index != 0 {
                 out.push(',');
             }
-            crate::lane_report::push_string(&mut out, reason.as_code());
+            rcgjs_object::ident::push_json_string(&mut out, reason.as_code());
             let _ = write!(out, ":{count}");
         }
         out.push('}');
@@ -511,7 +511,6 @@ pub(crate) struct InlineConfig<'a> {
     pub profile: Option<crate::opts::Profile>,
     pub call_retargets: Option<&'a BTreeMap<JsName, crate::lower::CallRetargets>>,
     pub fat_str: bool,
-    pub str_repr: crate::opts::StrRepr,
 }
 
 /// Runs the inliner over every `Ok` func in place using `config`.
