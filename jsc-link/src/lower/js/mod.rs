@@ -47,7 +47,7 @@ pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 thread_local! {
@@ -396,7 +396,6 @@ trait VirtualCarrierShape: Clone + PartialEq {
 
     fn ty(&self) -> TypeId;
     fn target_shape(env: &LowerEnv<'_>) -> Option<Self>;
-    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self>;
     fn variant_valid(&self, variant: u32, field_count: usize) -> bool;
     fn payload_needs_clone(&self, table: &TypeTable) -> bool;
     fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool;
@@ -421,10 +420,6 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
         env.target_abi()
             .and_then(|sig| sig.result.as_ref())
             .and_then(|result| result.sentinel())
-    }
-
-    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self> {
-        env.sentinel_call_shape(op)
     }
 
     fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
@@ -494,10 +489,6 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
             .cloned()
     }
 
-    fn call_shape(env: &LowerEnv<'_>, op: &Op) -> Option<Self> {
-        env.niche_product_call_shape(op)
-    }
-
     fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
         variant == self.none_variant
             || (variant == self.some_variant && (self.some_field as usize) < field_count)
@@ -543,6 +534,12 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
             rep: VirtualNicheProductRep::InlineAlias(src),
         }
     }
+}
+
+/// Direct-call flat virtual-carrier result shape returned by [`LowerEnv::flat_virtual_call_shape`].
+pub(super) enum FlatVirtualCallShape<'a> {
+    Sentinel(crate::plan::abi_flat::SentinelResultShape),
+    NicheProduct(&'a crate::plan::abi_flat::NicheProductResultShape),
 }
 
 /// Optional whole-program driver and analysis plans passed into [`JsCx::with_plans`].
@@ -671,26 +668,24 @@ pub struct LowerEnv<'a> {
     /// Overflow pairs that are never built, and how each is spelled
     /// (`rvalue::carried_overflow_pairs`).
     carried_pairs: BTreeMap<ValueId, rvalue::CarriedPair>,
-    /// Unsigned 32-bit (`u32`/`usize`) SSA values whose uses all depend only on their low 32 bits
-    /// (bitwise, shifts, 32-bit wrapping arithmetic, narrow casts), so they may stay in signed
-    /// `Int32` without a trailing `>>> 0`.
-    int32_only: IndexVec<ValueId, bool>,
-    /// Unsigned 32-bit (`u32`/`usize`) SSA values statically proven to lie in `[0, i32::MAX]`
-    /// under optimization (`opts.is_optimized()`), where `| 0` is bit-identical to `>>> 0`.
-    smi_i31_u32: BTreeSet<ValueId>,
+    /// Packed per-value boolean flags (`VF_*`) unifying ZST, 64-bit integer, inline, int32-only,
+    /// non-negative i31, strict-i32, and BigInt-native facts into one L1-friendly byte per value.
+    value_flags: IndexVec<ValueId, u8>,
+    /// Dense O(1) mirror of `plan.names` (empty when `plan.names` is empty).
+    value_names: IndexVec<ValueId, Option<&'a str>>,
+    /// Dense O(1) mirror of `plan.cell_names` (empty when `plan.cell_names` is empty).
+    cell_names: IndexVec<CellId, Option<&'a str>>,
     /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
     /// `addr_diff`).
     ptr_to_int: ptr::PtrToIntAnalysis,
-    /// `u32` SSA values read from `heap.smi_u32_fields` whose consumers all accept strictly
-    /// normalized signed `Int32` (`-2^31..=2^31-1`), computed at construction from `plans.heap`.
-    strict_i32_u32: IndexVec<ValueId, bool>,
-    /// `js-str=bytes`: the `as_bytes()` views this body holds as the string itself
-    /// ([`LowerEnv::byte_view`]), precomputed when `bstr_enabled()` holds.
-    byte_string_views: BTreeMap<ValueId, ByteView>,
+    /// `js-str=bytes`: dense O(1) table of `as_bytes()` views this body holds as the string itself
+    /// ([`LowerEnv::byte_view`]), empty when none exist.
+    byte_string_views: IndexVec<ValueId, Option<ByteView>>,
     /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
-    /// the `[k]` box array to be elided completely.
-    unboxed_map_keys: (BTreeSet<CellId>, BTreeMap<ValueId, CellId>),
+    /// the `[k]` box array to be elided completely (empty when none exist).
+    unboxed_map_key_cells: IndexVec<CellId, bool>,
+    unboxed_map_key_views: IndexVec<ValueId, Option<CellId>>,
     /// Whole-program set of peeled non-ZST target pointee types cast out of ZST pointers
     /// (`*const/mut () -> *const/mut T`), used to elide `__rt.note_prefix` when no strict
     /// offset-0 prefix field type is ever recovered across the program (`None` = conservative).
@@ -703,19 +698,59 @@ pub struct LowerEnv<'a> {
     has_non_baseline_carrier: bool,
     /// Cached `func.has_invoke()` so `Region::Throw` emission does not rescan all blocks.
     has_invoke: bool,
+    /// Cached presence of any `OpKind::Call` in `func.blocks` so `ensure_virtual_carriers` skips
+    /// scanning blocks when no calls exist.
+    has_any_call: bool,
+    /// Whether any SSA value in `func.values` has a 64-bit integer type (`i64`/`u64`).
+    pub(super) has_i64_values: bool,
+    /// Whether `emit::i64::try_i64_op_stmts` can match any op in this function.
+    pub(super) has_i64_ops: bool,
+    /// Whether `emit::places::try_ptr_to_int_op_stmts` can match any op in this function.
+    pub(super) has_ptr_to_int_ops: bool,
+}
+
+const VF_ZST: u8 = 1 << 0;
+const VF_I64: u8 = 1 << 1;
+const VF_I64_SIGNED: u8 = 1 << 2;
+const VF_INLINE: u8 = 1 << 3;
+const VF_INT32_ONLY: u8 = 1 << 4;
+const VF_SMI_I31_U32: u8 = 1 << 5;
+const VF_STRICT_I32_U32: u8 = 1 << 6;
+const VF_BIGINT_NATIVE: u8 = 1 << 7;
+
+#[inline]
+fn set_dense_value<T>(vec: &mut IndexVec<ValueId, Option<T>>, v: ValueId, val: T) {
+    let idx = v.0 as usize;
+    if idx >= vec.len() {
+        vec.reserve(idx + 1 - vec.len());
+        while vec.len() <= idx {
+            vec.push(None);
+        }
+    }
+    vec[v] = Some(val);
+}
+
+#[inline]
+fn set_value_flag(flags: &mut IndexVec<ValueId, u8>, v: ValueId, bit: u8) {
+    let idx = v.0 as usize;
+    if idx >= flags.len() {
+        flags.resize(idx + 1, 0);
+    }
+    flags[v] |= bit;
 }
 
 /// Mutable per-function emission state accumulated while lowering a body.
 #[derive(Default)]
 pub(super) struct EmitState {
-    /// Scalarized local SoA references (`&T`, `&Sub`, `&bool` and `&mut` siblings).
-    pub(super) soa_bindings: BTreeMap<ValueId, SoaBinding>,
-    /// The inline expression of every value the plan inlined, once its op has been lowered.
-    pub(super) exprs: BTreeMap<ValueId, Expr>,
+    /// Scalarized local SoA references (`&T`, `&Sub`, `&bool` and `&mut` siblings), lazily
+    /// allocated on first binding.
+    soa_bindings: IndexVec<ValueId, Option<SoaBinding>>,
+    /// The inline expression of every value the plan inlined, lazily allocated on first binding.
+    exprs: IndexVec<ValueId, Option<Expr>>,
     /// Non-default SSA value representation overlays (virtual sentinels, virtual niche products,
     /// unwrapped niche payloads, virtual tagged descriptions, `i64` pairs, and carried `i64`
-    /// overflow tuples).
-    pub(super) special_values: BTreeMap<ValueId, SpecialValueRepr>,
+    /// overflow tuples), lazily allocated on first binding.
+    special_values: IndexVec<ValueId, Option<SpecialValueRepr>>,
     /// Whether virtual `SentinelResult` / `NicheProduct` carriers have been lazily populated into
     /// `special_values` (delayed until first query so temp allocation order matches emission).
     virtual_carriers_initialized: bool,
@@ -737,7 +772,9 @@ pub(super) struct EmitState {
     pub(super) pending_return: Option<PendingReturn>,
     /// Companion lane temps (`(temp_index, lane_idx >= 1)`) for `CopyOperand::Temp` edge-copy
     /// cycles on multi-lane virtual carriers (sentinels use lane 1; niche products use `1..k`).
-    pub(super) copy_temp_lanes: BTreeMap<(u32, usize), String>,
+    pub(super) copy_temp_lanes: HashMap<(u32, usize), String>,
+    /// Cached `usize`-shaped `TypeId` lookup from `TypeTable::descriptors()`.
+    pub(super) usize_ty_cache: Option<TypeId>,
     /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
     /// under Tier A without raw allocs; lowered without `__rt.box` (populated lazily on first use).
     pub(super) direct_ref_copy_casts: Option<BTreeSet<ValueId>>,
@@ -765,33 +802,71 @@ pub(super) struct EmitState {
 impl EmitState {
     /// Allocates a hoisted `$tN` temporary name declared in the function prelude.
     pub(super) fn alloc_temp(&mut self, globals: &BTreeSet<String>) -> String {
-        let base = format!("$t{}", self.temps.len());
-        let mut name = base.clone();
-        let mut suffix = 0;
-        while globals.contains(&name) {
-            suffix += 1;
-            name = format!("{base}${suffix}");
+        let base = emit::prefixed_u32("$t", self.temps.len() as u32);
+        let mut name = if globals.is_empty() || !globals.contains(&base) {
+            base
+        } else {
+            let mut suffix = 1u32;
+            loop {
+                let cand = format!("{base}${suffix}");
+                if !globals.contains(&cand) {
+                    break cand;
+                }
+                suffix += 1;
+            }
+        };
+        if self.temps.capacity() == 0 {
+            self.temps.reserve(4);
         }
-        self.temps.push(name.clone());
-        name
+        let ret = name.clone();
+        self.temps.push(std::mem::take(&mut name));
+        ret
+    }
+
+    #[inline]
+    pub(super) fn get_expr(&self, v: ValueId) -> Option<&Expr> {
+        self.exprs.get(v).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn insert_expr(&mut self, v: ValueId, expr: Expr) {
+        set_dense_value(&mut self.exprs, v, expr);
+    }
+
+    #[inline]
+    pub(super) fn has_special_values(&self) -> bool {
+        !self.special_values.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn special_value(&self, v: ValueId) -> Option<&SpecialValueRepr> {
+        self.special_values.get(v).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn insert_special_value(&mut self, v: ValueId, repr: SpecialValueRepr) {
+        set_dense_value(&mut self.special_values, v, repr);
     }
 
     /// Returns the unified scalarized SoA reference binding for `v`, if any.
+    #[inline]
     pub(super) fn soa_binding(&self, v: ValueId) -> Option<&SoaBinding> {
-        self.soa_bindings.get(&v)
+        self.soa_bindings.get(v).and_then(Option::as_ref)
     }
 
     /// Returns the scalarized SoA element reference `(buf, off)` for `v`, if any.
+    #[inline]
     pub(super) fn soa_ref(&self, v: ValueId) -> Option<&SoaElemRef> {
-        match self.soa_bindings.get(&v) {
+        match self.soa_binding(v) {
             Some(SoaBinding::Elem(r)) => Some(r),
             _ => None,
         }
     }
 
     /// Returns the scalarized SoA nested sub-aggregate reference for `v`, if any.
+    #[inline]
     pub(super) fn soa_sub_ref(&self, v: ValueId) -> Option<&SoaSubFieldRef> {
-        match self.soa_bindings.get(&v) {
+        match self.soa_binding(v) {
             Some(SoaBinding::SubField(r)) => Some(r),
             _ => None,
         }
@@ -803,42 +878,46 @@ impl EmitState {
         reason = "canonical typed accessor alongside soa_ref/soa_sub_ref on EmitState"
     )]
     pub(super) fn soa_bool_ref(&self, v: ValueId) -> Option<&SoaBoolRef> {
-        match self.soa_bindings.get(&v) {
+        match self.soa_binding(v) {
             Some(SoaBinding::BoolElem(r)) => Some(r),
             _ => None,
         }
     }
 
     /// Whether `v` is bound to a scalarized SoA element or nested sub-aggregate reference.
+    #[inline]
     pub(super) fn has_soa_elem_or_sub(&self, v: ValueId) -> bool {
         matches!(
-            self.soa_bindings.get(&v),
+            self.soa_binding(v),
             Some(SoaBinding::Elem(_) | SoaBinding::SubField(_))
         )
     }
 
     /// Records a scalarized SoA binding for `v`.
+    #[inline]
     pub(super) fn bind_soa(&mut self, v: ValueId, binding: SoaBinding) {
-        self.soa_bindings.insert(v, binding);
+        set_dense_value(&mut self.soa_bindings, v, binding);
     }
 
     /// Records a carried 64-bit `*WithOverflow` result `(lo, hi, ovf)` for `v`.
+    #[inline]
     pub(super) fn bind_i64_overflow(&mut self, v: ValueId, lo: Expr, hi: Expr, ovf: Expr) {
-        self.special_values
-            .insert(v, SpecialValueRepr::I64Overflow { lo, hi, ovf });
+        self.insert_special_value(v, SpecialValueRepr::I64Overflow { lo, hi, ovf });
     }
 
     /// Returns the cached `(lo, hi)` pair for a 64-bit SSA value, if bound.
+    #[inline]
     pub(super) fn i64_pair(&self, v: ValueId) -> Option<(&Expr, &Expr)> {
-        match self.special_values.get(&v) {
+        match self.special_value(v) {
             Some(SpecialValueRepr::I64Pair { lo, hi }) => Some((lo, hi)),
             _ => None,
         }
     }
 
     /// Returns the carried 64-bit `*WithOverflow` triple `(lo, hi, ovf)` for `v`, if bound.
+    #[inline]
     pub(super) fn i64_overflow(&self, v: ValueId) -> Option<(&Expr, &Expr, &Expr)> {
-        match self.special_values.get(&v) {
+        match self.special_value(v) {
             Some(SpecialValueRepr::I64Overflow { lo, hi, ovf }) => Some((lo, hi, ovf)),
             _ => None,
         }
@@ -908,64 +987,58 @@ fn compute_byte_string_views(
     )
 }
 
+#[inline]
+fn map_key_call_idx(
+    callee: &mires_jir_ssa::repr::RCallee,
+    semantic: &rcgjs_object::jir::semantic::CallSemantic,
+    interns: &Interns,
+) -> Option<usize> {
+    use mires_jir_ssa::repr::RCallee;
+    use rcgjs_object::jir::semantic::HostPayload;
+    let marker = match semantic.host_payload() {
+        Some(HostPayload::Map { marker }) => interns.str(*marker),
+        None => match callee {
+            RCallee::Direct { link_name, .. } => interns
+                .str(*link_name)
+                .and_then(|s| s.strip_prefix("rcgjs.map.")),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    match marker {
+        "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
+        _ => None,
+    }
+}
+
 fn compute_unboxed_map_keys(
     func: &Func,
     plan: &Plan,
     table: &TypeTable,
     interns: &Interns,
-    opts: &Opts,
-) -> (BTreeSet<CellId>, BTreeMap<ValueId, CellId>) {
-    use mires_jir_ssa::repr::{Carrier, Proj, RCallee, Root};
-    use rcgjs_object::jir::semantic::{DropGlue, HostPayload};
-    let mut cells_out = BTreeSet::new();
-    let mut views_out = BTreeMap::new();
-    if !opts.is_optimized() || !func.cells.iter().any(|c| c.boxed) {
-        return (cells_out, views_out);
-    }
-    let map_key_idx = |op: &Op| -> Option<usize> {
-        let OpKind::Call {
-            callee, semantic, ..
-        } = &op.kind
-        else {
-            return None;
-        };
-        let marker = match semantic.host_payload() {
-            Some(HostPayload::Map { marker }) => interns.str(*marker),
-            None => match callee {
-                RCallee::Direct { link_name, .. } => interns
-                    .str(*link_name)
-                    .and_then(|s| s.strip_prefix("rcgjs.map.")),
-                _ => None,
-            },
-            _ => None,
-        }?;
-        match marker {
-            "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
-            _ => None,
-        }
-    };
-    let has_map_call = func
-        .blocks
-        .iter()
-        .any(|block| block.all_ops().any(|op| map_key_idx(op).is_some()));
-    if !has_map_call {
-        return (cells_out, views_out);
-    }
-    let mut store_counts = vec![0usize; func.cells.len()];
-    let mut bad_cells = BTreeSet::new();
-    let mut cell_views: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
-    let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
-    let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+) -> (IndexVec<CellId, bool>, IndexVec<ValueId, Option<CellId>>) {
+    use mires_jir_ssa::repr::{Carrier, Proj, Root};
+    use rcgjs_object::jir::semantic::DropGlue;
+    let n_cells = func.cells.len();
+    let n_vals = func.values.len();
+    let mut store_counts = vec![0usize; n_cells];
+    let mut bad_cells = vec![false; n_cells];
+    let mut cell_views: Vec<Vec<ValueId>> = vec![Vec::new(); n_cells];
+    let mut term_uses = vec![false; n_vals];
+    let mut value_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
 
     for (bi, block) in func.blocks.iter_enumerated() {
         block.term.for_each_use(|v| {
-            term_uses.insert(v);
+            if let Some(slot) = term_uses.get_mut(v.0 as usize) {
+                *slot = true;
+            }
         });
         for (oi, op) in block.all_ops().enumerate() {
             op.kind.for_each_use(|v| {
-                let list = value_uses.entry(v).or_default();
-                if list.last().copied() != Some((bi, oi)) {
-                    list.push((bi, oi));
+                if let Some(list) = value_uses.get_mut(v.0 as usize) {
+                    if list.last().copied() != Some((bi, oi)) {
+                        list.push((bi, oi));
+                    }
                 }
             });
             match &op.kind {
@@ -978,22 +1051,30 @@ fn compute_unboxed_map_keys(
                     root: Root::Cell(c),
                     ..
                 } => {
-                    bad_cells.insert(*c);
+                    if let Some(slot) = bad_cells.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
                 }
                 OpKind::Drop {
                     root: Root::Cell(c),
                     glue,
                     ..
                 } if !matches!(glue, DropGlue::None) => {
-                    bad_cells.insert(*c);
+                    if let Some(slot) = bad_cells.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
                 }
                 OpKind::BorrowView {
                     root: Root::Cell(c),
                     path,
                     mutable,
                 } => {
+                    let ci = c.0 as usize;
+                    if ci >= n_cells {
+                        continue;
+                    }
                     let Some(res) = op.result else {
-                        bad_cells.insert(*c);
+                        bad_cells[ci] = true;
                         continue;
                     };
                     let res_def = func.values[res];
@@ -1003,9 +1084,9 @@ fn compute_unboxed_map_keys(
                         || !value::is_slot(table, res_def.ty)
                         || plan.physical_slots.contains(&res)
                     {
-                        bad_cells.insert(*c);
+                        bad_cells[ci] = true;
                     } else {
-                        cell_views.entry(*c).or_default().push(res);
+                        cell_views[ci].push(res);
                     }
                 }
                 _ => {}
@@ -1013,10 +1094,18 @@ fn compute_unboxed_map_keys(
         }
     }
 
+    let mut cells_out = IndexVec::new();
+    let mut views_out = IndexVec::new();
+    let mut alias_marks = vec![0u32; n_vals];
+    let mut stamp = 0u32;
+    let mut aliases: Vec<ValueId> = Vec::new();
+    let mut queue: Vec<ValueId> = Vec::new();
+
     for (ci, cell_def) in func.cells.iter().enumerate() {
         let cell = CellId(ci as u32);
         if !cell_def.boxed
-            || bad_cells.contains(&cell)
+            || bad_cells[ci]
+            || cell_views[ci].is_empty()
             || table.is_indirect(cell_def.ty)
             || table.needs_clone(cell_def.ty)
         {
@@ -1025,27 +1114,24 @@ fn compute_unboxed_map_keys(
         if plan.param_cells.contains_key(&cell) && store_counts[ci] > 1 {
             continue;
         }
-        let Some(roots) = cell_views.get(&cell) else {
-            continue;
-        };
-        let mut aliases = BTreeSet::new();
-        let mut queue = Vec::new();
-        for &r in roots {
-            if aliases.insert(r) {
+        stamp += 1;
+        aliases.clear();
+        queue.clear();
+        for &r in &cell_views[ci] {
+            if alias_marks[r.0 as usize] != stamp {
+                alias_marks[r.0 as usize] = stamp;
+                aliases.push(r);
                 queue.push(r);
             }
         }
         let mut saw_map_key = false;
         let mut ok = true;
         while let Some(ptr) = queue.pop() {
-            if term_uses.contains(&ptr) || plan.physical_slots.contains(&ptr) {
+            if term_uses[ptr.0 as usize] || plan.physical_slots.contains(&ptr) {
                 ok = false;
                 break;
             }
-            let Some(uses) = value_uses.get(&ptr) else {
-                continue;
-            };
-            for &(bi, oi) in uses {
+            for &(bi, oi) in &value_uses[ptr.0 as usize] {
                 let Some(use_op) = func.blocks[bi].op(oi) else {
                     ok = false;
                     break;
@@ -1060,7 +1146,9 @@ fn compute_unboxed_map_keys(
                                 ok = false;
                                 break;
                             }
-                            if aliases.insert(res) {
+                            if alias_marks[res.0 as usize] != stamp {
+                                alias_marks[res.0 as usize] = stamp;
+                                aliases.push(res);
                                 queue.push(res);
                             }
                         }
@@ -1078,7 +1166,9 @@ fn compute_unboxed_map_keys(
                                 ok = false;
                                 break;
                             }
-                            if aliases.insert(res) {
+                            if alias_marks[res.0 as usize] != stamp {
+                                alias_marks[res.0 as usize] = stamp;
+                                aliases.push(res);
                                 queue.push(res);
                             }
                         }
@@ -1088,8 +1178,13 @@ fn compute_unboxed_map_keys(
                         glue: DropGlue::None,
                         ..
                     } => {}
-                    OpKind::Call { args, .. } => {
-                        let Some(ki) = map_key_idx(use_op) else {
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        let Some(ki) = map_key_call_idx(callee, semantic, interns) else {
                             ok = false;
                             break;
                         };
@@ -1112,9 +1207,13 @@ fn compute_unboxed_map_keys(
             }
         }
         if ok && saw_map_key {
-            cells_out.insert(cell);
-            for v in aliases {
-                views_out.insert(v, cell);
+            if cells_out.is_empty() {
+                cells_out = IndexVec::from_elem(false, n_cells);
+                views_out = IndexVec::from_elem(None, n_vals);
+            }
+            cells_out[cell] = true;
+            for &v in &aliases {
+                views_out[v] = Some(cell);
             }
         }
     }
@@ -1193,8 +1292,11 @@ impl<'a> LowerEnv<'a> {
             .is_some_and(|pair| fields.contains(&pair))
     }
 
+    #[inline]
     pub fn is_strict_i32_u32(&self, v: ValueId) -> bool {
-        self.strict_i32_u32.get(v).copied().unwrap_or(false)
+        self.value_flags
+            .get(v)
+            .is_some_and(|&f| (f & VF_STRICT_I32_U32) != 0)
     }
 
     pub fn const_u32_bits(&self, v: ValueId) -> Option<u128> {
@@ -1213,24 +1315,35 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// Returns the unboxed scalar cell backing `value` when `value` is a read-only `Map` key view.
+    #[inline]
     pub fn unboxed_map_key_cell(&self, value: ValueId) -> Option<CellId> {
-        self.unboxed_map_keys.1.get(&value).copied()
+        self.unboxed_map_key_views.get(value).copied().flatten()
     }
 
     /// Whether `cell` had its `[v]` box array elided because its borrows only feed read-only
     /// `Deref` or `HostPayload::Map` key reads.
+    #[inline]
     pub(super) fn is_unboxed_map_key_cell(&self, cell: CellId) -> bool {
-        self.unboxed_map_keys.0.contains(&cell)
+        self.unboxed_map_key_cells
+            .get(cell)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether `value` is a 32-bit unsigned SSA value whose consumers all accept signed `Int32`.
+    #[inline]
     pub(super) fn is_int32_only(&self, value: ValueId) -> bool {
-        self.int32_only.get(value).copied().unwrap_or(false)
+        self.value_flags
+            .get(value)
+            .is_some_and(|&f| (f & VF_INT32_ONLY) != 0)
     }
 
     /// Whether `value` is a 32-bit unsigned SSA value proven in `[0, i32::MAX]` under optimization.
+    #[inline]
     pub(super) fn is_smi_i31_u32(&self, value: ValueId) -> bool {
-        self.smi_i31_u32.contains(&value)
+        self.value_flags
+            .get(value)
+            .is_some_and(|&f| (f & VF_SMI_I31_U32) != 0)
     }
 
     /// Algebraic 32-bit unsigned normalization mode for `value` in binary operations.
@@ -1454,25 +1567,34 @@ impl<'a> LowerEnv<'a> {
         i64_pair::is_i64(self.table, ty)
     }
 
+    /// Whether `v`'s type is zero-sized (cached in `value_flags` from Pass 1).
+    #[inline]
+    pub(super) fn is_zst_value(&self, v: ValueId) -> bool {
+        self.value_flags.get(v).is_some_and(|&f| (f & VF_ZST) != 0)
+    }
+
     /// Whether `v`'s type is a 64-bit integer (`i64`/`u64` or transparent wrapper).
+    #[inline]
     pub(super) fn is_i64_value(&self, v: ValueId) -> bool {
-        self.func.ty(v).is_some_and(|ty| self.is_i64_ty(ty))
+        self.value_flags.get(v).is_some_and(|&f| (f & VF_I64) != 0)
     }
 
     /// Whether `v` is a 64-bit integer SSA value kept as canonical JS `BigInt` end-to-end
     /// because both its producer and every consumer are BigInt-native.
+    #[inline]
     pub(super) fn is_bigint_native(&self, v: ValueId) -> bool {
-        self.i64_analysis
-            .bigint_native
+        self.value_flags
             .get(v)
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|&f| (f & VF_BIGINT_NATIVE) != 0)
     }
 
     /// Whether `v` is a 64-bit integer SSA value lowered to signed-`Int32` `(lo, hi)` lanes
     /// (excludes BigInt-native passthrough values).
+    #[inline]
     pub(super) fn is_i64_pair_value(&self, v: ValueId) -> bool {
-        self.is_i64_value(v) && !self.is_bigint_native(v)
+        self.value_flags
+            .get(v)
+            .is_some_and(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
     }
 
     /// Same-block `Div` + `Rem` fusion role for a 64-bit `BinaryOp::{Div, Rem}` result, if any.
@@ -1523,18 +1645,23 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// Whether the plan inlined `v` (its op becomes an expression consumed at its use site).
+    #[inline]
     pub fn is_inline(&self, v: ValueId) -> bool {
-        self.plan.inline.contains(&v)
+        self.value_flags
+            .get(v)
+            .is_some_and(|&f| (f & VF_INLINE) != 0)
     }
 
     /// `js-str=bytes`: whether `v` is a closed byte-string view over `&str` / `&String`.
+    #[inline]
     pub fn byte_view(&self, v: ValueId) -> Option<ByteView> {
-        self.byte_string_views.get(&v).copied()
+        self.byte_string_views.get(v).copied().flatten()
     }
 
     /// The `let` name of a value the plan named.
+    #[inline]
     pub fn name_of(&self, v: ValueId) -> Option<&'a str> {
-        self.plan.names.get(&v).map(String::as_str)
+        self.value_names.get(v).copied().flatten()
     }
 
     /// The type of a cell.
@@ -1548,25 +1675,23 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// Whether a cell is a `[v]` box.
+    #[inline]
     pub fn cell_boxed(&self, cell: CellId) -> bool {
-        if self.unboxed_map_keys.0.contains(&cell) {
+        if self.is_unboxed_map_key_cell(cell) {
             return false;
         }
         self.func.cells.get(cell).is_some_and(|def| def.boxed)
     }
 
     /// The `let` name of a cell.
+    #[inline]
     pub fn cell_name(&self, cell: CellId) -> Res<&'a str> {
-        self.plan
-            .cell_names
-            .get(&cell)
-            .map(String::as_str)
-            .ok_or_else(|| {
-                decline(
-                    OpClass::Place,
-                    format!("cell {} has no name in the plan", cell.0),
-                )
-            })
+        self.cell_names.get(cell).copied().flatten().ok_or_else(|| {
+            decline(
+                OpClass::Place,
+                format!("cell {} has no name in the plan", cell.0),
+            )
+        })
     }
 
     /// How a cell is read: `x`, or `x[0]` when it is boxed (`place.rs::local_expr`).
@@ -1605,11 +1730,9 @@ impl<'a> LowerEnv<'a> {
             .map(|name| jsast::id(name.as_str()))
     }
 
-    /// Returns the `SentinelResultShape` if `op` is a direct call to a `SentinelResult` callee.
-    pub(super) fn sentinel_call_shape(
-        &self,
-        op: &Op,
-    ) -> Option<crate::plan::abi_flat::SentinelResultShape> {
+    /// Returns the flat virtual-carrier result shape if `op` is a direct non-host call to a
+    /// `SentinelResult` or `NicheProduct` callee, with a single ABI table lookup.
+    pub(super) fn flat_virtual_call_shape(&self, op: &Op) -> Option<FlatVirtualCallShape<'a>> {
         let OpKind::Call {
             callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
             semantic,
@@ -1621,35 +1744,14 @@ impl<'a> LowerEnv<'a> {
         if semantic.is_host() {
             return None;
         }
-        self.abi_plan()?
-            .call_signature(*item)?
-            .result
-            .as_ref()?
-            .sentinel()
-    }
-
-    /// Returns the `NicheProductResultShape` if `op` is a direct call to a `NicheProduct` callee.
-    pub(super) fn niche_product_call_shape(
-        &self,
-        op: &Op,
-    ) -> Option<crate::plan::abi_flat::NicheProductResultShape> {
-        let OpKind::Call {
-            callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
-            semantic,
-            ..
-        } = &op.kind
-        else {
-            return None;
-        };
-        if semantic.is_host() {
-            return None;
+        let result = self.abi_plan()?.call_signature(*item)?.result.as_ref()?;
+        if let Some(shape) = result.sentinel() {
+            Some(FlatVirtualCallShape::Sentinel(shape))
+        } else {
+            result
+                .niche_product()
+                .map(FlatVirtualCallShape::NicheProduct)
         }
-        self.abi_plan()?
-            .call_signature(*item)?
-            .result
-            .as_ref()?
-            .niche_product()
-            .cloned()
     }
 
     /// Whether a Phase-C `Recursive` or `Slice` direct-call result `value` is consumed without
@@ -1839,45 +1941,27 @@ impl<'a> LowerEnv<'a> {
         })
     }
 
-    fn analyze_virtual_carriers<S: VirtualCarrierShape>(
+    fn finish_virtual_carriers<S: VirtualCarrierShape>(
         &self,
+        target: Option<S>,
+        call_shapes: BTreeMap<ValueId, S>,
+        relevant_shapes: BTreeMap<TypeId, S>,
         state: &mut EmitState,
     ) -> BTreeMap<ValueId, S::Virtual> {
-        if self.sentinel_err_expr().is_none() {
-            return BTreeMap::new();
-        }
-        let Some(mut collected) = self.collect_virtual_carrier_candidates::<S>() else {
-            return BTreeMap::new();
-        };
+        let mut collected =
+            self.collect_virtual_carrier_candidates_from(target, call_shapes, relevant_shapes);
         self.propagate_virtual_carrier_aliases(collected.target.as_ref(), &mut collected.cands);
         self.build_virtual_carriers(collected.cands, state)
     }
 
-    fn collect_virtual_carrier_candidates<S: VirtualCarrierShape>(
+    fn collect_virtual_carrier_candidates_from<S: VirtualCarrierShape>(
         &self,
-    ) -> Option<VirtualCandidates<S>> {
+        target: Option<S>,
+        call_shapes: BTreeMap<ValueId, S>,
+        relevant_shapes: BTreeMap<TypeId, S>,
+    ) -> VirtualCandidates<S> {
         use mires_jir_ssa::repr::{Carrier, RBlockId};
         use rcgjs_object::jir::semantic::ConstTree;
-
-        let target = S::target_shape(self);
-        let mut call_shapes: BTreeMap<ValueId, S> = BTreeMap::new();
-        let mut relevant_shapes: BTreeMap<TypeId, S> = BTreeMap::new();
-        if let Some(ref shape) = target {
-            relevant_shapes.insert(shape.ty(), shape.clone());
-        }
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                if let Some(shape) = S::call_shape(self, op) {
-                    relevant_shapes.insert(shape.ty(), shape.clone());
-                    if let Some(res) = op.result {
-                        call_shapes.insert(res, shape);
-                    }
-                }
-            }
-        }
-        if relevant_shapes.is_empty() {
-            return None;
-        }
 
         let mut cands: VirtualCandMap<S> = BTreeMap::new();
         let has_slot_or_inline = |v: ValueId| self.is_inline(v) || self.name_of(v).is_some();
@@ -1961,7 +2045,7 @@ impl<'a> LowerEnv<'a> {
             }
         }
 
-        Some(VirtualCandidates { target, cands })
+        VirtualCandidates { target, cands }
     }
 
     fn resolves_to_inline_virtual_construct<S>(
@@ -2036,12 +2120,13 @@ impl<'a> LowerEnv<'a> {
     ) {
         use mires_jir_ssa::repr::{RBlockId, RTerm};
 
-        let block_index: BTreeMap<RBlockId, RBlockId> =
-            self.func.blocks.indices().map(|i| (i, i)).collect();
-        let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
+        let mut incoming: IndexVec<RBlockId, Vec<&[ValueId]>> =
+            IndexVec::from_elem(Vec::new(), self.func.blocks.len());
         for block in &self.func.blocks {
             for (target_block, args) in block.term.edges() {
-                incoming.entry(target_block).or_default().push(args);
+                if let Some(slot) = incoming.get_mut(target_block) {
+                    slot.push(args);
+                }
             }
         }
 
@@ -2053,7 +2138,7 @@ impl<'a> LowerEnv<'a> {
                 if block_id == RBlockId(0) {
                     continue;
                 }
-                let edges = incoming.get(&block_id);
+                let edges = incoming.get(block_id).map(Vec::as_slice);
                 for (pos, &param) in block.params.iter().enumerate() {
                     let Some((shape, VirtualCandKind::Phi)) = cands.get(&param) else {
                         continue;
@@ -2121,9 +2206,11 @@ impl<'a> LowerEnv<'a> {
                     _ => {}
                 }
                 for (target_block, args) in block.term.edges() {
-                    let target_params = block_index
-                        .get(&target_block)
-                        .map(|&bi| self.func.blocks[bi].params.as_slice());
+                    let target_params = self
+                        .func
+                        .blocks
+                        .get(target_block)
+                        .map(|b| b.params.as_slice());
                     for (pos, arg) in args.iter().enumerate() {
                         let Some((shape, kind)) = cands.get(arg) else {
                             continue;
@@ -2476,7 +2563,8 @@ impl<'a> JsCx<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper shared by with_plans and with_plans_for_phase"
+        clippy::too_many_lines,
+        reason = "internal helper shared by with_plans and with_plans_for_phase with fused feature scan"
     )]
     fn with_plans_inner(
         func: &'a Func,
@@ -2492,8 +2580,142 @@ impl<'a> JsCx<'a> {
             phase.is_some_and(crate::lower::LoweringPhase::is_inline_sizing_probe);
         let emit_locs =
             opts.link.source_map && phase.is_none_or(crate::lower::LoweringPhase::is_final);
+
+        // Single pass over `func.values` with single `table.get(ty)` per unique type (plus 1-entry
+        // consecutive-type cache) to populate `value_flags` and collect cheap per-function gates.
+        let mut value_flags = IndexVec::from_elem(0u8, func.values.len());
+        let mut has_non_baseline_carrier = false;
+        let mut has_u32_value = false;
+        let mut has_i64_values = false;
+        let mut has_i64_analysis_seed = false;
+        let classify_ty = |ty: TypeId, check_i64_seed: bool| -> (u8, bool, bool) {
+            use rcgjs_object::jir::types::{AdtKind, EnumTagLayout, IntWidth, TypeKind};
+            let Some(desc) = table.get(ty) else {
+                return (0, false, false);
+            };
+            let zst = desc.layout.is_zst();
+            let mut flags = if zst { VF_ZST } else { 0 };
+            let mut is_u32 = false;
+            let mut i64_signed: Option<bool> = None;
+            if let Some(int) = desc.js.int {
+                if !int.signed && int.width == IntWidth::W32 {
+                    is_u32 = true;
+                } else if int.width == IntWidth::W64 {
+                    i64_signed = Some(int.signed);
+                }
+            }
+            let peeled_desc = if desc.js.peeled == ty {
+                Some(desc)
+            } else {
+                table.get(desc.js.peeled)
+            };
+            if i64_signed.is_none() {
+                if let Some(pd) = peeled_desc {
+                    if let TypeKind::Integer {
+                        signed,
+                        width: IntWidth::W64,
+                    } = pd.kind
+                    {
+                        i64_signed = Some(signed);
+                    }
+                }
+            }
+            let mut is_i64_seed = false;
+            if let Some(signed) = i64_signed {
+                flags |= VF_I64;
+                if signed {
+                    flags |= VF_I64_SIGNED;
+                }
+                is_i64_seed = true;
+            } else if check_i64_seed {
+                if let Some(pd) = peeled_desc {
+                    match &pd.kind {
+                        TypeKind::Array { element, .. } if i64_pair::is_i64(table, *element) => {
+                            is_i64_seed = true;
+                        }
+                        TypeKind::Adt {
+                            kind:
+                                AdtKind::Enum {
+                                    tag_layout: EnumTagLayout::Niche(_),
+                                    ..
+                                },
+                            ..
+                        } if !zst
+                            && !desc.js.crosses_transparent_union
+                            && i64_pair::null_niche_i64_info(table, ty).is_some() =>
+                        {
+                            is_i64_seed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (flags, is_u32, is_i64_seed)
+        };
+        let mut last_ty: Option<(TypeId, u8, bool, bool)> = None;
+        for (vi, v) in func.values.iter().enumerate() {
+            if v.carrier != mires_jir_ssa::repr::Carrier::Baseline {
+                has_non_baseline_carrier = true;
+            }
+            let ty = v.ty;
+            let (flags, is_u32, is_i64_seed) = match last_ty {
+                Some((prev_ty, pf, pu, ps)) if prev_ty == ty => (pf, pu, ps),
+                _ => {
+                    let res = classify_ty(ty, !has_i64_analysis_seed);
+                    last_ty = Some((ty, res.0, res.1, res.2));
+                    res
+                }
+            };
+            value_flags[ValueId(vi as u32)] = flags;
+            if is_u32 {
+                has_u32_value = true;
+            }
+            if (flags & VF_I64) != 0 {
+                has_i64_values = true;
+                has_i64_analysis_seed = true;
+            } else if is_i64_seed {
+                has_i64_analysis_seed = true;
+            }
+        }
+
+        let mut has_boxed_cell = false;
+        for c in &func.cells {
+            if c.boxed {
+                has_boxed_cell = true;
+            }
+            if !has_i64_analysis_seed {
+                let (_, _, is_i64_seed) = match last_ty {
+                    Some((prev_ty, pf, pu, ps)) if prev_ty == c.ty => (pf, pu, ps),
+                    _ => {
+                        let res = classify_ty(c.ty, true);
+                        last_ty = Some((c.ty, res.0, res.1, res.2));
+                        res
+                    }
+                };
+                if is_i64_seed {
+                    has_i64_analysis_seed = true;
+                }
+            }
+        }
+
+        // Fused `defs` + per-op feature pass over `func.blocks`.
+        let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
+        let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
+        let bstr_check = plans.str_repr.is_bytes() && !PassGroup::BstrOpt.is_disabled();
+        let check_map_keys = opts.is_optimized() && has_boxed_cell;
         let mut defs = IndexVec::from_elem(None, func.values.len());
+        let mut has_invoke = false;
+        let mut has_overflow_binary = false;
+        let mut has_ptr_to_int_candidate = false;
+        let mut has_any_call = false;
+        let mut has_i64_binary = false;
+        let mut has_byte_view_seed =
+            bstr_check && target_abi.is_some_and(|sig| !sig.byte_str_jir_positions().is_empty());
+        let mut has_map_call = false;
         for (b, block) in func.blocks.iter().enumerate() {
+            if matches!(block.term, mires_jir_ssa::repr::RTerm::Invoke { .. }) {
+                has_invoke = true;
+            }
             for (i, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     if result.0 as usize >= defs.len() {
@@ -2501,15 +2723,102 @@ impl<'a> JsCx<'a> {
                     }
                     defs[result] = Some((b as u32, i as u32));
                 }
+                match &op.kind {
+                    OpKind::Const(
+                        rcgjs_object::jir::semantic::ConstTree::SliceAddress { length: 0, .. }
+                        | rcgjs_object::jir::semantic::ConstTree::Reference(_),
+                    ) if bstr_check && !has_byte_view_seed && op.result.is_some() => {
+                        has_byte_view_seed = true;
+                    }
+                    OpKind::Binary { op: bin, ty, .. } => {
+                        if op.result.is_some()
+                            && matches!(
+                                bin,
+                                rcgjs_object::jir::semantic::BinaryOp::AddWithOverflow
+                                    | rcgjs_object::jir::semantic::BinaryOp::SubWithOverflow
+                                    | rcgjs_object::jir::semantic::BinaryOp::MulWithOverflow
+                            )
+                        {
+                            has_overflow_binary = true;
+                        }
+                        if !has_i64_binary && op.result.is_some() && i64_pair::is_i64(table, *ty) {
+                            has_i64_binary = true;
+                        }
+                    }
+                    OpKind::Cast { kind, .. } if op.result.is_some() => {
+                        use rcgjs_object::jir::semantic::CastKind;
+                        if matches!(
+                            kind,
+                            CastKind::PointerExposeProvenance | CastKind::Transmute
+                        ) {
+                            has_ptr_to_int_candidate = true;
+                        }
+                        if bstr_check
+                            && !has_byte_view_seed
+                            && matches!(
+                                kind,
+                                CastKind::Transmute
+                                    | CastKind::PtrToPtr
+                                    | CastKind::PointerCoercion
+                            )
+                        {
+                            has_byte_view_seed = true;
+                        }
+                    }
+                    OpKind::RawView {
+                        root: mires_jir_ssa::repr::Root::Value(_),
+                        path,
+                        mutable: false,
+                    } if bstr_check
+                        && !has_byte_view_seed
+                        && op.result.is_some()
+                        && path.as_slice() == [mires_jir_ssa::repr::Proj::Deref] =>
+                    {
+                        has_byte_view_seed = true;
+                    }
+                    OpKind::Intrinsic { types, args, .. } if op.result.is_some() => {
+                        if args.len() == 1 {
+                            has_ptr_to_int_candidate = true;
+                            if bstr_check && !has_byte_view_seed && types.len() == 2 {
+                                has_byte_view_seed = true;
+                            }
+                        }
+                    }
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } => {
+                        has_any_call = true;
+                        if check_map_keys
+                            && !has_map_call
+                            && map_key_call_idx(callee, semantic, interns).is_some()
+                        {
+                            has_map_call = true;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        let carried_pairs = rvalue::carried_overflow_pairs(func, table);
-        let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
-        let smi_i31_u32 = if opts.is_optimized() && !skip_smi_i31_u32 {
-            crate::opt::range::nonneg_i31_u32_values(func, table, interns)
+
+        let carried_pairs = if has_overflow_binary {
+            rvalue::carried_overflow_pairs(func, table)
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
+        if has_u32_value {
+            let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
+            for (v, &bit) in int32_only.iter_enumerated() {
+                if bit {
+                    set_value_flag(&mut value_flags, v, VF_INT32_ONLY);
+                }
+            }
+        }
+        if opts.is_optimized() && !skip_smi_i31_u32 && has_u32_value {
+            let set = crate::opt::range::nonneg_i31_u32_values(func, table, interns);
+            for v in set {
+                set_value_flag(&mut value_flags, v, VF_SMI_I31_U32);
+            }
+        }
         let effective_heap = plans
             .heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
@@ -2520,49 +2829,99 @@ impl<'a> JsCx<'a> {
         if effective_heap.native_vec_enabled {
             nested_clone.native_vec = true;
         }
-        let strict_i32_u32 = if !skip_smi_i31_u32 {
-            rvalue::strict_i32_u32_values(
+        if !skip_smi_i31_u32 && has_u32_value && !effective_heap.smi_u32_fields.is_empty() {
+            let strict_i32_u32 = rvalue::strict_i32_u32_values(
                 func,
                 table,
                 interns,
                 &defs,
                 &carried_pairs,
                 &effective_heap.smi_u32_fields,
-            )
-        } else {
-            IndexVec::new()
-        };
-        let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
-        let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
-        let byte_string_views = if plans.str_repr.is_bytes() && !PassGroup::BstrOpt.is_disabled() {
+            );
+            for (v, &bit) in strict_i32_u32.iter_enumerated() {
+                if bit {
+                    set_value_flag(&mut value_flags, v, VF_STRICT_I32_U32);
+                }
+            }
+        }
+        let byte_string_views_map = if has_byte_view_seed {
             compute_byte_string_views(func, plan, table, interns, target_abi, abi_plan)
         } else {
             BTreeMap::new()
         };
-        let ptr_to_int = ptr::analyze_ptr_to_int(
-            func,
-            plan,
-            table,
-            interns,
-            &defs,
-            &byte_string_views,
-            &carried_pairs,
-        );
-        let unboxed_map_keys = compute_unboxed_map_keys(func, plan, table, interns, opts);
-        let i64_analysis = i64_pair::analyze_i64_function(
-            func,
-            plan,
-            table,
-            &defs,
-            &carried_pairs,
-            abi_plan,
-            target_abi,
-        );
-        let has_non_baseline_carrier = func
-            .values
-            .iter()
-            .any(|v| v.carrier != mires_jir_ssa::repr::Carrier::Baseline);
-        let has_invoke = func.has_invoke();
+        let ptr_to_int = if has_ptr_to_int_candidate {
+            ptr::analyze_ptr_to_int(
+                func,
+                plan,
+                table,
+                interns,
+                &defs,
+                &byte_string_views_map,
+                &carried_pairs,
+            )
+        } else {
+            ptr::PtrToIntAnalysis::default()
+        };
+        let byte_string_views = if let Some((&last, _)) = byte_string_views_map.last_key_value() {
+            let mut dense = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.values.len()));
+            for (v, bv) in byte_string_views_map {
+                dense[v] = Some(bv);
+            }
+            dense
+        } else {
+            IndexVec::new()
+        };
+        let (unboxed_map_key_cells, unboxed_map_key_views) = if has_map_call {
+            compute_unboxed_map_keys(func, plan, table, interns)
+        } else {
+            (IndexVec::new(), IndexVec::new())
+        };
+        let i64_analysis = if !carried_pairs.is_empty() || has_i64_analysis_seed {
+            i64_pair::analyze_i64_function(
+                func,
+                plan,
+                table,
+                &defs,
+                &carried_pairs,
+                abi_plan,
+                target_abi,
+            )
+        } else {
+            i64_pair::I64FuncAnalysis::default()
+        };
+        for (v, &bit) in i64_analysis.bigint_native.iter_enumerated() {
+            if bit {
+                set_value_flag(&mut value_flags, v, VF_BIGINT_NATIVE);
+            }
+        }
+        for &v in &plan.inline {
+            set_value_flag(&mut value_flags, v, VF_INLINE);
+        }
+        let value_names = if let Some((&last, _)) = plan.names.last_key_value() {
+            let mut names = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.values.len()));
+            for (&v, name) in &plan.names {
+                names[v] = Some(name.as_str());
+            }
+            names
+        } else {
+            IndexVec::new()
+        };
+        let cell_names = if let Some((&last, _)) = plan.cell_names.last_key_value() {
+            let mut names = IndexVec::from_elem(None, (last.0 as usize + 1).max(func.cells.len()));
+            for (&c, name) in &plan.cell_names {
+                names[c] = Some(name.as_str());
+            }
+            names
+        } else {
+            IndexVec::new()
+        };
+        let has_i64_ops =
+            has_i64_values || has_i64_binary || !i64_analysis.null_niche_i64.values.is_empty();
+        let has_ptr_to_int_ops = !ptr_to_int.skipped_aliases.is_empty()
+            || !ptr_to_int.roots.is_empty()
+            || !ptr_to_int.addr_diffs.is_empty()
+            || !ptr_to_int.addr_zero_eqs.is_empty();
+
         JsCx {
             env: LowerEnv {
                 func,
@@ -2592,16 +2951,21 @@ impl<'a> JsCx<'a> {
                 emit_locs,
                 defs,
                 carried_pairs,
-                int32_only,
-                smi_i31_u32,
+                value_flags,
+                value_names,
+                cell_names,
                 ptr_to_int,
-                strict_i32_u32,
                 byte_string_views,
-                unboxed_map_keys,
+                unboxed_map_key_cells,
+                unboxed_map_key_views,
                 erased_cast_targets: None,
                 i64_analysis,
                 has_non_baseline_carrier,
                 has_invoke,
+                has_any_call,
+                has_i64_values,
+                has_i64_ops,
+                has_ptr_to_int_ops,
             },
             state: EmitState::default(),
         }
@@ -2668,7 +3032,10 @@ impl<'a> JsCx<'a> {
         if self.env.heap().native_vec_enabled {
             self.env.nested_clone.native_vec = true;
         }
-        self.env.strict_i32_u32 = rvalue::strict_i32_u32_values(
+        for slot in &mut self.env.value_flags {
+            *slot &= !VF_STRICT_I32_U32;
+        }
+        let strict = rvalue::strict_i32_u32_values(
             self.env.func,
             self.env.table,
             self.env.interns,
@@ -2676,6 +3043,11 @@ impl<'a> JsCx<'a> {
             &self.env.carried_pairs,
             &self.env.heap().smi_u32_fields,
         );
+        for (v, &bit) in strict.iter_enumerated() {
+            if bit {
+                set_value_flag(&mut self.env.value_flags, v, VF_STRICT_I32_U32);
+            }
+        }
         self.state.direct_ref_copy_casts = None;
         self.state.direct_swap_bare_args = None;
         self.state.ptr_use_index = None;
@@ -2732,22 +3104,20 @@ impl<'a> JsCx<'a> {
     /// Gives a semantic value a physical JavaScript expression. Slice-lane parameters use this
     /// to remain one JIR value while their declaration carries three scalar lanes.
     pub(super) fn bind_expr(&mut self, value: ValueId, expression: Expr) {
-        self.state.exprs.insert(value, expression);
+        self.state.insert_expr(value, expression);
     }
 
     /// Gives a proven field-only tagged value its virtual canonical description.
     pub(super) fn bind_tagged_expr(&mut self, value: ValueId, expression: Expr) {
-        self.state.exprs.insert(value, expression.clone());
+        self.state.insert_expr(value, expression.clone());
         self.state
-            .special_values
-            .insert(value, SpecialValueRepr::TaggedExpr(expression));
+            .insert_special_value(value, SpecialValueRepr::TaggedExpr(expression));
     }
 
     /// Binds a 64-bit integer SSA value to its normalized signed-`Int32` `(lo, hi)` pair.
     pub(super) fn bind_pair(&mut self, value: ValueId, lo: Expr, hi: Expr) {
         self.state
-            .special_values
-            .insert(value, SpecialValueRepr::I64Pair { lo, hi });
+            .insert_special_value(value, SpecialValueRepr::I64Pair { lo, hi });
     }
 
     /// Records the exact JavaScript formal parameter names in the emitted signature.
@@ -2789,7 +3159,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if self.env.plan.inline.contains(&v) {
+        if self.env.is_inline(v) {
             let Some(def) = self.env.def_of(v) else {
                 return Err(decline(
                     OpClass::Operand,
@@ -2844,7 +3214,7 @@ impl<'a> JsCx<'a> {
             self.bind_pair(v, pair.0.clone(), pair.1.clone());
             return Ok(pair);
         }
-        match self.env.plan.names.get(&v) {
+        match self.env.name_of(v) {
             Some(name) => {
                 let (lo, hi) = i64_pair::pair_names(name);
                 Ok((jsast::id(lo), jsast::id(hi)))
@@ -2864,42 +3234,45 @@ impl<'a> JsCx<'a> {
     /// there is evaluating in order. Laziness is what lets a synthetic view be spelled as the
     /// walked place by the `Deref`/`StoreThrough` that consumes it rather than as a pointer.
     pub fn expr_of(&mut self, v: ValueId) -> Res<Expr> {
-        if let Some(expr) = self.state.exprs.get(&v) {
+        if let Some(expr) = self.state.get_expr(v) {
             return Ok(expr.clone());
         }
-        if let Some(&(source, signed)) = self.env.ptr_to_int.sunk_addrs.get(&v) {
-            let ptr_expr = self.expr_of(source.ptr)?;
-            let addr = shim_call(
-                ShimHelper::Addr,
-                vec![ptr_expr, jsast::num(source.stride as f64)],
-            );
-            return Ok(if signed || self.env.is_int32_only(v) {
-                jsast::i32_wrap(addr)
-            } else {
-                jsast::u32_wrap(addr)
-            });
-        }
-        if !self.env.is_bigint_native(v) {
-            if let Some(signed) = self
-                .env
-                .func
-                .ty(v)
-                .and_then(|ty| i64_pair::i64_signedness(self.env.table, ty))
-            {
-                let (lo, hi) = self.pair_of(v)?;
-                let packed = i64_pair::pack_bigint(signed, lo, hi);
-                if self.env.plan.inline.contains(&v) {
-                    self.state.exprs.insert(v, packed.clone());
-                }
-                return Ok(packed);
+        if !self.env.ptr_to_int.sunk_addrs.is_empty() {
+            if let Some(&(source, signed)) = self.env.ptr_to_int.sunk_addrs.get(&v) {
+                let ptr_expr = self.expr_of(source.ptr)?;
+                let addr = shim_call(
+                    ShimHelper::Addr,
+                    vec![ptr_expr, jsast::num(source.stride as f64)],
+                );
+                return Ok(if signed || self.env.is_int32_only(v) {
+                    jsast::i32_wrap(addr)
+                } else {
+                    jsast::u32_wrap(addr)
+                });
             }
+        }
+        let flags = self.env.value_flags.get(v).copied().unwrap_or(0);
+        // Fast path: non-ZST, non-i64, non-inline named SSA value (zero `TypeTable` lookups).
+        if (flags & (VF_ZST | VF_I64 | VF_INLINE)) == 0 {
+            if let Some(name) = self.env.name_of(v) {
+                return Ok(jsast::id(name));
+            }
+        }
+        if (flags & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64 {
+            let signed = (flags & VF_I64_SIGNED) != 0;
+            let (lo, hi) = self.pair_of(v)?;
+            let packed = i64_pair::pack_bigint(signed, lo, hi);
+            if (flags & VF_INLINE) != 0 {
+                self.state.insert_expr(v, packed.clone());
+            }
+            return Ok(packed);
         }
         // Every zero-sized value is `undefined`, whatever defined it and whatever it is called:
         // naming one would only emit redundant `x = undefined; .. x ..` bindings.
-        if self.env.table.is_zst(self.env.ty_of(v)?) {
+        if (flags & VF_ZST) != 0 {
             return Ok(jsast::undefined());
         }
-        if self.env.plan.inline.contains(&v) {
+        if (flags & VF_INLINE) != 0 {
             let Some(def) = self.env.def_of(v) else {
                 return Err(decline(
                     OpClass::Operand,
@@ -2912,11 +3285,12 @@ impl<'a> JsCx<'a> {
             self.state.origin = saved;
             let expr = expr?;
             self.record_allocation_origin(v, &expr);
-            self.state.exprs.insert(v, expr.clone());
+            self.state.insert_expr(v, expr.clone());
             return Ok(expr);
         }
-        match self.env.plan.names.get(&v) {
-            Some(name) => Ok(jsast::id(name.clone())),
+        let _ = self.env.ty_of(v)?;
+        match self.env.name_of(v) {
+            Some(name) => Ok(jsast::id(name)),
             None => Err(decline(
                 OpClass::Operand,
                 format!("value {} has neither a name nor an inline expression", v.0),
@@ -2928,7 +3302,7 @@ impl<'a> JsCx<'a> {
     /// the definition site (a call whose prelude cannot be an expression, `emit.rs::op_stmts`).
     /// The use site then reads the value back rather than lowering the op a second time.
     pub(super) fn cache_expr(&mut self, v: ValueId, expr: Expr) {
-        self.state.exprs.insert(v, expr);
+        self.state.insert_expr(v, expr);
     }
 
     /// Records an expression when its defining JIR op is itself an allocation site.
@@ -3020,59 +3394,120 @@ impl<'a> JsCx<'a> {
 
     /// Lazily populates virtual `SentinelResult` and `NicheProduct` carriers (plus unwrapped
     /// niche payload markers) into [`EmitState::special_values`] once per function.
-    fn ensure_virtual_carriers(&mut self) {
+    pub(super) fn ensure_virtual_carriers(&mut self) {
         if self.state.virtual_carriers_initialized {
             return;
         }
         self.state.virtual_carriers_initialized = true;
-        let sentinels = self
-            .env
-            .analyze_virtual_carriers::<crate::plan::abi_flat::SentinelResultShape>(
+        if self.env.sentinel_err_expr().is_none() {
+            return;
+        }
+        let sentinel_target =
+            <crate::plan::abi_flat::SentinelResultShape as VirtualCarrierShape>::target_shape(
+                &self.env,
+            );
+        let niche_target =
+            <crate::plan::abi_flat::NicheProductResultShape as VirtualCarrierShape>::target_shape(
+                &self.env,
+            );
+        let mut sentinel_calls = BTreeMap::new();
+        let mut sentinel_relevant = BTreeMap::new();
+        if let Some(ref shape) = sentinel_target {
+            sentinel_relevant.insert(shape.ty, *shape);
+        }
+        let mut niche_calls = BTreeMap::new();
+        let mut niche_relevant = BTreeMap::new();
+        if let Some(ref shape) = niche_target {
+            niche_relevant.insert(shape.ty, shape.clone());
+        }
+        if self.env.has_any_call {
+            if let Some(abi) = self.env.abi_plan() {
+                for block in &self.env.func.blocks {
+                    for op in block.all_ops() {
+                        let OpKind::Call {
+                            callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
+                            semantic,
+                            ..
+                        } = &op.kind
+                        else {
+                            continue;
+                        };
+                        if semantic.is_host() {
+                            continue;
+                        }
+                        let Some(result) = abi
+                            .call_signature(*item)
+                            .and_then(|sig| sig.result.as_ref())
+                        else {
+                            continue;
+                        };
+                        if let Some(shape) = result.sentinel() {
+                            sentinel_relevant.insert(shape.ty, shape);
+                            if let Some(res) = op.result {
+                                sentinel_calls.insert(res, shape);
+                            }
+                        } else if let Some(shape) = result.niche_product() {
+                            niche_relevant.insert(shape.ty, shape.clone());
+                            if let Some(res) = op.result {
+                                niche_calls.insert(res, shape.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !sentinel_relevant.is_empty() {
+            let sentinels = self.env.finish_virtual_carriers(
+                sentinel_target,
+                sentinel_calls,
+                sentinel_relevant,
                 &mut self.state,
             );
-        for (v, vs) in sentinels {
-            debug_assert!(
-                !self.state.special_values.contains_key(&v),
-                "SSA value {:?} cannot hold both a VirtualSentinel and another SpecialValueRepr",
-                v
-            );
-            self.state
-                .special_values
-                .insert(v, SpecialValueRepr::VirtualSentinel(vs));
+            for (v, vs) in sentinels {
+                debug_assert!(
+                    self.state.special_value(v).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualSentinel and another SpecialValueRepr",
+                    v
+                );
+                self.state
+                    .insert_special_value(v, SpecialValueRepr::VirtualSentinel(vs));
+            }
         }
-        let niche_products = self
-            .env
-            .analyze_virtual_carriers::<crate::plan::abi_flat::NicheProductResultShape>(
+        if !niche_relevant.is_empty() {
+            let niche_products = self.env.finish_virtual_carriers(
+                niche_target,
+                niche_calls,
+                niche_relevant,
                 &mut self.state,
             );
-        let niche_payloads = self.env.compute_virtual_niche_payloads(&niche_products);
-        for (v, vnp) in niche_products {
-            debug_assert!(
-                !self.state.special_values.contains_key(&v),
-                "SSA value {:?} cannot hold both a VirtualNicheProduct and another SpecialValueRepr",
-                v
-            );
-            self.state
-                .special_values
-                .insert(v, SpecialValueRepr::VirtualNicheProduct(vnp));
-        }
-        for x in niche_payloads {
-            debug_assert!(
-                !self.state.special_values.contains_key(&x),
-                "SSA value {:?} cannot hold both a VirtualNichePayload and another SpecialValueRepr",
-                x
-            );
-            self.state
-                .special_values
-                .insert(x, SpecialValueRepr::VirtualNichePayload);
+            let niche_payloads = self.env.compute_virtual_niche_payloads(&niche_products);
+            for (v, vnp) in niche_products {
+                debug_assert!(
+                    self.state.special_value(v).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualNicheProduct and another SpecialValueRepr",
+                    v
+                );
+                self.state
+                    .insert_special_value(v, SpecialValueRepr::VirtualNicheProduct(vnp));
+            }
+            for x in niche_payloads {
+                debug_assert!(
+                    self.state.special_value(x).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualNichePayload and another SpecialValueRepr",
+                    x
+                );
+                self.state
+                    .insert_special_value(x, SpecialValueRepr::VirtualNichePayload);
+            }
         }
     }
 
     /// Returns the unified special representation overlay for `v`, initializing virtual carriers
     /// lazily on first query.
+    #[inline]
     pub(super) fn special_value(&mut self, v: ValueId) -> Option<&SpecialValueRepr> {
         self.ensure_virtual_carriers();
-        self.state.special_values.get(&v)
+        self.state.special_value(v)
     }
 
     /// Returns virtual `SentinelResult` metadata for `v`, if `v` is kept unboxed in this body.
@@ -3087,7 +3522,7 @@ impl<'a> JsCx<'a> {
     pub(super) fn resolve_virtual_sentinel(&mut self, mut v: ValueId) -> ValueId {
         self.ensure_virtual_carriers();
         for _ in 0..32 {
-            match self.state.special_values.get(&v) {
+            match self.state.special_value(v) {
                 Some(SpecialValueRepr::VirtualSentinel(VirtualSentinel {
                     rep: VirtualSentinelRep::InlineAlias(src),
                     ..
@@ -3110,7 +3545,7 @@ impl<'a> JsCx<'a> {
     pub(super) fn resolve_virtual_niche_product(&mut self, mut v: ValueId) -> ValueId {
         self.ensure_virtual_carriers();
         for _ in 0..32 {
-            match self.state.special_values.get(&v) {
+            match self.state.special_value(v) {
                 Some(SpecialValueRepr::VirtualNicheProduct(VirtualNicheProduct {
                     rep: VirtualNicheProductRep::InlineAlias(src),
                     ..

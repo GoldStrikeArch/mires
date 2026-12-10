@@ -23,18 +23,28 @@ use super::super::copy_elide::{
     is_disjoint_field_aggregate_ty, is_ptr_or_ref, is_pure_op_no_memory_write,
     trace_ownership_root, RefTypeCache,
 };
-use super::PeaPresence;
+use super::{substitute_dense, PeaPresence};
 
 /// Lazily computed per-function SSA/use/freshness cache invalidated only when a sub-pass mutates
 /// `func`.
-struct CopyElideCache {
+pub(super) struct CopyElideCache {
     du: Option<DefUse>,
     sites: Option<Vec<Vec<UseLoc>>>,
     fresh: Option<Vec<bool>>,
 }
 
+/// Result of pre-PEA copy elision, tracking whether any scalarizable `Copy` was deferred to
+/// post-PEA so post-PEA can skip completely when nothing changed and none was deferred.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct CopyElideOutcome {
+    pub(super) changed: bool,
+    pub(super) skipped_scalarizable: bool,
+}
+
+type IncomingEdges<'f> = [Vec<(RBlockId, &'f [ValueId])>];
+
 impl CopyElideCache {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             du: None,
             sites: None,
@@ -58,20 +68,29 @@ impl CopyElideCache {
         (du, sites)
     }
 
-    fn ensure_fresh(
+    fn ensure_fresh_with_incoming<'cfg>(
         &mut self,
         func: &Func,
         table: &TypeTable,
-        cfg: &Cfg,
-        reach: &mut CfgReach<'_>,
+        cfg: &'cfg Cfg,
+        reach_cache: &mut Option<CfgReach<'cfg>>,
         ref_cache: &mut RefTypeCache,
+        prebuilt_incoming: Option<&IncomingEdges<'_>>,
     ) -> (&DefUse, &[Vec<UseLoc>], &[bool]) {
         let du = self.du.get_or_insert_with(|| DefUse::of(func));
         let sites = self.sites.get_or_insert_with(|| build_use_sites(func));
         if self.fresh.is_none() {
-            let incoming = Cfg::incoming_edges(func);
+            let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
+            let owned_incoming;
+            let incoming = match prebuilt_incoming {
+                Some(inc) => inc,
+                None => {
+                    owned_incoming = Cfg::incoming_edges(func);
+                    &owned_incoming
+                }
+            };
             self.fresh = Some(compute_fresh_owned(
-                func, table, cfg, reach, ref_cache, du, &incoming, sites,
+                func, table, cfg, reach, ref_cache, du, incoming, sites,
             ));
         }
         (du, sites, self.fresh.as_deref().expect("fresh computed"))
@@ -90,46 +109,128 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
         return false;
     }
 
-    let mut mutated: BTreeSet<ValueId> = BTreeSet::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            match &op.kind {
-                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    mutated.insert(*base);
+    let replace_val: Vec<(ValueId, ValueId)> = {
+        let incoming = Cfg::incoming_edges(func);
+        let has_candidate = func.blocks.iter_enumerated().skip(1).any(|(bb, block)| {
+            if block.params.is_empty() {
+                return false;
+            }
+            let edges = &incoming[bb.0 as usize];
+            if edges.is_empty() {
+                return false;
+            }
+            if let &[(pred, args)] = edges.as_slice() {
+                if pred != bb && cfg.doms.is_reachable(pred) && cfg.doms.dominates(pred, bb) {
+                    return block.params.iter().enumerate().any(|(pos, &param)| {
+                        args.get(pos).is_some_and(|&arg| {
+                            arg != param
+                                && func.values[param].ty == func.values[arg].ty
+                                && func.values[param].carrier == func.values[arg].carrier
+                        })
+                    });
                 }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    mutable: true,
-                    ..
+            }
+            let p_len = block.params.len();
+            if p_len <= 1 {
+                return false;
+            }
+            if p_len > 64 {
+                return true;
+            }
+            let first_args = edges[0].1;
+            for j in 1..p_len {
+                let pj = block.params[j];
+                let dj = func.values[pj];
+                let Some(&first_aj) = first_args.get(j) else {
+                    continue;
+                };
+                for i in 0..j {
+                    let pi = block.params[i];
+                    let di = func.values[pi];
+                    if di.ty != dj.ty || di.carrier != dj.carrier {
+                        continue;
+                    }
+                    let Some(&first_ai) = first_args.get(i) else {
+                        continue;
+                    };
+                    if first_ai != first_aj && !(first_ai == pi && first_aj == pj) {
+                        continue;
+                    }
+                    if edges[1..].iter().all(|(_, args)| {
+                        let (Some(&ai), Some(&aj)) = (args.get(i), args.get(j)) else {
+                            return false;
+                        };
+                        ai == aj || (ai == pi && aj == pj)
+                    }) {
+                        return true;
+                    }
                 }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    mutable: true,
-                    ..
-                } => {
-                    mutated.insert(*v);
+            }
+            false
+        });
+        if !has_candidate {
+            return false;
+        }
+
+        let mut mutated = vec![false; func.values.len()];
+        let mut used_fallback: Vec<bool> = Vec::new();
+        let use_cached_sites = cache.sites.is_some();
+        if !use_cached_sites {
+            used_fallback.resize(func.values.len(), false);
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if !use_cached_sites {
+                    op.kind.for_each_use(|v| {
+                        used_fallback[v.0 as usize] = true;
+                    });
                 }
-                OpKind::Drop {
-                    root: Root::Value(v),
-                    glue,
-                    ..
-                } if !matches!(glue, DropGlue::None) => {
-                    mutated.insert(*v);
+                match &op.kind {
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        mutated[base.0 as usize] = true;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    } => {
+                        mutated[v.0 as usize] = true;
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) => {
+                        mutated[v.0 as usize] = true;
+                    }
+                    OpKind::Move(v) => {
+                        // Never forward into or out of a moved value: doing so could introduce a
+                        // `UseAfterMove` on another path or turn `Move(param)` into `Move(arg)`.
+                        mutated[v.0 as usize] = true;
+                    }
+                    _ => {}
                 }
-                OpKind::Move(v) => {
-                    // Never forward into or out of a moved value: doing so could introduce a
-                    // `UseAfterMove` on another path or turn `Move(param)` into `Move(arg)`.
-                    mutated.insert(*v);
-                }
-                _ => {}
+            }
+            if !use_cached_sites {
+                block.term.for_each_use(|v| {
+                    used_fallback[v.0 as usize] = true;
+                });
             }
         }
-    }
 
-    let replace_val: BTreeMap<ValueId, ValueId> = {
-        let incoming = Cfg::incoming_edges(func);
-        let sites = cache.sites(func);
-        let mut replace_val: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        let is_used = |v: ValueId| -> bool {
+            if let Some(ref sites) = cache.sites {
+                !sites[v.0 as usize].is_empty()
+            } else {
+                used_fallback[v.0 as usize]
+            }
+        };
+        let mut replace_val: Vec<(ValueId, ValueId)> = Vec::new();
 
         for (bb, block) in func.blocks.iter_enumerated() {
             if bb == FuncBuilder::ENTRY || block.params.is_empty() {
@@ -147,19 +248,19 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             if let &[(pred, args)] = edges.as_slice() {
                 if pred != bb && cfg.doms.is_reachable(pred) && cfg.doms.dominates(pred, bb) {
                     for (pos, &param) in block.params.iter().enumerate() {
-                        if sites[param.0 as usize].is_empty() || mutated.contains(&param) {
+                        if !is_used(param) || mutated[param.0 as usize] {
                             continue;
                         }
                         let Some(&arg) = args.get(pos) else {
                             continue;
                         };
-                        if arg == param || mutated.contains(&arg) {
+                        if arg == param || mutated[arg.0 as usize] {
                             continue;
                         }
                         let dp = func.values[param];
                         let da = func.values[arg];
                         if dp.ty == da.ty && dp.carrier == da.carrier {
-                            replace_val.insert(param, arg);
+                            replace_val.push((param, arg));
                         }
                     }
                     continue;
@@ -171,7 +272,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
             let mut keep_for_pos: Vec<Option<usize>> = vec![None; block.params.len()];
             for j in 1..block.params.len() {
                 let pj = block.params[j];
-                if sites[pj.0 as usize].is_empty() || mutated.contains(&pj) {
+                if !is_used(pj) || mutated[pj.0 as usize] {
                     continue;
                 }
                 let dj = func.values[pj];
@@ -180,7 +281,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
                         continue;
                     }
                     let pi = block.params[i];
-                    if mutated.contains(&pi) {
+                    if mutated[pi.0 as usize] {
                         continue;
                     }
                     let di = func.values[pi];
@@ -195,7 +296,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
                     });
                     if all_match {
                         keep_for_pos[j] = Some(i);
-                        replace_val.insert(pj, pi);
+                        replace_val.push((pj, pi));
                         break;
                     }
                 }
@@ -210,7 +311,7 @@ fn dedup_block_params(func: &mut Func, cfg: &Cfg, cache: &mut CopyElideCache) ->
 
     // Rewrite every operand use of merged params across the function, leaving the now-unused
     // duplicate parameter definitions in place so `Func::verify` stays valid until `dce` compacts.
-    substitute_chained(func, &replace_val);
+    substitute_dense(func, &replace_val);
     cache.invalidate();
     true
 }
@@ -799,16 +900,24 @@ fn compute_fresh_owned(
         }
     }
 
+    let mut reachable_incoming: Vec<Vec<(RBlockId, &[ValueId])>> =
+        vec![Vec::new(); func.blocks.len()];
+    for &bb in &cfg.doms.rpo {
+        if bb != FuncBuilder::ENTRY && !func.blocks[bb].params.is_empty() {
+            reachable_incoming[bb.0 as usize] = incoming[bb.0 as usize]
+                .iter()
+                .copied()
+                .filter(|(pred, _)| cfg.doms.is_reachable(*pred))
+                .collect();
+        }
+    }
+
     let max_iters = if func.blocks.len() >= 512 { 3 } else { 8 };
     for _ in 0..max_iters {
         let mut changed = false;
         for &bb in &cfg.doms.rpo {
             if bb != FuncBuilder::ENTRY {
-                let edges: Vec<(RBlockId, &[ValueId])> = incoming[bb.0 as usize]
-                    .iter()
-                    .copied()
-                    .filter(|(pred, _)| cfg.doms.is_reachable(*pred))
-                    .collect();
+                let edges = &reachable_incoming[bb.0 as usize];
                 if !edges.is_empty() {
                     for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
                         if fresh[param.0 as usize]
@@ -911,53 +1020,26 @@ fn compute_fresh_owned(
     fresh
 }
 
-fn has_candidate_clone_copy(
-    func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
-    only_non_scalarizable: bool,
-) -> bool {
-    for &bb in &cfg.doms.rpo {
-        for op in &func.blocks[bb].plain_ops {
-            let (Some(copy_res), OpKind::Copy(src)) = (op.result, &op.kind) else {
-                continue;
-            };
-            let copy_ty = func.values[copy_res].ty;
-            if !table.needs_clone(copy_ty)
-                || func.values[copy_res].carrier != Carrier::Baseline
-                || func.values[*src].carrier != Carrier::Baseline
-            {
-                continue;
-            }
-            if only_non_scalarizable {
-                let pea_copy_safe = super::super::candidates::scalar_shape(table, copy_ty)
-                    .is_some_and(|shape| shape.survives_copy);
-                if pea_copy_safe {
-                    continue;
-                }
-            }
-            return true;
-        }
-    }
-    false
-}
-
 /// Forwards read-only `Field`/`Discriminant` chains through `OpKind::Copy(src)` when `src`
 /// cannot be mutated before those reads.
-fn elide_readonly_copies(
+fn elide_readonly_copies<'cfg>(
     func: &mut Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach: &mut CfgReach<'_>,
+    cfg: &'cfg Cfg,
+    reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
 ) -> bool {
-    if !has_candidate_clone_copy(func, table, cfg, false) {
-        return false;
-    }
     let rewrites: Vec<(ValueId, ValueId)> = {
-        let (du, sites, fresh) = cache.ensure_fresh(func, table, cfg, reach, ref_cache);
+        let sites = cache.sites(func);
         let mut rewrites: Vec<(ValueId, ValueId)> = Vec::new();
+        let mut needs_fresh_check: Vec<(RBlockId, usize, ValueId, ValueId, Vec<UseLoc>)> =
+            Vec::new();
+        let mut visited_stamp: Vec<u32> = Vec::new();
+        let mut stamp = 0u32;
+        let mut queue: VecDeque<ValueId> = VecDeque::new();
+        let mut leaf_locs: Vec<UseLoc> = Vec::new();
+        let mut all_op_locs: Vec<(RBlockId, usize)> = Vec::new();
 
         for &bb in &cfg.doms.rpo {
             let plain_len = func.blocks[bb].plain_ops.len();
@@ -966,23 +1048,28 @@ fn elide_readonly_copies(
                 let (Some(copy_res), OpKind::Copy(src)) = (op.result, &op.kind) else {
                     continue;
                 };
-                if !table.needs_clone(func.values[copy_res].ty)
-                    || func.values[copy_res].carrier != Carrier::Baseline
+                if func.values[copy_res].carrier != Carrier::Baseline
                     || func.values[*src].carrier != Carrier::Baseline
                     || func.values[copy_res].ty != func.values[*src].ty
+                    || sites[copy_res.0 as usize].is_empty()
+                    || !table.needs_clone(func.values[copy_res].ty)
                 {
                     continue;
                 }
-                if sites[copy_res.0 as usize].is_empty() {
-                    continue;
-                }
 
-                let mut visited: BTreeSet<ValueId> = BTreeSet::new();
-                let mut queue: VecDeque<ValueId> = VecDeque::new();
-                visited.insert(copy_res);
+                if visited_stamp.is_empty() {
+                    visited_stamp.resize(func.values.len(), 0);
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    visited_stamp.fill(0);
+                    stamp = 1;
+                }
+                queue.clear();
+                leaf_locs.clear();
+                all_op_locs.clear();
+                visited_stamp[copy_res.0 as usize] = stamp;
                 queue.push_back(copy_res);
-                let mut leaf_locs: Vec<UseLoc> = Vec::new();
-                let mut all_op_locs: Vec<(RBlockId, usize)> = Vec::new();
                 let mut all_readonly = true;
 
                 while let Some(cur) = queue.pop_front() {
@@ -1007,7 +1094,8 @@ fn elide_readonly_copies(
                                 };
                                 if !table.needs_clone(func.values[f_res].ty) {
                                     leaf_locs.push(loc);
-                                } else if visited.insert(f_res) {
+                                } else if visited_stamp[f_res.0 as usize] != stamp {
+                                    visited_stamp[f_res.0 as usize] = stamp;
                                     queue.push_back(f_res);
                                 }
                             }
@@ -1019,7 +1107,8 @@ fn elide_readonly_copies(
                                     break;
                                 }
                                 if let Some(m_res) = u_op.result {
-                                    if visited.insert(m_res) {
+                                    if visited_stamp[m_res.0 as usize] != stamp {
+                                        visited_stamp[m_res.0 as usize] = stamp;
                                         queue.push_back(m_res);
                                     }
                                 } else {
@@ -1047,74 +1136,76 @@ fn elide_readonly_copies(
                     continue;
                 }
 
-                let barrier_free =
-                    check_barrier_free_from(func, cfg, bb, oi, *src, &all_op_locs).is_some();
+                if check_barrier_free_from(func, cfg, bb, oi, *src, &all_op_locs).is_some() {
+                    rewrites.push((copy_res, *src));
+                } else {
+                    needs_fresh_check.push((bb, oi, copy_res, *src, leaf_locs.clone()));
+                }
+            }
+        }
 
-                let fresh_unmutated = if barrier_free {
-                    true
-                } else if fresh[src.0 as usize] {
-                    let (root, _) = trace_ownership_root(func, du, fresh, *src);
-                    if let Some(root_bb) = du.def_block(root) {
-                        let family = collect_family(func, sites, root);
-                        let mut safe = true;
-                        for &member in family.keys() {
-                            for &loc in &sites[member.0 as usize] {
-                                let is_pure_or_after_leaves = match loc {
-                                    UseLoc::Op(u_bb, u_oi) => {
-                                        if u_bb == bb && u_oi == oi {
-                                            true
-                                        } else if let Some(u_op) = func.blocks[u_bb].op(u_oi) {
-                                            match &u_op.kind {
-                                                OpKind::Move(m) if *m != *src => true,
-                                                OpKind::Discriminant(_)
-                                                | OpKind::Field { .. }
-                                                | OpKind::Drop {
-                                                    glue: DropGlue::None,
-                                                    ..
-                                                } => true,
-                                                _ => leaf_locs.iter().all(|&l| {
-                                                    let l_bb = l.block();
-                                                    if u_bb == l_bb {
-                                                        matches!(l, UseLoc::Op(_, l_oi) if l_oi < u_oi)
-                                                    } else {
-                                                        !reach.can_reach_without(
-                                                            u_bb, l_bb, root_bb,
-                                                        )
-                                                    }
-                                                }),
+        if !needs_fresh_check.is_empty() {
+            let (du, sites, fresh) =
+                cache.ensure_fresh_with_incoming(func, table, cfg, reach_cache, ref_cache, None);
+            let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
+            for (bb, oi, copy_res, src, leaf_locs) in needs_fresh_check {
+                if !fresh[src.0 as usize] {
+                    continue;
+                }
+                let (root, _) = trace_ownership_root(func, du, fresh, src);
+                let Some(root_bb) = du.def_block(root) else {
+                    continue;
+                };
+                let family = collect_family(func, sites, root);
+                let mut safe = true;
+                for &member in family.keys() {
+                    for &loc in &sites[member.0 as usize] {
+                        let is_pure_or_after_leaves = match loc {
+                            UseLoc::Op(u_bb, u_oi) => {
+                                if u_bb == bb && u_oi == oi {
+                                    true
+                                } else if let Some(u_op) = func.blocks[u_bb].op(u_oi) {
+                                    match &u_op.kind {
+                                        OpKind::Move(m) if *m != src => true,
+                                        OpKind::Discriminant(_)
+                                        | OpKind::Field { .. }
+                                        | OpKind::Drop {
+                                            glue: DropGlue::None,
+                                            ..
+                                        } => true,
+                                        _ => leaf_locs.iter().all(|&l| {
+                                            let l_bb = l.block();
+                                            if u_bb == l_bb {
+                                                matches!(l, UseLoc::Op(_, l_oi) if l_oi < u_oi)
+                                            } else {
+                                                !reach.can_reach_without(u_bb, l_bb, root_bb)
                                             }
-                                        } else {
-                                            false
-                                        }
+                                        }),
                                     }
-                                    UseLoc::Term(u_bb) => leaf_locs.iter().all(|&l| {
-                                        let l_bb = l.block();
-                                        if u_bb == l_bb {
-                                            true
-                                        } else {
-                                            !reach.can_reach_without(u_bb, l_bb, root_bb)
-                                        }
-                                    }),
-                                };
-                                if !is_pure_or_after_leaves {
-                                    safe = false;
-                                    break;
+                                } else {
+                                    false
                                 }
                             }
-                            if !safe {
-                                break;
-                            }
+                            UseLoc::Term(u_bb) => leaf_locs.iter().all(|&l| {
+                                let l_bb = l.block();
+                                if u_bb == l_bb {
+                                    true
+                                } else {
+                                    !reach.can_reach_without(u_bb, l_bb, root_bb)
+                                }
+                            }),
+                        };
+                        if !is_pure_or_after_leaves {
+                            safe = false;
+                            break;
                         }
-                        safe
-                    } else {
-                        false
                     }
-                } else {
-                    false
-                };
-
-                if fresh_unmutated {
-                    rewrites.push((copy_res, *src));
+                    if !safe {
+                        break;
+                    }
+                }
+                if safe {
+                    rewrites.push((copy_res, src));
                 }
             }
         }
@@ -1125,8 +1216,12 @@ fn elide_readonly_copies(
         return false;
     }
 
-    let map: BTreeMap<ValueId, ValueId> = rewrites.into_iter().collect();
-    substitute_chained(func, &map);
+    if rewrites.len() <= 4 {
+        let map: BTreeMap<ValueId, ValueId> = rewrites.into_iter().collect();
+        substitute_chained(func, &map);
+    } else {
+        substitute_dense(func, &rewrites);
+    }
     cache.invalidate();
     true
 }
@@ -1136,64 +1231,78 @@ fn elide_readonly_copies(
 ///
 /// When `only_non_scalarizable` is `true`, skips `Copy` ops whose type PEA can directly scalarize
 /// (`candidates::shape` + `candidates::shape_survives_copy`) so pre-PEA elision never inhibits
-/// scalarization of copy-safe structs like `{ i32, i32 }`.
-fn elide_dead_copies_filtered(
+/// scalarization of copy-safe structs like `{ i32, i32 }`. Returns `(changed, skipped_scalarizable)`.
+fn elide_dead_copies_filtered<'cfg>(
     func: &mut Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach: &mut CfgReach<'_>,
+    cfg: &'cfg Cfg,
+    reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
     only_non_scalarizable: bool,
-) -> bool {
-    if !has_candidate_clone_copy(func, table, cfg, only_non_scalarizable) {
-        return false;
+) -> (bool, bool) {
+    let mut candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+    let mut skipped_scalarizable = false;
+    for &copy_bb in &cfg.doms.rpo {
+        for (copy_oi, op) in func.blocks[copy_bb].plain_ops.iter().enumerate() {
+            let (Some(copy_res), OpKind::Copy(src)) = (op.result, &op.kind) else {
+                continue;
+            };
+            let copy_ty = func.values[copy_res].ty;
+            if func.values[copy_res].carrier != Carrier::Baseline
+                || func.values[*src].carrier != Carrier::Baseline
+                || !table.needs_clone(copy_ty)
+            {
+                continue;
+            }
+            if only_non_scalarizable {
+                let pea_copy_safe = super::super::candidates::scalar_shape(table, copy_ty)
+                    .is_some_and(|shape| shape.survives_copy);
+                if pea_copy_safe {
+                    skipped_scalarizable = true;
+                    continue;
+                }
+            }
+            candidates.push((copy_bb, copy_oi, *src));
+        }
+    }
+    if candidates.is_empty() {
+        return (false, skipped_scalarizable);
     }
     let to_move: Vec<(RBlockId, usize)> = {
-        let (du, sites, fresh) = cache.ensure_fresh(func, table, cfg, reach, ref_cache);
         let incoming = Cfg::incoming_edges(func);
+        let (du, sites, fresh) = cache.ensure_fresh_with_incoming(
+            func,
+            table,
+            cfg,
+            reach_cache,
+            ref_cache,
+            Some(&incoming),
+        );
+        let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
 
         let mut to_move: Vec<(RBlockId, usize)> = Vec::new();
-        let mut touched_roots: BTreeSet<ValueId> = BTreeSet::new();
+        let mut touched_roots = vec![false; func.values.len()];
 
-        for &copy_bb in &cfg.doms.rpo {
-            let plain_len = func.blocks[copy_bb].plain_ops.len();
-            for copy_oi in 0..plain_len {
-                let op = &func.blocks[copy_bb].plain_ops[copy_oi];
-                let (Some(copy_res), OpKind::Copy(src)) = (op.result, &op.kind) else {
-                    continue;
-                };
-                let copy_ty = func.values[copy_res].ty;
-                if !table.needs_clone(copy_ty)
-                    || func.values[copy_res].carrier != Carrier::Baseline
-                    || func.values[*src].carrier != Carrier::Baseline
-                {
-                    continue;
-                }
-                if only_non_scalarizable {
-                    let pea_copy_safe = super::super::candidates::scalar_shape(table, copy_ty)
-                        .is_some_and(|shape| shape.survives_copy);
-                    if pea_copy_safe {
-                        continue;
-                    }
-                }
-                if let Some(root) = is_exclusively_consumed_at(
-                    func,
-                    table,
-                    cfg,
-                    reach,
-                    ref_cache,
-                    du,
-                    &incoming,
-                    sites,
-                    fresh,
-                    *src,
-                    UseLoc::Op(copy_bb, copy_oi),
-                    None,
-                ) {
-                    if touched_roots.insert(root) {
-                        to_move.push((copy_bb, copy_oi));
-                    }
+        for (copy_bb, copy_oi, src) in candidates {
+            if let Some(root) = is_exclusively_consumed_at(
+                func,
+                table,
+                cfg,
+                reach,
+                ref_cache,
+                du,
+                &incoming,
+                sites,
+                fresh,
+                src,
+                UseLoc::Op(copy_bb, copy_oi),
+                None,
+            ) {
+                let slot = &mut touched_roots[root.0 as usize];
+                if !*slot {
+                    *slot = true;
+                    to_move.push((copy_bb, copy_oi));
                 }
             }
         }
@@ -1201,7 +1310,7 @@ fn elide_dead_copies_filtered(
     };
 
     if to_move.is_empty() {
-        return false;
+        return (false, skipped_scalarizable);
     }
 
     for (bb, oi) in to_move {
@@ -1210,7 +1319,7 @@ fn elide_dead_copies_filtered(
         }
     }
     cache.invalidate();
-    true
+    (true, skipped_scalarizable)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1358,18 +1467,19 @@ fn has_overwriting_same_place_store(
         return false;
     }
 
-    let mut derived: BTreeSet<ValueId> = BTreeSet::from([old, res]);
+    let mut extra_derived: Vec<ValueId> = Vec::new();
+    let is_derived = |u: ValueId, extra: &[ValueId]| u == old || u == res || extra.contains(&u);
     for (offset, cur_op) in plain[(i2 + 1)..].iter().enumerate() {
         let i3 = i2 + 1 + offset;
         let mut uses_old = false;
         cur_op.kind.for_each_use(|u| {
-            if derived.contains(&u) {
+            if is_derived(u, &extra_derived) {
                 uses_old = true;
             }
         });
         let matched = match (&source_place, &cur_op.kind) {
             (SourcePlace::Place(src_key), OpKind::StoreThrough { ptr, v }) => {
-                !derived.contains(v)
+                !is_derived(*v, &extra_derived)
                     && resolve_place_key(func, du, *ptr, 6)
                         .is_some_and(|dst_key| dst_key == *src_key)
             }
@@ -1382,7 +1492,7 @@ fn has_overwriting_same_place_store(
                     v,
                 },
             ) => {
-                !derived.contains(v)
+                !is_derived(*v, &extra_derived)
                     && matches!(
                         src_key.steps.last(),
                         Some(PlaceStep::Field { variant: sv, field: sf })
@@ -1415,7 +1525,7 @@ fn has_overwriting_same_place_store(
                 du.peel_copy_move(func, *base) == *b_root
                     && variant == var
                     && field == fld
-                    && !derived.contains(v)
+                    && !is_derived(*v, &extra_derived)
             }
             _ => false,
         };
@@ -1427,7 +1537,9 @@ fn has_overwriting_same_place_store(
         }
         if uses_old {
             if let Some(r) = cur_op.result {
-                derived.insert(r);
+                if !is_derived(r, &extra_derived) {
+                    extra_derived.push(r);
+                }
             }
         }
     }
@@ -1496,12 +1608,18 @@ fn elide_replace_take_copies(
                     continue;
                 };
                 let ty = func.values[copy_res].ty;
-                if !table.needs_clone(ty)
-                    || func.values[copy_res].carrier != Carrier::Baseline
+                if func.values[copy_res].carrier != Carrier::Baseline
                     || func.values[*src].carrier != Carrier::Baseline
                 {
                     continue;
                 }
+                let Some(ty_desc) = table.get(ty) else {
+                    continue;
+                };
+                if !ty_desc.js.needs_clone {
+                    continue;
+                }
+                let is_indirect = ty_desc.js.is_indirect;
 
                 // Pattern 1a: direct fieldless Aggregate (`Option::None`, fieldless variants).
                 let peeled_src = du.peel_copy_move(func, *src);
@@ -1571,7 +1689,7 @@ fn elide_replace_take_copies(
                     }
                 }
 
-                if table.is_indirect(ty) {
+                if is_indirect {
                     continue;
                 }
 
@@ -1668,18 +1786,25 @@ enum CopyElideScope {
     CrossBlock,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "copy-elision fixpoint threads CFG, reachability, ref/SSA caches, scope, presence, and pre-clean flag"
+)]
 fn run_copy_elide_fixpoint<'cfg>(
     func: &mut Func,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
+    cache: &mut CopyElideCache,
     scope: CopyElideScope,
     presence: Option<PeaPresence>,
-) -> bool {
-    let mut cache = CopyElideCache::new();
-    let mut changed = if presence.is_none_or(|p| p.has(PeaPresence::NON_ENTRY_PARAM)) {
-        dedup_block_params(func, cfg, &mut cache)
+    post_clean_only_dead_copies: bool,
+) -> CopyElideOutcome {
+    let mut changed = if !post_clean_only_dead_copies
+        && presence.is_none_or(|p| p.has(PeaPresence::DEDUP_PARAM))
+    {
+        dedup_block_params(func, cfg, cache)
     } else {
         false
     };
@@ -1688,32 +1813,40 @@ fn run_copy_elide_fixpoint<'cfg>(
         |p| p.has(PeaPresence::CLONE_COPY),
     );
     if !has_clone {
-        return changed;
+        return CopyElideOutcome {
+            changed,
+            skipped_scalarizable: false,
+        };
     }
     let (max_iters, only_non_scalarizable) = match scope {
         CopyElideScope::NonScalarizable => (3, true),
         CopyElideScope::CrossBlock => (5, false),
     };
-    let reach = reach_cache.get_or_insert_with(|| CfgReach::new(cfg));
-    for _ in 0..max_iters {
+    let mut skipped_scalarizable = false;
+    for iter_idx in 0..max_iters {
         let mut iter_changed = false;
-        if elide_replace_take_copies(func, table, cfg, &mut cache) {
+        let skip_already_clean = post_clean_only_dead_copies && iter_idx == 0;
+        if !skip_already_clean && elide_replace_take_copies(func, table, cfg, cache) {
             iter_changed = true;
             changed = true;
         }
-        if elide_readonly_copies(func, table, cfg, reach, ref_cache, &mut cache) {
+        if !skip_already_clean
+            && elide_readonly_copies(func, table, cfg, reach_cache, ref_cache, cache)
+        {
             iter_changed = true;
             changed = true;
         }
-        if elide_dead_copies_filtered(
+        let (dead_changed, skipped) = elide_dead_copies_filtered(
             func,
             table,
             cfg,
-            reach,
+            reach_cache,
             ref_cache,
-            &mut cache,
+            cache,
             only_non_scalarizable,
-        ) {
+        );
+        skipped_scalarizable |= skipped;
+        if dead_changed {
             iter_changed = true;
             changed = true;
         }
@@ -1721,7 +1854,10 @@ fn run_copy_elide_fixpoint<'cfg>(
             break;
         }
     }
-    changed
+    CopyElideOutcome {
+        changed,
+        skipped_scalarizable,
+    }
 }
 
 /// Pre-PEA pass: promotes `Copy(src)` -> `Move(src)` ONLY for types whose `Copy` PEA cannot
@@ -1733,28 +1869,37 @@ pub(super) fn elide_non_scalarizable_copies<'cfg>(
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
+    cache: &mut CopyElideCache,
     presence: Option<PeaPresence>,
-) -> bool {
+) -> CopyElideOutcome {
     run_copy_elide_fixpoint(
         func,
         table,
         cfg,
         reach_cache,
         ref_cache,
+        cache,
         CopyElideScope::NonScalarizable,
         presence,
+        false,
     )
 }
 
 /// Runs duplicate-parameter elimination, read-only `Copy` forwarding, `Option::take` /
 /// `mem::replace` clone elision, and cross-block dead `Copy` -> `Move` elision to a short fixpoint.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-PEA copy elision reuses CFG, reachability, ref/SSA caches, presence, and pre-clean flag"
+)]
 pub(super) fn elide_cross_block_copies<'cfg>(
     func: &mut Func,
     table: &TypeTable,
     cfg: &'cfg Cfg,
     reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
+    cache: &mut CopyElideCache,
     presence: Option<PeaPresence>,
+    post_clean_only_dead_copies: bool,
 ) -> bool {
     run_copy_elide_fixpoint(
         func,
@@ -1762,7 +1907,10 @@ pub(super) fn elide_cross_block_copies<'cfg>(
         cfg,
         reach_cache,
         ref_cache,
+        cache,
         CopyElideScope::CrossBlock,
         presence,
+        post_clean_only_dead_copies,
     )
+    .changed
 }

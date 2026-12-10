@@ -155,15 +155,94 @@ pub(super) fn rewrite_shared_interns(
     plan: &EnumReprPlan,
     record_undo: bool,
 ) -> EnumUndoSnapshot {
-    let mut undo = EnumUndoSnapshot::default();
-    let mut mutated_interns: BTreeMap<InternsKey, Arc<Interns>> = BTreeMap::new();
-    let mut rewritten_arcs: BTreeSet<InternsKey> = BTreeSet::new();
-    // Pin replaced `Arc<Interns>` allocations until both loops finish: if an original `Arc` were
-    // dropped mid-pass, the allocator (e.g. glibc tcache) could hand its exact address to a later
-    // `Arc::new(cloned)`, causing ABA collisions in `mutated_interns`.
-    let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
+    rewrite_shared_interns_inner(table, reachable, plan, record_undo, true)
+}
+
+/// Applies `plan` strictly to items in `subset` without scanning or mutating any other item in
+/// `table` (used by ThinLTO Stage 2 cache-miss partitions and their cross-partition imports).
+pub(super) fn rewrite_subset_interns(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    subset: &[JsName],
+    plan: &EnumReprPlan,
+    record_undo: bool,
+) -> EnumUndoSnapshot {
+    if plan.decisions.is_empty()
+        && plan.newtype_erasures.is_empty()
+        && plan.immutable_int_tag_enums.is_empty()
+    {
+        return EnumUndoSnapshot::default();
+    }
+    rewrite_shared_interns_inner(table, subset, plan, record_undo, false)
+}
+
+fn rewrite_shared_interns_inner(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    names: &[JsName],
+    plan: &EnumReprPlan,
+    record_undo: bool,
+    cascade_all_table: bool,
+) -> EnumUndoSnapshot {
     let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
-    for name in reachable {
+
+    // Phase 1: immutably borrow `table` to collect unique `Interns` referenced by `names`, then
+    // clone and specialize them in parallel before mutating `table`.
+    let (mutated_interns, rewritten_arcs) = {
+        let mut seen_keys: BTreeSet<InternsKey> = BTreeSet::new();
+        let mut unique_interns: Vec<(InternsKey, &Interns)> = Vec::new();
+        for name in names {
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            let Some(orig_interns) = item.jir.interns() else {
+                continue;
+            };
+            let key = InternsKey::of(orig_interns);
+            if seen_keys.insert(key) {
+                unique_interns.push((key, orig_interns));
+            }
+        }
+        if unique_interns.is_empty() {
+            return EnumUndoSnapshot::default();
+        }
+
+        let rewrite_one = |&(key, orig): &(InternsKey, &Interns)| -> (InternsKey, Arc<Interns>) {
+            let mut cloned = orig.clone();
+            apply_decisions_to_table(
+                &mut cloned.types,
+                &plan.newtype_erasures,
+                &plan.decisions,
+                &plan.immutable_int_tag_enums,
+                sentinel_str,
+            );
+            (key, Arc::new(cloned))
+        };
+
+        let built: Vec<(InternsKey, Arc<Interns>)> =
+            if unique_interns.len() > 2 && crate::par::num_threads() > 1 {
+                crate::par::map(&unique_interns, rewrite_one)
+            } else {
+                unique_interns.iter().map(rewrite_one).collect()
+            };
+
+        let mut mutated_interns: BTreeMap<InternsKey, Arc<Interns>> = BTreeMap::new();
+        let mut rewritten_arcs: BTreeSet<InternsKey> = BTreeSet::new();
+        for (key, arc) in built {
+            rewritten_arcs.insert(InternsKey::of(&arc));
+            mutated_interns.insert(key, arc);
+        }
+        (mutated_interns, rewritten_arcs)
+    };
+
+    // Phase 2: swap specialized `Arc<Interns>` handles into `table` and unwrap newly erased
+    // `ConstTree::Aggregate` constants. Pin replaced `Arc<Interns>` allocations until both loops
+    // finish so glibc tcache cannot reuse an original address while lookups are still live.
+    let mut undo = EnumUndoSnapshot::default();
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
+    for name in names {
+        if !seen_names.insert(name.as_str()) {
+            continue;
+        }
         let Some(item) = table.get_mut(name) else {
             continue;
         };
@@ -174,21 +253,8 @@ pub(super) fn rewrite_shared_interns(
         if rewritten_arcs.contains(&key) {
             continue;
         }
-        let shared = if let Some(cached) = mutated_interns.get(&key) {
-            cached.clone()
-        } else {
-            let mut cloned = orig_interns.clone();
-            apply_decisions_to_table(
-                &mut cloned.types,
-                &plan.newtype_erasures,
-                &plan.decisions,
-                &plan.immutable_int_tag_enums,
-                sentinel_str,
-            );
-            let arc = Arc::new(cloned);
-            rewritten_arcs.insert(InternsKey::of(&arc));
-            mutated_interns.insert(key, arc.clone());
-            arc
+        let Some(shared) = mutated_interns.get(&key) else {
+            continue;
         };
         if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
             pinned_orig.push(prev);
@@ -205,29 +271,31 @@ pub(super) fn rewrite_shared_interns(
             }
         }
     }
-    // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so no
-    // downstream table scan can ever observe a pre-specialization `TypeTable`.
-    for (name, item) in table.iter_mut() {
-        let Some(orig_interns) = item.jir.interns() else {
-            continue;
-        };
-        let key = InternsKey::of(orig_interns);
-        if rewritten_arcs.contains(&key) {
-            continue;
-        }
-        if let Some(shared) = mutated_interns.get(&key) {
-            if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
-                pinned_orig.push(prev);
+    if cascade_all_table {
+        // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so
+        // no downstream table scan can ever observe a pre-specialization `TypeTable`.
+        for (name, item) in table.iter_mut() {
+            let Some(orig_interns) = item.jir.interns() else {
+                continue;
+            };
+            let key = InternsKey::of(orig_interns);
+            if rewritten_arcs.contains(&key) {
+                continue;
             }
-            if !plan.newtype_erasures.is_empty() {
-                if let Some(body) = item.jir.body_mut() {
-                    rewrite_body_const_trees_recorded(
-                        name,
-                        body,
-                        &shared.types,
-                        &plan.newtype_erasures,
-                        record_undo.then_some(&mut undo.bodies),
-                    );
+            if let Some(shared) = mutated_interns.get(&key) {
+                if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
+                    pinned_orig.push(prev);
+                }
+                if !plan.newtype_erasures.is_empty() {
+                    if let Some(body) = item.jir.body_mut() {
+                        rewrite_body_const_trees_recorded(
+                            name,
+                            body,
+                            &shared.types,
+                            &plan.newtype_erasures,
+                            record_undo.then_some(&mut undo.bodies),
+                        );
+                    }
                 }
             }
         }
@@ -555,6 +623,80 @@ fn rewrite_const_tree(
     changed
 }
 
+#[derive(Default)]
+struct TableDecisionBuckets {
+    fieldless_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
+    null_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
+    sentinel_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
+    payload_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
+}
+
+impl TableDecisionBuckets {
+    fn collect(table: &TypeTable, decisions: &BTreeMap<TypeId, SpecializedEnumRepr>) -> Self {
+        let mut out = Self::default();
+        if decisions.is_empty() {
+            return out;
+        }
+        let mut classify = |id: TypeId, repr: SpecializedEnumRepr, desc: &TypeDescriptor| match repr
+        {
+            SpecializedEnumRepr::IntTag { fieldless: true } => {
+                out.fieldless_int_tags.push((id, repr));
+            }
+            SpecializedEnumRepr::NullNiche { some_variant, .. } => {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if let Some(payload_ty) = variants
+                        .get(some_variant as usize)
+                        .and_then(|v| v.fields.first())
+                        .map(|f| f.ty)
+                    {
+                        out.null_niches.push((id, repr, payload_ty));
+                    }
+                }
+            }
+            SpecializedEnumRepr::SentinelNiche {
+                some_variant,
+                some_field,
+                ..
+            } => {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if let Some(payload_ty) = variants
+                        .get(some_variant as usize)
+                        .and_then(|v| v.fields.get(some_field as usize))
+                        .map(|f| f.ty)
+                    {
+                        out.sentinel_niches.push((id, repr, payload_ty));
+                    }
+                }
+            }
+            SpecializedEnumRepr::IntTag { fieldless: false } => {
+                out.payload_int_tags.push((id, repr));
+            }
+        };
+        if table.descriptors().len() < decisions.len() {
+            for desc in table.descriptors() {
+                if let Some(&repr) = decisions.get(&desc.id) {
+                    classify(desc.id, repr, desc);
+                }
+            }
+        } else {
+            for (&id, &repr) in decisions {
+                if let Some(desc) = table.get(id) {
+                    classify(id, repr, desc);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Applies `newtype_erasures`, `decisions`, and `immutable_int_tag_enums` to one `TypeTable`,
 /// cascading to transparent/pattern wrappers and references whose pointee transitioned from
 /// `is_indirect = true` to `false`.
@@ -568,16 +710,31 @@ fn apply_decisions_to_table(
     // Pass 0: Erase single-non-ZST-field newtypes in ascending wrapper depth order, then cascade
     // `peeled` and JS facts onto any pre-existing outer transparent / `Pattern` wrappers.
     if !newtype_erasures.is_empty() {
-        let mut ordered: Vec<(u32, TypeId, TransparentField)> = newtype_erasures
-            .iter()
-            .filter(|(&id, _)| table.get(id).is_some())
-            .map(|(&id, &tf)| {
-                let depth = newtype_chain_depth(id, newtype_erasures, |t| {
-                    table.get(t).and_then(transparent_step)
-                });
-                (depth, id, tf)
-            })
-            .collect();
+        let mut ordered: Vec<(u32, TypeId, TransparentField)> =
+            if table.descriptors().len() < newtype_erasures.len() {
+                table
+                    .descriptors()
+                    .iter()
+                    .filter_map(|desc| {
+                        let &tf = newtype_erasures.get(&desc.id)?;
+                        let depth = newtype_chain_depth(desc.id, newtype_erasures, |t| {
+                            table.get(t).and_then(transparent_step)
+                        });
+                        Some((depth, desc.id, tf))
+                    })
+                    .collect()
+            } else {
+                newtype_erasures
+                    .iter()
+                    .filter(|(&id, _)| table.get(id).is_some())
+                    .map(|(&id, &tf)| {
+                        let depth = newtype_chain_depth(id, newtype_erasures, |t| {
+                            table.get(t).and_then(transparent_step)
+                        });
+                        (depth, id, tf)
+                    })
+                    .collect()
+            };
         ordered.sort_by_key(|&(d, id, _)| (d, id));
 
         for (_, id, tf) in ordered {
@@ -611,39 +768,26 @@ fn apply_decisions_to_table(
         }
     }
 
+    let buckets = TableDecisionBuckets::collect(table, decisions);
+
     // Pass 1a: `IntTag { fieldless: true }` first so `needs_clone` is false when `NullNiche` /
     // `SentinelNiche` queries its payload.
-    for (&id, &repr) in decisions {
-        if let SpecializedEnumRepr::IntTag { fieldless: true } = repr {
-            if table.get(id).is_some() {
-                table.set_specialized_enum_repr(id, repr);
-            }
-            if let Some(desc) = table.get_mut(id) {
-                desc.js.is_indirect = false;
-                desc.js.needs_clone = false;
-            }
+    for (id, repr) in buckets.fieldless_int_tags {
+        table.set_specialized_enum_repr(id, repr);
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = false;
+            desc.js.needs_clone = false;
         }
     }
 
     // Pass 1b: `NullNiche` before `SentinelNiche`, so `Option<Option<T>>` (`SentinelNiche`)
     // reads the updated `needs_clone` of its inner `NullNiche` `Option<T>`.
-    let null_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = decisions
-        .iter()
-        .filter_map(|(&id, &repr)| {
-            let SpecializedEnumRepr::NullNiche { some_variant, .. } = repr else {
-                return None;
-            };
-            let desc = table.get(id)?;
-            let TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            } = &desc.kind
-            else {
-                return None;
-            };
-            let payload_ty = variants.get(some_variant as usize)?.fields.first()?.ty;
+    let null_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = buckets
+        .null_niches
+        .into_iter()
+        .map(|(id, repr, payload_ty)| {
             let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
-            Some((id, repr, payload_needs_clone))
+            (id, repr, payload_needs_clone)
         })
         .collect();
     for (id, repr, payload_needs_clone) in null_niche_updates {
@@ -653,32 +797,12 @@ fn apply_decisions_to_table(
             desc.js.needs_clone = payload_needs_clone;
         }
     }
-    let sentinel_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = decisions
-        .iter()
-        .filter_map(|(&id, &repr)| {
-            let SpecializedEnumRepr::SentinelNiche {
-                some_variant,
-                some_field,
-                ..
-            } = repr
-            else {
-                return None;
-            };
-            let desc = table.get(id)?;
-            let TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            } = &desc.kind
-            else {
-                return None;
-            };
-            let payload_ty = variants
-                .get(some_variant as usize)?
-                .fields
-                .get(some_field as usize)?
-                .ty;
+    let sentinel_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = buckets
+        .sentinel_niches
+        .into_iter()
+        .map(|(id, repr, payload_ty)| {
             let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
-            Some((id, repr, payload_needs_clone))
+            (id, repr, payload_needs_clone)
         })
         .collect();
     for (id, repr, payload_needs_clone) in sentinel_niche_updates {
@@ -688,15 +812,11 @@ fn apply_decisions_to_table(
             desc.js.needs_clone = payload_needs_clone;
         }
     }
-    for (&id, &repr) in decisions {
-        if let SpecializedEnumRepr::IntTag { fieldless: false } = repr {
-            if table.get(id).is_some() {
-                table.set_specialized_enum_repr(id, repr);
-            }
-            if let Some(desc) = table.get_mut(id) {
-                if immutable_int_tag_enums.contains(&id) {
-                    desc.js.needs_clone = false;
-                }
+    for (id, repr) in buckets.payload_int_tags {
+        table.set_specialized_enum_repr(id, repr);
+        if let Some(desc) = table.get_mut(id) {
+            if immutable_int_tag_enums.contains(&id) {
+                desc.js.needs_clone = false;
             }
         }
     }

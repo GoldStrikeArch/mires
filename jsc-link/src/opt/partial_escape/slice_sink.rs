@@ -9,7 +9,7 @@
 //!    containing the defining block), so speculative `split_at` / `split_first` / chunk slices
 //!    move out of hot fast paths into cold branches.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::graph::natural_loops;
 use crate::jir::interns::Interns;
@@ -17,11 +17,11 @@ use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId}
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
 use crate::jir::types::{TypeKind, TypeTable};
 
-use super::super::cfg::{mask, sign_extend, substitute_chained, Cfg, DefUse};
+use super::super::cfg::{mask, sign_extend, Cfg, DefUse};
 use super::super::slice_forward::{
     propagate_slice_views, slice_pointee_elem, SliceViewPropagation,
 };
-use super::PeaPresence;
+use super::{peeled_desc, substitute_dense, FastBuildHasher, FastMap, PeaPresence};
 
 /// Whether slice-view forwarding is running before or after PEA scalarization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,13 +32,22 @@ pub(super) enum SliceForwardPhase {
 
 /// Per-function cache for `TypeTable` descriptor lookups (`find_unsigned_int_ty` and
 /// `find_ref_ty`) so repeated queries avoid re-scanning the entire descriptor table.
-#[derive(Default)]
 struct TypeLookupCache {
-    unsigned_int: HashMap<u32, Option<TypeId>>,
-    refs: HashMap<(TypeId, bool), Option<TypeId>>,
+    unsigned_int: FastMap<u32, Option<TypeId>>,
+    refs: FastMap<(TypeId, bool), Option<TypeId>>,
     /// Lazily populated index of all non-transparent `TypeKind::Reference` descriptors once
     /// multiple distinct reference queries miss, preserving first-match `.find()` order.
-    ref_index: Option<HashMap<(TypeId, bool), TypeId>>,
+    ref_index: Option<FastMap<(TypeId, bool), TypeId>>,
+}
+
+impl Default for TypeLookupCache {
+    fn default() -> Self {
+        Self {
+            unsigned_int: FastMap::with_hasher(FastBuildHasher),
+            refs: FastMap::with_hasher(FastBuildHasher),
+            ref_index: None,
+        }
+    }
 }
 
 impl TypeLookupCache {
@@ -67,7 +76,7 @@ impl TypeLookupCache {
             return idx.get(&key).copied();
         }
         if self.refs.len() >= 2 {
-            let mut idx = HashMap::new();
+            let mut idx = FastMap::with_hasher(FastBuildHasher);
             for d in table.descriptors() {
                 if d.js.transparent.is_none() {
                     if let TypeKind::Reference {
@@ -294,6 +303,111 @@ fn peel_trivial_alias(func: &Func, du: &DefUse, mut v: ValueId) -> ValueId {
     v
 }
 
+/// Fast O(Ops) pre-check without building [`Cfg`] or [`DefUse`]: returns `true` iff at least one
+/// `OpKind::Field` peels through `<= 8` `OpKind::Move`s to an `OpKind::Aggregate`.
+pub(super) fn has_potential_agg_field(func: &Func) -> bool {
+    const NONE: u32 = 0;
+    const AGG: u32 = 1;
+    let n = func.values.len();
+    let mut stack_buf = [NONE; 128];
+    let mut heap_buf;
+    let def_tag: &mut [u32] = if n <= stack_buf.len() {
+        &mut stack_buf[..n]
+    } else {
+        heap_buf = vec![NONE; n];
+        &mut heap_buf
+    };
+    let mut has_field = false;
+    let mut has_agg = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match op.kind {
+                OpKind::Aggregate { .. } => {
+                    has_agg = true;
+                    if let Some(res) = op.result {
+                        def_tag[res.0 as usize] = AGG;
+                    }
+                }
+                OpKind::Move(src) => {
+                    if let Some(res) = op.result {
+                        def_tag[res.0 as usize] = src.0.saturating_add(2);
+                    }
+                }
+                OpKind::Field { .. } => {
+                    has_field = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_field || !has_agg {
+        return false;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Field { base, .. } = op.kind {
+                let mut cur = base.0 as usize;
+                for _ in 0..8 {
+                    let tag = def_tag[cur];
+                    if tag == AGG {
+                        return true;
+                    }
+                    if tag >= 2 {
+                        cur = (tag - 2) as usize;
+                    } else {
+                        break;
+                    }
+                }
+                if def_tag[cur] == AGG {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast pre-check: whether at least one live `Field` op peels through `Move` to an `Aggregate` of
+/// matching variant, avoiding full-function taint maps when no candidate exists.
+fn has_candidate_agg_field(func: &Func, cfg: &Cfg, du: &DefUse) -> bool {
+    for &bb in &cfg.doms.rpo {
+        for op in func.blocks[bb].all_ops() {
+            let (
+                Some(res),
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                },
+            ) = (op.result, &op.kind)
+            else {
+                continue;
+            };
+            if du.use_count(res) == 0 {
+                continue;
+            }
+            let mut cur = *base;
+            for _ in 0..8 {
+                match du.def_kind(func, cur) {
+                    Some(OpKind::Move(src)) => cur = *src,
+                    _ => break,
+                }
+            }
+            if let Some(OpKind::Aggregate {
+                variant: agg_v,
+                fields,
+                ..
+            }) = du.def_kind(func, cur)
+            {
+                if variant.unwrap_or(0) == *agg_v && fields.get(*field as usize).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Replaces uses of `res = Field(agg, v, i)` directly with `fields[i]` whenever `agg` traces
 /// through `Move` to an unmutated `OpKind::Aggregate { variant: v, fields }` and `res` itself is
 /// never mutated (e.g. `NullNiche` `Option<(&[u8], &[u8])>` wrappers around `split_at` /
@@ -307,30 +421,16 @@ fn fold_immutable_aggregate_fields(
     cfg: &Cfg,
     du_cache: &mut DefUseCache,
 ) -> bool {
-    let mut has_field = false;
-    let mut has_agg = false;
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            match op.kind {
-                OpKind::Field { .. } => has_field = true,
-                OpKind::Aggregate { .. } => has_agg = true,
-                _ => {}
-            }
-            if has_field && has_agg {
-                break;
-            }
-        }
-        if has_field && has_agg {
-            break;
-        }
-    }
-    if !has_field || !has_agg {
+    if du_cache.du.is_none() && !has_potential_agg_field(func) {
         return false;
     }
     let mut changed_any = false;
     for _ in 0..4 {
-        let replace: BTreeMap<ValueId, ValueId> = {
+        let replace: Vec<(ValueId, ValueId)> = {
             let du = du_cache.get(func);
+            if !has_candidate_agg_field(func, cfg, du) {
+                break;
+            }
             // Compute values whose storage can be mutated or observed through any reference/call/
             // escaping container (including backwards through `Aggregate`, `Move`, and `Field`).
             let mut tainted = vec![false; func.values.len()];
@@ -446,7 +546,7 @@ fn fold_immutable_aggregate_fields(
                 }
             }
 
-            let mut replace: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+            let mut replace: Vec<(ValueId, ValueId)> = Vec::new();
             for &bb in &cfg.doms.rpo {
                 for op in func.blocks[bb].all_ops() {
                     let (
@@ -517,7 +617,7 @@ fn fold_immutable_aggregate_fields(
                         .def_block(fv)
                         .is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb))
                     {
-                        replace.insert(res, fv);
+                        replace.push((res, fv));
                     }
                 }
             }
@@ -526,7 +626,7 @@ fn fold_immutable_aggregate_fields(
         if replace.is_empty() {
             break;
         }
-        substitute_chained(func, &replace);
+        substitute_dense(func, &replace);
         du_cache.invalidate();
         changed_any = true;
     }
@@ -2359,7 +2459,7 @@ pub(super) fn forward_slice_views_with_interns(
         SliceForwardPhase::PrePea
     };
     let presence = PeaPresence::scan(func, table);
-    forward_slice_views_with_presence(func, table, interns, cfg, phase, presence)
+    forward_slice_views_with_presence(func, table, interns, cfg, phase, presence, false)
 }
 
 #[expect(
@@ -2373,26 +2473,29 @@ pub(super) fn forward_slice_views_with_presence(
     cfg: &Cfg,
     phase: SliceForwardPhase,
     presence: PeaPresence,
+    pre_slice_clean: bool,
 ) -> bool {
     let mut du_cache = DefUseCache::new();
     let mut ty_cache = TypeLookupCache::default();
     let mut pre_mutated = false;
-    if phase == SliceForwardPhase::PrePea
-        && presence.has(PeaPresence::STORE_THROUGH)
-        && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache)
-    {
-        pre_mutated = true;
-    }
-    if (pre_mutated || presence.has(PeaPresence::PREFIX_CAST_ARRAY))
-        && shrink_prefix_cast_arrays(func, table, &mut du_cache)
-    {
-        pre_mutated = true;
-    }
-    if (pre_mutated || presence.has(PeaPresence::LOCAL_RAW_PTR))
-        && upgrade_local_raw_ptrs(func, table, &mut ty_cache)
-    {
-        du_cache.invalidate();
-        pre_mutated = true;
+    if !(phase == SliceForwardPhase::PostPea && pre_slice_clean) {
+        if phase == SliceForwardPhase::PrePea
+            && presence.needs_decompose_byte_ptr_stores()
+            && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache)
+        {
+            pre_mutated = true;
+        }
+        if (pre_mutated || presence.has(PeaPresence::PREFIX_CAST_ARRAY))
+            && shrink_prefix_cast_arrays(func, table, &mut du_cache)
+        {
+            pre_mutated = true;
+        }
+        if (pre_mutated || presence.has(PeaPresence::LOCAL_RAW_PTR))
+            && upgrade_local_raw_ptrs(func, table, &mut ty_cache)
+        {
+            du_cache.invalidate();
+            pre_mutated = true;
+        }
     }
     let folded_fields = if phase == SliceForwardPhase::PostPea
         && (pre_mutated
@@ -2403,6 +2506,9 @@ pub(super) fn forward_slice_views_with_presence(
         false
     };
     let pre_changed = pre_mutated || folded_fields;
+    if phase == SliceForwardPhase::PostPea && pre_slice_clean && !folded_fields {
+        return false;
+    }
     let (has_slice_view, has_byte_array_deref) = if !pre_mutated {
         (
             presence.has(PeaPresence::SLICE_VIEW),
@@ -2850,13 +2956,24 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
     }
     match &op.kind {
         OpKind::SliceView { .. } => true,
-        OpKind::Copy(_) | OpKind::Move(_) => {
-            !table.needs_clone(res_def.ty)
-                || matches!(
-                    table.get(table.peeled(res_def.ty)).map(|d| &d.kind),
-                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-                )
-        }
+        OpKind::Copy(_) | OpKind::Move(_) => match table.get(res_def.ty) {
+            None => true,
+            Some(desc) => {
+                if !desc.js.needs_clone {
+                    true
+                } else {
+                    let peeled = if desc.js.peeled == res_def.ty {
+                        Some(desc)
+                    } else {
+                        table.get(desc.js.peeled)
+                    };
+                    matches!(
+                        peeled.map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                    )
+                }
+            }
+        },
         OpKind::BorrowView {
             root: Root::Value(v),
             path,
@@ -2868,10 +2985,12 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
             mutable: false,
         } => {
             is_pure_address_proj(path)
-                && func
-                    .values
-                    .get(*v)
-                    .is_some_and(|d| table.pointee(d.ty).is_some())
+                && func.values.get(*v).is_some_and(|d| {
+                    matches!(
+                        peeled_desc(table, d.ty).map(|td| &td.kind),
+                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                    )
+                })
         }
         OpKind::Cast {
             kind:
@@ -2908,20 +3027,29 @@ fn is_sinkable_pure_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
 
 /// Fast O(Ops) check for whether any sinkable pure op is used exclusively outside its defining
 /// block. The first op sunk by [`sink_pure_ops`] must satisfy this (any use inside `def_bb` pins
-/// `lca == def_bb`), so returning `false` avoids building [`Cfg`] and `natural_loops` completely.
-fn has_cross_block_sinkable_op(func: &Func, table: &TypeTable) -> bool {
+/// `lca == def_bb`), so returning `None` avoids building [`Cfg`] and `natural_loops` completely.
+/// When `Some(is_sinkable)` is returned, `sink_pure_ops_checked` reuses the precomputed mask.
+fn find_cross_block_sinkable(func: &Func, table: &TypeTable) -> Option<Vec<bool>> {
     if func.blocks.len() <= 1 {
-        return false;
+        return None;
     }
+    const NOT_SINKABLE: u32 = u32::MAX;
     let n_values = func.values.len();
-    let mut sinkable_def_bb: Vec<Option<RBlockId>> = vec![None; n_values];
+    let mut stack_def = [NOT_SINKABLE; 128];
+    let mut heap_def;
+    let sinkable_def_bb: &mut [u32] = if n_values <= stack_def.len() {
+        &mut stack_def[..n_values]
+    } else {
+        heap_def = vec![NOT_SINKABLE; n_values];
+        &mut heap_def
+    };
     let mut any_sinkable = false;
     for (bb, block) in func.blocks.iter_enumerated() {
         for op in &block.plain_ops {
             if is_sinkable_pure_op(func, table, op) {
                 if let Some(val) = op.result {
                     if let Some(slot) = sinkable_def_bb.get_mut(val.0 as usize) {
-                        *slot = Some(bb);
+                        *slot = bb.0;
                         any_sinkable = true;
                     }
                 }
@@ -2929,94 +3057,108 @@ fn has_cross_block_sinkable_op(func: &Func, table: &TypeTable) -> bool {
         }
     }
     if !any_sinkable {
-        return false;
+        return None;
     }
     const USED_IN_DEF: u8 = 1;
     const USED_OUTSIDE: u8 = 2;
-    let mut use_flags: Vec<u8> = vec![0; n_values];
+    let mut stack_flags = [0u8; 128];
+    let mut heap_flags;
+    let use_flags: &mut [u8] = if n_values <= stack_flags.len() {
+        &mut stack_flags[..n_values]
+    } else {
+        heap_flags = vec![0u8; n_values];
+        &mut heap_flags
+    };
     for (bb, block) in func.blocks.iter_enumerated() {
         block.for_each_use(|v| {
             let vi = v.0 as usize;
-            if let Some(def_bb) = sinkable_def_bb.get(vi).copied().flatten() {
-                use_flags[vi] |= if def_bb == bb {
-                    USED_IN_DEF
-                } else {
-                    USED_OUTSIDE
-                };
+            if let Some(&def_bb) = sinkable_def_bb.get(vi) {
+                if def_bb != NOT_SINKABLE {
+                    use_flags[vi] |= if def_bb == bb.0 {
+                        USED_IN_DEF
+                    } else {
+                        USED_OUTSIDE
+                    };
+                }
             }
         });
     }
-    use_flags.contains(&USED_OUTSIDE)
+    if !use_flags.contains(&USED_OUTSIDE) {
+        return None;
+    }
+    Some(sinkable_def_bb.iter().map(|&d| d != NOT_SINKABLE).collect())
 }
 
 /// Standalone entry point for [`sink_pure_ops`], fast-exiting before building [`Cfg`] when no
 /// sinkable pure op can move across blocks.
 pub(super) fn sink_pure_ops_standalone(func: &mut Func, table: &TypeTable) -> bool {
-    if !has_cross_block_sinkable_op(func, table) {
+    let Some(is_sinkable) = find_cross_block_sinkable(func, table) else {
         return false;
-    }
+    };
     let cfg = Cfg::of(func);
-    sink_pure_ops_checked(func, table, &cfg)
+    sink_pure_ops_checked(func, &cfg, &is_sinkable)
 }
 
 /// Sinks pure, memory-independent ops down the dominator tree to the LCA of their use blocks,
 /// clamped outside any natural loop that does not contain the original defining block.
 pub(super) fn sink_pure_ops(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
-    if !has_cross_block_sinkable_op(func, table) {
+    let Some(is_sinkable) = find_cross_block_sinkable(func, table) else {
         return false;
-    }
-    sink_pure_ops_checked(func, table, cfg)
+    };
+    sink_pure_ops_checked(func, cfg, &is_sinkable)
 }
 
-fn sink_pure_ops_checked(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool {
-    let loop_info = natural_loops(func.blocks.len(), &cfg.doms);
+fn sink_pure_ops_checked(func: &mut Func, cfg: &Cfg, is_sinkable: &[bool]) -> bool {
+    let n_blocks = func.blocks.len();
+    let loop_info = natural_loops(n_blocks, &cfg.doms);
 
-    // Precompute membership sets per loop for fast containment checks.
-    let loop_sets: Vec<BTreeSet<RBlockId>> = loop_info
-        .loops
-        .values()
-        .map(|blocks| blocks.iter().copied().collect())
-        .collect();
+    // Precompute flat dense `[loop_idx * n_blocks + bb]` membership matrix for O(1) checks.
+    let num_loops = loop_info.loops.len();
+    let mut loop_members = vec![false; num_loops * n_blocks];
+    for (li, blocks) in loop_info.loops.values().enumerate() {
+        let base = li * n_blocks;
+        for &bb in blocks {
+            loop_members[base + bb.0 as usize] = true;
+        }
+    }
 
-    // Map each ValueId -> all blocks where it is used (ops, terminator, or outgoing edge args).
+    // Map each sinkable ValueId -> all blocks where it is used (ops, terminator, or edge args).
     let mut use_bbs: Vec<Vec<RBlockId>> = vec![Vec::new(); func.values.len()];
     let mut used_in_unreachable: Vec<bool> = vec![false; func.values.len()];
     for (bb, block) in func.blocks.iter_enumerated() {
         let reachable = cfg.doms.is_reachable(bb);
         block.for_each_use(|v| {
             let vi = v.0 as usize;
-            if !reachable {
-                if let Some(flag) = used_in_unreachable.get_mut(vi) {
-                    *flag = true;
-                }
+            if !is_sinkable.get(vi).copied().unwrap_or(false) {
                 return;
             }
-            if let Some(list) = use_bbs.get_mut(vi) {
-                if list.last().copied() != Some(bb) {
-                    list.push(bb);
-                }
+            if !reachable {
+                used_in_unreachable[vi] = true;
+                return;
+            }
+            let list = &mut use_bbs[vi];
+            if list.last().copied() != Some(bb) {
+                list.push(bb);
             }
         });
     }
 
     let mut moved_any = false;
+    let mut operands: Vec<ValueId> = Vec::new();
     // Traverse in reverse RPO and reverse op order so consumer chains sink before producers,
     // inserting sunk ops at index 0 of `target.plain_ops` to preserve SSA def-before-use order.
-    let rev_rpo: Vec<RBlockId> = cfg.doms.rpo.iter().copied().rev().collect();
-    for def_bb in rev_rpo {
+    for &def_bb in cfg.doms.rpo.iter().rev() {
         let mut op_idx = func.blocks[def_bb].plain_ops.len();
         while op_idx > 0 {
             op_idx -= 1;
             let op = &func.blocks[def_bb].plain_ops[op_idx];
-            if !is_sinkable_pure_op(func, table, op) {
-                continue;
-            }
-            // Do not sink an op whose result itself is mutated via `SetField`/`SetDiscriminant`
-            // or a mutable borrow (defensive guard for `Move`/`Copy`).
             let Some(val) = op.result else {
                 continue;
             };
             let vi = val.0 as usize;
+            if !is_sinkable.get(vi).copied().unwrap_or(false) {
+                continue;
+            }
             if used_in_unreachable.get(vi).copied().unwrap_or(true) {
                 continue;
             }
@@ -3041,21 +3183,26 @@ fn sink_pure_ops_checked(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool 
 
             // Clamp `target` outside every natural loop that does not contain `def_bb`, and
             // never sink to a strictly deeper natural-loop nesting depth.
-            let def_depth = loop_info.depth(def_bb);
             let mut target = lca;
-            while target != def_bb {
-                let enters_new_loop = loop_info.depth(target) > def_depth
-                    || loop_sets
-                        .iter()
-                        .any(|set| set.contains(&target) && !set.contains(&def_bb));
-                if !enters_new_loop {
-                    break;
-                }
-                match cfg.doms.idom[target] {
-                    Some(parent) => target = parent,
-                    None => {
-                        target = def_bb;
+            if num_loops > 0 {
+                let def_depth = loop_info.depth(def_bb);
+                while target != def_bb {
+                    let t_idx = target.0 as usize;
+                    let d_idx = def_bb.0 as usize;
+                    let enters_new_loop = loop_info.depth(target) > def_depth
+                        || (0..num_loops).any(|li| {
+                            let base = li * n_blocks;
+                            loop_members[base + t_idx] && !loop_members[base + d_idx]
+                        });
+                    if !enters_new_loop {
                         break;
+                    }
+                    match cfg.doms.idom[target] {
+                        Some(parent) => target = parent,
+                        None => {
+                            target = def_bb;
+                            break;
+                        }
                     }
                 }
             }
@@ -3065,14 +3212,18 @@ fn sink_pure_ops_checked(func: &mut Func, table: &TypeTable, cfg: &Cfg) -> bool 
 
             // Move the op from `def_bb` to the start of `target`.
             let op = func.blocks[def_bb].plain_ops.remove(op_idx);
-            // Update `use_bbs` for every operand of `op` so earlier producers in `def_bb` (or
-            // dominating blocks) see the op's new home in `target` on this exact pass!
-            let mut operands: Vec<ValueId> = Vec::new();
-            op.kind.for_each_use(|u| operands.push(u));
+            // Update `use_bbs` for every sinkable operand of `op` so earlier producers in `def_bb`
+            // (or dominating blocks) see the op's new home in `target` on this exact pass!
+            operands.clear();
+            op.kind.for_each_use(|u| {
+                if is_sinkable.get(u.0 as usize).copied().unwrap_or(false) {
+                    operands.push(u);
+                }
+            });
             func.blocks[target].plain_ops.insert(0, op);
             moved_any = true;
 
-            for u in operands {
+            for &u in &operands {
                 // Recompute `use_bbs[u]` cleanly only for `def_bb` and `target`.
                 let ui = u.0 as usize;
                 let still_in_def = {

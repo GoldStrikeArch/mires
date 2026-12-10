@@ -13,7 +13,8 @@ use crate::lower::plan::{self, BlockPayload, RScrut};
 use super::super::value::{self, resign};
 use super::super::{decline, shim_call, JsCx, Res};
 use super::{
-    label_name, maybe_labeled_loop, sel_name, spill_name_of, tmp_name, with_loc, Emitter, ScrutRepr,
+    label_name, maybe_labeled_loop, prefixed_u32, sel_name, spill_name_of, tmp_name, Emitter,
+    ScrutRepr,
 };
 
 impl Emitter<'_, '_> {
@@ -21,6 +22,9 @@ impl Emitter<'_, '_> {
         &mut self,
         scrut: &Scrut<RScrut>,
     ) -> Res<Option<((Expr, Expr), ScrutRepr)>> {
+        if !self.cx.has_i64_values {
+            return Ok(None);
+        }
         let scrut_repr = match scrut {
             Scrut::Payload(scrutinee) => self.cx.scrut_repr(scrutinee),
             Scrut::Tmp(tmp) => self.tmp_repr(*tmp),
@@ -127,77 +131,84 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn if_(
+    pub(super) fn if_into(
         &mut self,
         scrut: Scrut<RScrut>,
         test: Test,
         then_: Region<BlockPayload, RScrut>,
         else_: Region<BlockPayload, RScrut>,
-    ) -> Res<Vec<Stmt>> {
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         let loc = self.scrutinee_loc(&scrut);
         let then_ = self.region(then_)?;
         let else_ = self.region(else_)?;
         let inline = matches!(scrut, Scrut::Payload(_));
         if let Some((pair, scrut_ty)) = self.scrutinee_i64_pair(&scrut)? {
-            let mut stmts = Vec::new();
-            let branch = match (then_.is_empty(), else_.is_empty()) {
-                (false, true) => vec![jsast::if_(
-                    self.test_i64_pair(&mut stmts, pair, scrut_ty, test, false),
-                    then_,
-                )],
-                (true, false) => vec![jsast::if_(
-                    self.test_i64_pair(&mut stmts, pair, scrut_ty, test, true),
-                    else_,
-                )],
-                (false, false) => vec![jsast::if_else(
-                    self.test_i64_pair(&mut stmts, pair, scrut_ty, test, false),
-                    then_,
-                    else_,
-                )],
+            let before = out.len();
+            match (then_.is_empty(), else_.is_empty()) {
+                (false, true) => {
+                    let cond = self.test_i64_pair(out, pair, scrut_ty, test, false);
+                    out.push(jsast::if_(cond, then_));
+                }
+                (true, false) => {
+                    let cond = self.test_i64_pair(out, pair, scrut_ty, test, true);
+                    out.push(jsast::if_(cond, else_));
+                }
+                (false, false) => {
+                    let cond = self.test_i64_pair(out, pair, scrut_ty, test, false);
+                    out.push(jsast::if_else(cond, then_, else_));
+                }
                 (true, true) if inline => {
                     let (lo, hi) = pair;
-                    let mut out = Vec::new();
                     if !super::super::i64_pair::is_trivial(&lo) {
                         out.push(jsast::expr_stmt(lo));
                     }
                     if !super::super::i64_pair::is_trivial(&hi) {
                         out.push(jsast::expr_stmt(hi));
                     }
-                    out
                 }
-                (true, true) => Vec::new(),
-            };
-            stmts.extend(branch);
-            return Ok(with_loc(loc, stmts));
+                (true, true) => {}
+            }
+            if out.len() > before {
+                if let Some(loc) = loc {
+                    out.insert(before, Stmt::Loc(loc));
+                }
+            }
+            return Ok(());
         }
         let (value, scrut_ty) = self.scrutinee(scrut)?;
-        Ok(with_loc(
-            loc,
-            match (then_.is_empty(), else_.is_empty()) {
-                (false, true) => vec![jsast::if_(self.test(value, scrut_ty, test, false), then_)],
-                (true, false) => vec![jsast::if_(self.test(value, scrut_ty, test, true), else_)],
-                (false, false) => vec![jsast::if_else(
-                    self.test(value, scrut_ty, test, false),
-                    then_,
-                    else_,
-                )],
-                (true, true) if inline => vec![jsast::expr_stmt(value)],
-                (true, true) => Vec::new(),
-            },
-        ))
+        let stmt = match (then_.is_empty(), else_.is_empty()) {
+            (false, true) => Some(jsast::if_(self.test(value, scrut_ty, test, false), then_)),
+            (true, false) => Some(jsast::if_(self.test(value, scrut_ty, test, true), else_)),
+            (false, false) => Some(jsast::if_else(
+                self.test(value, scrut_ty, test, false),
+                then_,
+                else_,
+            )),
+            (true, true) if inline => Some(jsast::expr_stmt(value)),
+            (true, true) => None,
+        };
+        if let Some(stmt) = stmt {
+            if let Some(loc) = loc {
+                out.push(Stmt::Loc(loc));
+            }
+            out.push(stmt);
+        }
+        Ok(())
     }
 
-    pub(super) fn switch(
+    pub(super) fn switch_into(
         &mut self,
         scrut: Scrut<RScrut>,
         arms: Vec<SwitchArm<BlockPayload, RScrut>>,
         default: Region<BlockPayload, RScrut>,
         label: Option<Label>,
-    ) -> Res<Vec<Stmt>> {
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         let loc = self.scrutinee_loc(&scrut);
         if let Some((pair, scrut_ty)) = self.scrutinee_i64_pair(&scrut)? {
-            let mut setup = Vec::new();
-            let pair = super::super::i64_pair::materialize_pair(self.cx, &mut setup, pair);
+            let before = out.len();
+            let pair = super::super::i64_pair::materialize_pair(self.cx, out, pair);
             let mut compiled_arms = Vec::with_capacity(arms.len());
             for arm in arms {
                 let body = self.region(arm.body)?;
@@ -206,7 +217,7 @@ impl Emitter<'_, '_> {
                         super::super::i64_pair::literal_pair(self.cx.decode(scrut_ty.ty(), v));
                     super::super::i64_pair::cmp_pair(
                         self.cx,
-                        &mut setup,
+                        out,
                         BinaryOp::Eq,
                         false,
                         pair.clone(),
@@ -235,16 +246,21 @@ impl Emitter<'_, '_> {
                 None => {
                     let id = self.next_switch_label;
                     self.next_switch_label += 1;
-                    (format!("$sw{id}"), false)
+                    (prefixed_u32("$sw", id), false)
                 }
             };
             let rewrote = rewrite_unlabeled_breaks(&mut chain, &sw_label);
             if needs_label || rewrote {
-                setup.push(jsast::labeled(sw_label, Stmt::Block(chain)));
+                out.push(jsast::labeled(sw_label, Stmt::Block(chain)));
             } else {
-                setup.extend(chain);
+                out.extend(chain);
             }
-            return Ok(with_loc(loc, setup));
+            if out.len() > before {
+                if let Some(loc) = loc {
+                    out.insert(before, Stmt::Loc(loc));
+                }
+            }
+            return Ok(());
         }
         let scrut_repr = match &scrut {
             Scrut::Payload(scrutinee) => self.cx.scrut_repr(scrutinee),
@@ -253,8 +269,8 @@ impl Emitter<'_, '_> {
         if let Some((enum_ty, none_variant, some_variant, none_expr)) =
             self.two_variant_niche_info(scrut_repr)
         {
+            let before = out.len();
             let (value, _) = self.scrutinee(scrut)?;
-            let mut setup = Vec::new();
             let variants = value::enum_variants(self.cx.table, enum_ty);
             let (signed, bits) = self
                 .cx
@@ -308,7 +324,7 @@ impl Emitter<'_, '_> {
                 compiled_arms.push((jsast::binary(op, value.clone(), none_expr.clone()), body));
             }
             if !used_value && !jsast::is_droppable(&value) {
-                setup.push(jsast::expr_stmt(value));
+                out.push(jsast::expr_stmt(value));
             }
             let mut chain = match exhaustive_tail {
                 Some(tail) => tail,
@@ -326,16 +342,21 @@ impl Emitter<'_, '_> {
                 None => {
                     let id = self.next_switch_label;
                     self.next_switch_label += 1;
-                    (format!("$sw{id}"), false)
+                    (prefixed_u32("$sw", id), false)
                 }
             };
             let rewrote = rewrite_unlabeled_breaks(&mut chain, &sw_label);
             if needs_label || rewrote {
-                setup.push(jsast::labeled(sw_label, Stmt::Block(chain)));
+                out.push(jsast::labeled(sw_label, Stmt::Block(chain)));
             } else {
-                setup.extend(chain);
+                out.extend(chain);
             }
-            return Ok(with_loc(loc, setup));
+            if out.len() > before {
+                if let Some(loc) = loc {
+                    out.insert(before, Stmt::Loc(loc));
+                }
+            }
+            return Ok(());
         }
         let mut cases = Vec::with_capacity(arms.len() + 1);
         for arm in arms {
@@ -353,13 +374,14 @@ impl Emitter<'_, '_> {
         cases.push(jsast::default_case(default));
         let (value, _) = self.scrutinee(scrut)?;
         let switch = jsast::switch(value, cases);
-        Ok(with_loc(
-            loc,
-            match label {
-                Some(label) => vec![jsast::labeled(label_name(label), switch)],
-                None => vec![switch],
-            },
-        ))
+        if let Some(loc) = loc {
+            out.push(Stmt::Loc(loc));
+        }
+        out.push(match label {
+            Some(label) => jsast::labeled(label_name(label), switch),
+            None => switch,
+        });
+        Ok(())
     }
 
     /// A fused condition has no statement at its definition. Attribute the
@@ -387,7 +409,7 @@ impl Emitter<'_, '_> {
         cases: Vec<(CaseId, Region<BlockPayload, RScrut>)>,
         trailing_break: bool,
     ) -> Res<Stmt> {
-        self.sels.insert(sel);
+        self.record_sel(sel);
         let selector = jsast::id(sel_name(sel));
         let mut out = Vec::with_capacity(cases.len() + 1);
         for (value, body) in cases {
@@ -426,10 +448,14 @@ impl Emitter<'_, '_> {
     }
 
     /// The scrutinee representation recorded for a temporary when it was bound.
-    fn tmp_repr(&self, tmp: TmpId) -> ScrutRepr {
-        self.tmps.get(&tmp).copied().unwrap_or(ScrutRepr::Scalar {
-            ty: self.cx.usize_ty(),
-        })
+    fn tmp_repr(&mut self, tmp: TmpId) -> ScrutRepr {
+        self.tmps
+            .get(tmp.0 as usize)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| ScrutRepr::Scalar {
+                ty: self.cx.usize_ty(),
+            })
     }
 
     /// Returns `(enum_ty, sentinel_variant, payload_variant, sentinel_expr)` when `scrut`
@@ -717,8 +743,12 @@ impl<'a> JsCx<'a> {
 
     /// A `usize`-shaped type for a temporary bound with no recorded type: the first 32-bit
     /// unsigned integer in the table, or the scrutinee's own type is used instead.
-    fn usize_ty(&self) -> TypeId {
-        self.table
+    fn usize_ty(&mut self) -> TypeId {
+        if let Some(ty) = self.state.usize_ty_cache {
+            return ty;
+        }
+        let ty = self
+            .table
             .descriptors()
             .iter()
             .find(|d| {
@@ -731,7 +761,9 @@ impl<'a> JsCx<'a> {
                 )
             })
             .map(|d| d.id)
-            .unwrap_or(TypeId(0))
+            .unwrap_or(TypeId(0));
+        self.state.usize_ty_cache = Some(ty);
+        ty
     }
 
     /// The algebraic scrutinee representation of an `RScrut`.
@@ -828,7 +860,7 @@ impl<'a> JsCx<'a> {
 impl<'a> JsCx<'a> {
     /// What a terminator runs before it transfers control: a `Throw` throws its value; a
     /// `Return` parks its value for the `Region::Return` that follows (the region carries none).
-    pub(super) fn term_stmts(&mut self, block: RBlockId) -> Res<Vec<Stmt>> {
+    pub(super) fn term_stmts_into(&mut self, block: RBlockId, out: &mut Vec<Stmt>) -> Res<()> {
         let Some(term) = self.func.blocks.get(block).map(|b| &b.term) else {
             return Err(decline(
                 OpClass::Terminator,
@@ -845,7 +877,7 @@ impl<'a> JsCx<'a> {
                     let pending = self.prepare_sentinel_return(*v, shape)?;
                     self.state.pending_return =
                         Some(super::super::PendingReturn::Sentinel(pending));
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 if let Some(shape) = self
                     .target_abi()
@@ -856,7 +888,7 @@ impl<'a> JsCx<'a> {
                     let pending = self.prepare_niche_product_return(*v, shape)?;
                     self.state.pending_return =
                         Some(super::super::PendingReturn::NicheProduct(pending));
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 if self
                     .target_abi()
@@ -865,38 +897,39 @@ impl<'a> JsCx<'a> {
                 {
                     let (lo, hi) = self.pair_of(*v)?;
                     self.state.pending_return = Some(super::super::PendingReturn::I64Pair(lo, hi));
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 // A `()` (or other zero-sized) result lowers to a bare `return`.
-                let pending = if self.table.is_zst(self.ty_of(*v)?) {
+                let _ = self.ty_of(*v)?;
+                let pending = if self.is_zst_value(*v) {
                     None
                 } else {
                     Some(super::super::PendingReturn::Value(self.expr_of(*v)?))
                 };
                 self.state.pending_return = pending;
-                Ok(Vec::new())
+                Ok(())
             }
             RTerm::Return(None) => {
                 self.state.pending_return = None;
-                Ok(Vec::new())
+                Ok(())
             }
-            RTerm::Throw(Some(v)) => Ok(vec![jsast::throw(self.expr_of(*v)?)]),
+            RTerm::Throw(Some(v)) => {
+                out.push(jsast::throw(self.expr_of(*v)?));
+                Ok(())
+            }
             RTerm::Throw(None) => {
                 if let Some(name) = self.plan.invoke.as_ref().map(|inv| inv.exception.as_str()) {
-                    let mut stmts = Vec::with_capacity(2);
                     if self.track_panic_unwind {
-                        stmts.push(jsast::expr_stmt(shim_call(
+                        out.push(jsast::expr_stmt(shim_call(
                             ShimHelper::UnwindExit,
                             vec![jsast::id(name)],
                         )));
                     }
-                    stmts.push(jsast::throw(jsast::id(name)));
-                    Ok(stmts)
-                } else {
-                    Ok(Vec::new())
+                    out.push(jsast::throw(jsast::id(name)));
                 }
+                Ok(())
             }
-            _ => Ok(Vec::new()),
+            _ => Ok(()),
         }
     }
 

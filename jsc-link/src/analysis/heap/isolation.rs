@@ -398,6 +398,29 @@ fn is_tier_a_byte_retype_cast(
     table.crosses_transparent_union(from_pointee) || !is_scalar_view_ty(table, target_pt)
 }
 
+/// Whether `func` contains any reachable Tier-A-incompatible byte-to-non-scalar retype cast
+/// (`unscale` / `unscale_uninit` / `unscale_1_ind` / `retype`) that [`verify_tier_a_isolation`]
+/// must audit.
+pub(super) fn func_has_byte_retype_candidate(
+    func: &Func,
+    table: &TypeTable,
+    pod_flat: Option<&PodFlatPlan>,
+) -> bool {
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            if let OpKind::Cast { kind, from, to, .. } = &op.kind {
+                if is_tier_a_byte_retype_cast(table, pod_flat, *kind, *from, *to) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether `from -> to` casts a multi-byte non-all-byte pointer to a 1-byte pointer via
 /// `__rt.scale` / `__rt.scale_scalar` (producing `p.$s !== undefined`, which `__rt.unscale`
 /// reverses without consulting `_blocks`).
@@ -2490,24 +2513,8 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         ) else {
             continue;
         };
-        let func: &Func = func.borrow();
-        for b_id in reachable_blocks(func, &interns.types) {
-            let Some(block) = func.blocks.get(b_id) else {
-                continue;
-            };
-            for op in block.all_ops() {
-                if let OpKind::Cast { kind, from, to, .. } = &op.kind {
-                    if is_tier_a_byte_retype_cast(&interns.types, pod_flat, *kind, *from, *to) {
-                        has_any_byte_retype_cast = true;
-                        break;
-                    }
-                }
-            }
-            if has_any_byte_retype_cast {
-                break;
-            }
-        }
-        if has_any_byte_retype_cast {
+        if func_has_byte_retype_candidate(func.borrow(), &interns.types, pod_flat) {
+            has_any_byte_retype_cast = true;
             break;
         }
     }

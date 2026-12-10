@@ -462,6 +462,90 @@ impl fmt::Display for MinifyMode {
     }
 }
 
+/// JavaScript syntax ceiling used by the printer and linker (`js-ecma-target=<2018|2020|latest>`).
+///
+/// Constrains emitted syntax only (BigInt literals and ES2021 logical assignments); host runtime
+/// globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` depend on the
+/// target engine.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EcmaTarget {
+    /// ES2018 syntax ceiling: emits `BigInt("...")` calls and lowers `&&=` / `||=`.
+    #[cfg_attr(feature = "serde", serde(rename = "2018", alias = "es2018"))]
+    Es2018,
+    /// ES2020 syntax ceiling: emits native `0n` BigInt literals while still lowering ES2021 `&&=` / `||=`.
+    #[cfg_attr(feature = "serde", serde(rename = "2020", alias = "es2020"))]
+    Es2020,
+    /// Latest ECMAScript syntax (native `0n` BigInt literals and `&&=` / `||=`).
+    #[default]
+    #[cfg_attr(feature = "serde", serde(rename = "latest"))]
+    Latest,
+}
+
+impl EcmaTarget {
+    /// Canonical CLI and backend spelling (`"2018"`, `"2020"`, or `"latest"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Es2018 => "2018",
+            Self::Es2020 => "2020",
+            Self::Latest => "latest",
+        }
+    }
+
+    /// `-Cllvm-args` spelling of this syntax ceiling (`"js-ecma-target=..."`).
+    #[must_use]
+    pub const fn backend_arg(self) -> &'static str {
+        match self {
+            Self::Es2018 => "js-ecma-target=2018",
+            Self::Es2020 => "js-ecma-target=2020",
+            Self::Latest => "js-ecma-target=latest",
+        }
+    }
+
+    /// Parse an ECMAScript target from its CLI, metadata, or backend spelling.
+    ///
+    /// Accepts `"2018"` / `"es2018"`, `"2020"` / `"es2020"`, and `"latest"`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "2018" | "es2018" => Some(Self::Es2018),
+            "2020" | "es2020" => Some(Self::Es2020),
+            "latest" => Some(Self::Latest),
+            _ => None,
+        }
+    }
+
+    /// Profile default syntax ceiling:
+    /// `Dev` -> `Latest`, `ReleaseFast`/`ReleaseSpeed` -> `Es2020`, `ReleaseSize` -> `Es2018`.
+    #[must_use]
+    pub const fn default_for_profile(profile: Profile) -> Self {
+        match profile {
+            Profile::Dev => Self::Latest,
+            Profile::ReleaseFast | Profile::ReleaseSpeed => Self::Es2020,
+            Profile::ReleaseSize => Self::Es2018,
+        }
+    }
+
+    /// Whether native ES2020 BigInt literals (`0n`) may be emitted directly.
+    #[must_use]
+    pub const fn supports_bigint_literals(self) -> bool {
+        !matches!(self, Self::Es2018)
+    }
+
+    /// Whether ES2021 logical assignment operators (`&&=`, `||=`) may be emitted directly.
+    #[must_use]
+    pub const fn supports_logical_assignment(self) -> bool {
+        matches!(self, Self::Latest)
+    }
+}
+
+impl fmt::Display for EcmaTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Rust language edition supported for standalone single-file compilation (`--edition`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1057,6 +1141,59 @@ mod tests {
         }
         assert_eq!(MinifyMode::parse("ultra"), None);
 
+        assert_eq!(EcmaTarget::default(), EcmaTarget::Latest);
+        for (target, name, arg, bigint_lit, logical_assign) in [
+            (
+                EcmaTarget::Es2018,
+                "2018",
+                "js-ecma-target=2018",
+                false,
+                false,
+            ),
+            (
+                EcmaTarget::Es2020,
+                "2020",
+                "js-ecma-target=2020",
+                true,
+                false,
+            ),
+            (
+                EcmaTarget::Latest,
+                "latest",
+                "js-ecma-target=latest",
+                true,
+                true,
+            ),
+        ] {
+            assert_eq!(target.as_str(), name);
+            assert_eq!(target.to_string(), name);
+            assert_eq!(target.backend_arg(), arg);
+            assert_eq!(target.supports_bigint_literals(), bigint_lit);
+            assert_eq!(target.supports_logical_assignment(), logical_assign);
+            assert_eq!(EcmaTarget::parse(name), Some(target));
+        }
+        assert_eq!(EcmaTarget::parse("es2018"), Some(EcmaTarget::Es2018));
+        assert_eq!(EcmaTarget::parse("es2020"), Some(EcmaTarget::Es2020));
+        assert_eq!(EcmaTarget::parse("2021"), None);
+        assert_eq!(EcmaTarget::parse("ES2020"), None);
+        assert_eq!(EcmaTarget::parse(""), None);
+        assert_eq!(
+            EcmaTarget::default_for_profile(Profile::Dev),
+            EcmaTarget::Latest
+        );
+        assert_eq!(
+            EcmaTarget::default_for_profile(Profile::ReleaseFast),
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            EcmaTarget::default_for_profile(Profile::ReleaseSpeed),
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            EcmaTarget::default_for_profile(Profile::ReleaseSize),
+            EcmaTarget::Es2018
+        );
+
         assert_eq!(
             prebuilt_sysroot_key(Profile::ReleaseSpeed, PanicMode::Abort, PanicFmt::Minimal),
             "release-speed:abort:minimal"
@@ -1380,6 +1517,7 @@ profile = \"minimal\"
         assert_serde::<PanicMode>();
         assert_serde::<PanicFmt>();
         assert_serde::<MinifyMode>();
+        assert_serde::<EcmaTarget>();
         assert_serde::<Edition>();
         assert_serde::<EntryRole>();
         assert_serde::<RustOptLevel>();

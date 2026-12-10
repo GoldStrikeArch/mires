@@ -45,7 +45,8 @@
 //! parameter takes the signature's result type) and a synthetic view of a pointer-typed place
 //! with no reference type in the table (`plan.rs`, "Synthetic views").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 
 use rcgjs_object::index_vec::{Idx, IndexVec};
 
@@ -80,6 +81,8 @@ pub fn build(
     build_with(body, origins, table, interns, false)
 }
 
+const NONE_IDX: u32 = u32::MAX;
+
 /// Builds the JIR-R function of `body`. When `fold_runtime_checks` is true (controlled by
 /// `opts.applies(OptimizerPass::AstDce)`), a `SwitchInt` on a compile-time `RuntimeCheck`
 /// constant (`ub_checks`) takes its decided edge and leaves the unreachable `precondition_check`
@@ -109,7 +112,7 @@ pub fn build_with(
         return Err(decline(OpClass::Region, "function body has no blocks"));
     }
     let mut analysis = Analysis::of(body, fn_body, table, interns);
-    let mut cells: BTreeSet<LocalId> = analysis.cells.clone();
+    let mut cells: Vec<bool> = analysis.cells.clone();
     let mut moves = true;
     // Demotion rounds: the first pass finds any local read where no definition reaches or any
     // direct-typed local whose synthetic view requires a boxed cell; a verifier `UseAfterMove`
@@ -130,15 +133,22 @@ pub fn build_with(
         );
         builder.run()?;
         if !builder.undefined.is_empty() {
-            cells.extend(builder.undefined.iter().copied());
+            for local in builder.undefined {
+                if let Some(slot) = cells.get_mut(local.0 as usize) {
+                    *slot = true;
+                }
+            }
             continue;
         }
         let (mut func, local_of_value) = builder.finish()?;
         let unboxed_value_locals = ensure_addressable_cells(&mut func, table, &local_of_value);
         if !unboxed_value_locals.is_empty() {
             for local in unboxed_value_locals {
-                cells.insert(local);
-                analysis.boxed.insert(local);
+                let idx = local.0 as usize;
+                if idx < cells.len() {
+                    cells[idx] = true;
+                    analysis.boxed[idx] = true;
+                }
             }
             continue;
         }
@@ -149,8 +159,11 @@ pub fn build_with(
                 let offending = find_use_after_move_locals(&func, &local_of_value);
                 let mut demoted_any = false;
                 for local in offending {
-                    if cells.insert(local) {
-                        demoted_any = true;
+                    if let Some(slot) = cells.get_mut(local.0 as usize) {
+                        if !*slot {
+                            *slot = true;
+                            demoted_any = true;
+                        }
                     }
                 }
                 if !demoted_any {
@@ -176,10 +189,7 @@ pub fn build_with(
 /// Identifies MIR locals whose SSA values trigger `UseAfterMove` in `func`, so only those
 /// offending locals are demoted to addressable cells while keeping move checking enabled for
 /// the rest of the function.
-fn find_use_after_move_locals(
-    func: &Func,
-    local_of_value: &BTreeMap<ValueId, LocalId>,
-) -> BTreeSet<LocalId> {
+fn find_use_after_move_locals(func: &Func, local_of_value: &[u32]) -> BTreeSet<LocalId> {
     let n_blocks = func.blocks.len();
     let n_vals = func.values.len();
     if n_blocks == 0 || n_vals == 0 {
@@ -272,9 +282,11 @@ fn find_use_after_move_locals(
     for v in bad_values {
         let mut cur = v;
         for _ in 0..8 {
-            if let Some(&local) = local_of_value.get(&cur) {
-                locals.insert(local);
-                break;
+            if let Some(&raw) = local_of_value.get(cur.0 as usize) {
+                if raw != NONE_IDX {
+                    locals.insert(LocalId(raw));
+                    break;
+                }
             }
             match def_use.def_kind(func, cur) {
                 Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
@@ -295,10 +307,10 @@ fn find_use_after_move_locals(
 fn ensure_addressable_cells(
     func: &mut Func,
     table: &TypeTable,
-    local_of_value: &BTreeMap<ValueId, LocalId>,
-) -> BTreeSet<LocalId> {
-    let mut needs_boxing: BTreeSet<CellId> = BTreeSet::new();
-    let mut demote_locals: BTreeSet<LocalId> = BTreeSet::new();
+    local_of_value: &[u32],
+) -> Vec<LocalId> {
+    let mut needs_boxing: Vec<CellId> = Vec::new();
+    let mut demote_locals: Vec<LocalId> = Vec::new();
 
     let stays_direct_root = |start_ty: TypeId, path: &[Proj]| -> bool {
         let mut ty = start_ty;
@@ -339,15 +351,17 @@ fn ensure_addressable_cells(
                 Root::Cell(cell) => {
                     if let Some(def) = func.cells.get(*cell) {
                         if !def.boxed && stays_direct_root(def.ty, path) {
-                            needs_boxing.insert(*cell);
+                            needs_boxing.push(*cell);
                         }
                     }
                 }
                 Root::Value(v) => {
                     if let Some(ty) = func.ty(*v) {
                         if stays_direct_root(ty, path) {
-                            if let Some(&local) = local_of_value.get(v) {
-                                demote_locals.insert(local);
+                            if let Some(&raw) = local_of_value.get(v.0 as usize) {
+                                if raw != NONE_IDX {
+                                    demote_locals.push(LocalId(raw));
+                                }
                             }
                         }
                     }
@@ -388,28 +402,112 @@ struct LocalUse {
     dropped: bool,
 }
 
+/// Adaptive `(pointee, mutable) -> Option<TypeId>` lookup over a crate-wide [`TypeTable`].
+///
+/// Avoids building a multi-thousand-entry `BTreeMap` per function when only 1-3 distinct synthetic
+/// view types are queried: starts with direct early-exit scans cached in a tiny `Vec`, and
+/// upgrades to a single hash map only when a function queries 4+ distinct pointee types.
+enum RefLookup {
+    Small {
+        cache: Vec<((TypeId, bool), Option<TypeId>)>,
+        misses: u8,
+    },
+    Full(HashMap<TypeId, [Option<TypeId>; 2]>),
+}
+
+impl Default for RefLookup {
+    fn default() -> Self {
+        Self::Small {
+            cache: Vec::new(),
+            misses: 0,
+        }
+    }
+}
+
+impl RefLookup {
+    fn lookup(&mut self, table: &TypeTable, ty: TypeId, mutable: bool) -> Option<TypeId> {
+        let mut_slot = usize::from(mutable);
+        let alt_slot = 1 - mut_slot;
+        match self {
+            Self::Full(map) => {
+                let pair = map.get(&ty).copied().unwrap_or([None, None]);
+                pair[mut_slot].or(pair[alt_slot])
+            }
+            Self::Small { cache, misses } => {
+                for &((cached_ty, cached_mut), res) in cache.iter() {
+                    if cached_ty == ty && cached_mut == mutable {
+                        return res;
+                    }
+                }
+                if *misses < 3 {
+                    *misses += 1;
+                    let mut alt: Option<TypeId> = None;
+                    for descriptor in table.descriptors() {
+                        if let TypeKind::Reference {
+                            pointee,
+                            mutable: m,
+                        } = descriptor.kind
+                        {
+                            if pointee == ty {
+                                if m == mutable {
+                                    cache.push(((ty, mutable), Some(descriptor.id)));
+                                    return Some(descriptor.id);
+                                }
+                                if alt.is_none() {
+                                    alt = Some(descriptor.id);
+                                }
+                            }
+                        }
+                    }
+                    cache.push(((ty, mutable), alt));
+                    cache.push(((ty, !mutable), alt));
+                    return alt;
+                }
+                self.upgrade_to_full(table);
+                self.lookup(table, ty, mutable)
+            }
+        }
+    }
+
+    fn upgrade_to_full(&mut self, table: &TypeTable) {
+        let mut map: HashMap<TypeId, [Option<TypeId>; 2]> = HashMap::new();
+        for descriptor in table.descriptors() {
+            if let TypeKind::Reference { pointee, mutable } = descriptor.kind {
+                let pair = map.entry(pointee).or_insert([None, None]);
+                let slot = &mut pair[usize::from(mutable)];
+                if slot.is_none() {
+                    *slot = Some(descriptor.id);
+                }
+            }
+        }
+        *self = Self::Full(map);
+    }
+}
+
 /// The pre-pass results shared by every construction pass.
 struct Analysis {
     uses: Vec<LocalUse>,
-    /// The locals that are cells before any demotion, with whether each is boxed.
-    cells: BTreeSet<LocalId>,
-    boxed: BTreeSet<LocalId>,
+    /// Dense flags for locals that are cells before any demotion, with whether each is boxed.
+    cells: Vec<bool>,
+    boxed: Vec<bool>,
     /// Indirect `(local, variant, field)` places that are both borrowed (or have a sub-place
     /// borrowed, or their enclosing local borrowed) and overwritten as a single field: must
     /// overwrite in place instead of rebinding the JS property so synthetic addresses stay stable.
     identity_preserved_fields: BTreeSet<(LocalId, Option<u32>, u32)>,
-    /// Indirect bare locals that are borrowed and assigned more than once: subsequent writes
-    /// overwrite in place so synthetic addresses stay stable.
-    identity_preserved_locals: BTreeSet<LocalId>,
+    /// Dense flags for indirect bare locals that are borrowed and assigned more than once:
+    /// subsequent writes overwrite in place so synthetic addresses stay stable.
+    identity_preserved_locals: Vec<bool>,
+    has_identity_preserved_locals: bool,
     /// Where the locals assembled field by field need a fresh container.
     assembly: super::assembly::Assembly,
-    /// `(pointee, mutable)` to a reference type in the table, for synthetic views. Built on first
-    /// use: it walks the whole crate-scope table and most bodies never need it.
-    references: std::cell::OnceCell<BTreeMap<(TypeId, bool), TypeId>>,
+    /// Adaptive `(pointee, mutable) -> reference TypeId` lookup for synthetic views.
+    references: RefCell<RefLookup>,
+    /// Cached stand-in non-pointer type for pointer-typed synthetic views without a ref type.
+    stand_in_view_ty: OnceCell<Option<TypeId>>,
     /// The `caller_location` parameter type, when the body takes one and the table has it.
     location_ty: Option<TypeId>,
     /// The id of `"copy_nonoverlapping"` in the interns, if interned (looked up on first use).
-    copy_nonoverlapping: std::cell::OnceCell<Option<StrId>>,
+    copy_nonoverlapping: OnceCell<Option<StrId>>,
 }
 
 /// First non-`Deref` field projection `(downcast, field, field_ty)` on `place`, if any.
@@ -430,16 +528,21 @@ impl Analysis {
     fn of(body: &Body, fn_body: &FnBody, table: &TypeTable, interns: &Interns) -> Analysis {
         let locals = &fn_body.locals;
         let blocks = &fn_body.blocks;
-        let mut uses = vec![LocalUse::default(); locals.len()];
-        let mut borrowed_indirect_locals: BTreeSet<LocalId> = BTreeSet::new();
+        let n_locals = locals.len();
+        let mut uses = vec![LocalUse::default(); n_locals];
+        let mut borrowed_indirect_locals = vec![false; n_locals];
+        let mut any_borrowed_indirect_local = false;
         let mut borrowed_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> = BTreeSet::new();
         let mut written_single_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> =
             BTreeSet::new();
+        let mut has_assembly_cand = false;
+        let mut has_set_discriminant = false;
         let mut record_place = |uses: &mut Vec<LocalUse>,
                                 place: &Place,
                                 borrow: bool,
                                 write: bool| {
-            let Some(slot) = uses.get_mut(place.local.0 as usize) else {
+            let local_idx = place.local.0 as usize;
+            let Some(slot) = uses.get_mut(local_idx) else {
                 return;
             };
             if write {
@@ -447,6 +550,7 @@ impl Analysis {
                     slot.defs += 1;
                 } else if !matches!(place.projection.first(), Some(Projection::Deref)) {
                     slot.proj_defs += 1;
+                    has_assembly_cand = true;
                     let (downcast, field) = single_field(&place.projection);
                     if let Some(field) = field {
                         if table.is_indirect(place.ty) {
@@ -460,7 +564,8 @@ impl Analysis {
                     slot.bare_borrowed = true;
                     if let Some(local) = locals.get(place.local) {
                         if table.is_indirect(local.ty) {
-                            borrowed_indirect_locals.insert(place.local);
+                            borrowed_indirect_locals[local_idx] = true;
+                            any_borrowed_indirect_local = true;
                         }
                     }
                 }
@@ -486,6 +591,9 @@ impl Analysis {
                         }
                     }
                     StatementKind::SetDiscriminant { place, .. } => {
+                        if !matches!(place.projection.first(), Some(Projection::Deref)) {
+                            has_set_discriminant = true;
+                        }
                         record_place(&mut uses, place, !place.projection.is_empty(), true);
                     }
                     _ => {}
@@ -507,20 +615,29 @@ impl Analysis {
             }
         }
         let identity_preserved_fields: BTreeSet<(LocalId, Option<u32>, u32)> =
-            written_single_indirect_fields
-                .into_iter()
-                .filter(|key| {
-                    borrowed_indirect_fields.contains(key)
-                        || borrowed_indirect_locals.contains(&key.0)
-                })
-                .collect();
-        let identity_preserved_locals: BTreeSet<LocalId> = borrowed_indirect_locals
-            .into_iter()
-            .filter(|local| {
-                let Some(decl) = locals.get(*local) else {
-                    return false;
-                };
-                uses[local.0 as usize].defs + u32::from(decl.role == LocalRole::Argument) > 1
+            if written_single_indirect_fields.is_empty() {
+                BTreeSet::new()
+            } else {
+                written_single_indirect_fields
+                    .into_iter()
+                    .filter(|key| {
+                        borrowed_indirect_fields.contains(key)
+                            || borrowed_indirect_locals
+                                .get(key.0 .0 as usize)
+                                .copied()
+                                .unwrap_or(false)
+                    })
+                    .collect()
+            };
+        let mut identity_preserved_locals = vec![false; n_locals];
+        let mut has_identity_preserved_locals = false;
+        if any_borrowed_indirect_local {
+            for (local_id, decl) in locals.iter_enumerated() {
+                let idx = local_id.0 as usize;
+                if !borrowed_indirect_locals[idx] {
+                    continue;
+                }
+                if uses[idx].defs + u32::from(decl.role == LocalRole::Argument) > 1
                     && !table.is_zst(decl.ty)
                     && matches!(
                         table.get(table.peeled(decl.ty)).map(|d| &d.kind),
@@ -532,22 +649,36 @@ impl Analysis {
                                 | TypeKind::Array { .. }
                         )
                     )
-            })
-            .collect();
-        let mut cells = BTreeSet::new();
-        let mut boxed = BTreeSet::new();
+                {
+                    identity_preserved_locals[idx] = true;
+                    has_identity_preserved_locals = true;
+                }
+            }
+        }
+        let mut cells = vec![false; n_locals];
+        let mut boxed = vec![false; n_locals];
         // A local assembled in place needs its container made at points SSA values cannot
         // express (`assembly.rs`), so it is storage: a cell, allocated again at each point.
-        let assembly = super::assembly::Assembly::of(body, table);
-        cells.extend(assembly.locals());
+        let assembly = if has_assembly_cand || has_set_discriminant {
+            let asm = super::assembly::Assembly::of(body, table);
+            for local in asm.locals() {
+                if let Some(slot) = cells.get_mut(local.0 as usize) {
+                    *slot = true;
+                }
+            }
+            asm
+        } else {
+            super::assembly::Assembly::default()
+        };
         for (local_id, local) in locals.iter_enumerated() {
-            let use_ = uses[local_id.0 as usize];
+            let idx = local_id.0 as usize;
+            let use_ = uses[idx];
             let is_arg = local.role == LocalRole::Argument;
             if use_.bare_borrowed && !table.is_indirect(local.ty) {
-                cells.insert(local_id);
-                boxed.insert(local_id);
+                cells[idx] = true;
+                boxed[idx] = true;
             } else if use_.proj_defs > 0 && use_.defs == 0 && !is_arg {
-                cells.insert(local_id);
+                cells[idx] = true;
             }
         }
         let location_ty = if fn_body.signature.abi.caller_location {
@@ -561,25 +692,17 @@ impl Analysis {
             boxed,
             identity_preserved_fields,
             identity_preserved_locals,
+            has_identity_preserved_locals,
             assembly,
-            references: std::cell::OnceCell::new(),
+            references: RefCell::new(RefLookup::default()),
+            stand_in_view_ty: OnceCell::new(),
             location_ty,
-            copy_nonoverlapping: std::cell::OnceCell::new(),
+            copy_nonoverlapping: OnceCell::new(),
         }
     }
 
-    fn references(&self, table: &TypeTable) -> &BTreeMap<(TypeId, bool), TypeId> {
-        self.references.get_or_init(|| {
-            let mut references = BTreeMap::new();
-            for descriptor in table.descriptors() {
-                if let TypeKind::Reference { pointee, mutable } = descriptor.kind {
-                    references
-                        .entry((pointee, mutable))
-                        .or_insert(descriptor.id);
-                }
-            }
-            references
-        })
+    fn lookup_reference(&self, table: &TypeTable, ty: TypeId, mutable: bool) -> Option<TypeId> {
+        self.references.borrow_mut().lookup(table, ty, mutable)
     }
 
     fn copy_nonoverlapping(&self, interns: &Interns) -> Option<StrId> {
@@ -635,6 +758,7 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
             }
         }
     }
+    let loc_str = interns.str_id("Location")?;
     let is_location = |ty: TypeId| {
         let descriptor = table.get(ty)?;
         let TypeKind::Adt {
@@ -644,7 +768,7 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
         else {
             return None;
         };
-        if interns.str(*name) != Some("Location") || fields.len() != 3 {
+        if fields.len() != 3 || *name != loc_str {
             return None;
         }
         let file = table.get(fields[0].ty)?;
@@ -750,12 +874,102 @@ enum ParamState {
     Replaced(ValueId),
 }
 
+/// Compact per-local map `SsaBlockId -> ValueId` avoiding `O(locals * blocks)` upfront
+/// allocation. Most MIR locals are temporaries written and read in a single block (`Single`) or a
+/// handful of blocks (`Small`), promoting to a dense 4-byte-per-block table only for locals
+/// active across many blocks.
+#[derive(Clone)]
+enum LocalDefs {
+    Empty,
+    Single(SsaBlockId, ValueId),
+    Small(Vec<(SsaBlockId, ValueId)>),
+    Dense(Vec<u32>),
+}
+
+impl LocalDefs {
+    #[inline]
+    fn get(&self, block: SsaBlockId) -> Option<ValueId> {
+        match self {
+            Self::Empty => None,
+            Self::Single(b, v) => (*b == block).then_some(*v),
+            Self::Small(entries) => {
+                for &(b, v) in entries {
+                    if b == block {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            Self::Dense(slots) => {
+                let raw = slots[block.index()];
+                (raw != NONE_IDX).then_some(ValueId(raw))
+            }
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, block: SsaBlockId, value: ValueId, num_blocks: usize) {
+        match self {
+            Self::Empty => *self = Self::Single(block, value),
+            Self::Single(b0, v0) => {
+                if *b0 == block {
+                    *v0 = value;
+                } else if num_blocks <= 16 && v0.0 != NONE_IDX && value.0 != NONE_IDX {
+                    let mut slots = vec![NONE_IDX; num_blocks];
+                    slots[b0.index()] = v0.0;
+                    slots[block.index()] = value.0;
+                    *self = Self::Dense(slots);
+                } else {
+                    *self = Self::Small(vec![(*b0, *v0), (block, value)]);
+                }
+            }
+            Self::Small(entries) => {
+                for (b, v) in entries.iter_mut() {
+                    if *b == block {
+                        *v = value;
+                        return;
+                    }
+                }
+                if entries.len() < 12 && entries.len() * 4 < num_blocks {
+                    entries.push((block, value));
+                } else if value.0 != NONE_IDX && entries.iter().all(|(_, v)| v.0 != NONE_IDX) {
+                    let mut slots = vec![NONE_IDX; num_blocks];
+                    for &(b, v) in entries.iter() {
+                        slots[b.index()] = v.0;
+                    }
+                    slots[block.index()] = value.0;
+                    *self = Self::Dense(slots);
+                } else {
+                    entries.push((block, value));
+                }
+            }
+            Self::Dense(slots) => {
+                if value.0 != NONE_IDX {
+                    slots[block.index()] = value.0;
+                } else {
+                    let mut entries: Vec<(SsaBlockId, ValueId)> = slots
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &raw)| raw != NONE_IDX)
+                        .map(|(i, &raw)| (SsaBlockId::new(i), ValueId(raw)))
+                        .collect();
+                    entries.push((block, value));
+                    *self = Self::Small(entries);
+                }
+            }
+        }
+    }
+}
+
 /// A block parameter under construction (Braun's phi).
 #[derive(Clone, Debug)]
 struct Param {
+    value: ValueId,
     block: SsaBlockId,
     local: LocalId,
     state: ParamState,
+    /// Indices into `Builder::params` of parameters reading this parameter as an operand.
+    users: Vec<u32>,
 }
 
 impl Param {
@@ -808,9 +1022,11 @@ struct Builder<'a> {
     /// Whether `RuntimeCheck` switches take their decided edge (see [`build_with`]).
     fold: bool,
     /// The locals whose read found no definition: demoted to cells for the next pass.
-    undefined: BTreeSet<LocalId>,
-    /// `current_def[local][block]`.
-    current_def: Vec<IndexVec<SsaBlockId, Option<ValueId>>>,
+    undefined: Vec<LocalId>,
+    undefined_seen: Vec<bool>,
+    /// `current_def[local]` mapping `SsaBlockId -> ValueId`.
+    current_def: Vec<LocalDefs>,
+    num_blocks: usize,
     /// A private normal successor for each protected source terminator.
     normal_blocks: IndexVec<BlockId, Option<SsaBlockId>>,
     /// The invoking source block of each appended normal successor.
@@ -826,9 +1042,10 @@ struct Builder<'a> {
     filled: IndexVec<SsaBlockId, bool>,
     /// The incomplete parameters of an unsealed block.
     incomplete: IndexVec<SsaBlockId, Vec<ValueId>>,
-    params: BTreeMap<ValueId, Param>,
-    /// Parameters that read a given value as an operand (for the trivial-phi cascade).
-    param_users: BTreeMap<ValueId, Vec<ValueId>>,
+    /// Dense table of block parameters under construction, indexed by `param_idx[value.0]`.
+    params: Vec<Param>,
+    param_idx: Vec<u32>,
+    has_removed_params: bool,
     /// The terminator shape of each filled block.
     terms: IndexVec<SsaBlockId, Option<TermShape>>,
     /// The block being filled and the origin of the statement being lowered.
@@ -836,11 +1053,13 @@ struct Builder<'a> {
     origin: OriginId,
     /// Positional statement origin: the index of the first statement of each source block.
     statement_base: IndexVec<BlockId, usize>,
-    /// The values that hold a whole local's definition, with the local (for `ValueDef::origin`):
-    /// the first local a value defined, or the first with a user name.
-    local_of_value: BTreeMap<ValueId, LocalId>,
-    /// Values created by `OpKind::Uninit` (may lower to `undefined`, unsafe to overwrite in place).
-    uninit_values: BTreeSet<ValueId>,
+    /// Dense `ValueId -> LocalId` (`NONE_IDX` = none) for whole-local definitions.
+    local_of_value: Vec<u32>,
+    /// Precomputed per-local flag: whether `origins` assigns a user `local_name` to this local.
+    local_has_user_name: Vec<bool>,
+    /// Dense `ValueId -> bool` for `ConstTree::Unit` values (populated only when
+    /// `analysis.has_identity_preserved_locals`).
+    uninit_values: Vec<bool>,
 }
 
 impl<'a> Builder<'a> {
@@ -850,7 +1069,7 @@ impl<'a> Builder<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         analysis: &'a Analysis,
-        cells: &BTreeSet<LocalId>,
+        cells: &[bool],
         flags: BuildFlags,
     ) -> Self {
         let BuildFlags {
@@ -861,12 +1080,7 @@ impl<'a> Builder<'a> {
         let blocks = &fn_body.blocks;
         let mut successors: IndexVec<SsaBlockId, Vec<SsaBlockId>> = blocks
             .iter()
-            .map(|block| {
-                block_successors(&block.terminator, fold)
-                    .into_iter()
-                    .map(SsaBlockId::from_source)
-                    .collect()
-            })
+            .map(|block| block_successors(&block.terminator, fold))
             .collect();
         let mut normal_blocks: IndexVec<BlockId, Option<SsaBlockId>> =
             IndexVec::from_elem(None, blocks.len());
@@ -898,11 +1112,12 @@ impl<'a> Builder<'a> {
         }
         let mut kinds = Vec::with_capacity(locals.len());
         for (local_id, local) in locals.iter_enumerated() {
-            if cells.contains(&local_id) {
+            let idx = local_id.0 as usize;
+            if cells.get(idx).copied().unwrap_or(false) {
                 let origin = origins
                     .and_then(|origins| origins.locals.get(local_id).copied())
                     .unwrap_or(NO_ORIGIN);
-                let boxed = analysis.boxed.contains(&local_id);
+                let boxed = analysis.boxed.get(idx).copied().unwrap_or(false);
                 kinds.push(LocalKind::Cell(fb.cell(local.ty, boxed, origin)));
             } else {
                 kinds.push(LocalKind::Value);
@@ -914,6 +1129,18 @@ impl<'a> Builder<'a> {
             statement_base.push(base);
             base += block.statements.len();
         }
+        let local_has_user_name = match origins {
+            Some(origins) => (0..locals.len())
+                .map(|idx| {
+                    origins
+                        .locals
+                        .get(LocalId(idx as u32))
+                        .and_then(|id| origins.origin(*id))
+                        .is_some_and(|origin| origin.local_name.is_some())
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         Builder {
             fn_body,
             locals,
@@ -926,10 +1153,10 @@ impl<'a> Builder<'a> {
             kinds,
             moves,
             fold,
-            undefined: BTreeSet::new(),
-            current_def: (0..locals.len())
-                .map(|_| IndexVec::from_elem(None, n))
-                .collect(),
+            undefined: Vec::new(),
+            undefined_seen: vec![false; locals.len()],
+            current_def: vec![LocalDefs::Empty; locals.len()],
+            num_blocks: n,
             normal_blocks,
             normal_sources,
             call_results: IndexVec::from_elem(None, blocks.len()),
@@ -940,15 +1167,56 @@ impl<'a> Builder<'a> {
             sealed: IndexVec::from_elem(false, n),
             filled: IndexVec::from_elem(false, n),
             incomplete: IndexVec::from_elem(Vec::new(), n),
-            params: BTreeMap::new(),
-            param_users: BTreeMap::new(),
+            params: Vec::new(),
+            param_idx: Vec::new(),
+            has_removed_params: false,
             terms: IndexVec::from_elem(None, n),
             block: SsaBlockId::ENTRY,
             origin: NO_ORIGIN,
             statement_base,
-            local_of_value: BTreeMap::new(),
-            uninit_values: BTreeSet::new(),
+            local_of_value: Vec::new(),
+            local_has_user_name,
+            uninit_values: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn record_undefined(&mut self, local: LocalId) {
+        let idx = local.0 as usize;
+        if let Some(seen) = self.undefined_seen.get_mut(idx) {
+            if !*seen {
+                *seen = true;
+                self.undefined.push(local);
+            }
+        }
+    }
+
+    #[inline]
+    fn param_idx_of(&self, value: ValueId) -> Option<usize> {
+        let raw = self.param_idx.get(value.0 as usize).copied()?;
+        (raw != NONE_IDX).then_some(raw as usize)
+    }
+
+    #[inline]
+    fn param_of(&self, value: ValueId) -> Option<&Param> {
+        self.param_idx_of(value).map(|i| &self.params[i])
+    }
+
+    #[inline]
+    fn set_local_of_value(&mut self, value: ValueId, local: LocalId) {
+        let idx = value.0 as usize;
+        if idx >= self.local_of_value.len() {
+            self.local_of_value.resize(idx + 1, NONE_IDX);
+        }
+        self.local_of_value[idx] = local.0;
+    }
+
+    #[inline]
+    fn is_uninit_value(&self, value: ValueId) -> bool {
+        self.uninit_values
+            .get(value.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     // -- origins ------------------------------------------------------------------------------
@@ -994,11 +1262,16 @@ impl<'a> Builder<'a> {
 
     /// Pushes an op defining a value of `ty` in the current block.
     fn op(&mut self, kind: OpKind, ty: TypeId) -> ValueId {
-        let is_unit = matches!(kind, OpKind::Const(ConstTree::Unit));
+        let is_unit = self.analysis.has_identity_preserved_locals
+            && matches!(kind, OpKind::Const(ConstTree::Unit));
         let block = self.rblock();
         let v = self.fb.op(block, kind, ty, self.origin);
         if is_unit {
-            self.uninit_values.insert(v);
+            let idx = v.0 as usize;
+            if idx >= self.uninit_values.len() {
+                self.uninit_values.resize(idx + 1, false);
+            }
+            self.uninit_values[idx] = true;
         }
         v
     }
@@ -1015,24 +1288,25 @@ impl<'a> Builder<'a> {
     // -- Braun's algorithm --------------------------------------------------------------------
 
     fn write_local(&mut self, local: LocalId, block: SsaBlockId, value: ValueId) {
-        self.current_def[local.0 as usize][block] = Some(value);
-        match self.local_of_value.get(&value) {
-            Some(existing) if *existing == local => {}
-            Some(existing) if self.has_user_name(*existing) || !self.has_user_name(local) => {}
-            _ => {
-                self.local_of_value.insert(value, local);
-            }
+        self.current_def[local.0 as usize].set(block, value, self.num_blocks);
+        let v_idx = value.0 as usize;
+        let existing = self.local_of_value.get(v_idx).copied().unwrap_or(NONE_IDX);
+        if existing == NONE_IDX {
+            self.set_local_of_value(value, local);
+        } else if existing != local.0
+            && !self.has_user_name(LocalId(existing))
+            && self.has_user_name(local)
+        {
+            self.local_of_value[v_idx] = local.0;
         }
     }
 
+    #[inline]
     fn has_user_name(&self, local: LocalId) -> bool {
-        self.origins.is_some_and(|origins| {
-            origins
-                .locals
-                .get(local)
-                .and_then(|id| origins.origin(*id))
-                .is_some_and(|origin| origin.local_name.is_some())
-        })
+        self.local_has_user_name
+            .get(local.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The reaching definition of `local` at the end of the statements lowered so far in
@@ -1046,7 +1320,7 @@ impl<'a> Builder<'a> {
         let mut path: Vec<SsaBlockId> = Vec::new();
         let mut current = block;
         let found: Option<ValueId> = loop {
-            if let Some(value) = self.current_def[local.0 as usize][current] {
+            if let Some(value) = self.current_def[local.0 as usize].get(current) {
                 break Some(self.resolve(value));
             }
             if !self.sealed[current] {
@@ -1088,17 +1362,22 @@ impl<'a> Builder<'a> {
         let origin = self.local_origin(local);
         let param = self.fb.block_param(block.to_rblock(), ty, origin);
         let count = self.preds[block].len();
-        self.params.insert(
-            param,
-            Param {
-                block,
-                local,
-                state: ParamState::Live {
-                    operands: vec![None; count],
-                },
+        let p_idx = self.params.len() as u32;
+        self.params.push(Param {
+            value: param,
+            block,
+            local,
+            state: ParamState::Live {
+                operands: vec![None; count],
             },
-        );
-        self.local_of_value.insert(param, local);
+            users: Vec::new(),
+        });
+        let v_idx = param.0 as usize;
+        if v_idx >= self.param_idx.len() {
+            self.param_idx.resize(v_idx + 1, NONE_IDX);
+        }
+        self.param_idx[v_idx] = p_idx;
+        self.set_local_of_value(param, local);
         param
     }
 
@@ -1106,30 +1385,27 @@ impl<'a> Builder<'a> {
     /// definition (the local gets demoted; the parameter stays as a placeholder in a pass whose
     /// result is discarded).
     fn add_param_operands(&mut self, param: ValueId) -> Option<ValueId> {
-        let (local, block) = {
-            let info = &self.params[&param];
-            (info.local, info.block)
-        };
-        let preds = self.preds[block].clone();
+        let p_idx = self.param_idx_of(param).expect("param was registered");
+        let (local, block) = (self.params[p_idx].local, self.params[p_idx].block);
+        let n_preds = self.preds[block].len();
         let mut undefined = false;
-        for (index, pred) in preds.iter().enumerate() {
-            match self.read_variable(local, *pred) {
+        for index in 0..n_preds {
+            let pred = self.preds[block][index];
+            match self.read_variable(local, pred) {
                 Some(value) => {
                     // Reading a predecessor can recursively remove a parameter. Register
                     // this use on its surviving value so later simplifications notify us.
                     let value = self.resolve(value);
-                    if let Some(Param {
-                        state: ParamState::Live { operands },
-                        ..
-                    }) = self.params.get_mut(&param)
-                    {
+                    if let ParamState::Live { operands } = &mut self.params[p_idx].state {
                         operands[index] = Some(value);
                     }
-                    self.param_users.entry(value).or_default().push(param);
+                    if let Some(val_p_idx) = self.param_idx_of(value) {
+                        self.params[val_p_idx].users.push(p_idx as u32);
+                    }
                 }
                 None => {
                     undefined = true;
-                    self.undefined.insert(local);
+                    self.record_undefined(local);
                 }
             }
         }
@@ -1142,40 +1418,45 @@ impl<'a> Builder<'a> {
     /// Braun's `tryRemoveTrivialPhi`: a parameter whose operands are all itself or one other
     /// value is that value.
     fn try_remove_trivial(&mut self, param: ValueId) -> ValueId {
-        let operands: Vec<ValueId> = match &self.params[&param].state {
-            ParamState::Live { operands } => operands
-                .iter()
-                .flatten()
-                .map(|v| self.resolve(*v))
-                .collect(),
+        let p_idx = self.param_idx_of(param).expect("param was registered");
+        let same = match &self.params[p_idx].state {
             ParamState::Replaced(rep) => return self.resolve(*rep),
+            ParamState::Live { operands } => {
+                let mut same: Option<ValueId> = None;
+                for &op in operands {
+                    let Some(v) = op else { continue };
+                    let operand = self.resolve(v);
+                    if Some(operand) == same || operand == param {
+                        continue;
+                    }
+                    if same.is_some() {
+                        // Two distinct operands: not trivial.
+                        return param;
+                    }
+                    same = Some(operand);
+                }
+                same
+            }
         };
-        let mut same: Option<ValueId> = None;
-        for operand in operands {
-            if Some(operand) == same || operand == param {
-                continue;
-            }
-            if same.is_some() {
-                // Two distinct operands: not trivial.
-                return param;
-            }
-            same = Some(operand);
-        }
         let Some(same) = same else {
             // Only itself: unreachable in a well-formed body; keep the parameter.
             return param;
         };
-        if let Some(info) = self.params.get_mut(&param) {
-            info.state = ParamState::Replaced(same);
-        }
+        self.params[p_idx].state = ParamState::Replaced(same);
+        self.has_removed_params = true;
         // Every parameter that used this one may have become trivial.
-        let users = self.param_users.remove(&param).unwrap_or_default();
-        for user in users {
+        let users = std::mem::take(&mut self.params[p_idx].users);
+        let same_p_idx = self.param_idx_of(same);
+        for user_p_idx in users {
+            let user_i = user_p_idx as usize;
+            let user = self.params[user_i].value;
             if user == param {
                 continue;
             }
-            if self.params.get(&user).is_some_and(Param::is_live) {
-                self.param_users.entry(same).or_default().push(user);
+            if self.params[user_i].is_live() {
+                if let Some(sp) = same_p_idx {
+                    self.params[sp].users.push(user_p_idx);
+                }
                 self.try_remove_trivial(user);
             }
         }
@@ -1183,12 +1464,17 @@ impl<'a> Builder<'a> {
     }
 
     /// Follows the replacement chain of a removed parameter.
+    #[inline]
     fn resolve(&self, mut value: ValueId) -> ValueId {
+        if !self.has_removed_params {
+            return value;
+        }
         let mut steps = 0;
-        while let Some(next) = self.params.get(&value).and_then(Param::replacement) {
+        let limit = self.params.len();
+        while let Some(next) = self.param_of(value).and_then(Param::replacement) {
             value = next;
             steps += 1;
-            if steps > self.params.len() {
+            if steps > limit {
                 break;
             }
         }
@@ -1212,13 +1498,14 @@ impl<'a> Builder<'a> {
         self.entry_prelude()?;
         // The entry has no predecessors: sealed from the start.
         self.seal(SsaBlockId::ENTRY);
-        let order = self.order.clone();
-        for block in order {
+        for oi in 0..self.order.len() {
+            let block = self.order[oi];
             self.fill(block)?;
             self.filled[block] = true;
             // Seal every successor whose predecessors are now all filled.
-            let successors = self.successors[block].clone();
-            for successor in successors {
+            let n_succ = self.successors[block].len();
+            for si in 0..n_succ {
+                let successor = self.successors[block][si];
                 if !self.reachable[successor] || self.sealed[successor] {
                     continue;
                 }
@@ -1252,11 +1539,8 @@ impl<'a> Builder<'a> {
             }
             let origin = self.local_origin(local_id);
             if let Some(spread) = spread.filter(|spread| spread.local == local_id) {
-                let TypeKind::Tuple(elements) = self
-                    .table
-                    .get(local.ty)
-                    .map(|descriptor| descriptor.kind.clone())
-                    .unwrap_or(TypeKind::Opaque)
+                let Some(TypeKind::Tuple(elements)) =
+                    self.table.get(local.ty).map(|descriptor| &descriptor.kind)
                 else {
                     return Err(decline(
                         OpClass::Call,
@@ -1300,18 +1584,11 @@ impl<'a> Builder<'a> {
             self.fb.param(location_ty, NO_ORIGIN);
         }
         // Every cell exists from the entry on, so every use is dominated by its allocation.
-        let cells: Vec<(LocalId, CellId)> = self
-            .kinds
-            .iter()
-            .enumerate()
-            .filter_map(|(index, kind)| match kind {
-                LocalKind::Cell(cell) => Some((LocalId(index as u32), *cell)),
-                LocalKind::Value => None,
-            })
-            .collect();
-        for (local, cell) in &cells {
-            self.origin = self.local_origin(*local);
-            self.effect(OpKind::CellAlloc(*cell));
+        for index in 0..self.kinds.len() {
+            if let LocalKind::Cell(cell) = self.kinds[index] {
+                self.origin = self.local_origin(LocalId(index as u32));
+                self.effect(OpKind::CellAlloc(cell));
+            }
         }
         for (local, value) in param_values {
             match self.kinds[local.0 as usize] {
@@ -1405,7 +1682,7 @@ impl<'a> Builder<'a> {
             LocalKind::Value => match self.read_variable(local, self.block) {
                 Some(value) => value,
                 None => {
-                    self.undefined.insert(local);
+                    self.record_undefined(local);
                     // A placeholder so the pass can go on; its result is discarded.
                     let ty = self.local_ty(local);
                     let origin = self.local_origin(local);
@@ -1419,16 +1696,22 @@ impl<'a> Builder<'a> {
         match self.kinds[local.0 as usize] {
             LocalKind::Cell(cell) => self.effect(OpKind::CellStore { cell, v: value }),
             LocalKind::Value => {
-                if self.analysis.identity_preserved_locals.contains(&local)
-                    && !self.uninit_values.contains(&value)
+                if self.analysis.has_identity_preserved_locals
+                    && self
+                        .analysis
+                        .identity_preserved_locals
+                        .get(local.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && !self.is_uninit_value(value)
                 {
                     let prev = if self.sealed[self.block] {
                         self.read_variable(local, self.block)
                     } else {
-                        self.current_def[local.0 as usize][self.block]
+                        self.current_def[local.0 as usize].get(self.block)
                     };
                     if let Some(prev) = prev {
-                        if !self.uninit_values.contains(&prev) {
+                        if !self.is_uninit_value(prev) {
                             let ty = self.local_ty(local);
                             if let Ok(view_ty) = self.view_ty(ty, true) {
                                 let view = self.op(
@@ -1465,12 +1748,8 @@ impl<'a> Builder<'a> {
     /// The type of a synthetic view of a place of type `ty`: a reference type from the table, or
     /// the place's own type when its peeled kind is not a pointer.
     fn view_ty(&self, ty: TypeId, mutable: bool) -> Result<TypeId, Decline> {
-        let references = self.analysis.references(self.table);
-        if let Some(reference) = references
-            .get(&(ty, mutable))
-            .or_else(|| references.get(&(ty, !mutable)))
-        {
-            return Ok(*reference);
+        if let Some(reference) = self.analysis.lookup_reference(self.table, ty, mutable) {
+            return Ok(reference);
         }
         if placeholder_view_ok(self.table, ty) {
             return Ok(ty);
@@ -1478,10 +1757,12 @@ impl<'a> Builder<'a> {
         // A pointer-typed place with no reference type in the table: the view is consumed by the
         // op right after it and its type is never inspected (`plan.rs`, "Synthetic views"), so
         // any non-pointer type of the table stands in. Deterministic: the first that qualifies.
-        let stand_in = std::iter::once(self.fn_body.signature.result)
-            .chain(self.fn_body.signature.arguments.iter().copied())
-            .chain(self.table.ids())
-            .find(|candidate| placeholder_view_ok(self.table, *candidate));
+        let stand_in = *self.analysis.stand_in_view_ty.get_or_init(|| {
+            std::iter::once(self.fn_body.signature.result)
+                .chain(self.fn_body.signature.arguments.iter().copied())
+                .chain(self.table.ids())
+                .find(|candidate| placeholder_view_ok(self.table, *candidate))
+        });
         stand_in.ok_or_else(|| {
             decline(
                 OpClass::Place,
@@ -1886,10 +2167,14 @@ impl<'a> Builder<'a> {
             OperandKind::Move(place) => {
                 let value = self.read_place(place)?;
                 let preserved = if place.projection.is_empty() {
-                    self.analysis
-                        .identity_preserved_locals
-                        .contains(&place.local)
-                } else {
+                    self.analysis.has_identity_preserved_locals
+                        && self
+                            .analysis
+                            .identity_preserved_locals
+                            .get(place.local.0 as usize)
+                            .copied()
+                            .unwrap_or(false)
+                } else if !self.analysis.identity_preserved_fields.is_empty() {
                     let (downcast, field) = single_field(&place.projection);
                     field.is_some_and(|field| {
                         self.analysis.identity_preserved_fields.contains(&(
@@ -1898,6 +2183,8 @@ impl<'a> Builder<'a> {
                             field,
                         ))
                     })
+                } else {
+                    false
                 };
                 if preserved && self.table.needs_clone(operand.ty) {
                     return Ok(self.op(OpKind::Copy(value), operand.ty));
@@ -2070,7 +2357,7 @@ impl<'a> Builder<'a> {
         let kind = self
             .table
             .get(self.table.peeled(pointee))
-            .map(|descriptor| descriptor.kind.clone());
+            .map(|descriptor| &descriptor.kind);
         match kind {
             Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. }) => Ok(self.op(
                 OpKind::SliceView {
@@ -2302,7 +2589,7 @@ impl<'a> Builder<'a> {
                     LocalKind::Value => match self.read_variable(ret, self.block) {
                         Some(value) => TermShape::Return(Some(value)),
                         None => {
-                            self.undefined.insert(ret);
+                            self.record_undefined(ret);
                             TermShape::Return(None)
                         }
                     },
@@ -2574,23 +2861,29 @@ impl<'a> Builder<'a> {
 
     /// Resolves parameter replacements, drops removed parameters, and installs the terminators
     /// with their edge arguments.
-    fn finish(mut self) -> Result<(Func, BTreeMap<ValueId, LocalId>), Decline> {
+    fn finish(mut self) -> Result<(Func, Vec<u32>), Decline> {
         // Edge arguments: for each (pred, succ), the operands of succ's surviving params.
-        let mut edge_args: BTreeMap<(SsaBlockId, SsaBlockId), Vec<ValueId>> = BTreeMap::new();
+        let mut edge_args: HashMap<(SsaBlockId, SsaBlockId), Vec<ValueId>> = HashMap::new();
         for block in self.successors.indices() {
-            if !self.reachable[block] {
+            if !self.reachable[block] || self.preds[block].is_empty() {
                 continue;
             }
-            let params: Vec<ValueId> = self.fb.func().blocks[block.to_rblock()].params.clone();
-            let kept: Vec<ValueId> = params
+            let block_params = &self.fb.func().blocks[block.to_rblock()].params;
+            if block_params.is_empty() {
+                continue;
+            }
+            let kept: Vec<ValueId> = block_params
                 .iter()
                 .copied()
-                .filter(|param| self.params.get(param).is_none_or(Param::is_live))
+                .filter(|&param| self.param_of(param).is_none_or(Param::is_live))
                 .collect();
+            if kept.is_empty() {
+                continue;
+            }
             for (index, pred) in self.preds[block].iter().enumerate() {
                 let mut args = Vec::with_capacity(kept.len());
-                for param in &kept {
-                    let operand = self.params.get(param).and_then(|info| match &info.state {
+                for &param in &kept {
+                    let operand = self.param_of(param).and_then(|info| match &info.state {
                         ParamState::Live { operands } => operands.get(index).copied().flatten(),
                         ParamState::Replaced(_) => None,
                     });
@@ -2607,67 +2900,101 @@ impl<'a> Builder<'a> {
                 edge_args.insert((*pred, block), args);
             }
         }
-        // Rewrite every value use through the parameter replacement state and drop removed params.
+        let has_removed = self.has_removed_params;
         let params_table = std::mem::take(&mut self.params);
+        let param_idx = std::mem::take(&mut self.param_idx);
         let resolve = |v: ValueId| -> ValueId {
+            if !has_removed {
+                return v;
+            }
             let mut value = v;
             let mut steps = 0;
-            while let Some(next) = params_table.get(&value).and_then(Param::replacement) {
+            let limit = params_table.len();
+            while let Some(raw) = param_idx.get(value.0 as usize).copied() {
+                if raw == NONE_IDX {
+                    break;
+                }
+                let Some(next) = params_table[raw as usize].replacement() else {
+                    break;
+                };
                 value = next;
                 steps += 1;
-                if steps > params_table.len() {
+                if steps > limit {
                     break;
                 }
             }
             value
         };
-        let removed: BTreeSet<ValueId> = params_table
-            .iter()
-            .filter(|(_, info)| !info.is_live())
-            .map(|(param, _)| *param)
-            .collect();
         let mut terms = std::mem::take(&mut self.terms);
         let local_of_value = std::mem::take(&mut self.local_of_value);
-        let local_origins: Vec<OriginId> = (0..self.locals.len())
-            .map(|index| self.local_origin(LocalId(index as u32)))
-            .collect();
+        let origins = self.origins;
         let mut func = self.fb.finish();
         // A value that defines a MIR local carries the local's origin, whose `local_name` is
         // what the value is named after.
-        for (&value, &local) in &local_of_value {
-            if let Some(def) = func.values.get_mut(value) {
-                if let Some(origin) = local_origins.get(local.0 as usize) {
-                    def.origin = *origin;
+        if let Some(origins) = origins {
+            for (v_idx, &local_raw) in local_of_value.iter().enumerate() {
+                if local_raw != NONE_IDX {
+                    if let Some(def) = func.values.get_mut(ValueId(v_idx as u32)) {
+                        if let Some(&origin) = origins.locals.get(LocalId(local_raw)) {
+                            def.origin = origin;
+                        }
+                    }
                 }
             }
         }
-        for block in &mut func.blocks {
-            block.params.retain(|param| !removed.contains(param));
-            for op in &mut block.plain_ops {
-                op.kind.visit_values_mut(|v| *v = resolve(*v));
+        let mut removed_bits: Vec<bool> = Vec::new();
+        if has_removed {
+            removed_bits.resize(func.values.len(), false);
+            for info in &params_table {
+                if !info.is_live() {
+                    if let Some(slot) = removed_bits.get_mut(info.value.0 as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            for block in &mut func.blocks {
+                block
+                    .params
+                    .retain(|param| !removed_bits.get(param.0 as usize).copied().unwrap_or(false));
+                for op in &mut block.plain_ops {
+                    op.kind.visit_values_mut(|v| *v = resolve(*v));
+                }
             }
         }
         for (block, slot) in terms.iter_enumerated_mut() {
             let Some(shape) = slot.take() else {
                 continue;
             };
-            let args = |target: SsaBlockId| -> Vec<ValueId> {
-                edge_args.get(&(block, target)).cloned().unwrap_or_default()
+            let mut take_args = |target: SsaBlockId, clone_needed: bool| -> Vec<ValueId> {
+                if edge_args.is_empty() {
+                    return Vec::new();
+                }
+                if clone_needed {
+                    edge_args.get(&(block, target)).cloned().unwrap_or_default()
+                } else {
+                    edge_args.remove(&(block, target)).unwrap_or_default()
+                }
             };
             let term = match shape {
                 TermShape::Goto(target) => {
-                    RTerm::Goto(BlockTarget::new(target.to_rblock(), args(target)))
+                    let a = take_args(target, false);
+                    RTerm::Goto(BlockTarget::new(target.to_rblock(), a))
                 }
                 TermShape::Invoke {
                     mut op,
                     normal,
                     unwind,
                 } => {
-                    op.visit_values_mut(|v| *v = resolve(*v));
+                    if has_removed {
+                        op.visit_values_mut(|v| *v = resolve(*v));
+                    }
+                    let same = normal == unwind;
+                    let norm_args = take_args(normal, same);
+                    let unw_args = take_args(unwind, false);
                     RTerm::Invoke {
                         op,
-                        normal: BlockTarget::new(normal.to_rblock(), args(normal)),
-                        unwind: BlockTarget::new(unwind.to_rblock(), args(unwind)),
+                        normal: BlockTarget::new(normal.to_rblock(), norm_args),
+                        unwind: BlockTarget::new(unwind.to_rblock(), unw_args),
                     }
                 }
                 TermShape::Switch {
@@ -2683,11 +3010,11 @@ impl<'a> Builder<'a> {
                         .map(|(value, target)| {
                             SwitchCase::new(
                                 value,
-                                BlockTarget::new(target.to_rblock(), args(target)),
+                                BlockTarget::new(target.to_rblock(), take_args(target, true)),
                             )
                         })
                         .collect(),
-                    default: BlockTarget::new(default.to_rblock(), args(default)),
+                    default: BlockTarget::new(default.to_rblock(), take_args(default, true)),
                 },
                 TermShape::Return(v) => RTerm::Return(v.map(resolve)),
                 TermShape::Unreachable => RTerm::Unreachable,
@@ -2698,21 +3025,18 @@ impl<'a> Builder<'a> {
         // A removed parameter is referenced by nothing now and defined by nothing either, which
         // the verifier rejects: compact it out of the value table and remap `local_of_value` to
         // match the post-compaction ValueIds.
-        let remap = compact_values_with_map(&mut func, &removed);
-        let remapped_locals = if remap.is_empty() {
-            local_of_value
-        } else {
-            local_of_value
-                .into_iter()
-                .filter_map(|(v, local)| {
-                    remap
-                        .get(v.0 as usize)
-                        .copied()
-                        .flatten()
-                        .map(|nv| (nv, local))
-                })
-                .collect()
-        };
+        if !has_removed {
+            return Ok((func, local_of_value));
+        }
+        let remap = compact_values_dense(&mut func, &removed_bits);
+        let mut remapped_locals = vec![NONE_IDX; func.values.len()];
+        for (old_v, &local_raw) in local_of_value.iter().enumerate() {
+            if local_raw != NONE_IDX {
+                if let Some(Some(nv)) = remap.get(old_v).copied() {
+                    remapped_locals[nv.0 as usize] = local_raw;
+                }
+            }
+        }
         Ok((func, remapped_locals))
     }
 }
@@ -2723,17 +3047,23 @@ impl<'a> Builder<'a> {
 /// `pub(crate)` because `opt/dce.rs` deletes definitions too, and a value with no definition site
 /// is what `Func::verify` rejects with "value vN is never defined".
 pub(crate) fn compact_values(func: &mut Func, dead: &BTreeSet<ValueId>) {
-    let _ = compact_values_with_map(func, dead);
+    if dead.is_empty() {
+        return;
+    }
+    let mut dead_bits = vec![false; func.values.len()];
+    for &v in dead {
+        if let Some(slot) = dead_bits.get_mut(v.0 as usize) {
+            *slot = true;
+        }
+    }
+    let _ = compact_values_dense(func, &dead_bits);
 }
 
-fn compact_values_with_map(func: &mut Func, dead: &BTreeSet<ValueId>) -> Vec<Option<ValueId>> {
-    if dead.is_empty() {
-        return Vec::new();
-    }
+fn compact_values_dense(func: &mut Func, dead: &[bool]) -> Vec<Option<ValueId>> {
     let mut map: Vec<Option<ValueId>> = Vec::with_capacity(func.values.len());
     let mut values = IndexVec::with_capacity(func.values.len());
     for (v, def) in func.values.iter_enumerated() {
-        if dead.contains(&v) {
+        if dead.get(v.0 as usize).copied().unwrap_or(false) {
             map.push(None);
         } else {
             map.push(Some(values.push(*def)));
@@ -2742,7 +3072,9 @@ fn compact_values_with_map(func: &mut Func, dead: &BTreeSet<ValueId>) -> Vec<Opt
     let renumber = |v: ValueId| -> ValueId { map[v.0 as usize].unwrap_or(v) };
     func.values = values;
     for block in &mut func.blocks {
-        block.params = block.params.iter().map(|v| renumber(*v)).collect();
+        for v in &mut block.params {
+            *v = renumber(*v);
+        }
         for mut op in block.all_ops_mut() {
             if let Some(result) = op.result_mut() {
                 *result = renumber(*result);
@@ -2814,24 +3146,35 @@ fn cleanup_target(terminator: &Terminator) -> Option<BlockId> {
     }
 }
 
-fn block_successors(terminator: &Terminator, fold: bool) -> Vec<BlockId> {
+fn block_successors(terminator: &Terminator, fold: bool) -> Vec<SsaBlockId> {
     if fold {
         if let Some(target) = folded_switch(terminator) {
-            return vec![target];
+            return vec![SsaBlockId::from_source(target)];
         }
     }
     match terminator {
-        Terminator::Goto(target) => vec![*target],
+        Terminator::Goto(target) => vec![SsaBlockId::from_source(*target)],
         Terminator::Switch {
             targets, otherwise, ..
         } => {
-            let mut out: Vec<BlockId> = targets.iter().map(|(_, target)| *target).collect();
-            out.push(*otherwise);
+            let mut out = Vec::with_capacity(targets.len() + 1);
+            for &(_, target) in targets {
+                out.push(SsaBlockId::from_source(target));
+            }
+            out.push(SsaBlockId::from_source(*otherwise));
             out
         }
-        Terminator::Call(call) => call.target.into_iter().collect(),
-        Terminator::Drop { target, .. } | Terminator::Assert { target, .. } => vec![*target],
-        Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => vec![*real],
+        Terminator::Call(call) => call
+            .target
+            .into_iter()
+            .map(SsaBlockId::from_source)
+            .collect(),
+        Terminator::Drop { target, .. } | Terminator::Assert { target, .. } => {
+            vec![SsaBlockId::from_source(*target)]
+        }
+        Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => {
+            vec![SsaBlockId::from_source(*real)]
+        }
         Terminator::Return
         | Terminator::Unreachable
         | Terminator::UnwindResume

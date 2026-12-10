@@ -1,6 +1,6 @@
 //! [`Analysis`] initialization, fallback GVN, affine-definition collection, and fact scoping.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -10,6 +10,7 @@ use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::{AllocatorIdentity, RepresentationCandidate, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
@@ -17,19 +18,45 @@ use super::super::witness::CmpOp;
 use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
-use super::{AffineDef, Analysis, Bound, Fact, NeFact, OpSite, RangeInputs, RangeMode, Rel, Site};
+use super::{
+    peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, NeFact, OpSite, RangeInputs, RangeMode,
+    Rel, Site,
+};
 
-fn has_any_vec_ty(func: &Func, table: &TypeTable) -> bool {
-    func.cells.iter().any(|c| is_global_vec_ty(table, c.ty))
-        || func.values.iter().any(|v| {
-            is_global_vec_ty(table, v.ty)
-                || table
-                    .pointee(v.ty)
-                    .is_some_and(|pt| is_global_vec_ty(table, pt))
-        })
+fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Option<u32>, bool) {
+    let Some(raw) = table.get(ty) else {
+        return (None, false);
+    };
+    let unsigned_bits = raw
+        .js
+        .int
+        .and_then(|int| (!int.signed).then_some(int.bits()));
+    if !need_vec_check || unsigned_bits.is_some() {
+        return (unsigned_bits, false);
+    }
+    let peeled = if raw.js.peeled == ty {
+        raw
+    } else {
+        let Some(d) = table.get(raw.js.peeled) else {
+            return (None, false);
+        };
+        d
+    };
+    let is_vec = (peeled.candidate() == RepresentationCandidate::Vec
+        && peeled.allocator() == AllocatorIdentity::Global)
+        || match peeled.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                peeled_desc(table, pointee).is_some_and(|d| {
+                    d.candidate() == RepresentationCandidate::Vec
+                        && d.allocator() == AllocatorIdentity::Global
+                })
+            }
+            _ => false,
+        };
+    (None, is_vec)
 }
 
-const fn simple_cast_tag(kind: CastKind) -> (u8, Option<u32>) {
+pub(super) const fn simple_cast_tag(kind: CastKind) -> (u8, Option<u32>) {
     match kind {
         CastKind::PointerExposeProvenance => (0, None),
         CastKind::PointerWithExposedProvenance => (1, None),
@@ -46,7 +73,7 @@ const fn simple_cast_tag(kind: CastKind) -> (u8, Option<u32>) {
     }
 }
 
-const fn simple_binop_tag(op: BinaryOp) -> u8 {
+pub(super) const fn simple_binop_tag(op: BinaryOp) -> u8 {
     match op {
         BinaryOp::Add => 0,
         BinaryOp::AddUnchecked => 1,
@@ -77,7 +104,7 @@ const fn simple_binop_tag(op: BinaryOp) -> u8 {
     }
 }
 
-const fn simple_unop_tag(op: UnaryOp) -> u8 {
+pub(super) const fn simple_unop_tag(op: UnaryOp) -> u8 {
     match op {
         UnaryOp::Not => 0,
         UnaryOp::Neg => 1,
@@ -86,7 +113,7 @@ const fn simple_unop_tag(op: UnaryOp) -> u8 {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum SimpleGvnKey {
+pub(super) enum SimpleGvnKey {
     Scalar(u128, u8, TypeId),
     Binary(u8, u32, u32, TypeId),
     Unary(u8, u32, TypeId),
@@ -101,7 +128,7 @@ impl Analysis {
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
         mode: RangeMode,
-    ) -> Self {
+    ) -> (Self, bool) {
         let n = func.values.len();
         let n_blocks = func.blocks.len();
         let doms = Dominators::of(func);
@@ -123,25 +150,25 @@ impl Analysis {
             }
         }
 
-        let mut preds: IndexVec<RBlockId, Vec<RBlockId>> =
-            IndexVec::from_elem(Vec::new(), n_blocks);
-        for (block_id, block) in func.blocks.iter_enumerated() {
-            for successor in block.term.successors() {
-                let list = &mut preds[successor];
-                if !list.contains(&block_id) {
-                    list.push(block_id);
+        let mut has_vec = func.cells.iter().any(|c| is_global_vec_ty(table, c.ty));
+        let mut has_unsigned = false;
+        let mut widths: IndexVec<ValueId, Option<u32>> = IndexVec::with_capacity(n);
+        let mut last_ty: Option<(TypeId, Option<u32>, bool)> = None;
+        for def in &func.values {
+            let (unsigned_bits, is_vec) = match last_ty {
+                Some((prev_ty, prev_bits, prev_is_vec)) if prev_ty == def.ty => {
+                    (prev_bits, prev_is_vec)
                 }
-            }
+                _ => {
+                    let res = inspect_val_ty(table, def.ty, !has_vec);
+                    last_ty = Some((def.ty, res.0, res.1));
+                    res
+                }
+            };
+            has_unsigned |= unsigned_bits.is_some();
+            has_vec |= is_vec;
+            widths.push(unsigned_bits);
         }
-
-        let widths: IndexVec<ValueId, Option<u32>> = func
-            .values
-            .iter()
-            .map(|def| match table.int_info(def.ty) {
-                Some((false, bits)) => Some(bits),
-                _ => None,
-            })
-            .collect();
 
         let ctx = RangeInputs {
             func,
@@ -157,15 +184,14 @@ impl Analysis {
             def_blocks,
             intervals: IndexVec::from_elem(None, n),
             widths,
-            affine_defs: BTreeMap::new(),
+            affine_defs: None,
             facts: Vec::new(),
             entry_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             block_assert_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             ne_facts: Vec::new(),
             entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             block_assert_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
-            preds,
-            len_origins: BTreeMap::new(),
+            len_origins: None,
             downward_bounds: Vec::new(),
             local_bounded_vecs: Vec::new(),
             load_to_local_vec: BTreeMap::new(),
@@ -175,38 +201,50 @@ impl Analysis {
             mode,
         };
         let no_excluded = BTreeSet::new();
-        if mode.is_smi() && arena_facts.is_none() && !has_any_vec_ty(func, table) {
+        let has_param_slice_eq_len = arena_facts
+            .and_then(|af| af.param_slice_eq_len.get(&func.item))
+            .is_some_and(|eqs| !eqs.is_empty());
+        if !has_vec && !has_param_slice_eq_len {
             analysis.number_values_without_vec_tracker(ctx);
         } else {
             analysis.number_values(ctx);
         }
-        analysis.collect_affine_defs(func, table, interns);
+        if has_unsigned {
+            analysis.collect_affine_defs(func, table, interns);
+        }
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
-        analysis.compute_intervals(ctx);
-        analysis
+        if has_unsigned {
+            analysis.compute_intervals(ctx);
+        }
+        (analysis, has_vec)
     }
 
-    /// Lightweight value numbering used in `RangeMode::SmiEstimate` when `func` has zero `Vec`
-    /// types and no `ProgramBoundsFacts`: produces the bit-exact same `canon` classes while
-    /// skipping `VecLenTracker` and `unify_lockstep_slice_params`.
+    /// Lightweight value numbering used whenever `func` has zero `Vec` types and no
+    /// `ParamSliceEqLen` facts: produces the bit-exact same `canon` classes while skipping
+    /// `VecLenTracker` and `unify_lockstep_slice_params`.
     pub(super) fn number_values_without_vec_tracker(&mut self, ctx: RangeInputs<'_>) {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
-        let incoming: Option<IndexVec<RBlockId, Vec<Vec<ValueId>>>> =
-            (func.blocks.len() > 1).then(|| {
-                let mut inc: IndexVec<RBlockId, Vec<Vec<ValueId>>> =
+        let has_non_entry_params =
+            func.blocks.len() > 1 && func.blocks.iter().skip(1).any(|b| !b.params.is_empty());
+        let incoming: Option<IndexVec<RBlockId, Vec<&[ValueId]>>> =
+            has_non_entry_params.then(|| {
+                let mut inc: IndexVec<RBlockId, Vec<&[ValueId]>> =
                     IndexVec::from_elem(Vec::new(), func.blocks.len());
                 for block in &func.blocks {
                     for (target, args) in block.term.edges() {
-                        inc[target].push(args.to_vec());
+                        if !func.blocks[target].params.is_empty() {
+                            inc[target].push(args);
+                        }
                     }
                 }
                 inc
             });
-        let mut classes: HashMap<SimpleGvnKey, ValueId> = HashMap::new();
-        for &block in &self.doms.rpo.clone() {
+        let mut classes: FastMap<SimpleGvnKey, ValueId> = FastMap::default();
+        for rpo_idx in 0..self.doms.rpo.len() {
+            let block = self.doms.rpo[rpo_idx];
             if block.0 != 0 {
                 if let Some(ref incoming) = incoming {
                     for (position, param) in func.blocks[block].params.iter().enumerate() {
@@ -460,7 +498,10 @@ impl Analysis {
                     _ => None,
                 };
                 if let Some(def) = affine {
-                    self.affine_defs.insert(res, def);
+                    let table = self
+                        .affine_defs
+                        .get_or_insert_with(|| IndexVec::from_elem(None, func.values.len()));
+                    table[res] = Some(def);
                 }
             }
         }
@@ -475,6 +516,7 @@ impl Analysis {
             None,
             RangeMode::SmiEstimate,
         )
+        .0
     }
 
     pub(super) fn of(
@@ -483,8 +525,9 @@ impl Analysis {
         interns: Option<&Interns>,
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
+        has_bounds_assert: bool,
     ) -> Self {
-        let mut analysis = Self::init(
+        let (mut analysis, has_vec) = Self::init(
             func,
             table,
             interns,
@@ -492,10 +535,12 @@ impl Analysis {
             effects,
             RangeMode::BoundsProof,
         );
-        analysis.compute_downward_bounds(func, table);
-        analysis.compute_local_bounded_vecs(func, table);
-        if let Some(af) = arena_facts {
-            analysis.compute_arena_origins(func, table, interns, af);
+        if has_bounds_assert {
+            analysis.compute_downward_bounds(func, table);
+            analysis.compute_local_bounded_vecs(func, table, has_vec);
+            if let Some(af) = arena_facts {
+                analysis.compute_arena_origins(func, table, interns, af);
+            }
         }
         analysis
     }
@@ -560,11 +605,20 @@ impl Analysis {
         }
     }
 
+    #[inline]
+    pub(super) fn affine_def(&self, v: ValueId) -> Option<AffineDef> {
+        self.affine_defs.as_ref().and_then(|defs| defs[v])
+    }
+
+    #[inline]
+    pub(super) fn len_origin_raw(&self, v: ValueId) -> Option<LenOrigin> {
+        self.len_origins.as_ref().and_then(|lo| lo[v])
+    }
+
+    #[inline]
     pub(super) fn exact_len_origin(&self, v: ValueId) -> Option<LenOrigin> {
-        self.len_origins
-            .get(&v)
-            .or_else(|| self.len_origins.get(&self.canon(v)))
-            .copied()
+        let lo = self.len_origins.as_ref()?;
+        lo[v].or_else(|| lo[self.canon(v)])
     }
 
     /// A comparison implied by `prefix = length - (length % nonzero)`, if this is one.
@@ -731,10 +785,12 @@ impl Analysis {
 
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (index, op) in block.all_ops().enumerate() {
-                if excluded_asserts.contains(&OpSite {
-                    block: block_id,
-                    index,
-                }) {
+                if !excluded_asserts.is_empty()
+                    && excluded_asserts.contains(&OpSite {
+                        block: block_id,
+                        index,
+                    })
+                {
                     continue;
                 }
                 if let OpKind::Assert { cond, expected, .. } = &op.kind {
@@ -756,7 +812,7 @@ impl Analysis {
         for (block_id, _block) in func.blocks.iter_enumerated().skip(1) {
             // The edge fact needs every entry into the block to decide the comparison the same
             // way: exactly one predecessor, reaching it over exactly one switch edge.
-            let [pred] = self.preds[block_id].as_slice() else {
+            let [pred] = self.doms.preds[block_id].as_slice() else {
                 continue;
             };
             let RTerm::Switch {
@@ -768,27 +824,40 @@ impl Analysis {
             else {
                 continue;
             };
-            let mut entering: Vec<Option<u128>> = cases
-                .iter()
-                .filter(|case| case.target.block == block_id)
-                .map(|case| Some(case.value))
-                .collect();
-            if default.block == block_id {
-                entering.push(None);
+            let mut single: Option<Option<u128>> = None;
+            let mut many = false;
+            for case in cases {
+                if case.target.block == block_id {
+                    if single.is_some() {
+                        many = true;
+                        break;
+                    }
+                    single = Some(Some(case.value));
+                }
             }
+            if !many && default.block == block_id {
+                if single.is_some() {
+                    many = true;
+                } else {
+                    single = Some(None);
+                }
+            }
+            let Some(only_edge) = (!many).then_some(single).flatten() else {
+                continue;
+            };
             let site = Site::Edge {
                 target: block_id,
                 cond: *scrut,
             };
-            if let [Some(c)] = entering.as_slice() {
+            if let Some(c) = only_edge {
                 if !matches!(
                     self.def_kind(func, self.canon(*scrut)),
                     Some(OpKind::Binary { .. })
-                ) && matches!(table.int_info(*scrut_ty), Some((false, bits)) if *c <= width_max(bits))
-                    && (*c > 1 || cases.iter().any(|case| case.value > 1))
+                ) && matches!(table.int_info(*scrut_ty), Some((false, bits)) if c <= width_max(bits))
+                    && (c > 1 || cases.iter().any(|case| case.value > 1))
                 {
                     facts.push(Fact {
-                        x: Bound::Const(*c),
+                        x: Bound::Const(c),
                         rel: Rel::Le,
                         y: Bound::Value(*scrut),
                         site,
@@ -796,38 +865,35 @@ impl Analysis {
                     facts.push(Fact {
                         x: Bound::Value(*scrut),
                         rel: Rel::Le,
-                        y: Bound::Const(*c),
+                        y: Bound::Const(c),
                         site,
                     });
                 }
-            }
-            // Switch default edge excludes every case constant on an unsigned integer scrutinee!
-            if let [None] = entering.as_slice() {
-                if !matches!(
-                    self.def_kind(func, self.canon(*scrut)),
-                    Some(OpKind::Binary { .. })
-                ) {
-                    if let Some((false, bits)) = table.int_info(*scrut_ty) {
-                        let max = width_max(bits);
-                        for case in cases {
-                            if case.value <= max {
-                                ne_facts.push(NeFact {
-                                    v: *scrut,
-                                    c: case.value,
-                                    site,
-                                });
-                            }
+            } else if !matches!(
+                self.def_kind(func, self.canon(*scrut)),
+                Some(OpKind::Binary { .. })
+            ) {
+                // Switch default edge excludes every case constant on an unsigned integer scrutinee!
+                if let Some((false, bits)) = table.int_info(*scrut_ty) {
+                    let max = width_max(bits);
+                    for case in cases {
+                        if case.value <= max {
+                            ne_facts.push(NeFact {
+                                v: *scrut,
+                                c: case.value,
+                                site,
+                            });
                         }
                     }
                 }
             }
-            let positive = match entering.as_slice() {
+            let positive = match only_edge {
                 // The one case edge with value 0: the condition is false.
-                [Some(0)] => false,
+                Some(0) => false,
                 // The one case edge with value 1: true.
-                [Some(1)] => true,
+                Some(1) => true,
                 // The default edge, with 0 the only case value: not zero, so true.
-                [None] if cases.iter().all(|case| case.value == 0) => true,
+                None if cases.iter().all(|case| case.value == 0) => true,
                 _ => continue,
             };
             normalize(*scrut, positive, site, &mut facts, &mut ne_facts);
@@ -841,63 +907,86 @@ impl Analysis {
     /// its site is an edge into the block or a dominator, or an assert in a strict dominator
     /// (every op of a strict dominator has run by the time the block is entered).
     pub(super) fn scope_facts(&mut self, func: &Func) {
+        let has_facts = !self.facts.is_empty();
+        let has_ne_facts = !self.ne_facts.is_empty();
+        if !has_facts && !has_ne_facts {
+            return;
+        }
         let n_blocks = func.blocks.len();
-        let mut by_edge_target: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_elem(Vec::new(), n_blocks);
-        for list in &mut self.block_assert_facts {
-            list.clear();
-        }
-        for (index, fact) in self.facts.iter().enumerate() {
-            match fact.site {
-                Site::Edge { target, .. } => by_edge_target[target].push(index),
-                Site::Assert { block, .. } => self.block_assert_facts[block].push(index),
+        let by_edge_target = if has_facts {
+            let mut by_edge: IndexVec<RBlockId, Vec<usize>> =
+                IndexVec::from_elem(Vec::new(), n_blocks);
+            for list in &mut self.block_assert_facts {
+                list.clear();
             }
-        }
-
-        let mut ne_by_edge_target: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_elem(Vec::new(), n_blocks);
-        for list in &mut self.block_assert_ne_facts {
-            list.clear();
-        }
-        for (index, fact) in self.ne_facts.iter().enumerate() {
-            match fact.site {
-                Site::Edge { target, .. } => ne_by_edge_target[target].push(index),
-                Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(index),
+            for (index, fact) in self.facts.iter().enumerate() {
+                match fact.site {
+                    Site::Edge { target, .. } => by_edge[target].push(index),
+                    Site::Assert { block, .. } => self.block_assert_facts[block].push(index),
+                }
             }
-        }
+            Some(by_edge)
+        } else {
+            None
+        };
 
-        for &block in &self.doms.rpo.clone() {
-            let mut list = match self.doms.idom[block] {
-                Some(idom) if idom != block => {
-                    let parent_entry = &self.entry_facts[idom];
-                    let parent_asserts = &self.block_assert_facts[idom];
-                    let edges = &by_edge_target[block];
-                    let mut inherited =
-                        Vec::with_capacity(parent_entry.len() + parent_asserts.len() + edges.len());
-                    inherited.extend_from_slice(parent_entry);
-                    inherited.extend_from_slice(parent_asserts);
-                    inherited
+        let ne_by_edge_target = if has_ne_facts {
+            let mut by_edge: IndexVec<RBlockId, Vec<usize>> =
+                IndexVec::from_elem(Vec::new(), n_blocks);
+            for list in &mut self.block_assert_ne_facts {
+                list.clear();
+            }
+            for (index, fact) in self.ne_facts.iter().enumerate() {
+                match fact.site {
+                    Site::Edge { target, .. } => by_edge[target].push(index),
+                    Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(index),
                 }
-                _ => Vec::with_capacity(by_edge_target[block].len()),
-            };
-            list.extend_from_slice(&by_edge_target[block]);
-            self.entry_facts[block] = list;
+            }
+            Some(by_edge)
+        } else {
+            None
+        };
 
-            let mut ne_list = match self.doms.idom[block] {
-                Some(idom) if idom != block => {
-                    let parent_entry = &self.entry_ne_facts[idom];
-                    let parent_asserts = &self.block_assert_ne_facts[idom];
-                    let edges = &ne_by_edge_target[block];
-                    let mut inherited =
-                        Vec::with_capacity(parent_entry.len() + parent_asserts.len() + edges.len());
-                    inherited.extend_from_slice(parent_entry);
-                    inherited.extend_from_slice(parent_asserts);
-                    inherited
-                }
-                _ => Vec::with_capacity(ne_by_edge_target[block].len()),
-            };
-            ne_list.extend_from_slice(&ne_by_edge_target[block]);
-            self.entry_ne_facts[block] = ne_list;
+        for rpo_idx in 0..self.doms.rpo.len() {
+            let block = self.doms.rpo[rpo_idx];
+            let idom = self.doms.idom[block].filter(|&i| i != block);
+            if let Some(ref by_edge_target) = by_edge_target {
+                let edges = &by_edge_target[block];
+                let mut list = match idom {
+                    Some(idom) => {
+                        let parent_entry = &self.entry_facts[idom];
+                        let parent_asserts = &self.block_assert_facts[idom];
+                        let mut inherited = Vec::with_capacity(
+                            parent_entry.len() + parent_asserts.len() + edges.len(),
+                        );
+                        inherited.extend_from_slice(parent_entry);
+                        inherited.extend_from_slice(parent_asserts);
+                        inherited
+                    }
+                    None => Vec::with_capacity(edges.len()),
+                };
+                list.extend_from_slice(edges);
+                self.entry_facts[block] = list;
+            }
+
+            if let Some(ref ne_by_edge_target) = ne_by_edge_target {
+                let edges = &ne_by_edge_target[block];
+                let mut ne_list = match idom {
+                    Some(idom) => {
+                        let parent_entry = &self.entry_ne_facts[idom];
+                        let parent_asserts = &self.block_assert_ne_facts[idom];
+                        let mut inherited = Vec::with_capacity(
+                            parent_entry.len() + parent_asserts.len() + edges.len(),
+                        );
+                        inherited.extend_from_slice(parent_entry);
+                        inherited.extend_from_slice(parent_asserts);
+                        inherited
+                    }
+                    None => Vec::with_capacity(edges.len()),
+                };
+                ne_list.extend_from_slice(edges);
+                self.entry_ne_facts[block] = ne_list;
+            }
         }
     }
 

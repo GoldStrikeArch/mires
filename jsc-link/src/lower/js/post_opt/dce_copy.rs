@@ -9,13 +9,15 @@ use mires_jsast::jsast::{
 };
 
 use super::super::ast_util::{
-    any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_mentions_ident,
-    has_unlabeled_switch_break, is_pure_math_callee, rt_shim_call, rt_shim_member,
-    scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
-    visit_local_writes_stmts, LocalWrite, TypedArrayKind,
+    any_local_expr_in_stmts, any_local_stmt, count_ident_reads_expr, count_ident_reads_stmts,
+    exact_u32, expr_has_side_effect, expr_mentions_ident, has_unlabeled_switch_break,
+    is_pure_math_callee, rt_shim_call, rt_shim_member, scan_local_rw_usage, subst_ident_stmts,
+    tally_ident_reads_stmts, visit_local_blocks_mut, visit_local_writes_stmts,
+    visit_local_writes_stmts_with, LocalWrite, TypedArrayKind, WriteScanMode,
 };
-use super::fold::{fold_stmt_list, is_guaranteed_int_expr, SimpleLit};
+use super::fold::{
+    fold_stmt_list_with_hint, is_guaranteed_int_expr, is_modular_int_typed_array_ctor, SimpleLit,
+};
 
 // =============================================================================================
 // Single-assign literal propagation & constant / switch folding
@@ -265,17 +267,61 @@ struct FoldPreScan {
     has_local_ident_slice: bool,
     has_if_else: bool,
     has_unwindow: bool,
+    has_int_typed_array_new: bool,
+    has_uninit_lit_assign: bool,
 }
 
-/// Zero-allocation single-pass presence scan gating `.slice()`, arrow-IIFE, and dead-`else`
-/// sub-passes in [`fold_constants_and_switches`].
-fn prescan_fold_targets(body: &[Stmt], local_names: &HashSet<String>) -> FoldPreScan {
+/// Zero-allocation single-pass presence scan gating `.slice()`, arrow-IIFE, dead-`else`,
+/// TypedArray store simplification, and single-assign literal propagation sub-passes in
+/// [`fold_constants_and_switches`].
+fn prescan_fold_targets(
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    uninit_locals: &HashSet<String>,
+) -> FoldPreScan {
     struct Scanner<'a> {
         local_names: &'a HashSet<String>,
+        uninit_locals: &'a HashSet<String>,
         in_arrow: bool,
         out: FoldPreScan,
     }
+    impl Scanner<'_> {
+        fn check_uninit_lit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                    if self.uninit_locals.contains(name) && is_simple_lit_expr(rhs) {
+                        self.out.has_uninit_lit_assign = true;
+                    }
+                }
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    for item in items {
+                        if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
+                            if self.uninit_locals.contains(name) && is_simple_lit_expr(rhs) {
+                                self.out.has_uninit_lit_assign = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     impl Visit for Scanner<'_> {
+        fn visit_stmts(&mut self, stmts: &[Stmt]) {
+            let last = stmts.len().saturating_sub(1);
+            for (i, stmt) in stmts.iter().enumerate() {
+                if i < last
+                    && !self.in_arrow
+                    && !self.out.has_uninit_lit_assign
+                    && !self.uninit_locals.is_empty()
+                {
+                    self.check_uninit_lit_stmt(stmt);
+                }
+                self.visit_stmt(stmt);
+            }
+        }
+
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if matches!(stmt, Stmt::FunctionDecl { .. }) {
                 return;
@@ -293,6 +339,18 @@ fn prescan_fold_targets(body: &[Stmt], local_names: &HashSet<String>) -> FoldPre
                     self.in_arrow = true;
                     jsast::walk_expr(self, expr);
                     self.in_arrow = prev;
+                }
+                Expr::New(callee, _) => {
+                    if !self.in_arrow
+                        && !self.out.has_int_typed_array_new
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Ident(id) if is_modular_int_typed_array_ctor(id)
+                        )
+                    {
+                        self.out.has_int_typed_array_new = true;
+                    }
+                    jsast::walk_expr(self, expr);
                 }
                 Expr::Call(callee, args) => {
                     if !self.in_arrow
@@ -340,6 +398,7 @@ fn prescan_fold_targets(body: &[Stmt], local_names: &HashSet<String>) -> FoldPre
 
     let mut scanner = Scanner {
         local_names,
+        uninit_locals,
         in_arrow: false,
         out: FoldPreScan::default(),
     };
@@ -353,7 +412,7 @@ pub(super) fn fold_constants_and_switches(
     local_names: &HashSet<String>,
 ) {
     for _ in 0..3 {
-        let pre = prescan_fold_targets(body, local_names);
+        let pre = prescan_fold_targets(body, local_names, uninit_locals);
         let strip_changed = if pre.has_any_zero_arg_slice || pre.has_arrow_iife {
             strip_redundant_read_array_slices(
                 body,
@@ -370,11 +429,11 @@ pub(super) fn fold_constants_and_switches(
         if !local_names.is_empty() && (pre.has_local_ident_slice || strip_changed) {
             changed |= elide_dead_source_slices(body, local_names);
         }
-        changed |= fold_stmt_list(body, local_names);
+        changed |= fold_stmt_list_with_hint(body, local_names, Some(pre.has_int_typed_array_new));
         if pre.has_if_else {
             changed |= strip_dead_else_in_stmts(body);
         }
-        if !uninit_locals.is_empty() {
+        if !uninit_locals.is_empty() && (pre.has_uninit_lit_assign || changed) {
             let lit_candidates = collect_prop_lit_candidates(body, uninit_locals);
             if !lit_candidates.is_empty() {
                 let rw = scan_local_rw_usage(body, Some(&lit_candidates));
@@ -1298,6 +1357,113 @@ fn visit_in_loop_blocks_mut(
     }
 }
 
+fn collect_unread_in_loop_pure_assigns(
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+) -> HashSet<String> {
+    fn scan_loop_cands<'a>(
+        stmts: &'a [Stmt],
+        in_loop: bool,
+        local_names: &HashSet<String>,
+        cands: &mut HashSet<&'a str>,
+    ) {
+        if in_loop {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                        if local_names.contains(name) && is_trivially_pure_rhs(rhs) {
+                            cands.insert(name.as_str());
+                        }
+                    }
+                    Stmt::ExprStmt(Expr::Seq(arms)) => {
+                        for arm in arms {
+                            if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
+                                if local_names.contains(name) && is_trivially_pure_rhs(rhs) {
+                                    cands.insert(name.as_str());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for stmt in stmts {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    scan_loop_cands(b, true, local_names, cands);
+                }
+                Stmt::If(_, tb, eb) => {
+                    scan_loop_cands(tb, in_loop, local_names, cands);
+                    if let Some(e) = eb {
+                        scan_loop_cands(e, in_loop, local_names, cands);
+                    }
+                }
+                Stmt::Block(b) => scan_loop_cands(b, in_loop, local_names, cands),
+                Stmt::Labeled(_, inner) => {
+                    scan_loop_cands(std::slice::from_ref(inner), in_loop, local_names, cands);
+                }
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        scan_loop_cands(c.body(), in_loop, local_names, cands);
+                    }
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    scan_loop_cands(body, in_loop, local_names, cands);
+                    scan_loop_cands(handler, in_loop, local_names, cands);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut unread: HashSet<&str> = HashSet::new();
+    scan_loop_cands(body, false, local_names, &mut unread);
+    if unread.is_empty() {
+        return HashSet::new();
+    }
+
+    struct ReadEliminator<'a, 'b> {
+        unread: &'a mut HashSet<&'b str>,
+    }
+    impl Visit for ReadEliminator<'_, '_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.unread.is_empty() {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.unread.is_empty() {
+                return;
+            }
+            match expr {
+                Expr::Ident(id) => {
+                    self.unread.remove(id.as_str());
+                }
+                Expr::Assign(lhs, rhs) => {
+                    jsast::walk_assign_target(self, lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        self.unread.remove(id.as_str());
+                    } else {
+                        jsast::walk_assign_target(self, lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    ReadEliminator {
+        unread: &mut unread,
+    }
+    .visit_stmts(body);
+    unread.into_iter().map(str::to_owned).collect()
+}
+
 /// Drops dead trivially-pure local assignments inside loops and propagates single-write
 /// local-to-local copies (`dst = src;`) across trailing statements where `src` is not rewritten.
 pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &HashSet<String>) {
@@ -1306,17 +1472,17 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
     }
     // Round 1-2: drop unread pure local assignments inside loops (including inside `Expr::Seq`).
     for _ in 0..2 {
-        let read_counts = tally_ident_reads_stmts(body);
+        let unread_locals = collect_unread_in_loop_pure_assigns(body, local_names);
+        if unread_locals.is_empty() {
+            break;
+        }
         let mut removed_any = false;
         visit_in_loop_blocks_mut(body, false, &mut |stmts| {
             let mut i = 0usize;
             while i < stmts.len() {
                 match &mut stmts[i] {
                     Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
-                        if local_names.contains(name)
-                            && read_counts.get(name).copied().unwrap_or(0) == 0
-                            && is_trivially_pure_rhs(rhs)
-                        {
+                        if unread_locals.contains(name) && is_trivially_pure_rhs(rhs) {
                             stmts.remove(i);
                             removed_any = true;
                             continue;
@@ -1326,10 +1492,7 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
                         let before = arms.len();
                         arms.retain(|arm| {
                             if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
-                                if local_names.contains(name)
-                                    && read_counts.get(name).copied().unwrap_or(0) == 0
-                                    && is_trivially_pure_rhs(rhs)
-                                {
+                                if unread_locals.contains(name) && is_trivially_pure_rhs(rhs) {
                                     return false;
                                 }
                             }
@@ -1411,21 +1574,26 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
                 continue;
             }
             let mut last_read_excl = i + 1;
+            let mut window_reads = 0usize;
             for j in i + 1..stmts.len() {
-                if count_ident_reads_stmts(&stmts[j..=j], &dst) > 0 {
+                let r = count_ident_reads_stmts(&stmts[j..=j], &dst);
+                if r > 0 {
                     last_read_excl = j + 1;
+                    window_reads += r;
                 }
             }
             let window = &stmts[i + 1..last_read_excl];
-            if count_ident_reads_stmts(window, &dst) != total_reads
-                || stmts_have_nested_closure(window)
-            {
+            if window_reads != total_reads || stmts_have_nested_closure(window) {
                 i += 1;
                 continue;
             }
-            let mut src_written = HashSet::new();
-            collect_written_idents_stmts(window, &mut src_written);
-            if src_written.contains(&src) {
+            let mut src_written = false;
+            visit_local_writes_stmts_with(window, WriteScanMode::ALL, |name, _kind, ctx| {
+                if ctx.scope.targets_outer() && name == src {
+                    src_written = true;
+                }
+            });
+            if src_written {
                 i += 1;
                 continue;
             }

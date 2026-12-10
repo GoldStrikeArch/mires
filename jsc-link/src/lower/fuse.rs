@@ -27,7 +27,7 @@
     reason = "planner exposes query methods consumed by tests and downstream lowering"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_marker_abi::host::HostIntrinsic;
@@ -148,10 +148,10 @@ fn op_purity_with_interns(kind: &OpKind, interns: &Interns) -> Purity {
 enum UseSite {
     /// Unconditional operand of the op at `index` in `block.all_ops()` (plain ops, or the
     /// protected op of an `RTerm::Invoke` at `plain_ops.len()`).
-    Op(usize),
+    Op(u32),
     /// Operand of an `OpKind::Assert` message at `index`, evaluated only when the assertion fails:
     /// nothing may be moved into it.
-    AssertMsg(usize),
+    AssertMsg(u32),
     /// Direct terminator operand (`Switch::scrut`, `Return(Some(v))`, `Throw(Some(v))`).
     Terminator,
     /// Block-argument copy on the outgoing CFG edge to `target` (runs after the terminator's
@@ -163,7 +163,7 @@ impl UseSite {
     /// Returns the op index when this use sits inside an op (either plain or assert-message).
     const fn op_index(self) -> Option<usize> {
         match self {
-            Self::Op(index) | Self::AssertMsg(index) => Some(index),
+            Self::Op(index) | Self::AssertMsg(index) => Some(index as usize),
             Self::Terminator | Self::EdgeCopy(_) => None,
         }
     }
@@ -172,7 +172,7 @@ impl UseSite {
     /// use site.
     fn plain_ops_end(self, plain_len: usize) -> usize {
         match self {
-            Self::Op(index) | Self::AssertMsg(index) => index.min(plain_len),
+            Self::Op(index) | Self::AssertMsg(index) => (index as usize).min(plain_len),
             Self::Terminator | Self::EdgeCopy(_) => plain_len,
         }
     }
@@ -185,11 +185,241 @@ struct Use {
     site: UseSite,
 }
 
+/// Inline small-vector storage for a value's use list (most SSA values have 0 or 1 use).
+#[derive(Clone, Default)]
+enum ValueUses {
+    #[default]
+    Zero,
+    One(Use),
+    Many(Vec<Use>),
+}
+
+impl ValueUses {
+    #[inline]
+    fn push(&mut self, use_: Use) {
+        match self {
+            Self::Zero => *self = Self::One(use_),
+            Self::One(first) => *self = Self::Many(vec![*first, use_]),
+            Self::Many(list) => list.push(use_),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Use] {
+        match self {
+            Self::Zero => &[],
+            Self::One(u) => std::slice::from_ref(u),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Zero)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::One(_) => 1,
+            Self::Many(list) => list.len(),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, Use> {
+        self.as_slice().iter()
+    }
+}
+
+/// Inline small-vector storage for a block's unique predecessor list (most blocks have 0-2 preds).
+#[derive(Clone, Default)]
+enum PredList {
+    #[default]
+    Zero,
+    One(RBlockId),
+    Two([RBlockId; 2]),
+    Many(Vec<RBlockId>),
+}
+
+impl PredList {
+    #[inline]
+    fn push_unique(&mut self, pred: RBlockId) {
+        match self {
+            Self::Zero => *self = Self::One(pred),
+            Self::One(a) => {
+                if *a != pred {
+                    *self = Self::Two([*a, pred]);
+                }
+            }
+            Self::Two([a, b]) => {
+                if *a != pred && *b != pred {
+                    *self = Self::Many(vec![*a, *b, pred]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&pred) {
+                    list.push(pred);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RBlockId] {
+        match self {
+            Self::Zero => &[],
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Zero)
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, RBlockId> {
+        self.as_slice().iter()
+    }
+}
+
+/// Inline small-set storage for non-inline values read by a pending edge copy.
+enum SmallReadSet {
+    Empty,
+    One(ValueId),
+    Small(Vec<ValueId>),
+    Large(HashSet<ValueId>),
+}
+
+impl SmallReadSet {
+    #[inline]
+    fn insert(&mut self, v: ValueId) {
+        match self {
+            Self::Empty => *self = Self::One(v),
+            Self::One(first) => {
+                if *first != v {
+                    *self = Self::Small(vec![*first, v]);
+                }
+            }
+            Self::Small(list) => {
+                if !list.contains(&v) {
+                    if list.len() >= 16 {
+                        let mut set: HashSet<ValueId> = list.drain(..).collect();
+                        set.insert(v);
+                        *self = Self::Large(set);
+                    } else {
+                        list.push(v);
+                    }
+                }
+            }
+            Self::Large(set) => {
+                set.insert(v);
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, v: ValueId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(first) => *first == v,
+            Self::Small(list) => list.contains(&v),
+            Self::Large(set) => set.contains(&v),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, v: ValueId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(first) => {
+                if *first == v {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Small(list) => {
+                if let Some(pos) = list.iter().position(|&x| x == v) {
+                    list.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Large(set) => set.remove(&v),
+        }
+    }
+}
+
 /// Where a value is defined.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Def {
     Param(RBlockId),
-    Op(RBlockId, usize),
+    Op(RBlockId, u32),
+}
+
+/// Indexed successor lookup on an `RTerm` in exact [`RTerm::for_each_succ`] order, avoiding any
+/// per-block `Vec` allocation during RPO traversal.
+#[inline]
+fn term_succ_at(term: &RTerm, idx: usize) -> Option<RBlockId> {
+    match term {
+        RTerm::Goto(target) => (idx == 0).then_some(target.block),
+        RTerm::Invoke { normal, unwind, .. } => match idx {
+            0 => Some(normal.block),
+            1 => Some(unwind.block),
+            _ => None,
+        },
+        RTerm::Switch { cases, default, .. } => {
+            if idx < cases.len() {
+                Some(cases[idx].target.block)
+            } else if idx == cases.len() {
+                Some(default.block)
+            } else {
+                None
+            }
+        }
+        RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => None,
+    }
+}
+
+/// Computes the exact reverse postorder matching [`Dominators::of`] without constructing
+/// per-block successor/predecessor vectors or running iterative dominator refinement.
+fn compute_rpo(func: &Func) -> Vec<RBlockId> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![RBlockId(0)];
+    }
+    let mut visited = vec![false; n];
+    let mut rpo = Vec::with_capacity(n);
+    let mut stack: Vec<(RBlockId, usize)> = Vec::with_capacity(n.min(64));
+    visited[0] = true;
+    stack.push((RBlockId(0), 0));
+    while let Some((block, next)) = stack.last_mut() {
+        let b = *block;
+        let idx = *next;
+        if let Some(successor) = term_succ_at(&func.blocks[b].term, idx) {
+            *next = idx + 1;
+            let s_idx = successor.0 as usize;
+            if s_idx < n && !visited[s_idx] {
+                visited[s_idx] = true;
+                stack.push((successor, 0));
+            }
+        } else {
+            rpo.push(b);
+            stack.pop();
+        }
+    }
+    rpo.reverse();
+    rpo
 }
 
 /// Computes the plan of `func`.
@@ -204,28 +434,107 @@ pub fn plan(
     opts: &Opts,
 ) -> Plan {
     let mut planner = Planner::new(func, origins, table, interns, opts);
-    planner.collect_uses();
     // Materialize operands before the protected operation. Fusion must not move
     // an earlier effect or property read inside a different exception boundary.
-    let has_invoke = func.has_invoke();
-    if !has_invoke {
-        let doms = Dominators::of(func);
-        planner.decide_inline(&doms);
-        planner.physicalize_slices(&doms);
+    if !planner.has_invoke {
+        let rpo = compute_rpo(func);
+        planner.decide_inline(&rpo);
+        if planner.has_edge_args && planner.has_potential_slice_param() {
+            let doms = Dominators::of(func);
+            planner.physicalize_slices(&doms);
+        }
     } else {
         planner.inline_adjacent_place_views();
         if opts.is_optimized() {
-            let doms = Dominators::of(func);
-            planner.decide_inline(&doms);
+            let rpo = compute_rpo(func);
+            planner.decide_inline(&rpo);
         }
     }
-    planner.pin_host_environments();
-    planner.plan.fresh_allocs = fresh_cell_allocs(func, table);
+    if planner.has_host_call {
+        planner.pin_host_environments();
+    }
+    if !func.cells.is_empty() && planner.has_cell_alloc {
+        planner.plan.fresh_allocs = fresh_cell_allocs(func, table);
+    }
     planner.name();
-    planner.copies();
+    if planner.has_edge_args {
+        planner.copies();
+    }
     planner.name_invokes();
-    planner.scrutinees();
+    if planner.has_switch {
+        planner.scrutinees();
+    }
     planner.finish()
+}
+
+/// Fast O(1) lookup from `OriginId` to the first MIR local index sharing that origin.
+enum OriginLocalLookup {
+    Linear,
+    Empty,
+    Dense(Vec<u32>),
+    Sparse(HashMap<OriginId, usize>),
+}
+
+/// Parses exact `format!("_{index}")` spellings (`"_0"`, `"_1"`, ..., rejecting leading zeros
+/// like `"_01"`), matching the numbered MIR-local reservation table without allocating strings.
+fn parse_underscore_index(name: &str) -> Option<usize> {
+    let bytes = name.strip_prefix('_')?.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut val = 0usize;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn format_usize_digits(buf: &mut [u8; 20], mut n: usize) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII decimal digits")
+}
+
+fn prefixed_usize(prefix: &str, n: usize) -> String {
+    let mut buf = [0u8; 20];
+    let digits = format_usize_digits(&mut buf, n);
+    let mut s = String::with_capacity(prefix.len() + digits.len());
+    s.push_str(prefix);
+    s.push_str(digits);
+    s
+}
+
+fn suffixed_u32(base: &str, n: u32) -> String {
+    let mut buf = [0u8; 20];
+    let digits = format_usize_digits(&mut buf, n as usize);
+    let mut s = String::with_capacity(base.len() + 1 + digits.len());
+    s.push_str(base);
+    s.push('$');
+    s.push_str(digits);
+    s
+}
+
+fn prefixed_local_suffixed(local: usize, suffix: u32) -> String {
+    let mut buf1 = [0u8; 20];
+    let mut buf2 = [0u8; 20];
+    let d1 = format_usize_digits(&mut buf1, local);
+    let d2 = format_usize_digits(&mut buf2, suffix as usize);
+    let mut s = String::with_capacity(1 + d1.len() + 1 + d2.len());
+    s.push('_');
+    s.push_str(d1);
+    s.push('$');
+    s.push_str(d2);
+    s
 }
 
 struct Planner<'a> {
@@ -234,25 +543,48 @@ struct Planner<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     opts: &'a Opts,
+    /// Cached feature flags collected during the single initial scan.
+    has_invoke: bool,
+    has_host_call: bool,
+    has_extern_host: bool,
+    has_edge_args: bool,
+    has_switch: bool,
+    has_cell_alloc: bool,
+    /// `(result, base)` pairs for `OpKind::Discriminant(base)` ops with a result.
+    discriminants: Vec<(ValueId, ValueId)>,
     defs: Vec<Option<Def>>,
-    uses: Vec<Vec<Use>>,
+    uses: Vec<ValueUses>,
     /// The predecessors of each block, in block order.
-    preds: Vec<Vec<RBlockId>>,
+    preds: Vec<PredList>,
     /// The effective purity of each op result (own class joined with its inline operands').
     purity: Vec<Option<Purity>>,
-    /// O(1) mirror of `plan.inline` indexed by `ValueId`.
+    /// O(1) mirror of `plan.inline` indexed by `ValueId` (materialized into `plan.inline` once in
+    /// `finish`).
     inline_bits: Vec<bool>,
-    /// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` queries.
+    /// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` queries (allocated
+    /// lazily on first non-adjacent commutativity check).
     bound_stamp: Vec<u32>,
     bound_val: Vec<Purity>,
     bound_epoch: u32,
+    /// Memoized multi-mention check for `OpKind::Copy` cloning by result `TypeId`.
+    copy_multi_mention: HashMap<TypeId, bool>,
     plan: Plan,
-    /// The names taken so far.
-    taken: BTreeSet<String>,
+    /// Lookup-only set of names taken so far (excluding the virtual `_0.._L` range and
+    /// `CALLER_LOCATION_NAME`).
+    taken: HashSet<String>,
+    /// Next `$n` suffix to try per colliding base name in [`Self::unique`].
+    next_suffix: HashMap<String, u32>,
     /// Whether every interned string counts as taken too (set by [`Planner::name_invokes`]).
     reserve_interns: bool,
-    /// The `_N` spellings reserved for the first value of each MIR local.
-    reserved_numbers: BTreeSet<String>,
+    /// Whether any `plan.globals` entry starts with `_[0-9]` or `$`.
+    globals_have_underscore_digit: bool,
+    globals_have_dollar: bool,
+    /// Virtual reservation for `_0.._L` MIR local spellings: `0` means bare `_index` is still
+    /// available; `k >= 1` means the next suffix `_index$k` to assign (used directly without
+    /// touching `taken` whenever `!globals_have_underscore_digit && !reserve_interns`).
+    reserved_local_next: Vec<u32>,
+    /// Fast `OriginId -> first MIR local index` table built once in [`Planner::name`].
+    origin_to_local: OriginLocalLookup,
 }
 
 impl<'a> Planner<'a> {
@@ -264,77 +596,83 @@ impl<'a> Planner<'a> {
         opts: &'a Opts,
     ) -> Self {
         let n = func.values.len();
-        Planner {
-            func,
-            origins,
-            table,
-            interns,
-            opts,
-            defs: vec![None; n],
-            uses: vec![Vec::new(); n],
-            preds: {
-                let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); func.blocks.len()];
-                for (block_id, block) in func.blocks.iter_enumerated() {
-                    for successor in block.term.successors() {
-                        if let Some(list) = preds.get_mut(successor.0 as usize) {
-                            if !list.contains(&block_id) {
-                                list.push(block_id);
-                            }
-                        }
-                    }
-                }
-                preds
-            },
-            purity: vec![None; n],
-            inline_bits: vec![false; n],
-            bound_stamp: vec![0; n],
-            bound_val: vec![Purity::Const; n],
-            bound_epoch: 0,
-            plan: Plan::default(),
-            taken: BTreeSet::new(),
-            reserve_interns: false,
-            reserved_numbers: BTreeSet::new(),
-        }
-    }
+        let mut has_invoke = false;
+        let mut has_host_call = false;
+        let mut has_extern_host = false;
+        let mut has_edge_args = false;
+        let mut has_switch = false;
+        let mut has_cell_alloc = false;
+        let mut discriminants = Vec::new();
+        let mut defs: Vec<Option<Def>> = vec![None; n];
+        let mut uses: Vec<ValueUses> = vec![ValueUses::Zero; n];
+        let mut preds: Vec<PredList> = vec![PredList::Zero; func.blocks.len()];
 
-    // -- uses ---------------------------------------------------------------------------------
-
-    fn add_use(&mut self, v: ValueId, use_: Use) {
-        if let Some(uses) = self.uses.get_mut(v.0 as usize) {
-            uses.push(use_);
-        }
-    }
-
-    fn collect_uses(&mut self) {
-        for (block_id, block) in self.func.blocks.iter_enumerated() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for param in &block.params {
-                if let Some(slot) = self.defs.get_mut(param.0 as usize) {
+                if let Some(slot) = defs.get_mut(param.0 as usize) {
                     *slot = Some(Def::Param(block_id));
                 }
             }
             for (index, op) in block.all_ops().enumerate() {
+                let idx_u32 = index as u32;
                 if let Some(result) = op.result {
-                    if let Some(slot) = self.defs.get_mut(result.0 as usize) {
-                        *slot = Some(Def::Op(block_id, index));
+                    if let Some(slot) = defs.get_mut(result.0 as usize) {
+                        *slot = Some(Def::Op(block_id, idx_u32));
                     }
                 }
                 let plain = Use {
                     block: block_id,
-                    site: UseSite::Op(index),
+                    site: UseSite::Op(idx_u32),
                 };
                 match &op.kind {
                     OpKind::Assert { cond, msg, .. } => {
                         // The condition is evaluated unconditionally; the message operands only
                         // when the assertion fails.
-                        self.add_use(*cond, plain);
+                        if let Some(slot) = uses.get_mut(cond.0 as usize) {
+                            slot.push(plain);
+                        }
                         let conditional = Use {
                             block: block_id,
-                            site: UseSite::AssertMsg(index),
+                            site: UseSite::AssertMsg(idx_u32),
                         };
-                        msg.for_each_use(|v| self.add_use(v, conditional));
+                        msg.for_each_use(|v| {
+                            if let Some(slot) = uses.get_mut(v.0 as usize) {
+                                slot.push(conditional);
+                            }
+                        });
                     }
                     kind => {
-                        kind.for_each_use(|v| self.add_use(v, plain));
+                        match kind {
+                            OpKind::Call {
+                                semantic: CallSemantic::Host(payload),
+                                ..
+                            } => {
+                                has_host_call = true;
+                                if matches!(payload, HostPayload::Extern(_)) {
+                                    has_extern_host = true;
+                                }
+                            }
+                            OpKind::Host {
+                                payload: HostPayload::Extern(_),
+                                ..
+                            } => {
+                                has_extern_host = true;
+                            }
+                            OpKind::CellAlloc(_) => {
+                                has_cell_alloc = true;
+                            }
+                            OpKind::Discriminant(base) => {
+                                if let Some(result) = op.result {
+                                    discriminants.push((result, *base));
+                                }
+                            }
+                            _ => {}
+                        }
+                        kind.for_each_use(|v| {
+                            if let Some(slot) = uses.get_mut(v.0 as usize) {
+                                slot.push(plain);
+                            }
+                        });
                     }
                 }
             }
@@ -344,14 +682,20 @@ impl<'a> Planner<'a> {
             };
             match &block.term {
                 RTerm::Goto(target) => {
-                    for v in &target.args {
-                        self.add_use(
-                            *v,
-                            Use {
-                                block: block_id,
-                                site: UseSite::EdgeCopy(target.block),
-                            },
-                        );
+                    if let Some(list) = preds.get_mut(target.block.0 as usize) {
+                        list.push_unique(block_id);
+                    }
+                    if !target.args.is_empty() {
+                        has_edge_args = true;
+                        let edge_use = Use {
+                            block: block_id,
+                            site: UseSite::EdgeCopy(target.block),
+                        };
+                        for v in &target.args {
+                            if let Some(slot) = uses.get_mut(v.0 as usize) {
+                                slot.push(edge_use);
+                            }
+                        }
                     }
                 }
                 RTerm::Switch {
@@ -360,51 +704,147 @@ impl<'a> Planner<'a> {
                     default,
                     ..
                 } => {
-                    self.add_use(*scrut, terminator);
-                    let mut edges: Vec<(RBlockId, &[ValueId])> = cases
-                        .iter()
-                        .map(|case| (case.target.block, case.target.args.as_slice()))
-                        .collect();
-                    edges.push((default.block, default.args.as_slice()));
-                    let mut seen = BTreeSet::new();
-                    for (target, args) in edges {
-                        // The same target from several cases carries the same arguments: one
-                        // copy run, one use.
-                        if !seen.insert(target) {
-                            continue;
+                    has_switch = true;
+                    if let Some(slot) = uses.get_mut(scrut.0 as usize) {
+                        slot.push(terminator);
+                    }
+                    let mut any_args = !default.args.is_empty();
+                    for case in cases {
+                        if let Some(list) = preds.get_mut(case.target.block.0 as usize) {
+                            list.push_unique(block_id);
                         }
-                        for v in args {
-                            self.add_use(
-                                *v,
-                                Use {
-                                    block: block_id,
-                                    site: UseSite::EdgeCopy(target),
-                                },
-                            );
+                        if !case.target.args.is_empty() {
+                            any_args = true;
+                        }
+                    }
+                    if let Some(list) = preds.get_mut(default.block.0 as usize) {
+                        list.push_unique(block_id);
+                    }
+                    if any_args {
+                        has_edge_args = true;
+                        let mut seen_small: Vec<RBlockId> = Vec::new();
+                        let mut seen_large: Option<HashSet<RBlockId>> = None;
+                        for (target, args) in cases
+                            .iter()
+                            .map(|case| (case.target.block, case.target.args.as_slice()))
+                            .chain(std::iter::once((default.block, default.args.as_slice())))
+                        {
+                            // The same target from several cases carries the same arguments: one
+                            // copy run, one use.
+                            let is_new = if let Some(ref mut set) = seen_large {
+                                set.insert(target)
+                            } else if seen_small.contains(&target) {
+                                false
+                            } else if seen_small.len() >= 16 {
+                                let mut set: HashSet<RBlockId> = seen_small.drain(..).collect();
+                                let inserted = set.insert(target);
+                                seen_large = Some(set);
+                                inserted
+                            } else {
+                                seen_small.push(target);
+                                true
+                            };
+                            if !is_new {
+                                continue;
+                            }
+                            let edge_use = Use {
+                                block: block_id,
+                                site: UseSite::EdgeCopy(target),
+                            };
+                            for v in args {
+                                if let Some(slot) = uses.get_mut(v.0 as usize) {
+                                    slot.push(edge_use);
+                                }
+                            }
                         }
                     }
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
+                    has_invoke = true;
                     for edge in [normal, unwind] {
-                        for v in &edge.args {
-                            self.add_use(
-                                *v,
-                                Use {
-                                    block: block_id,
-                                    site: UseSite::EdgeCopy(edge.block),
-                                },
-                            );
+                        if let Some(list) = preds.get_mut(edge.block.0 as usize) {
+                            list.push_unique(block_id);
+                        }
+                        if !edge.args.is_empty() {
+                            has_edge_args = true;
+                            let edge_use = Use {
+                                block: block_id,
+                                site: UseSite::EdgeCopy(edge.block),
+                            };
+                            for v in &edge.args {
+                                if let Some(slot) = uses.get_mut(v.0 as usize) {
+                                    slot.push(edge_use);
+                                }
+                            }
                         }
                     }
                 }
                 RTerm::Return(v) | RTerm::Throw(v) => {
                     if let Some(v) = v {
-                        self.add_use(*v, terminator);
+                        if let Some(slot) = uses.get_mut(v.0 as usize) {
+                            slot.push(terminator);
+                        }
                     }
                 }
                 RTerm::Unreachable => {}
             }
         }
+
+        Planner {
+            func,
+            origins,
+            table,
+            interns,
+            opts,
+            has_invoke,
+            has_host_call,
+            has_extern_host,
+            has_edge_args,
+            has_switch,
+            has_cell_alloc,
+            discriminants,
+            defs,
+            uses,
+            preds,
+            purity: vec![None; n],
+            inline_bits: vec![false; n],
+            bound_stamp: Vec::new(),
+            bound_val: Vec::new(),
+            bound_epoch: 0,
+            copy_multi_mention: HashMap::new(),
+            plan: Plan::default(),
+            taken: HashSet::new(),
+            next_suffix: HashMap::new(),
+            reserve_interns: false,
+            globals_have_underscore_digit: false,
+            globals_have_dollar: false,
+            reserved_local_next: Vec::new(),
+            origin_to_local: OriginLocalLookup::Linear,
+        }
+    }
+
+    #[inline]
+    fn is_slice_value(&self, v: ValueId) -> bool {
+        self.func.ty(v).is_some_and(|ty| {
+            self.table.pointer_form(ty) == Some(PointerForm::FatSlice)
+                || matches!(
+                    self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(_))
+                )
+        })
+    }
+
+    /// Cheap pre-check before computing [`Dominators::of`] for [`Self::physicalize_slices`].
+    fn has_potential_slice_param(&self) -> bool {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
+            if block.params.is_empty() || self.preds[block_id.0 as usize].is_empty() {
+                continue;
+            }
+            if block.params.iter().any(|&param| self.is_slice_value(param)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Selects fat-slice values that can stay as three scalar JavaScript lanes.
@@ -416,82 +856,95 @@ impl<'a> Planner<'a> {
     /// block edges, so a record is rebuilt at a real boundary, never by accident in the middle of
     /// a physical chain.
     fn physicalize_slices(&mut self, doms: &Dominators) {
-        let is_slice = |v: ValueId| {
-            self.func.ty(v).is_some_and(|ty| {
-                self.table.pointer_form(ty) == Some(PointerForm::FatSlice)
-                    || matches!(
-                        self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
-                        Some(TypeKind::Slice(_))
-                    )
-            })
-        };
+        let n_vals = self.func.values.len();
+        let n_blocks = self.func.blocks.len();
         // Only loop-carried slices are selected. Scalarizing every short-lived local slice is
         // allocation-neutral and usually byte-negative; a back edge is where the same record
         // would otherwise be rebuilt once per iteration.
-        let mut candidates = BTreeSet::new();
+        let mut cand_bits = vec![false; n_vals];
+        let mut cand_count = 0usize;
         let mut work = Vec::new();
-        let mut headers = BTreeSet::new();
+        let mut headers = Vec::new();
+        let mut loop_block_bits = vec![false; n_blocks];
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            for (position, param) in block.params.iter().enumerate() {
-                if !is_slice(*param) {
+            if block.params.is_empty() || self.preds[block_id.0 as usize].is_empty() {
+                continue;
+            }
+            for (position, &param) in block.params.iter().enumerate() {
+                if !self.is_slice_value(param) {
                     continue;
                 }
-                let carried = self.preds[block_id.0 as usize].iter().any(|&pred_id| {
-                    doms.dominates(block_id, pred_id)
-                        && self.func.blocks[pred_id].term.edges().into_iter().any(
-                            |(target, args)| {
-                                target == block_id
-                                    && args.get(position).is_some_and(|arg| *arg != *param)
-                            },
-                        )
-                });
-                if carried && candidates.insert(*param) {
-                    headers.insert(block_id);
-                    work.push(*param);
+                let mut carried = false;
+                for &pred_id in self.preds[block_id.0 as usize].as_slice() {
+                    if !doms.dominates(block_id, pred_id) {
+                        continue;
+                    }
+                    self.func.blocks[pred_id].term.for_each_target(|target| {
+                        if target.block == block_id
+                            && target.args.get(position).is_some_and(|arg| *arg != param)
+                        {
+                            carried = true;
+                        }
+                    });
+                    if carried {
+                        break;
+                    }
+                }
+                let p_idx = param.0 as usize;
+                if carried && !cand_bits[p_idx] {
+                    cand_bits[p_idx] = true;
+                    cand_count += 1;
+                    if !loop_block_bits[block_id.0 as usize] {
+                        loop_block_bits[block_id.0 as usize] = true;
+                        headers.push(block_id);
+                    }
+                    work.push(param);
                 }
             }
         }
-        let mut loop_blocks = headers.clone();
+        if cand_count == 0 {
+            return;
+        }
         let mut loop_work = Vec::new();
         for &header in &headers {
-            for &pred in &self.preds[header.0 as usize] {
+            for &pred in self.preds[header.0 as usize].as_slice() {
                 if doms.dominates(header, pred) {
                     loop_work.push((header, pred));
                 }
             }
         }
-        let mut seen_loop_blocks = BTreeSet::new();
+        let mut seen_loop_blocks: HashSet<(RBlockId, RBlockId)> = HashSet::new();
         while let Some((header, block)) = loop_work.pop() {
             if !doms.dominates(header, block) || !seen_loop_blocks.insert((header, block)) {
                 continue;
             }
-            loop_blocks.insert(block);
-            loop_work.extend(
-                self.preds[block.0 as usize]
-                    .iter()
-                    .copied()
-                    .map(|pred| (header, pred)),
-            );
+            loop_block_bits[block.0 as usize] = true;
+            for &pred in self.preds[block.0 as usize].as_slice() {
+                loop_work.push((header, pred));
+            }
         }
         // A short-lived slice created inside the natural loop is just as hot as its carried
         // remainder. Start it physical too; the legality closure below drops any real escape.
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            if !loop_blocks.contains(&block_id) {
+            if !loop_block_bits[block_id.0 as usize] {
                 continue;
             }
             for op in block.all_ops() {
                 let Some(result) = op
                     .result
-                    .filter(|result| is_slice(*result))
+                    .filter(|result| self.is_slice_value(*result))
                     .filter(|result| !self.uses[result.0 as usize].is_empty())
                 else {
                     continue;
                 };
+                let r_idx = result.0 as usize;
                 if !matches!(
                     op.kind,
                     OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-                ) && candidates.insert(result)
+                ) && !cand_bits[r_idx]
                 {
+                    cand_bits[r_idx] = true;
+                    cand_count += 1;
                     work.push(result);
                 }
             }
@@ -500,33 +953,39 @@ impl<'a> Planner<'a> {
         // carried value. The preheader's initial value is decomposed once on its incoming edge.
         let related_source = |kind: &OpKind| match kind {
             OpKind::Copy(source) | OpKind::Move(source) | OpKind::Deref(source) => Some(*source),
-            OpKind::SliceView { ptr, .. } if is_slice(*ptr) => Some(*ptr),
+            OpKind::SliceView { ptr, .. } if self.is_slice_value(*ptr) => Some(*ptr),
             _ => None,
         };
         while let Some(value) = work.pop() {
-            for use_ in &self.uses[value.0 as usize] {
+            for use_ in self.uses[value.0 as usize].as_slice() {
                 let block = &self.func.blocks[use_.block];
                 match use_.site {
                     UseSite::EdgeCopy(target) => {
-                        for (edge_target, args) in block.term.edges() {
-                            if edge_target != target {
-                                continue;
+                        block.term.for_each_target(|edge| {
+                            if edge.block != target {
+                                return;
                             }
-                            for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
-                                if *arg == value && is_slice(*param) && candidates.insert(*param) {
-                                    work.push(*param);
+                            for (&param, &arg) in
+                                self.func.blocks[target].params.iter().zip(&edge.args)
+                            {
+                                let p_idx = param.0 as usize;
+                                if arg == value && !cand_bits[p_idx] && self.is_slice_value(param) {
+                                    cand_bits[p_idx] = true;
+                                    cand_count += 1;
+                                    work.push(param);
                                 }
                             }
-                        }
+                        });
                     }
                     UseSite::Op(pos) | UseSite::AssertMsg(pos)
-                        if loop_blocks.contains(&use_.block) =>
+                        if loop_block_bits[use_.block.0 as usize] =>
                     {
-                        if let Some(op) = block.op(pos) {
-                            if let Some(result) = op.result.filter(|result| is_slice(*result)) {
-                                if related_source(&op.kind) == Some(value)
-                                    && candidates.insert(result)
-                                {
+                        if let Some(op) = block.op(pos as usize) {
+                            if let Some(result) = op.result.filter(|r| self.is_slice_value(*r)) {
+                                let r_idx = result.0 as usize;
+                                if !cand_bits[r_idx] && related_source(&op.kind) == Some(value) {
+                                    cand_bits[r_idx] = true;
+                                    cand_count += 1;
                                     work.push(result);
                                 }
                             }
@@ -536,11 +995,14 @@ impl<'a> Planner<'a> {
                 }
             }
             match self.defs[value.0 as usize] {
-                Some(Def::Op(def_block, def_index)) if loop_blocks.contains(&def_block) => {
-                    if let Some(op) = self.func.blocks[def_block].op(def_index) {
-                        if is_slice(value) {
+                Some(Def::Op(def_block, def_index)) if loop_block_bits[def_block.0 as usize] => {
+                    if let Some(op) = self.func.blocks[def_block].op(def_index as usize) {
+                        if self.is_slice_value(value) {
                             if let Some(source) = related_source(&op.kind) {
-                                if candidates.insert(source) {
+                                let s_idx = source.0 as usize;
+                                if !cand_bits[s_idx] {
+                                    cand_bits[s_idx] = true;
+                                    cand_count += 1;
                                     work.push(source);
                                 }
                             }
@@ -550,19 +1012,22 @@ impl<'a> Planner<'a> {
                 Some(Def::Param(target)) => {
                     let params = &self.func.blocks[target].params;
                     if let Some(position) = params.iter().position(|param| *param == value) {
-                        for &pred_id in &self.preds[target.0 as usize] {
+                        for &pred_id in self.preds[target.0 as usize].as_slice() {
                             if !doms.dominates(target, pred_id) {
                                 continue;
                             }
-                            for (edge_target, args) in self.func.blocks[pred_id].term.edges() {
-                                if edge_target == target {
-                                    if let Some(&arg) = args.get(position) {
-                                        if is_slice(arg) && candidates.insert(arg) {
+                            self.func.blocks[pred_id].term.for_each_target(|edge| {
+                                if edge.block == target {
+                                    if let Some(&arg) = edge.args.get(position) {
+                                        let a_idx = arg.0 as usize;
+                                        if !cand_bits[a_idx] && self.is_slice_value(arg) {
+                                            cand_bits[a_idx] = true;
+                                            cand_count += 1;
                                             work.push(arg);
                                         }
                                     }
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -570,47 +1035,68 @@ impl<'a> Planner<'a> {
             }
         }
 
+        self.prune_and_finalize_physical_slices(doms, cand_bits, cand_count);
+    }
+
+    fn prune_and_finalize_physical_slices(
+        &mut self,
+        doms: &Dominators,
+        mut cand_bits: Vec<bool>,
+        mut cand_count: usize,
+    ) {
+        let mut refused: Vec<ValueId> = Vec::new();
         loop {
-            let before = candidates.clone();
-            let mut refused = BTreeSet::new();
+            refused.clear();
             for (block_id, block) in self.func.blocks.iter_enumerated() {
                 for op in block.all_ops() {
                     op.kind.for_each_use(|used| {
-                        if candidates.contains(&used)
-                            && !slice_use_allowed(&op.kind, used, op.result, &candidates)
+                        if cand_bits[used.0 as usize]
+                            && !slice_use_allowed(&op.kind, used, op.result, &cand_bits)
                         {
-                            refused.insert(used);
+                            refused.push(used);
                         }
                     });
                 }
-                for (target, args) in block.term.edges() {
-                    for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
+                block.term.for_each_target(|edge| {
+                    let target = edge.block;
+                    for (&param, &arg) in self.func.blocks[target].params.iter().zip(&edge.args) {
                         // A physical value flowing out to a canonical parameter is a real escape
                         // and is materialized on the edge. A physical parameter may receive a
                         // canonical preheader value, which is decomposed once there.
-                        if candidates.contains(param) && !candidates.contains(arg) {
-                            let back_edge = doms.dominates(target, block_id);
-                            if back_edge {
-                                refused.insert(*param);
-                            }
+                        if cand_bits[param.0 as usize]
+                            && !cand_bits[arg.0 as usize]
+                            && doms.dominates(target, block_id)
+                        {
+                            refused.push(param);
                         }
                     }
-                }
+                });
                 match &block.term {
                     RTerm::Switch { scrut, .. }
                     | RTerm::Return(Some(scrut))
                     | RTerm::Throw(Some(scrut))
-                        if candidates.contains(scrut) =>
+                        if cand_bits[scrut.0 as usize] =>
                     {
-                        refused.insert(*scrut);
+                        refused.push(*scrut);
                     }
                     _ => {}
                 }
             }
-            candidates.retain(|value| !refused.contains(value));
-            if candidates == before {
+            let mut removed_any = false;
+            for v in &refused {
+                let idx = v.0 as usize;
+                if cand_bits[idx] {
+                    cand_bits[idx] = false;
+                    cand_count -= 1;
+                    removed_any = true;
+                }
+            }
+            if !removed_any || cand_count == 0 {
                 break;
             }
+        }
+        if cand_count == 0 {
+            return;
         }
         // A slice-to-element cast is the common bridge from a loop-carried fat slice to indexed
         // loads. Keep that compiler-internal thin pointer in two lanes when every use only walks
@@ -627,7 +1113,7 @@ impl<'a> Planner<'a> {
                     continue;
                 };
                 let Some(result) = op.result else { continue };
-                if !candidates.contains(v)
+                if !cand_bits[v.0 as usize]
                     || self
                         .table
                         .pointer_form(self.func.ty(result).unwrap_or(TypeId(0)))
@@ -646,8 +1132,16 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        for value in candidates.iter().chain(&slots) {
-            self.plan.inline.remove(value);
+        let mut candidates = BTreeSet::new();
+        for (idx, &is_cand) in cand_bits.iter().enumerate() {
+            if is_cand {
+                let value = ValueId(idx as u32);
+                self.unmark_inline(value);
+                candidates.insert(value);
+            }
+        }
+        for &value in &slots {
+            self.unmark_inline(value);
         }
         self.plan.physical_slices = candidates;
         self.plan.physical_slots = slots;
@@ -684,7 +1178,7 @@ impl<'a> Planner<'a> {
                 let [use_] = self.uses[value.0 as usize].as_slice() else {
                     continue;
                 };
-                if use_.block != block_id || use_.site != UseSite::Op(index + 1) {
+                if use_.block != block_id || use_.site != UseSite::Op((index + 1) as u32) {
                     continue;
                 }
                 if matches!(pair[1].kind,
@@ -697,17 +1191,30 @@ impl<'a> Planner<'a> {
         }
     }
 
+    #[inline]
+    fn is_inline(&self, value: ValueId) -> bool {
+        self.inline_bits
+            .get(value.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn mark_inline(&mut self, value: ValueId) {
-        self.plan.inline.insert(value);
         if let Some(bit) = self.inline_bits.get_mut(value.0 as usize) {
             *bit = true;
         }
     }
 
-    fn decide_inline(&mut self, doms: &Dominators) {
+    fn unmark_inline(&mut self, value: ValueId) {
+        if let Some(bit) = self.inline_bits.get_mut(value.0 as usize) {
+            *bit = false;
+        }
+    }
+
+    fn decide_inline(&mut self, rpo: &[RBlockId]) {
         // Blocks in reverse postorder, so a chain's head is decided before its tail and every
         // operand of a candidate has been classified when the candidate is.
-        for &block_id in &doms.rpo {
+        for &block_id in rpo {
             let block = &self.func.blocks[block_id];
             for (index, op) in block.all_ops().enumerate() {
                 let mut purity = op_purity_with_interns(&op.kind, self.interns);
@@ -731,7 +1238,7 @@ impl<'a> Planner<'a> {
                 if let Some(slot) = self.purity.get_mut(result.0 as usize) {
                     *slot = Some(purity);
                 }
-                if self.inlinable(result, block_id, index, purity) {
+                if self.inlinable(result, block_id, index, &op.kind, purity) {
                     self.mark_inline(result);
                 }
             }
@@ -765,7 +1272,10 @@ impl<'a> Planner<'a> {
                     for _ in 0..8 {
                         match self.defs[root.0 as usize] {
                             Some(Def::Op(block, index)) => {
-                                match self.func.blocks[block].op(index).map(|op| &op.kind) {
+                                match self.func.blocks[block]
+                                    .op(index as usize)
+                                    .map(|op| &op.kind)
+                                {
                                     Some(OpKind::Move(inner)) => root = *inner,
                                     _ => break,
                                 }
@@ -773,7 +1283,7 @@ impl<'a> Planner<'a> {
                             _ => break,
                         }
                     }
-                    self.plan.inline.remove(&root);
+                    self.unmark_inline(root);
                 }
             }
         }
@@ -782,7 +1292,11 @@ impl<'a> Planner<'a> {
     /// Allocates a fresh `(visiting, done)` stamp pair for memoizing undecided value bounds during
     /// one `inlinable` query.
     fn next_bound_epoch(&mut self) -> u32 {
-        if self.bound_epoch >= u32::MAX - 2 {
+        if self.bound_stamp.is_empty() {
+            let n = self.func.values.len();
+            self.bound_stamp.resize(n, 0);
+            self.bound_val.resize(n, Purity::Const);
+        } else if self.bound_epoch >= u32::MAX - 2 {
             self.bound_stamp.fill(0);
             self.bound_epoch = 0;
         }
@@ -843,7 +1357,7 @@ impl<'a> Planner<'a> {
         }
         let purity = match self.defs.get(idx).copied().flatten() {
             Some(Def::Op(block, index)) => self.func.blocks[block]
-                .op(index)
+                .op(index as usize)
                 .map_or(Purity::Const, |op| self.bound(op, epoch, depth)),
             _ => Purity::Const,
         };
@@ -881,7 +1395,7 @@ impl<'a> Planner<'a> {
     /// Aggregate copy counts are taken from the spelling itself rather than from a second copy of
     /// its rules: `clone_expr` is asked for the clone of a placeholder and the mentions are
     /// counted.
-    fn requires_captured_operand(&self, value: ValueId, use_: &Use, purity: Purity) -> bool {
+    fn requires_captured_operand(&mut self, value: ValueId, use_: &Use, purity: Purity) -> bool {
         let block = &self.func.blocks[use_.block];
         let Some(op) = use_.site.op_index().and_then(|pos| block.op(pos)) else {
             return false;
@@ -891,13 +1405,12 @@ impl<'a> Planner<'a> {
         }
         // Zero-sized expressions erase their operands from the final spelling. Keep those
         // operands at their definitions, where calls and other effects still execute.
-        if op
+        if !matches!(
+            op.kind,
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+        ) && op
             .result
             .is_some_and(|result| self.table.is_zst(self.func.values[result].ty))
-            && !matches!(
-                op.kind,
-                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-            )
         {
             return true;
         }
@@ -1013,7 +1526,7 @@ impl<'a> Planner<'a> {
                     return false;
                 };
                 self.func.blocks[block]
-                    .op(index)
+                    .op(index as usize)
                     .is_some_and(|op| matches!(op.kind, OpKind::Const(_)))
             });
             return OperandEvaluation::repeat(
@@ -1056,7 +1569,11 @@ impl<'a> Planner<'a> {
             return false;
         };
         let ty = self.func.values[result].ty;
+        if let Some(&multi) = self.copy_multi_mention.get(&ty) {
+            return multi;
+        }
         if !self.table.needs_clone(ty) {
+            self.copy_multi_mention.insert(ty, false);
             return false;
         }
         const PLACEHOLDER: &str = "$operand";
@@ -1072,7 +1589,9 @@ impl<'a> Planner<'a> {
                 mentions += 1;
             }
         });
-        mentions > 1
+        let multi = mentions > 1;
+        self.copy_multi_mention.insert(ty, multi);
+        multi
     }
 
     /// Whether `op` is a reference-to-raw cast of `value` to a pointer to an aggregate, which
@@ -1120,25 +1639,9 @@ impl<'a> Planner<'a> {
         result: ValueId,
         block: RBlockId,
         index: usize,
+        op_kind: &OpKind,
         purity: Purity,
     ) -> bool {
-        // A use or return of a zero-sized value reads `undefined`, so its producer must
-        // execute at its definition instead of disappearing with that value. Synthetic views
-        // can use the pointee type as a placeholder, including a zero-sized closure field.
-        // They describe places, so the emitter must still fuse them into their dereference/store.
-        if self.table.is_zst(self.func.values[result].ty)
-            && !self.func.blocks[block].op(index).is_some_and(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
-                )
-            })
-        {
-            return false;
-        }
-        if self.func.blocks[block].is_invoke_op(index) {
-            return false;
-        }
         let use_ = match self.uses[result.0 as usize].as_slice() {
             [u] => *u,
             _ => return false,
@@ -1146,48 +1649,59 @@ impl<'a> Planner<'a> {
         if matches!(use_.site, UseSite::AssertMsg(_)) {
             return false;
         }
-        // Keep operands of the protected operation (and edge copies) materialized before `try`.
-        let use_block = &self.func.blocks[use_.block];
-        if use_block.invoke_op().is_some()
-            && use_
-                .site
-                .op_index()
-                .is_none_or(|pos| pos >= use_block.plain_ops.len())
+        if self.has_invoke {
+            if self.func.blocks[block].is_invoke_op(index)
+                || use_.block != block
+                || matches!(use_.site, UseSite::EdgeCopy(_))
+            {
+                return false;
+            }
+            // Keep operands of the protected operation (and edge copies) materialized before `try`.
+            let use_block = &self.func.blocks[use_.block];
+            if use_block.invoke_op().is_some()
+                && use_
+                    .site
+                    .op_index()
+                    .is_none_or(|pos| pos >= use_block.plain_ops.len())
+            {
+                return false;
+            }
+        }
+        if use_.block == block && use_.site.op_index().is_some_and(|pos| pos <= index) {
+            return false;
+        }
+        // A use or return of a zero-sized value reads `undefined`, so its producer must
+        // execute at its definition instead of disappearing with that value. Synthetic views
+        // can use the pointee type as a placeholder, including a zero-sized closure field.
+        // They describe places, so the emitter must still fuse them into their dereference/store.
+        if !matches!(
+            op_kind,
+            OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
+        ) && self.table.is_zst(self.func.values[result].ty)
         {
             return false;
         }
         if self.requires_captured_operand(result, &use_, purity) {
             return false;
         }
-        if self.func.has_invoke()
-            && (use_.block != block || matches!(use_.site, UseSite::EdgeCopy(_)))
-        {
-            return false;
-        }
         // `Purity::Const` commutes with every intervening operation and scrutinee, so only
         // positional / straight-line-chain reachability needs to be checked.
         let need_commute = purity != Purity::Const;
-        let epoch = if need_commute {
-            self.next_bound_epoch()
-        } else {
-            0
-        };
-        let check_slice = |this: &mut Self, b: RBlockId, start: usize, end: usize| {
-            if !need_commute {
+        let mut epoch: Option<u32> = None;
+        let mut check_slice = |this: &mut Self, b: RBlockId, start: usize, end: usize| {
+            if !need_commute || start >= end {
                 return true;
             }
+            let ep = *epoch.get_or_insert_with(|| this.next_bound_epoch());
             for i in start..end {
                 let op = &this.func.blocks[b].plain_ops[i];
-                if !commutes(purity, this.bound(op, epoch, 0)) {
+                if !commutes(purity, this.bound(op, ep, 0)) {
                     return false;
                 }
             }
             true
         };
         if use_.block == block {
-            if use_.site.op_index().is_some_and(|pos| pos <= index) {
-                return false;
-            }
             let end = use_
                 .site
                 .plain_ops_end(self.func.blocks[block].plain_ops.len());
@@ -1226,7 +1740,8 @@ impl<'a> Planner<'a> {
         if need_commute && matches!(use_.site, UseSite::EdgeCopy(_)) {
             if let RTerm::Switch { scrut, .. } = &self.func.blocks[use_.block].term {
                 let scrut = *scrut;
-                if !commutes(purity, self.value_bound(scrut, epoch, 0)) {
+                let ep = *epoch.get_or_insert_with(|| self.next_bound_epoch());
+                if !commutes(purity, self.value_bound(scrut, ep, 0)) {
                     return false;
                 }
             }
@@ -1244,8 +1759,18 @@ impl<'a> Planner<'a> {
     /// The MIR local an origin id belongs to (the first local whose origin it is).
     fn local_of_origin(&self, id: Option<OriginId>) -> Option<usize> {
         let id = id?;
-        self.origins
-            .and_then(|origins| origins.locals.iter().position(|local| *local == id))
+        match &self.origin_to_local {
+            OriginLocalLookup::Empty => None,
+            OriginLocalLookup::Linear => self
+                .origins
+                .and_then(|origins| origins.locals.iter().position(|local| *local == id)),
+            OriginLocalLookup::Dense(map) => map
+                .get(id.0 as usize)
+                .copied()
+                .filter(|&local| local != u32::MAX)
+                .map(|local| local as usize),
+            OriginLocalLookup::Sparse(map) => map.get(&id).copied(),
+        }
     }
 
     /// The user's name for a value or cell with origin `id`, rescued into a JavaScript name.
@@ -1259,9 +1784,11 @@ impl<'a> Planner<'a> {
         if self.claim(&base) {
             return base;
         }
-        for n in 1u32.. {
-            let candidate = format!("{base}${n}");
+        let start = self.next_suffix.get(&base).copied().unwrap_or(1);
+        for n in start.. {
+            let candidate = suffixed_u32(&base, n);
             if self.claim(&candidate) {
+                self.next_suffix.insert(base, n + 1);
                 return candidate;
             }
         }
@@ -1271,6 +1798,12 @@ impl<'a> Planner<'a> {
     /// Takes `name` unless an earlier name holds it or, once [`Self::reserve_interns`] is set, it
     /// is an interned string.
     fn claim(&mut self, name: &str) -> bool {
+        if name == CALLER_LOCATION_NAME {
+            return false;
+        }
+        if parse_underscore_index(name).is_some_and(|idx| idx < self.reserved_local_next.len()) {
+            return false;
+        }
         if self.taken.contains(name) {
             return false;
         }
@@ -1290,7 +1823,7 @@ impl<'a> Planner<'a> {
     /// `$`-prefixed candidates are asked about, so [`Self::claim`] looks each one up in it rather
     /// than copying the table into `taken`.
     fn name_invokes(&mut self) {
-        if !self.func.has_invoke() {
+        if !self.has_invoke {
             return;
         }
         crate::profile::bump(crate::profile::Counter::CatchReserveCalls);
@@ -1299,7 +1832,7 @@ impl<'a> Planner<'a> {
         let mut blocks = BTreeMap::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
             if matches!(block.term, RTerm::Invoke { .. }) {
-                let name = self.unique(format!("$invoke{}", block_id.0));
+                let name = self.unique(prefixed_usize("$invoke", block_id.0 as usize));
                 blocks.insert(block_id, name);
             }
         }
@@ -1319,71 +1852,128 @@ impl<'a> Planner<'a> {
     fn needs_name(&self, v: ValueId) -> bool {
         match self.defs[v.0 as usize] {
             Some(Def::Param(_)) => true,
-            Some(Def::Op(..)) => {
-                !self.plan.inline.contains(&v) && !self.uses[v.0 as usize].is_empty()
-            }
+            Some(Def::Op(..)) => !self.is_inline(v) && !self.uses[v.0 as usize].is_empty(),
             None => false,
         }
     }
 
     fn name(&mut self) {
-        for op in self.func.blocks.iter().flat_map(|block| block.all_ops()) {
-            let bytes = match &op.kind {
-                OpKind::Call {
-                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
-                    ..
-                }
-                | OpKind::Host {
-                    payload: HostPayload::Extern(bytes),
-                    ..
-                } => *bytes,
-                _ => continue,
-            };
-            let Some(bytes) = self.interns.bytes(bytes) else {
-                continue;
-            };
-            let Ok(section) = std::str::from_utf8(bytes) else {
-                continue;
-            };
-            let Ok(descriptor) = crate::descriptor::Descriptor::decode(section) else {
-                continue;
-            };
-            if descriptor.root() != crate::descriptor::Root::Module
-                && !descriptor.acts_on_argument()
-            {
-                if let Some(head) = descriptor.segments().first() {
-                    self.plan.globals.insert((*head).to_owned());
+        if self.has_extern_host {
+            for op in self.func.blocks.iter().flat_map(|block| block.all_ops()) {
+                let bytes = match &op.kind {
+                    OpKind::Call {
+                        semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+                        ..
+                    }
+                    | OpKind::Host {
+                        payload: HostPayload::Extern(bytes),
+                        ..
+                    } => *bytes,
+                    _ => continue,
+                };
+                let Some(bytes) = self.interns.bytes(bytes) else {
+                    continue;
+                };
+                let Ok(section) = std::str::from_utf8(bytes) else {
+                    continue;
+                };
+                let Ok(descriptor) = crate::descriptor::Descriptor::decode(section) else {
+                    continue;
+                };
+                if descriptor.root() != crate::descriptor::Root::Module
+                    && !descriptor.acts_on_argument()
+                {
+                    if let Some(head) = descriptor.segments().first() {
+                        self.plan.globals.insert((*head).to_owned());
+                    }
                 }
             }
+            if !self.plan.globals.is_empty() {
+                for global in &self.plan.globals {
+                    if global.starts_with('_')
+                        && global.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                    {
+                        self.globals_have_underscore_digit = true;
+                    }
+                    if global.starts_with('$') {
+                        self.globals_have_dollar = true;
+                    }
+                }
+                self.taken.extend(self.plan.globals.iter().cloned());
+            }
         }
-        self.taken.extend(self.plan.globals.iter().cloned());
         // The names nothing may take: reserved words and the globals the emitted code reads are
         // handled by `rescue`; the numbered spellings of every MIR local are reserved up front so
         // a user name that happens to read `_7` cannot take one.
         if let Some(origins) = self.origins {
-            for index in 0..origins.locals.len() {
-                let name = format!("_{index}");
-                self.taken.insert(name.clone());
-                if !self.plan.globals.contains(&name) {
-                    self.reserved_numbers.insert(name);
+            let num_locals = origins.locals.len();
+            if num_locals == 0 {
+                self.origin_to_local = OriginLocalLookup::Empty;
+            } else {
+                self.reserved_local_next = vec![0; num_locals];
+                if self.globals_have_underscore_digit {
+                    for global in &self.plan.globals {
+                        if let Some(idx) = parse_underscore_index(global) {
+                            if let Some(slot) = self.reserved_local_next.get_mut(idx) {
+                                *slot = 1;
+                            }
+                        }
+                    }
+                }
+                if num_locals <= 16 {
+                    self.origin_to_local = OriginLocalLookup::Linear;
+                } else {
+                    let origin_len = origins.origins.len();
+                    let all_in_bounds = origin_len > 0
+                        && origins.locals.iter().all(|&oid| {
+                            oid == super::plan::NO_ORIGIN || (oid.0 as usize) < origin_len
+                        });
+                    if all_in_bounds {
+                        let mut dense = vec![u32::MAX; origin_len];
+                        for (idx, &oid) in origins.locals.iter().enumerate() {
+                            if oid != super::plan::NO_ORIGIN && dense[oid.0 as usize] == u32::MAX {
+                                dense[oid.0 as usize] = idx as u32;
+                            }
+                        }
+                        self.origin_to_local = OriginLocalLookup::Dense(dense);
+                    } else {
+                        let mut sparse = HashMap::with_capacity(num_locals);
+                        for (idx, &oid) in origins.locals.iter().enumerate() {
+                            if oid != super::plan::NO_ORIGIN {
+                                sparse.entry(oid).or_insert(idx);
+                            }
+                        }
+                        self.origin_to_local = OriginLocalLookup::Sparse(sparse);
+                    }
                 }
             }
+        } else {
+            self.origin_to_local = OriginLocalLookup::Empty;
         }
-        self.taken.insert(CALLER_LOCATION_NAME.to_owned());
         let caller_location = self.func.sig.abi.caller_location;
         // Entry parameters first, in order.
-        let params = self.func.params().to_vec();
-        for (index, param) in params.iter().enumerate() {
-            let name = if caller_location && index + 1 == params.len() {
+        let num_params = self.func.params().len();
+        for index in 0..num_params {
+            let param = self.func.params()[index];
+            let name = if caller_location && index + 1 == num_params {
                 CALLER_LOCATION_NAME.to_owned()
             } else {
-                self.fresh_name(origin_opt(self.func.values[*param].origin), Some(*param))
+                self.fresh_name(origin_opt(self.func.values[param].origin), Some(param))
             };
-            self.plan.names.insert(*param, name);
+            self.plan.names.insert(param, name);
         }
         // Then every other value that needs a name, in id order.
         for (v, def) in self.func.values.iter_enumerated() {
-            if self.plan.names.contains_key(&v) || !self.needs_name(v) {
+            if !self.needs_name(v) {
+                continue;
+            }
+            if num_params > 0
+                && (if num_params <= 16 {
+                    self.func.params().contains(&v)
+                } else {
+                    self.plan.names.contains_key(&v)
+                })
+            {
                 continue;
             }
             let name = self.fresh_name(origin_opt(def.origin), Some(v));
@@ -1391,42 +1981,50 @@ impl<'a> Planner<'a> {
         }
         // Cells: a cell that holds an entry parameter shares the parameter's name.
         let mut param_cells: BTreeMap<CellId, ValueId> = BTreeMap::new();
-        if let Some(entry) = self.func.blocks.first() {
-            let mut touched: BTreeSet<CellId> = BTreeSet::new();
-            for op in entry.all_ops() {
-                match &op.kind {
-                    OpKind::CellAlloc(_) => {}
-                    OpKind::CellStore { cell, v } if !touched.contains(cell) => {
-                        touched.insert(*cell);
-                        // The prelude's store of a parameter into its own cell: the parameter is
-                        // read nowhere else, and (when origins are known) the cell is the
-                        // parameter's local. `x = [x]` is then a rebinding nothing observes.
-                        let same_local =
-                            self.func.values[*v].origin == self.func.cells[*cell].origin;
-                        if self.func.params().contains(v)
-                            && self.uses[v.0 as usize].len() == 1
-                            && same_local
-                            && !param_cells.values().any(|p| p == v)
+        if !self.func.cells.is_empty() {
+            if let Some(entry) = self.func.blocks.first() {
+                let mut touched: Vec<bool> = vec![false; self.func.cells.len()];
+                for op in entry.all_ops() {
+                    match &op.kind {
+                        OpKind::CellAlloc(_) => {}
+                        OpKind::CellStore { cell, v }
+                            if !touched.get(cell.0 as usize).copied().unwrap_or(false) =>
                         {
-                            param_cells.insert(*cell, *v);
+                            if let Some(slot) = touched.get_mut(cell.0 as usize) {
+                                *slot = true;
+                            }
+                            // The prelude's store of a parameter into its own cell: the parameter is
+                            // read nowhere else, and (when origins are known) the cell is the
+                            // parameter's local. `x = [x]` is then a rebinding nothing observes.
+                            let same_local =
+                                self.func.values[*v].origin == self.func.cells[*cell].origin;
+                            if self.func.params().contains(v)
+                                && self.uses[v.0 as usize].len() == 1
+                                && same_local
+                                && !param_cells.values().any(|p| p == v)
+                            {
+                                param_cells.insert(*cell, *v);
+                            }
                         }
-                    }
-                    other => {
-                        // Any other touch of a cell (a load, a borrow, a store of a non-parameter)
-                        // ends the prelude for it.
-                        if let Some(cell) = cells_touched(other) {
-                            touched.insert(cell);
+                        other => {
+                            // Any other touch of a cell (a load, a borrow, a store of a non-parameter)
+                            // ends the prelude for it.
+                            if let Some(cell) = cells_touched(other) {
+                                if let Some(slot) = touched.get_mut(cell.0 as usize) {
+                                    *slot = true;
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-        for (id, cell) in self.func.cells.iter_enumerated() {
-            let name = match param_cells.get(&id) {
-                Some(param) => self.plan.names[param].clone(),
-                None => self.fresh_name(origin_opt(cell.origin), None),
-            };
-            self.plan.cell_names.insert(id, name);
+            for (id, cell) in self.func.cells.iter_enumerated() {
+                let name = match param_cells.get(&id) {
+                    Some(param) => self.plan.names[param].clone(),
+                    None => self.fresh_name(origin_opt(cell.origin), None),
+                };
+                self.plan.cell_names.insert(id, name);
+            }
         }
         self.plan.param_cells = param_cells;
     }
@@ -1442,18 +2040,31 @@ impl<'a> Planner<'a> {
             return name;
         }
         if let Some(local) = self.local_of_origin(origin) {
-            let base = format!("_{local}");
             // The numbered spelling was reserved for its first value; later values of the same
-            // local get suffixes.
-            if self.reserved_numbers.remove(&base) {
-                return base;
+            // local get suffixes. Since `rescue` prefixes `_[0-9]` with `x` and no other generated
+            // namespace starts with `_[0-9]`, `_local` and `_local$k` are disjoint from `taken`
+            // whenever no global starts with `_[0-9]`.
+            if let Some(next_slot) = self.reserved_local_next.get_mut(local) {
+                let next = *next_slot;
+                if next == 0 {
+                    *next_slot = 1;
+                    return prefixed_usize("_", local);
+                }
+                if !self.globals_have_underscore_digit && !self.reserve_interns {
+                    *next_slot = next + 1;
+                    return prefixed_local_suffixed(local, next);
+                }
             }
+            let base = prefixed_usize("_", local);
             return self.unique(base);
         }
         let Some(value) = value else {
             return self.unique("$cell".to_owned());
         };
-        let base = format!("$v{}", value.0);
+        let base = prefixed_usize("$v", value.0 as usize);
+        if !self.globals_have_dollar && !self.reserve_interns {
+            return base;
+        }
         self.unique(base)
     }
 
@@ -1461,16 +2072,16 @@ impl<'a> Planner<'a> {
 
     /// The names an inline value's expression reads: the non-inline values it (transitively)
     /// mentions.
-    fn read_set(&self, v: ValueId, out: &mut BTreeSet<ValueId>, depth: usize) {
+    fn read_set(&self, v: ValueId, out: &mut SmallReadSet, depth: usize) {
         if depth > 64 {
             return;
         }
-        if !self.plan.inline.contains(&v) {
+        if !self.is_inline(v) {
             out.insert(v);
             return;
         }
         if let Some(Def::Op(block, index)) = self.defs[v.0 as usize] {
-            if let Some(op) = self.func.blocks[block].op(index) {
+            if let Some(op) = self.func.blocks[block].op(index as usize) {
                 op.kind.for_each_use(|operand| {
                     self.read_set(operand, out, depth + 1);
                 });
@@ -1479,24 +2090,62 @@ impl<'a> Planner<'a> {
     }
 
     fn copies(&mut self) {
-        let mut edges: Vec<(RBlockId, RBlockId, Vec<ValueId>)> = Vec::new();
+        let mut edges: Vec<(RBlockId, RBlockId, &'a [ValueId])> = Vec::new();
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            let mut seen = BTreeSet::new();
-            for (target, args) in block.term.edges() {
-                if !seen.insert(target) || args.is_empty() {
-                    continue;
+            match &block.term {
+                RTerm::Goto(target) => {
+                    if !target.args.is_empty() {
+                        edges.push((block_id, target.block, target.args.as_slice()));
+                    }
                 }
-                edges.push((block_id, target, args.to_vec()));
+                RTerm::Invoke { normal, unwind, .. } => {
+                    if !normal.args.is_empty() {
+                        edges.push((block_id, normal.block, normal.args.as_slice()));
+                    }
+                    if !unwind.args.is_empty()
+                        && (normal.args.is_empty() || unwind.block != normal.block)
+                    {
+                        edges.push((block_id, unwind.block, unwind.args.as_slice()));
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    let mut seen_small: Vec<RBlockId> = Vec::new();
+                    let mut seen_large: Option<HashSet<RBlockId>> = None;
+                    block.term.for_each_target(|edge| {
+                        if edge.args.is_empty() {
+                            return;
+                        }
+                        let target = edge.block;
+                        let is_new = if let Some(ref mut set) = seen_large {
+                            set.insert(target)
+                        } else if seen_small.contains(&target) {
+                            false
+                        } else if seen_small.len() >= 16 {
+                            let mut set: HashSet<RBlockId> = seen_small.drain(..).collect();
+                            let inserted = set.insert(target);
+                            seen_large = Some(set);
+                            inserted
+                        } else {
+                            seen_small.push(target);
+                            true
+                        };
+                        if is_new {
+                            edges.push((block_id, target, edge.args.as_slice()));
+                        }
+                    });
+                    let _ = (cases, default);
+                }
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
             }
         }
         for (from, to, args) in edges {
-            let params = self.func.blocks[to].params.clone();
+            let params: &'a [ValueId] = self.func.blocks[to].params.as_slice();
             // Retry after un-inlining a source that would need a temporary.
             let sequence = loop {
-                match self.sequence(&params, &args) {
+                match self.sequence(params, args) {
                     Ok(copies) => break copies,
                     Err(v) => {
-                        self.plan.inline.remove(&v);
+                        self.unmark_inline(v);
                         let origin = origin_opt(self.func.values[v].origin);
                         let name = self.fresh_name(origin, Some(v));
                         self.plan.names.insert(v, name);
@@ -1510,37 +2159,50 @@ impl<'a> Planner<'a> {
     /// Sequentializes the parallel copy `params = args`. `Err(v)` names an inline source that
     /// has to be declared before the edge can be sequenced.
     fn sequence(&mut self, params: &[ValueId], args: &[ValueId]) -> Result<Vec<EdgeCopy>, ValueId> {
+        let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
+        for (&dst, &src) in params.iter().zip(args) {
+            // `x = x` says nothing.
+            if dst != src {
+                pairs.push((dst, src));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if pairs.len() == 1 {
+            let (dst, src) = pairs[0];
+            return Ok(vec![EdgeCopy {
+                dst: CopyOperand::Value(dst),
+                src: CopyOperand::Value(src),
+            }]);
+        }
         // A pending copy: destination, source, and what the source reads.
         struct Pending {
             dst: ValueId,
             src: CopyOperand,
-            reads: BTreeSet<ValueId>,
+            reads: SmallReadSet,
             /// The inline source value, when the copy's source is spelled inline.
             inline: Option<ValueId>,
         }
-        let mut pending: Vec<Pending> = Vec::new();
-        for (dst, src) in params.iter().zip(args) {
-            // `x = x` says nothing.
-            if dst == src {
-                continue;
-            }
-            let mut reads = BTreeSet::new();
-            self.read_set(*src, &mut reads, 0);
-            let inline = self.plan.inline.contains(src).then_some(*src);
+        let mut pending: Vec<Pending> = Vec::with_capacity(pairs.len());
+        for (dst, src) in pairs {
+            let mut reads = SmallReadSet::Empty;
+            self.read_set(src, &mut reads, 0);
+            let inline = self.is_inline(src).then_some(src);
             pending.push(Pending {
-                dst: *dst,
-                src: CopyOperand::Value(*src),
+                dst,
+                src: CopyOperand::Value(src),
                 reads,
                 inline,
             });
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(pending.len());
         while !pending.is_empty() {
             // A copy whose destination no other pending copy still reads can go now.
             let ready = pending.iter().position(|copy| {
                 !pending
                     .iter()
-                    .any(|other| !std::ptr::eq(other, copy) && other.reads.contains(&copy.dst))
+                    .any(|other| !std::ptr::eq(other, copy) && other.reads.contains(copy.dst))
             });
             if let Some(index) = ready {
                 let copy = pending.remove(index);
@@ -1556,19 +2218,19 @@ impl<'a> Planner<'a> {
             let victim = pending[0].dst;
             if let Some(reader) = pending
                 .iter()
-                .find(|copy| copy.reads.contains(&victim) && copy.inline.is_some())
+                .find(|copy| copy.reads.contains(victim) && copy.inline.is_some())
             {
                 return Err(reader.inline.expect("checked"));
             }
             let temp = self.plan.copy_temps.len() as u32;
-            let name = self.unique(format!("$c{temp}"));
+            let name = self.unique(prefixed_usize("$c", temp as usize));
             self.plan.copy_temps.push(name);
             out.push(EdgeCopy {
                 dst: CopyOperand::Temp(temp),
                 src: CopyOperand::Value(victim),
             });
             for copy in pending.iter_mut() {
-                if copy.reads.remove(&victim) {
+                if copy.reads.remove(victim) {
                     // A plain-name source that read the victim now reads the temporary.
                     if copy.src == CopyOperand::Value(victim) {
                         copy.src = CopyOperand::Temp(temp);
@@ -1584,38 +2246,33 @@ impl<'a> Planner<'a> {
     fn scrutinees(&mut self) {
         // A `Discriminant` of a tagged, multi-variant enum whose every use is a
         // switch scrutinee reads the tag directly.
-        for block in &self.func.blocks {
-            for op in block.all_ops() {
-                let (Some(result), OpKind::Discriminant(base)) = (op.result, &op.kind) else {
-                    continue;
-                };
-                let base_ty = self.func.values[*base].ty;
-                if !matches!(
-                    self.table.enum_repr(base_ty),
-                    Some(
-                        EnumRepr::Tag { .. }
-                            | EnumRepr::IntTag { .. }
-                            | EnumRepr::NullNiche { .. }
-                            | EnumRepr::SentinelNiche { .. }
-                    )
-                ) {
-                    continue;
-                }
-                if !has_multiple_variants(self.table, base_ty) {
-                    continue;
-                }
-                let uses = &self.uses[result.0 as usize];
-                let all_switches = !uses.is_empty()
-                    && uses.iter().all(|use_| {
-                        use_.site == UseSite::Terminator
-                            && matches!(
-                                &self.func.blocks[use_.block].term,
-                                RTerm::Switch { scrut, .. } if *scrut == result
-                            )
-                    });
-                if all_switches {
-                    self.plan.tag_values.insert(result);
-                }
+        for &(result, base) in &self.discriminants {
+            let base_ty = self.func.values[base].ty;
+            if !matches!(
+                self.table.enum_repr(base_ty),
+                Some(
+                    EnumRepr::Tag { .. }
+                        | EnumRepr::IntTag { .. }
+                        | EnumRepr::NullNiche { .. }
+                        | EnumRepr::SentinelNiche { .. }
+                )
+            ) {
+                continue;
+            }
+            if !has_multiple_variants(self.table, base_ty) {
+                continue;
+            }
+            let uses = &self.uses[result.0 as usize];
+            let all_switches = !uses.is_empty()
+                && uses.iter().all(|use_| {
+                    use_.site == UseSite::Terminator
+                        && matches!(
+                            &self.func.blocks[use_.block].term,
+                            RTerm::Switch { scrut, .. } if *scrut == result
+                        )
+                });
+            if all_switches {
+                self.plan.tag_values.insert(result);
             }
         }
         for (block_id, block) in self.func.blocks.iter_enumerated() {
@@ -1625,10 +2282,12 @@ impl<'a> Planner<'a> {
             else {
                 continue;
             };
-            let tag_enum = if self.plan.tag_values.contains(scrut) {
+            let tag_enum = if !self.plan.tag_values.is_empty()
+                && self.plan.tag_values.contains(scrut)
+            {
                 match self.defs[scrut.0 as usize] {
                     Some(Def::Op(b, index)) => {
-                        match self.func.blocks[b].op(index).map(|op| &op.kind) {
+                        match self.func.blocks[b].op(index as usize).map(|op| &op.kind) {
                             Some(OpKind::Discriminant(base)) => Some(self.func.values[*base].ty),
                             _ => None,
                         }
@@ -1652,12 +2311,26 @@ impl<'a> Planner<'a> {
     // -- finishing ----------------------------------------------------------------------------
 
     fn finish(mut self) -> Plan {
-        let params: BTreeSet<ValueId> = self.func.params().iter().copied().collect();
-        for v in self.func.values.indices() {
-            if params.contains(&v) || !self.plan.names.contains_key(&v) {
-                continue;
+        self.plan.inline = self
+            .inline_bits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_inlined)| is_inlined.then_some(ValueId(i as u32)))
+            .collect();
+        let params = self.func.params();
+        if params.len() <= 16 {
+            for &v in self.plan.names.keys() {
+                if !params.contains(&v) {
+                    self.plan.declared_order.push(v);
+                }
             }
-            self.plan.declared_order.push(v);
+        } else {
+            let param_set: HashSet<ValueId> = params.iter().copied().collect();
+            for &v in self.plan.names.keys() {
+                if !param_set.contains(&v) {
+                    self.plan.declared_order.push(v);
+                }
+            }
         }
         self.plan
     }
@@ -1668,11 +2341,11 @@ fn slice_use_allowed(
     kind: &OpKind,
     value: ValueId,
     result: Option<ValueId>,
-    candidates: &BTreeSet<ValueId>,
+    candidates: &[bool],
 ) -> bool {
     match kind {
         OpKind::Copy(source) | OpKind::Move(source) => {
-            *source == value && result.is_some_and(|result| candidates.contains(&result))
+            *source == value && result.is_some_and(|result| candidates[result.0 as usize])
         }
         OpKind::Unary {
             op: UnaryOp::PtrMetadata,
@@ -1748,29 +2421,80 @@ fn slot_use_allowed(kind: &OpKind, value: ValueId) -> bool {
 /// only a drop-flag-guarded path that never runs. A backward liveness over the function: such a
 /// write needs the container, a store or another alloc ends the question.
 pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, u32)> {
+    let mut fresh = BTreeSet::new();
+    if func.cells.is_empty() {
+        return fresh;
+    }
     let candidate: Vec<bool> = func
         .cells
         .iter()
         .map(|cell| !cell.boxed && super::js::value::fresh_container(table, cell.ty).is_some())
         .collect();
-    let mut fresh = BTreeSet::new();
     if !candidate.iter().any(|candidate| *candidate) {
         return fresh;
     }
     let is_candidate = |cell: CellId| candidate.get(cell.0 as usize).copied().unwrap_or(false);
-    // The cell each `CellLoad` result reads, for the writes made on a loaded whole value.
-    let loads: BTreeMap<ValueId, CellId> = func
-        .blocks
-        .iter()
-        .flat_map(|block| block.all_ops())
-        .filter_map(|op| match (op.result, &op.kind) {
-            (Some(result), OpKind::CellLoad(cell)) => Some((result, *cell)),
-            _ => None,
-        })
-        .collect();
-    let transfer = |kind: &OpKind, need: &mut BTreeSet<CellId>| match kind {
+    // The candidate cell each `CellLoad` result reads, for the writes made on a loaded whole value.
+    let mut loads: Vec<Option<CellId>> = Vec::new();
+    let mut has_mut_view = false;
+    let mut has_set_op = false;
+    let mut has_candidate_load = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellLoad(cell) if is_candidate(*cell) => {
+                    if let Some(result) = op.result {
+                        if loads.is_empty() {
+                            loads.resize(func.values.len(), None);
+                        }
+                        if let Some(slot) = loads.get_mut(result.0 as usize) {
+                            *slot = Some(*cell);
+                            has_candidate_load = true;
+                        }
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                } if !path.is_empty() && is_candidate(*cell) => {
+                    has_mut_view = true;
+                }
+                OpKind::SetDiscriminant { .. } | OpKind::SetField { .. } => {
+                    has_set_op = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_mut_view && (!has_set_op || !has_candidate_load) {
+        return fresh;
+    }
+
+    let words = func.cells.len().div_ceil(64);
+    let set_bit = |bits: &mut [u64], cell: CellId| {
+        let idx = cell.0 as usize;
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    };
+    let clear_bit = |bits: &mut [u64], cell: CellId| {
+        let idx = cell.0 as usize;
+        bits[idx >> 6] &= !(1u64 << (idx & 63));
+    };
+    let has_bit = |bits: &[u64], cell: CellId| -> bool {
+        let idx = cell.0 as usize;
+        (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    };
+
+    let transfer = |kind: &OpKind, need: &mut [u64]| match kind {
         OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => {
-            need.remove(cell);
+            if (cell.0 as usize) < func.cells.len() {
+                clear_bit(need, *cell);
+            }
         }
         OpKind::BorrowView {
             root: Root::Cell(cell),
@@ -1782,49 +2506,63 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
             path,
             mutable: true,
         } if !path.is_empty() && is_candidate(*cell) => {
-            need.insert(*cell);
+            set_bit(need, *cell);
         }
         OpKind::SetDiscriminant { base, .. } | OpKind::SetField { base, .. } => {
-            if let Some(cell) = loads.get(base).copied().filter(|cell| is_candidate(*cell)) {
-                need.insert(cell);
+            if let Some(cell) = loads.get(base.0 as usize).copied().flatten() {
+                set_bit(need, cell);
             }
         }
         _ => {}
     };
+
     let block_need = |block_id: RBlockId,
                       block: &crate::jir::repr::RBlock,
-                      need_in: &[BTreeSet<CellId>],
+                      need_in: &[u64],
+                      need: &mut [u64],
                       fresh: &mut Option<&mut BTreeSet<(RBlockId, u32)>>| {
-        let mut need = BTreeSet::new();
-        for successor in block.term.successors() {
-            if let Some(successor) = need_in.get(successor.0 as usize) {
-                need.extend(successor.iter().copied());
+        need.fill(0);
+        block.term.for_each_succ(|successor| {
+            let start = successor.0 as usize * words;
+            if let Some(succ_slice) = need_in.get(start..start + words) {
+                for (dst, &src) in need.iter_mut().zip(succ_slice) {
+                    *dst |= src;
+                }
             }
-        }
+        });
         for (index, op) in block.all_ops().enumerate().rev() {
             if let (OpKind::CellAlloc(cell), Some(fresh)) = (&op.kind, fresh.as_deref_mut()) {
-                if need.contains(cell) {
+                if (cell.0 as usize) < func.cells.len() && has_bit(need, *cell) {
                     fresh.insert((block_id, index as u32));
                 }
             }
-            transfer(&op.kind, &mut need);
+            transfer(&op.kind, need);
         }
-        need
     };
-    let mut need_in: Vec<BTreeSet<CellId>> = vec![BTreeSet::new(); func.blocks.len()];
+
+    let mut need_in: Vec<u64> = vec![0; func.blocks.len() * words];
+    let mut scratch: Vec<u64> = vec![0; words];
     let mut changed = true;
     while changed {
         changed = false;
         for (block_id, block) in func.blocks.iter_enumerated().rev() {
-            let need = block_need(block_id, block, &need_in, &mut None);
-            if need != need_in[block_id.0 as usize] {
-                need_in[block_id.0 as usize] = need;
+            block_need(block_id, block, &need_in, &mut scratch, &mut None);
+            let start = block_id.0 as usize * words;
+            let dst = &mut need_in[start..start + words];
+            if dst != scratch.as_slice() {
+                dst.copy_from_slice(&scratch);
                 changed = true;
             }
         }
     }
     for (block_id, block) in func.blocks.iter_enumerated() {
-        block_need(block_id, block, &need_in, &mut Some(&mut fresh));
+        block_need(
+            block_id,
+            block,
+            &need_in,
+            &mut scratch,
+            &mut Some(&mut fresh),
+        );
     }
     fresh
 }
@@ -1904,31 +2642,34 @@ fn has_multiple_variants(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 /// Globals the emitted JavaScript reads, which a local of the same name would shadow.
-const RESERVED: &[&str] = &[
-    "__rt",
-    "Array",
-    "ArrayBuffer",
-    "BigInt",
-    "Boolean",
-    "CompressionStream",
-    "DataView",
-    "DecompressionStream",
-    "Error",
-    "Infinity",
-    "Math",
-    "NaN",
-    "Number",
-    "Object",
-    "String",
-    "Symbol",
-    "Uint8Array",
-    "arguments",
-    "bb",
-    "console",
-    "eval",
-    "globalThis",
-    "undefined",
-];
+fn is_reserved_global(name: &str) -> bool {
+    matches!(
+        name,
+        "__rt"
+            | "Array"
+            | "ArrayBuffer"
+            | "BigInt"
+            | "Boolean"
+            | "CompressionStream"
+            | "DataView"
+            | "DecompressionStream"
+            | "Error"
+            | "Infinity"
+            | "Math"
+            | "NaN"
+            | "Number"
+            | "Object"
+            | "String"
+            | "Symbol"
+            | "Uint8Array"
+            | "arguments"
+            | "bb"
+            | "console"
+            | "eval"
+            | "globalThis"
+            | "undefined"
+    )
+}
 
 /// Turns a Rust binding name into one that is safe to declare beside the backend's own names.
 /// `None` leaves the value numbered.
@@ -1942,7 +2683,7 @@ pub fn rescue(raw: &str) -> Option<String> {
     if name.starts_with('$') || looks_like_local {
         name.insert(0, 'x');
     }
-    if RESERVED.contains(&name.as_str()) {
+    if is_reserved_global(name.as_str()) {
         name.push('_');
     }
     Some(name)

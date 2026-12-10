@@ -12,7 +12,7 @@ use crate::jir::TypeTable;
 use super::super::cfg::mask;
 use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
-use super::{Analysis, RangeInputs};
+use super::{peeled_desc, Analysis, RangeInputs};
 
 impl Analysis {
     /// Computes `[min, max]` over all elements when `ptr` indexes a constant or immutable-static
@@ -100,17 +100,14 @@ impl Analysis {
         let Some(pointee) = table.pointee(func.values[pointer].ty) else {
             return full;
         };
-        let pointee = table.peeled(pointee);
-        let elem_size: Option<u64> = match table.get(pointee).map(|descriptor| &descriptor.kind) {
-            Some(TypeKind::Slice(element)) => {
-                table.get(table.peeled(*element)).and_then(|descriptor| {
-                    if descriptor.layout.is_zst() {
-                        None
-                    } else {
-                        Some(descriptor.layout.size().unwrap_or(1).max(1))
-                    }
-                })
-            }
+        let elem_size: Option<u64> = match peeled_desc(table, pointee).map(|d| &d.kind) {
+            Some(TypeKind::Slice(element)) => peeled_desc(table, *element).and_then(|descriptor| {
+                if descriptor.layout.is_zst() {
+                    None
+                } else {
+                    Some(descriptor.layout.size().unwrap_or(1).max(1))
+                }
+            }),
             Some(TypeKind::Str) => Some(1),
             _ => None,
         };
@@ -277,7 +274,7 @@ impl Analysis {
                     pointer = self.canon(*source);
                 }
                 None if depth < 2 && is_slice_pointer(table, ptr_ty) => {
-                    if let Some((blk_id, pos)) = find_non_entry_param(func, pointer) {
+                    if let Some((blk_id, pos)) = self.find_non_entry_param(func, pointer) {
                         if let Some(common_len) = self.peel_slice_param_len(
                             (func, table, interns),
                             (blk_id, pos, pointer),
@@ -302,7 +299,7 @@ impl Analysis {
         expected_bits: Option<u32>,
         depth: u8,
     ) -> Option<ValueId> {
-        let preds = &self.preds[blk_id];
+        let preds = &self.doms.preds[blk_id];
         if preds.is_empty() {
             return None;
         }
@@ -364,7 +361,7 @@ impl Analysis {
         let mut pointer = self.canon(pointer);
         let mut trim = 0_u128;
         for _ in 0..8 {
-            match self.len_origins.get(&pointer).copied() {
+            match self.len_origin_raw(pointer) {
                 Some(LenOrigin::Const(c)) => {
                     return Iv::point(c.saturating_sub(trim).min(max));
                 }
@@ -612,8 +609,8 @@ impl Analysis {
         trim: u128,
         depth: u8,
     ) -> Option<Iv> {
-        let (blk_id, pos) = find_non_entry_param(ctx.func, pointer)?;
-        let preds = &self.preds[blk_id];
+        let (blk_id, pos) = self.find_non_entry_param(ctx.func, pointer)?;
+        let preds = &self.doms.preds[blk_id];
         if preds.is_empty() || preds.iter().any(|&p| self.doms.dominates(blk_id, p)) {
             return None;
         }
@@ -829,6 +826,17 @@ impl Analysis {
             &self.entry_ne_facts[block],
         )
     }
+    fn find_non_entry_param(&self, func: &Func, value: ValueId) -> Option<(RBlockId, usize)> {
+        let block_id = self.def_blocks[value];
+        if block_id.0 == 0 {
+            return None;
+        }
+        func.blocks[block_id]
+            .params
+            .iter()
+            .position(|&p| p == value)
+            .map(|pos| (block_id, pos))
+    }
 }
 
 /// Whether a call semantic cannot change any `Vec` length.
@@ -873,7 +881,7 @@ pub(in super::super) fn is_slice_pointer(table: &TypeTable, ty: TypeId) -> bool 
 
 pub(super) fn slice_pointee_element(table: &TypeTable, ty: TypeId) -> Option<Option<TypeId>> {
     let pointee = table.pointee(ty)?;
-    match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+    match peeled_desc(table, pointee).map(|d| &d.kind) {
         Some(TypeKind::Slice(element)) => Some(Some(*element)),
         Some(TypeKind::Str) => Some(None),
         _ => None,
@@ -882,23 +890,10 @@ pub(super) fn slice_pointee_element(table: &TypeTable, ty: TypeId) -> Option<Opt
 
 pub(super) fn array_pointer_length(table: &TypeTable, ty: TypeId) -> Option<u64> {
     let pointee = table.pointee(ty)?;
-    match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+    match peeled_desc(table, pointee).map(|d| &d.kind) {
         Some(TypeKind::Array { length, .. }) => Some(*length),
         _ => None,
     }
-}
-
-pub(super) fn find_non_entry_param(func: &Func, value: ValueId) -> Option<(RBlockId, usize)> {
-    func.blocks
-        .iter_enumerated()
-        .skip(1)
-        .find_map(|(block_id, block)| {
-            block
-                .params
-                .iter()
-                .position(|&p| p == value)
-                .map(|pos| (block_id, pos))
-        })
 }
 
 pub(super) fn same_slice_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {

@@ -3,23 +3,323 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
-    self, walk_assign_target, walk_expr, walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt,
-    Visit,
+    self, walk_assign_target, walk_expr, walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr,
+    ImportSpecifiers, Stmt, Visit,
 };
 
+#[inline]
+fn hash_str(s: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h ^ (h >> 32) ^ (h >> 16)) as usize
+}
+
+/// Deterministic O(1) borrowed `&str -> u32` table backed by a sorted `Vec<&'a str>`.
+///
+/// Indices `0..len()` are in strict lexicographical order (matching `BTreeMap`/`BTreeSet`
+/// iteration order). Small tables (`<= 8`) scan linearly with zero extra heap allocation; larger
+/// tables build one flat open-addressed lookup table with fixed-key FNV-1a hashing.
+pub(super) struct LocalIndex<'a> {
+    names: Vec<&'a str>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl<'a> LocalIndex<'a> {
+    pub(super) fn from_unsorted(mut names: Vec<&'a str>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        Self::from_sorted_deduped(names)
+    }
+
+    pub(super) fn from_sorted_deduped(names: Vec<&'a str>) -> Self {
+        if names.len() <= 8 {
+            return Self {
+                names,
+                slots: Vec::new(),
+                mask: 0,
+            };
+        }
+        let cap = (names.len() * 2).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (idx, &name) in names.iter().enumerate() {
+            let mut pos = hash_str(name) & mask;
+            while slots[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = (idx as u32) + 1;
+        }
+        Self { names, slots, mask }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    #[inline]
+    pub(super) fn name(&self, id: u32) -> &'a str {
+        self.names[id as usize]
+    }
+
+    #[inline]
+    pub(super) fn names(&self) -> &[&'a str] {
+        &self.names
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, s: &str) -> bool {
+        self.get(s).is_some()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, s: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            for (i, &name) in self.names.iter().enumerate() {
+                if name == s {
+                    return Some(i as u32);
+                }
+            }
+            return None;
+        }
+        let mut pos = hash_str(s) & self.mask;
+        loop {
+            let entry = self.slots[pos];
+            if entry == 0 {
+                return None;
+            }
+            let idx = entry - 1;
+            if self.names[idx as usize] == s {
+                return Some(idx);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
+/// Deterministic O(1) owned `String -> V` lookup map for AST rewrite passes.
+///
+/// Small maps (`<= 8`) scan linearly; larger maps use one flat open-addressed index table so
+/// AST rewriting never chases `BTreeMap` pointers on every identifier.
+pub(super) struct OwnedStrMap<V> {
+    entries: Vec<(String, V)>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl<V> OwnedStrMap<V> {
+    pub(super) fn from_entries(entries: Vec<(String, V)>) -> Self {
+        if entries.len() <= 8 {
+            return Self {
+                entries,
+                slots: Vec::new(),
+                mask: 0,
+            };
+        }
+        let cap = (entries.len() * 2).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (idx, (key, _)) in entries.iter().enumerate() {
+            let mut pos = hash_str(key) & mask;
+            while slots[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = (idx as u32) + 1;
+        }
+        Self {
+            entries,
+            slots,
+            mask,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &str) -> Option<&V> {
+        if self.slots.is_empty() {
+            for (k, v) in &self.entries {
+                if k == key {
+                    return Some(v);
+                }
+            }
+            return None;
+        }
+        let mut pos = hash_str(key) & self.mask;
+        loop {
+            let entry = self.slots[pos];
+            if entry == 0 {
+                return None;
+            }
+            let idx = (entry - 1) as usize;
+            if self.entries[idx].0 == key {
+                return Some(&self.entries[idx].1);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
 /// Maximum fixed array literal length eligible for JS-AST SROA (`[T; 1..=10]`).
-const MAX_ARRAY_LEN: usize = 10;
+pub(super) const MAX_ARRAY_LEN: usize = 10;
 
 /// Maximum fixed array length for copied array components (`x = y`).
 const MAX_EXTENDED_ARRAY_COPY_LEN: usize = 4;
 
+/// Lifetime-preserving AST visitor for zero-clone borrowed SROA analysis.
+pub(super) trait VisitRef<'a>: Sized {
+    fn visit_stmts(&mut self, stmts: &'a [Stmt]) {
+        for stmt in stmts {
+            self.visit_stmt(stmt);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        walk_stmt_ref(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        walk_expr_ref(self, expr);
+    }
+
+    fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+        walk_assign_target_ref(self, target);
+    }
+}
+
+pub(super) fn walk_assign_target_ref<'a, V: VisitRef<'a>>(
+    visitor: &mut V,
+    target: &'a AssignTarget,
+) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Index(obj, idx) => {
+            visitor.visit_expr(obj);
+            visitor.visit_expr(idx);
+        }
+    }
+}
+
+pub(super) fn walk_stmt_ref<'a, V: VisitRef<'a>>(visitor: &mut V, stmt: &'a Stmt) {
+    match stmt {
+        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => visitor.visit_expr(e),
+        Stmt::Let(_, init) | Stmt::Return(init) => {
+            if let Some(e) = init {
+                visitor.visit_expr(e);
+            }
+        }
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(e) = init {
+                    visitor.visit_expr(e);
+                }
+            }
+        }
+        Stmt::If(test, then, els) => {
+            visitor.visit_expr(test);
+            visitor.visit_stmts(then);
+            if let Some(els) = els {
+                visitor.visit_stmts(els);
+            }
+        }
+        Stmt::Switch(disc, cases) => {
+            visitor.visit_expr(disc);
+            for case in cases {
+                for test in case.tests() {
+                    visitor.visit_expr(test);
+                }
+                visitor.visit_stmts(case.body());
+            }
+        }
+        Stmt::Labeled(_, inner) => visitor.visit_stmt(inner),
+        Stmt::LoopForever(body) | Stmt::Block(body) => visitor.visit_stmts(body),
+        Stmt::While(test, body) => {
+            visitor.visit_expr(test);
+            visitor.visit_stmts(body);
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            visitor.visit_stmts(body);
+            visitor.visit_stmts(handler);
+        }
+        Stmt::FunctionDecl { body, .. } => visitor.visit_stmts(body),
+        Stmt::Continue(_)
+        | Stmt::Break(_)
+        | Stmt::Import { .. }
+        | Stmt::Comment(_)
+        | Stmt::Loc(_) => {}
+    }
+}
+
+pub(super) fn walk_expr_ref<'a, V: VisitRef<'a>>(visitor: &mut V, expr: &'a Expr) {
+    match expr {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr(obj),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            visitor.visit_expr(a);
+            visitor.visit_expr(b);
+        }
+        Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+            visitor.visit_assign_target(target);
+            visitor.visit_expr(rhs);
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            visitor.visit_expr(callee);
+            for arg in args {
+                visitor.visit_expr(arg.expr());
+            }
+        }
+        Expr::Cond(c, t, e) => {
+            visitor.visit_expr(c);
+            visitor.visit_expr(t);
+            visitor.visit_expr(e);
+        }
+        Expr::Object(entries) => {
+            for (_, v) in entries {
+                visitor.visit_expr(v);
+            }
+        }
+        Expr::Array(items) => {
+            for item in items {
+                visitor.visit_expr(item.expr());
+            }
+        }
+        Expr::Seq(items) => {
+            for item in items {
+                visitor.visit_expr(item);
+            }
+        }
+        Expr::Arrow(_, ArrowBody::Expr(body)) => visitor.visit_expr(body),
+        Expr::Arrow(_, ArrowBody::Block(body)) => visitor.visit_stmts(body),
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_)
+        | Expr::Raw(_) => {}
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum RawShape {
-    Object(Vec<String>),
+pub(super) enum RawShape<'a> {
+    Object(Vec<&'a str>),
     Array(usize),
 }
 
-impl RawShape {
+impl RawShape<'_> {
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Object(fields) => fields.is_empty(),
@@ -36,27 +336,27 @@ impl RawShape {
 }
 
 /// Source expression written to a pointer record's `$b` lane.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum BufSource {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BufSource<'a> {
     /// `peer.$b` (if `peer` belongs to the same `pointer_eq` component it preserves the buffer).
-    PeerBuf(String),
+    PeerBuf(&'a str),
     /// Bare identifier `x` (e.g. `bytes`).
-    Ident(String),
+    Ident(&'a str),
     /// Property access `x.prop` (e.g. `slice.$b`).
-    Member(String, String),
+    Member(&'a str, &'a str),
     /// Any other expression (call, literal, computed index, etc.).
     Opaque,
 }
 
-fn classify_buf_source(expr: &Expr) -> BufSource {
+fn classify_buf_source(expr: &Expr) -> BufSource<'_> {
     match expr {
-        Expr::Ident(name) => BufSource::Ident(name.clone()),
+        Expr::Ident(name) => BufSource::Ident(name.as_str()),
         Expr::Member(obj, prop) => {
             if let Expr::Ident(root) = obj.as_ref() {
                 if prop == crate::ptr::BUF {
-                    BufSource::PeerBuf(root.clone())
+                    BufSource::PeerBuf(root.as_str())
                 } else {
-                    BufSource::Member(root.clone(), prop.clone())
+                    BufSource::Member(root.as_str(), prop.as_str())
                 }
             } else {
                 BufSource::Opaque
@@ -100,16 +400,16 @@ impl ObjectFieldStore {
 
 /// Usage facts for a local classified as an object aggregate.
 #[derive(Default)]
-pub(super) struct ObjectLocalUse {
+pub(super) struct ObjectLocalUse<'a> {
     /// The field names of each whole-value object assignment, in the order the literal writes them.
-    pub(super) written: Vec<Vec<String>>,
+    pub(super) written: Vec<Vec<&'a str>>,
     /// The `$b` buffer sources observed in whole-value object assignments to this local.
-    written_bufs: Vec<BufSource>,
+    written_bufs: Vec<BufSource<'a>>,
     /// Other locals compared with this one by `__rt.ptr_eq`. Pointer identity is the scalar
     /// `buf`/`off`/`sc` tuple, so a connected record group can compare those lanes directly.
-    pointer_eq: BTreeSet<String>,
-    /// The field names read or written through an object local.
-    fields: BTreeSet<String>,
+    pointer_eq: Vec<u32>,
+    /// The field names read or written through an object local (small deduplicated list).
+    fields: Vec<&'a str>,
     /// Whether a literal assignment reads the previous value of this local one lane at a time.
     /// This is safe to split, but belongs to the bounded small-product extension rather than the
     /// historical same-literal rule.
@@ -118,13 +418,29 @@ pub(super) struct ObjectLocalUse {
     field_store: ObjectFieldStore,
 }
 
+impl<'a> ObjectLocalUse<'a> {
+    #[inline]
+    fn add_field(&mut self, field: &'a str) {
+        if !self.fields.contains(&field) {
+            self.fields.push(field);
+        }
+    }
+
+    #[inline]
+    fn add_pointer_eq(&mut self, peer: u32) {
+        if !self.pointer_eq.contains(&peer) {
+            self.pointer_eq.push(peer);
+        }
+    }
+}
+
 /// Usage facts for a local classified as a fixed-length array aggregate.
 #[derive(Default)]
 struct ArrayLocalUse {
     /// The lengths of each whole-value fixed-length array assignment.
     written_lens: Vec<usize>,
-    /// Constant integer indices read or written through an array local.
-    indices: BTreeSet<usize>,
+    /// Bitmask of constant integer indices (`0..MAX_ARRAY_LEN`) read or written through this local.
+    indices_mask: u16,
     /// Whether a literal assignment reads the previous value of this local one lane at a time.
     self_update: bool,
     /// Whether an element of the local is assigned in place (`local[k] = ...`).
@@ -136,12 +452,12 @@ struct ArrayLocalUse {
 /// Replaces the flat tagged-union fields on [`LocalUse`] so contradictory object/array/opaque
 /// states cannot be constructed.
 #[derive(Default)]
-enum LocalUseState {
+enum LocalUseState<'a> {
     /// No object- or array-specific access observed yet (may still have whole-local copies).
     #[default]
     Undetermined,
     /// Used exclusively as an object aggregate.
-    Object(ObjectLocalUse),
+    Object(ObjectLocalUse<'a>),
     /// Used exclusively as a fixed-length array aggregate.
     Array(ArrayLocalUse),
     /// Used in a way incompatible with scalar replacement.
@@ -150,17 +466,24 @@ enum LocalUseState {
 
 /// What one function-scoped local is used for, as far as splitting it is concerned.
 #[derive(Default)]
-pub(super) struct LocalUse {
+pub(super) struct LocalUse<'a> {
     /// Other locals assigned to this local as a whole value (`this = source`).
     ///
     /// Kept alongside [`LocalUseState`] so whole-local copy edges stay visible to connected
     /// components even after one endpoint transitions to [`LocalUseState::Opaque`].
-    copies: BTreeSet<String>,
+    copies: Vec<u32>,
     /// Mutually exclusive aggregate classification for this local.
-    state: LocalUseState,
+    state: LocalUseState<'a>,
 }
 
-impl LocalUse {
+impl<'a> LocalUse<'a> {
+    #[inline]
+    fn add_copy(&mut self, source: u32) {
+        if !self.copies.contains(&source) {
+            self.copies.push(source);
+        }
+    }
+
     fn is_opaque(&self) -> bool {
         matches!(self.state, LocalUseState::Opaque)
     }
@@ -169,7 +492,7 @@ impl LocalUse {
         self.state = LocalUseState::Opaque;
     }
 
-    pub(super) fn as_object(&self) -> Option<&ObjectLocalUse> {
+    pub(super) fn as_object(&self) -> Option<&ObjectLocalUse<'a>> {
         match &self.state {
             LocalUseState::Object(obj) => Some(obj),
             _ => None,
@@ -183,7 +506,7 @@ impl LocalUse {
         }
     }
 
-    fn as_object_mut(&mut self) -> Option<&mut ObjectLocalUse> {
+    fn as_object_mut(&mut self) -> Option<&mut ObjectLocalUse<'a>> {
         match self.state {
             LocalUseState::Opaque => return None,
             LocalUseState::Array(_) => {
@@ -219,7 +542,7 @@ impl LocalUse {
         }
     }
 
-    fn has_literal_writes(&self) -> bool {
+    pub(super) fn has_literal_writes(&self) -> bool {
         match &self.state {
             LocalUseState::Object(obj) => !obj.written.is_empty(),
             LocalUseState::Array(arr) => !arr.written_lens.is_empty(),
@@ -235,12 +558,11 @@ impl LocalUse {
         }
     }
 
-    fn peers(&self) -> impl Iterator<Item = &String> {
-        let ptr_eq = match &self.state {
-            LocalUseState::Object(obj) => Some(&obj.pointer_eq),
-            _ => None,
-        };
-        self.copies.iter().chain(ptr_eq.into_iter().flatten())
+    fn pointer_eq_peers(&self) -> &[u32] {
+        match &self.state {
+            LocalUseState::Object(obj) => &obj.pointer_eq,
+            _ => &[],
+        }
     }
 }
 
@@ -268,158 +590,209 @@ pub(super) fn const_array_index(expr: &Expr) -> Option<usize> {
 /// turns that assignment into one copy per lane, which is the same thing only while the shared
 /// aggregate is never changed in place. A component in which a local on either side of a copy also
 /// stores a field/element is therefore kept whole.
-pub(super) fn split_shapes(
-    body: &[Stmt],
-    uses: &BTreeMap<String, LocalUse>,
+pub(super) fn split_shapes<'a>(
+    body: &'a [Stmt],
+    index: &LocalIndex<'a>,
+    uses: &[LocalUse<'a>],
     allow_extended: bool,
-) -> BTreeMap<String, RawShape> {
-    if !uses.values().any(LocalUse::has_literal_writes) {
-        return BTreeMap::new();
+) -> Vec<Option<RawShape<'a>>> {
+    let n = uses.len();
+    let mut out: Vec<Option<RawShape<'a>>> = vec![None; n];
+    if !uses.iter().any(LocalUse::has_literal_writes) {
+        return out;
     }
-    let mut buf_writes: Option<BufWriteSummary> = None;
-    let aliased: BTreeSet<&String> = uses
-        .iter()
-        .flat_map(|(name, use_)| {
-            use_.copies
-                .iter()
-                .filter(|source| uses.contains_key(*source))
-                .flat_map(move |source| [name, source])
-        })
-        .collect();
-    let mut graph: BTreeMap<String, BTreeSet<String>> = uses
-        .keys()
-        .map(|name| (name.clone(), BTreeSet::new()))
-        .collect();
-    for (name, use_) in uses {
-        for peer in use_.peers() {
-            if !uses.contains_key(peer) {
-                continue;
-            }
-            graph.entry(name.clone()).or_default().insert(peer.clone());
-            graph.entry(peer.clone()).or_default().insert(name.clone());
+    let mut buf_writes: Option<BufWriteSummary<'a>> = None;
+    let mut aliased = vec![false; n];
+    let mut has_edges = false;
+    for (id, use_) in uses.iter().enumerate() {
+        for &source in &use_.copies {
+            aliased[id] = true;
+            aliased[source as usize] = true;
+            has_edges = true;
+        }
+        if !use_.pointer_eq_peers().is_empty() {
+            has_edges = true;
         }
     }
 
-    let mut out = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for root in uses.keys() {
-        if !seen.insert(root.clone()) {
-            continue;
-        }
-        let mut component = Vec::new();
-        let mut work = vec![root.clone()];
-        while let Some(name) = work.pop() {
-            component.push(name.clone());
-            for peer in &graph[&name] {
-                if seen.insert(peer.clone()) {
-                    work.push(peer.clone());
+    let mut graph: Vec<Vec<u32>> = if has_edges {
+        let mut g = vec![Vec::new(); n];
+        for (id, use_) in uses.iter().enumerate() {
+            let id_u32 = id as u32;
+            for &peer in use_.copies.iter().chain(use_.pointer_eq_peers()) {
+                let p = peer as usize;
+                if !g[id].contains(&peer) {
+                    g[id].push(peer);
+                }
+                if !g[p].contains(&id_u32) {
+                    g[p].push(id_u32);
                 }
             }
         }
-        if component.iter().any(|name| uses[name].is_opaque())
-            || component
-                .iter()
-                .any(|name| uses[name].stores_lane() && aliased.contains(name))
-        {
-            continue;
-        }
-        let has_object = component
-            .iter()
-            .any(|name| uses[name].as_object().is_some());
-        let has_array = component.iter().any(|name| uses[name].as_array().is_some());
-        if has_object && has_array {
-            continue;
-        }
-        if has_array {
-            let mut agreed_len: Option<usize> = None;
-            let mut mixed_len = false;
-            for name in &component {
-                let Some(arr) = uses[name].as_array() else {
-                    continue;
-                };
-                for &len in &arr.written_lens {
-                    match agreed_len {
-                        None => agreed_len = Some(len),
-                        Some(prev) if prev == len => {}
-                        Some(_) => {
-                            mixed_len = true;
-                            break;
+        g
+    } else {
+        Vec::new()
+    };
+
+    let mut seen = if has_edges {
+        vec![false; n]
+    } else {
+        Vec::new()
+    };
+    let mut component: Vec<u32> = Vec::new();
+    let mut work: Vec<u32> = Vec::new();
+    let mut fields: Vec<&'a str> = Vec::new();
+
+    for root in 0..n {
+        if has_edges {
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            component.clear();
+            if graph[root].is_empty() {
+                component.push(root as u32);
+            } else {
+                work.clear();
+                work.push(root as u32);
+                while let Some(id) = work.pop() {
+                    component.push(id);
+                    for &peer in &graph[id as usize] {
+                        if !seen[peer as usize] {
+                            seen[peer as usize] = true;
+                            work.push(peer);
                         }
                     }
                 }
-                if mixed_len {
-                    break;
-                }
             }
-            let Some(len) = agreed_len else {
-                continue;
-            };
-            if mixed_len || len == 0 || len > MAX_ARRAY_LEN {
-                continue;
-            }
-            if component.iter().any(|name| {
-                uses[name]
-                    .as_array()
-                    .is_some_and(|arr| arr.indices.iter().any(|&idx| idx >= len))
-            }) {
-                continue;
-            }
-            let historical = component.len() == 1
-                && uses[&component[0]].copies.is_empty()
-                && uses[&component[0]]
-                    .as_array()
-                    .is_some_and(|arr| !arr.self_update);
-            let extended_ok =
-                allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
-            if !historical && !extended_ok {
-                continue;
-            }
-            for name in component {
-                out.insert(name, RawShape::Array(len));
-            }
-            continue;
+        } else {
+            component.clear();
+            component.push(root as u32);
         }
-        if !component.iter().any(|name| {
-            uses[name]
-                .as_object()
-                .is_some_and(|obj| !obj.written.is_empty())
-        }) {
-            continue;
-        }
-        let mut fields = BTreeSet::new();
-        for name in &component {
-            let Some(obj) = uses[name].as_object() else {
-                continue;
-            };
-            fields.extend(obj.fields.iter().cloned());
-            for written in &obj.written {
-                fields.extend(written.iter().cloned());
+
+        if let Some(shape) = classify_component(
+            &component,
+            index,
+            uses,
+            &aliased,
+            allow_extended,
+            body,
+            &mut buf_writes,
+            &mut fields,
+        ) {
+            for &id in &component {
+                out[id as usize] = Some(shape.clone());
             }
-        }
-        if fields.is_empty() || fields.iter().any(|field| !jsast::is_plain_ident(field)) {
-            continue;
-        }
-        let fields: Vec<String> = fields.into_iter().collect();
-        let historical = component.len() == 1
-            && uses[&component[0]].copies.is_empty()
-            && uses[&component[0]].as_object().is_some_and(|obj| {
-                obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
-            });
-        if !historical
-            && (!allow_extended
-                || !small_extended_shape(&component, &fields, uses, body, &mut buf_writes))
-        {
-            continue;
-        }
-        for name in component {
-            out.insert(name, RawShape::Object(fields.clone()));
         }
     }
+    let _ = &mut graph;
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing reusable scratch buffers across component iterations"
+)]
+fn classify_component<'a>(
+    component: &[u32],
+    index: &LocalIndex<'a>,
+    uses: &[LocalUse<'a>],
+    aliased: &[bool],
+    allow_extended: bool,
+    body: &'a [Stmt],
+    buf_writes: &mut Option<BufWriteSummary<'a>>,
+    fields: &mut Vec<&'a str>,
+) -> Option<RawShape<'a>> {
+    if component.iter().any(|&id| {
+        uses[id as usize].is_opaque() || (uses[id as usize].stores_lane() && aliased[id as usize])
+    }) {
+        return None;
+    }
+    let has_object = component
+        .iter()
+        .any(|&id| uses[id as usize].as_object().is_some());
+    let has_array = component
+        .iter()
+        .any(|&id| uses[id as usize].as_array().is_some());
+    if has_object && has_array {
+        return None;
+    }
+    if has_array {
+        let mut agreed_len: Option<usize> = None;
+        for &id in component {
+            let Some(arr) = uses[id as usize].as_array() else {
+                continue;
+            };
+            for &len in &arr.written_lens {
+                match agreed_len {
+                    None => agreed_len = Some(len),
+                    Some(prev) if prev == len => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        let len = agreed_len?;
+        if len == 0 || len > MAX_ARRAY_LEN {
+            return None;
+        }
+        let valid_mask: u16 = (1u16 << len) - 1;
+        if component.iter().any(|&id| {
+            uses[id as usize]
+                .as_array()
+                .is_some_and(|arr| (arr.indices_mask & !valid_mask) != 0)
+        }) {
+            return None;
+        }
+        let historical = component.len() == 1
+            && uses[component[0] as usize].copies.is_empty()
+            && uses[component[0] as usize]
+                .as_array()
+                .is_some_and(|arr| !arr.self_update);
+        let extended_ok =
+            allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
+        if !historical && !extended_ok {
+            return None;
+        }
+        return Some(RawShape::Array(len));
+    }
+    if !component.iter().any(|&id| {
+        uses[id as usize]
+            .as_object()
+            .is_some_and(|obj| !obj.written.is_empty())
+    }) {
+        return None;
+    }
+    fields.clear();
+    for &id in component {
+        let Some(obj) = uses[id as usize].as_object() else {
+            continue;
+        };
+        fields.extend_from_slice(&obj.fields);
+        for written in &obj.written {
+            fields.extend_from_slice(written);
+        }
+    }
+    fields.sort_unstable();
+    fields.dedup();
+    if fields.is_empty() || fields.iter().any(|field| !jsast::is_plain_ident(field)) {
+        return None;
+    }
+    let historical = component.len() == 1
+        && uses[component[0] as usize].copies.is_empty()
+        && uses[component[0] as usize].as_object().is_some_and(|obj| {
+            obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
+        });
+    if !historical
+        && (!allow_extended
+            || !small_extended_shape(component, fields, index, uses, body, buf_writes))
+    {
+        return None;
+    }
+    Some(RawShape::Object(fields.clone()))
+}
+
 /// Whether `obj` satisfies the original local-splitting rule.
-fn historical_shape(obj: &ObjectLocalUse) -> Option<&[String]> {
+fn historical_shape<'a>(obj: &'a ObjectLocalUse<'a>) -> Option<&'a [&'a str]> {
     let (first, rest) = obj.written.split_first()?;
     if rest.iter().any(|fields| fields != first)
         || !obj.fields.iter().all(|field| first.contains(field))
@@ -434,50 +807,50 @@ fn historical_shape(obj: &ObjectLocalUse) -> Option<&[String]> {
 /// pointer records share one underlying JS backing object when every non-component `$b` write
 /// reads the exact same immutable binding or immutable `(root, prop)` pair.
 #[derive(Default)]
-struct BufWriteSummary {
-    writes: BTreeMap<String, usize>,
-    written_in_loop: BTreeSet<String>,
-    mutated_props: BTreeSet<(String, String)>,
+struct BufWriteSummary<'a> {
+    writes: BTreeMap<&'a str, usize>,
+    written_in_loop: BTreeSet<&'a str>,
+    mutated_props: BTreeSet<(&'a str, &'a str)>,
 }
 
-impl BufWriteSummary {
-    fn collect(body: &[Stmt]) -> Self {
-        struct Collector {
-            summary: BufWriteSummary,
+impl<'a> BufWriteSummary<'a> {
+    fn collect(body: &'a [Stmt]) -> Self {
+        struct Collector<'a> {
+            summary: BufWriteSummary<'a>,
             loop_depth: usize,
         }
-        impl Collector {
-            fn note_var_write(&mut self, name: &str) {
-                *self.summary.writes.entry(name.to_owned()).or_default() += 1;
+        impl<'a> Collector<'a> {
+            fn note_var_write(&mut self, name: &'a str) {
+                *self.summary.writes.entry(name).or_default() += 1;
                 if self.loop_depth > 0 {
-                    self.summary.written_in_loop.insert(name.to_owned());
+                    self.summary.written_in_loop.insert(name);
                 }
             }
-            fn note_lhs(&mut self, lhs: &AssignTarget) {
+            fn note_lhs(&mut self, lhs: &'a AssignTarget) {
                 match lhs {
-                    AssignTarget::Ident(n) => self.note_var_write(n),
+                    AssignTarget::Ident(n) => self.note_var_write(n.as_str()),
                     AssignTarget::Member(obj, prop) => {
                         if let Expr::Ident(root) = obj.as_ref() {
                             self.summary
                                 .mutated_props
-                                .insert((root.clone(), prop.clone()));
+                                .insert((root.as_str(), prop.as_str()));
                         }
                     }
                     AssignTarget::Index(..) => {}
                 }
             }
         }
-        impl Visit for Collector {
-            fn visit_stmt(&mut self, stmt: &Stmt) {
+        impl<'a> VisitRef<'a> for Collector<'a> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
                 match stmt {
                     Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => {
-                        self.note_var_write(n);
+                        self.note_var_write(n.as_str());
                         self.visit_expr(init);
                     }
                     Stmt::Lets(decls) => {
                         for (n, init) in decls {
                             if let Some(init) = init {
-                                self.note_var_write(n);
+                                self.note_var_write(n.as_str());
                                 self.visit_expr(init);
                             }
                         }
@@ -487,7 +860,7 @@ impl BufWriteSummary {
                         binding,
                         handler,
                     } => {
-                        self.note_var_write(binding);
+                        self.note_var_write(binding.as_str());
                         self.visit_stmts(body);
                         self.visit_stmts(handler);
                     }
@@ -503,10 +876,10 @@ impl BufWriteSummary {
                         self.loop_depth -= 1;
                     }
                     Stmt::FunctionDecl { .. } => {}
-                    _ => walk_stmt(self, stmt),
+                    _ => walk_stmt_ref(self, stmt),
                 }
             }
-            fn visit_expr(&mut self, expr: &Expr) {
+            fn visit_expr(&mut self, expr: &'a Expr) {
                 match expr {
                     Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                         self.note_lhs(lhs);
@@ -514,7 +887,7 @@ impl BufWriteSummary {
                         self.visit_expr(rhs);
                     }
                     Expr::Arrow(_, _) => {}
-                    _ => walk_expr(self, expr),
+                    _ => walk_expr_ref(self, expr),
                 }
             }
         }
@@ -532,42 +905,44 @@ impl BufWriteSummary {
     }
 }
 
-fn pointer_eq_buffers_safe(
-    component: &[String],
-    uses: &BTreeMap<String, LocalUse>,
-    summary: &BufWriteSummary,
+fn pointer_eq_buffers_safe<'a>(
+    component: &[u32],
+    index: &LocalIndex<'a>,
+    uses: &[LocalUse<'a>],
+    summary: &BufWriteSummary<'a>,
 ) -> bool {
-    let comp_set: BTreeSet<&str> = component.iter().map(String::as_str).collect();
-    let mut external_buf: Option<(String, Option<String>)> = None;
-    for name in component {
-        let Some(obj) = uses[name].as_object() else {
+    let in_component = |peer: &str| {
+        index
+            .get(peer)
+            .is_some_and(|peer_id| component.contains(&peer_id))
+    };
+    let mut external_buf: Option<(&'a str, Option<&'a str>)> = None;
+    for &id in component {
+        let Some(obj) = uses[id as usize].as_object() else {
             continue;
         };
         if obj.field_store.stores_buf() {
             return false;
         }
-        for src in &obj.written_bufs {
+        for &src in &obj.written_bufs {
             let key = match src {
-                BufSource::PeerBuf(peer) if comp_set.contains(peer.as_str()) => continue,
-                BufSource::PeerBuf(root) => (root.clone(), Some(crate::ptr::BUF.to_owned())),
-                BufSource::Ident(root) => (root.clone(), None),
-                BufSource::Member(root, prop) => (root.clone(), Some(prop.clone())),
+                BufSource::PeerBuf(peer) if in_component(peer) => continue,
+                BufSource::PeerBuf(root) => (root, Some(crate::ptr::BUF)),
+                BufSource::Ident(root) => (root, None),
+                BufSource::Member(root, prop) => (root, Some(prop)),
                 BufSource::Opaque => return false,
             };
-            if !summary.is_single_immutable_var(&key.0) {
+            if !summary.is_single_immutable_var(key.0) {
                 return false;
             }
-            if let Some(prop) = &key.1 {
-                if summary
-                    .mutated_props
-                    .contains(&(key.0.clone(), prop.clone()))
-                {
+            if let Some(prop) = key.1 {
+                if summary.mutated_props.contains(&(key.0, prop)) {
                     return false;
                 }
             }
-            match &external_buf {
+            match external_buf {
                 None => external_buf = Some(key),
-                Some(prev) if *prev == key => {}
+                Some(prev) if prev == key => {}
                 Some(_) => return false,
             }
         }
@@ -582,18 +957,19 @@ fn pointer_eq_buffers_safe(
 /// `TAG` discriminant; an untagged product must write every lane on every construction. This keeps
 /// broad records on the historical path and avoids trading one allocation for large amounts of
 /// repeated lane code.
-fn small_extended_shape(
-    component: &[String],
-    fields: &[String],
-    uses: &BTreeMap<String, LocalUse>,
-    body: &[Stmt],
-    buf_writes: &mut Option<BufWriteSummary>,
+fn small_extended_shape<'a>(
+    component: &[u32],
+    fields: &[&'a str],
+    index: &LocalIndex<'a>,
+    uses: &[LocalUse<'a>],
+    body: &'a [Stmt],
+    buf_writes: &mut Option<BufWriteSummary<'a>>,
 ) -> bool {
-    let pointer_or_slice = fields.iter().any(|field| field == crate::ptr::BUF)
-        && fields.iter().any(|field| field == crate::ptr::OFF)
-        && fields.iter().all(|field| {
+    let pointer_or_slice = fields.contains(&crate::ptr::BUF)
+        && fields.contains(&crate::ptr::OFF)
+        && fields.iter().all(|&field| {
             matches!(
-                field.as_str(),
+                field,
                 crate::ptr::BUF | crate::ptr::OFF | crate::ptr::LEN | crate::ptr::SCALE
             )
         });
@@ -604,24 +980,22 @@ fn small_extended_shape(
         // `__rt.ptr_eq` into `$b === $b && $o === $o && $s === $s` is sound only when no `$s` is
         // present and every non-component `$b` across the component provably comes from the exact
         // same immutable backing object.
-        let has_pointer_eq = component.iter().any(|name| {
-            uses[name]
+        let has_pointer_eq = component.iter().any(|&id| {
+            uses[id as usize]
                 .as_object()
                 .is_some_and(|obj| !obj.pointer_eq.is_empty())
         });
         if has_pointer_eq {
-            let written_has_sc = component.iter().any(|name| {
-                uses[name].as_object().is_some_and(|obj| {
-                    obj.written
-                        .iter()
-                        .any(|w| w.iter().any(|f| f == crate::ptr::SCALE))
-                })
+            let written_has_sc = component.iter().any(|&id| {
+                uses[id as usize]
+                    .as_object()
+                    .is_some_and(|obj| obj.written.iter().any(|w| w.contains(&crate::ptr::SCALE)))
             });
             if written_has_sc {
                 return false;
             }
             let summary = buf_writes.get_or_insert_with(|| BufWriteSummary::collect(body));
-            if !pointer_eq_buffers_safe(component, uses, summary) {
+            if !pointer_eq_buffers_safe(component, index, uses, summary) {
                 return false;
             }
         }
@@ -631,12 +1005,12 @@ fn small_extended_shape(
         return false;
     }
 
-    let tagged = fields.iter().any(|field| field == "TAG");
-    component.iter().all(|name| {
-        uses[name].as_object().is_none_or(|obj| {
+    let tagged = fields.contains(&"TAG");
+    component.iter().all(|&id| {
+        uses[id as usize].as_object().is_none_or(|obj| {
             obj.written.iter().all(|written| {
                 if tagged {
-                    written.iter().any(|field| field == "TAG")
+                    written.contains(&"TAG")
                 } else {
                     written.len() == fields.len()
                         && fields.iter().all(|field| written.contains(field))
@@ -646,21 +1020,20 @@ fn small_extended_shape(
     })
 }
 
-/// The names a statement declares directly in the function body.
-pub(super) fn declared_locals(body: &[Stmt]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+/// The names a statement declares directly in the function body as uninitialized `let`s.
+pub(super) fn declared_local_names(body: &[Stmt]) -> Vec<&str> {
+    let mut names = Vec::new();
     for stmt in body {
         match stmt {
             Stmt::Let(name, None) => {
-                names.insert(name.clone());
+                names.push(name.as_str());
             }
             Stmt::Lets(declarations) => {
-                names.extend(
-                    declarations
-                        .iter()
-                        .filter(|(_, init)| init.is_none())
-                        .map(|(name, _)| name.clone()),
-                );
+                for (name, init) in declarations {
+                    if init.is_none() {
+                        names.push(name.as_str());
+                    }
+                }
             }
             _ => {}
         }
@@ -668,45 +1041,59 @@ pub(super) fn declared_locals(body: &[Stmt]) -> BTreeSet<String> {
     names
 }
 
-pub(super) fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
-    struct BindingCollector<'a>(&'a mut BTreeSet<String>);
-    impl Visit for BindingCollector<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
+/// Collects every referenced and bound identifier in `body` (plus `params`) without cloning any
+/// `String`s, returning a deterministic O(1) borrowed lookup index.
+pub(super) fn collect_borrowed_identifiers<'a>(
+    body: &'a [Stmt],
+    params: &'a [String],
+) -> LocalIndex<'a> {
+    struct Collector<'a>(Vec<&'a str>);
+    impl<'a> VisitRef<'a> for Collector<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
                 Stmt::Let(name, _) | Stmt::Const(name, _) => {
-                    self.0.insert(name.clone());
+                    self.0.push(name.as_str());
                 }
                 Stmt::Lets(decls) => {
                     for (name, _) in decls {
-                        self.0.insert(name.clone());
+                        self.0.push(name.as_str());
                     }
                 }
                 Stmt::TryCatch { binding, .. } => {
-                    self.0.insert(binding.clone());
+                    self.0.push(binding.as_str());
                 }
                 Stmt::FunctionDecl { name, params, .. } => {
-                    self.0.insert(name.clone());
-                    self.0.extend(params.iter().cloned());
+                    self.0.push(name.as_str());
+                    self.0.extend(params.iter().map(String::as_str));
                 }
                 _ => {}
             }
-            walk_stmt(self, stmt);
+            walk_stmt_ref(self, stmt);
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Arrow(params, _) = expr {
-                self.0.extend(params.iter().cloned());
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Ident(name) => {
+                    self.0.push(name.as_str());
+                    return;
+                }
+                Expr::Arrow(params, _) => {
+                    self.0.extend(params.iter().map(String::as_str));
+                }
+                _ => {}
             }
-            walk_expr(self, expr);
+            walk_expr_ref(self, expr);
+        }
+        fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.0.push(name.as_str());
+                return;
+            }
+            walk_assign_target_ref(self, target);
         }
     }
-    let mut names = BTreeSet::new();
-    for stmt in body {
-        jsast::visit_idents(stmt, &mut |ident| {
-            names.insert(ident.to_owned());
-        });
-    }
-    BindingCollector(&mut names).visit_stmts(body);
-    names
+    let mut collector = Collector(params.iter().map(String::as_str).collect());
+    collector.visit_stmts(body);
+    LocalIndex::from_unsorted(collector.0)
 }
 
 /// Monotone borrowed-identifier set with an O(|delta|) undo trail for `walk_try_catch_block`.
@@ -771,6 +1158,15 @@ pub(super) enum TryCatchOpaqueCache {
 }
 
 impl TryCatchOpaqueCache {
+    pub(super) const fn from_has_try_catch(has_try_catch: bool) -> Self {
+        if has_try_catch {
+            Self::Dirty
+        } else {
+            Self::NoTryCatch
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn for_decl(decl: &Stmt) -> Self {
         match decl {
             Stmt::FunctionDecl { body, .. } if stmts_contain_try_catch(body) => Self::Dirty,
@@ -810,12 +1206,13 @@ impl TryCatchOpaqueCache {
 /// inside one non-looping `try` body are left unflagged and remain eligible for scalarization and
 /// alias forwarding.
 fn collect_try_catch_opaque_known_present(stmts: &[Stmt]) -> BTreeSet<String> {
-    let mut opaque = BTreeSet::new();
+    let mut opaque: BTreeSet<&str> = BTreeSet::new();
     let mut after = AfterSet::new();
     walk_try_catch_block(stmts, &mut after, &mut opaque);
-    opaque
+    opaque.into_iter().map(str::to_owned).collect()
 }
 
+#[cfg(test)]
 pub(super) fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
     struct Finder(bool);
     impl Visit for Finder {
@@ -1006,21 +1403,21 @@ fn target_root_ident(target: &AssignTarget) -> Option<&str> {
     }
 }
 
-fn mark_writes_read_after_opaque(
-    stmts: &[Stmt],
-    after: &AfterSet<'_>,
-    opaque: &mut BTreeSet<String>,
+fn mark_writes_read_after_opaque<'a>(
+    stmts: &'a [Stmt],
+    after: &AfterSet<'a>,
+    opaque: &mut BTreeSet<&'a str>,
 ) {
     struct Writer<'a, 'b> {
-        after: &'a AfterSet<'b>,
-        opaque: &'a mut BTreeSet<String>,
+        after: &'b AfterSet<'a>,
+        opaque: &'b mut BTreeSet<&'a str>,
     }
-    impl Visit for Writer<'_, '_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
+    impl<'a> VisitRef<'a> for Writer<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
                 Stmt::Let(name, Some(init)) => {
                     if self.after.contains(name) {
-                        self.opaque.insert(name.clone());
+                        self.opaque.insert(name.as_str());
                     }
                     self.visit_expr(init);
                 }
@@ -1028,7 +1425,7 @@ fn mark_writes_read_after_opaque(
                     for (name, init) in decls {
                         if let Some(init) = init {
                             if self.after.contains(name) {
-                                self.opaque.insert(name.clone());
+                                self.opaque.insert(name.as_str());
                             }
                             self.visit_expr(init);
                         }
@@ -1036,25 +1433,25 @@ fn mark_writes_read_after_opaque(
                 }
                 Stmt::Const(name, init) => {
                     if self.after.contains(name) {
-                        self.opaque.insert(name.clone());
+                        self.opaque.insert(name.as_str());
                     }
                     self.visit_expr(init);
                 }
-                _ => walk_stmt(self, stmt),
+                _ => walk_stmt_ref(self, stmt),
             }
         }
 
-        fn visit_expr(&mut self, expr: &Expr) {
+        fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
                 Expr::Assign(target, _) | Expr::CompoundAssign(_, target, _) => {
                     if let Some(root) = target_root_ident(target) {
                         if self.after.contains(root) {
-                            self.opaque.insert(root.to_owned());
+                            self.opaque.insert(root);
                         }
                     }
-                    walk_expr(self, expr);
+                    walk_expr_ref(self, expr);
                 }
-                _ => walk_expr(self, expr),
+                _ => walk_expr_ref(self, expr),
             }
         }
     }
@@ -1062,21 +1459,112 @@ fn mark_writes_read_after_opaque(
     writer.visit_stmts(stmts);
 }
 
-fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
-    for stmt in stmts {
-        jsast::visit_idents(stmt, &mut |ident| {
-            out.insert(ident.to_owned());
-        });
-        jsast::visit_bindings(stmt, &mut |binding| {
-            out.insert(binding.to_owned());
-        });
+fn collect_all_idents_and_bindings<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+    struct Collector<'a, 'b>(&'b mut BTreeSet<&'a str>);
+    impl<'a> VisitRef<'a> for Collector<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Let(name, _) | Stmt::Const(name, _) => {
+                    self.0.insert(name.as_str());
+                }
+                Stmt::Lets(decls) => {
+                    for (name, _) in decls {
+                        self.0.insert(name.as_str());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.as_str());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0.insert(name.as_str());
+                    self.0.extend(params.iter().map(String::as_str));
+                }
+                Stmt::Import { specifiers, .. } => match specifiers {
+                    ImportSpecifiers::Namespace(name) => {
+                        self.0.insert(name.as_str());
+                    }
+                    ImportSpecifiers::Named(specifiers) => {
+                        for (_, local) in specifiers {
+                            self.0.insert(local.as_str());
+                        }
+                    }
+                },
+                _ => {}
+            }
+            walk_stmt_ref(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Ident(name) => {
+                    self.0.insert(name.as_str());
+                    return;
+                }
+                Expr::Arrow(params, _) => {
+                    self.0.extend(params.iter().map(String::as_str));
+                }
+                _ => {}
+            }
+            walk_expr_ref(self, expr);
+        }
+        fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.0.insert(name.as_str());
+                return;
+            }
+            walk_assign_target_ref(self, target);
+        }
     }
+    Collector(out).visit_stmts(stmts);
+}
+
+fn collect_all_bindings<'a>(stmts: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
+    struct Collector<'a, 'b>(&'b mut BTreeSet<&'a str>);
+    impl<'a> VisitRef<'a> for Collector<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Let(name, _) | Stmt::Const(name, _) => {
+                    self.0.insert(name.as_str());
+                }
+                Stmt::Lets(decls) => {
+                    for (name, _) in decls {
+                        self.0.insert(name.as_str());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.as_str());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0.insert(name.as_str());
+                    self.0.extend(params.iter().map(String::as_str));
+                }
+                Stmt::Import { specifiers, .. } => match specifiers {
+                    ImportSpecifiers::Namespace(name) => {
+                        self.0.insert(name.as_str());
+                    }
+                    ImportSpecifiers::Named(specifiers) => {
+                        for (_, local) in specifiers {
+                            self.0.insert(local.as_str());
+                        }
+                    }
+                },
+                _ => {}
+            }
+            walk_stmt_ref(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Arrow(params, _) = expr {
+                self.0.extend(params.iter().map(String::as_str));
+            }
+            walk_expr_ref(self, expr);
+        }
+    }
+    Collector(out).visit_stmts(stmts);
 }
 
 fn walk_try_catch_target<'a>(
     target: &'a AssignTarget,
     after: &mut AfterSet<'a>,
-    opaque: &mut BTreeSet<String>,
+    opaque: &mut BTreeSet<&'a str>,
 ) {
     match target {
         AssignTarget::Ident(_) => {}
@@ -1091,7 +1579,7 @@ fn walk_try_catch_target<'a>(
 fn walk_try_catch_expr<'a>(
     expr: &'a Expr,
     after: &mut AfterSet<'a>,
-    opaque: &mut BTreeSet<String>,
+    opaque: &mut BTreeSet<&'a str>,
 ) {
     match expr {
         Expr::Arrow(_, ArrowBody::Block(body)) => {
@@ -1151,7 +1639,7 @@ fn walk_try_catch_expr<'a>(
 fn walk_try_catch_block<'a>(
     stmts: &'a [Stmt],
     after: &mut AfterSet<'a>,
-    opaque: &mut BTreeSet<String>,
+    opaque: &mut BTreeSet<&'a str>,
 ) {
     for stmt in stmts.iter().rev() {
         match stmt {
@@ -1160,13 +1648,9 @@ fn walk_try_catch_block<'a>(
                 binding,
                 handler,
             } => {
-                opaque.insert(binding.clone());
+                opaque.insert(binding.as_str());
                 collect_all_idents_and_bindings(handler, opaque);
-                for inner in body {
-                    jsast::visit_bindings(inner, &mut |b| {
-                        opaque.insert(b.to_owned());
-                    });
-                }
+                collect_all_bindings(body, opaque);
                 mark_writes_read_after_opaque(body, after, opaque);
                 let handler_mark = after.mark();
                 walk_try_catch_block(handler, after, opaque);
@@ -1257,39 +1741,42 @@ fn walk_try_catch_block<'a>(
     }
 }
 
-struct UseCollector<'a>(&'a mut BTreeMap<String, LocalUse>);
+struct UseCollector<'a, 'b> {
+    index: &'b LocalIndex<'a>,
+    uses: &'b mut [LocalUse<'a>],
+}
 
-impl Visit for UseCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
+impl<'a> VisitRef<'a> for UseCollector<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
         if let Stmt::TryCatch {
             body,
             binding,
             handler,
         } = stmt
         {
-            if let Some(use_) = self.0.get_mut(binding) {
-                use_.mark_opaque();
+            if let Some(id) = self.index.get(binding.as_str()) {
+                self.uses[id as usize].mark_opaque();
             }
             self.visit_stmts(body);
             self.visit_stmts(handler);
             return;
         }
-        walk_stmt(self, stmt);
+        walk_stmt_ref(self, stmt);
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
+    fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Ident(name) => {
-                if let Some(use_) = self.0.get_mut(name) {
-                    use_.mark_opaque();
+                if let Some(id) = self.index.get(name.as_str()) {
+                    self.uses[id as usize].mark_opaque();
                 }
             }
             // One named field of an object local, which a split turns into one local of its own.
             Expr::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(use_) = self.0.get_mut(name) {
-                        if let Some(obj_use) = use_.as_object_mut() {
-                            obj_use.fields.insert(key.clone());
+                    if let Some(id) = self.index.get(name.as_str()) {
+                        if let Some(obj_use) = self.uses[id as usize].as_object_mut() {
+                            obj_use.add_field(key.as_str());
                         }
                         return;
                     }
@@ -1299,81 +1786,79 @@ impl Visit for UseCollector<'_> {
             // One constant integer element of a fixed-length array local.
             Expr::Index(obj, idx) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(use_) = self.0.get_mut(name) {
+                    if let Some(id) = self.index.get(name.as_str()) {
                         if let Some(k) = const_array_index(idx) {
-                            if let Some(arr_use) = use_.as_array_mut() {
-                                arr_use.indices.insert(k);
+                            if let Some(arr_use) = self.uses[id as usize].as_array_mut() {
+                                arr_use.indices_mask |= 1u16 << k;
                             }
                             return;
                         }
                     }
                 }
-                walk_expr(self, expr);
+                walk_expr_ref(self, expr);
             }
             Expr::Call(callee, args) => {
                 if let Some((left, right)) = pointer_eq_args(callee, args) {
-                    if self.0.contains_key(left) && self.0.contains_key(right) {
-                        for (name, peer) in [(left, right), (right, left)] {
-                            if let Some(use_) = self.0.get_mut(name) {
-                                if let Some(obj_use) = use_.as_object_mut() {
-                                    obj_use.fields.extend(
-                                        [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
-                                            .into_iter()
-                                            .map(str::to_owned),
-                                    );
-                                    obj_use.pointer_eq.insert(peer.to_owned());
-                                }
+                    if let (Some(left_id), Some(right_id)) =
+                        (self.index.get(left), self.index.get(right))
+                    {
+                        for (id, peer_id) in [(left_id, right_id), (right_id, left_id)] {
+                            if let Some(obj_use) = self.uses[id as usize].as_object_mut() {
+                                obj_use.add_field(crate::ptr::BUF);
+                                obj_use.add_field(crate::ptr::OFF);
+                                obj_use.add_field(crate::ptr::SCALE);
+                                obj_use.add_pointer_eq(peer_id);
                             }
                         }
                         return;
                     }
                 }
-                walk_expr(self, expr);
+                walk_expr_ref(self, expr);
             }
             // A previous split spells the field writes as a comma expression. Recognize a nested
             // whole-local assignment too, so a JIR-only bounded retry can peel the next product
             // layer without changing the one-round policy used while building the sysroot.
             Expr::Assign(target, value) => {
-                if collect_whole_assignment(target, value, self.0) {
+                if collect_whole_assignment(target, value, self.index, self.uses) {
                     return;
                 }
-                note_field_store(target, self.0);
-                walk_expr(self, expr);
+                note_field_store(target, self.index, self.uses);
+                walk_expr_ref(self, expr);
             }
             Expr::CompoundAssign(_, target, _) => {
-                note_field_store(target, self.0);
-                walk_expr(self, expr);
+                note_field_store(target, self.index, self.uses);
+                walk_expr_ref(self, expr);
             }
             Expr::Arrow(params, _) => {
                 // A parameter of the same name shadows the local, so the body says nothing about it.
                 for param in params {
-                    if let Some(use_) = self.0.get_mut(param) {
-                        use_.mark_opaque();
+                    if let Some(id) = self.index.get(param.as_str()) {
+                        self.uses[id as usize].mark_opaque();
                     }
                 }
-                walk_expr(self, expr);
+                walk_expr_ref(self, expr);
             }
             Expr::Raw(_) => {
-                for use_ in self.0.values_mut() {
+                for use_ in self.uses.iter_mut() {
                     use_.mark_opaque();
                 }
             }
-            _ => walk_expr(self, expr),
+            _ => walk_expr_ref(self, expr),
         }
     }
 
-    fn visit_assign_target(&mut self, target: &AssignTarget) {
+    fn visit_assign_target(&mut self, target: &'a AssignTarget) {
         match target {
             AssignTarget::Ident(name) => {
-                if let Some(use_) = self.0.get_mut(name) {
-                    use_.mark_opaque();
+                if let Some(id) = self.index.get(name.as_str()) {
+                    self.uses[id as usize].mark_opaque();
                 }
             }
             AssignTarget::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(use_) = self.0.get_mut(name) {
-                        if let Some(obj_use) = use_.as_object_mut() {
-                            obj_use.fields.insert(key.clone());
+                    if let Some(id) = self.index.get(name.as_str()) {
+                        if let Some(obj_use) = self.uses[id as usize].as_object_mut() {
+                            obj_use.add_field(key.as_str());
                         }
                         return;
                     }
@@ -1382,47 +1867,52 @@ impl Visit for UseCollector<'_> {
             }
             AssignTarget::Index(obj, idx) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(use_) = self.0.get_mut(name) {
+                    if let Some(id) = self.index.get(name.as_str()) {
                         if let Some(k) = const_array_index(idx) {
-                            if let Some(arr_use) = use_.as_array_mut() {
-                                arr_use.indices.insert(k);
+                            if let Some(arr_use) = self.uses[id as usize].as_array_mut() {
+                                arr_use.indices_mask |= 1u16 << k;
                             }
                             return;
                         }
                     }
                 }
-                walk_assign_target(self, target);
+                walk_assign_target_ref(self, target);
             }
         }
     }
 }
 
-pub(super) fn collect_stmts_with_try_opaque(
-    stmts: &[Stmt],
-    uses: &mut BTreeMap<String, LocalUse>,
+pub(super) fn collect_stmts_with_try_opaque<'a>(
+    stmts: &'a [Stmt],
+    index: &LocalIndex<'a>,
+    uses: &mut [LocalUse<'a>],
     try_opaque: &BTreeSet<String>,
 ) {
-    UseCollector(uses).visit_stmts(stmts);
+    UseCollector { index, uses }.visit_stmts(stmts);
     for name in try_opaque {
-        if let Some(use_) = uses.get_mut(name) {
-            use_.mark_opaque();
+        if let Some(id) = index.get(name.as_str()) {
+            uses[id as usize].mark_opaque();
         }
     }
 }
 
-fn collect_expr(expr: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
-    UseCollector(uses).visit_expr(expr);
+fn collect_expr<'a>(expr: &'a Expr, index: &LocalIndex<'a>, uses: &mut [LocalUse<'a>]) {
+    UseCollector { index, uses }.visit_expr(expr);
 }
 
 /// Records that `target`, the left-hand side of an assignment, changes one field/element of a
 /// local in place. A store into a field's own object (`local.field.inner = ...` or
 /// `local[0][1] = ...`) is not one: every lane copy still names that inner object.
-fn note_field_store(target: &AssignTarget, uses: &mut BTreeMap<String, LocalUse>) {
+fn note_field_store<'a>(
+    target: &'a AssignTarget,
+    index: &LocalIndex<'a>,
+    uses: &mut [LocalUse<'a>],
+) {
     match target {
         AssignTarget::Member(object, prop) => {
             if let Expr::Ident(name) = object.as_ref() {
-                if let Some(use_) = uses.get_mut(name) {
-                    if let Some(obj) = use_.as_object_mut() {
+                if let Some(id) = index.get(name.as_str()) {
+                    if let Some(obj) = uses[id as usize].as_object_mut() {
                         obj.field_store.record(prop == crate::ptr::BUF);
                     }
                 }
@@ -1430,13 +1920,13 @@ fn note_field_store(target: &AssignTarget, uses: &mut BTreeMap<String, LocalUse>
         }
         AssignTarget::Index(object, idx) => {
             if let Expr::Ident(name) = object.as_ref() {
-                if let Some(use_) = uses.get_mut(name) {
+                if let Some(id) = index.get(name.as_str()) {
                     if const_array_index(idx).is_some() {
-                        if let Some(arr) = use_.as_array_mut() {
+                        if let Some(arr) = uses[id as usize].as_array_mut() {
                             arr.stores_elem = true;
                         }
                     } else {
-                        use_.mark_opaque();
+                        uses[id as usize].mark_opaque();
                     }
                 }
             }
@@ -1446,21 +1936,24 @@ fn note_field_store(target: &AssignTarget, uses: &mut BTreeMap<String, LocalUse>
 }
 
 /// Records an object/array construction or whole-local copy that a split can rewrite.
-fn collect_whole_assignment(
-    target: &AssignTarget,
-    value: &Expr,
-    uses: &mut BTreeMap<String, LocalUse>,
+fn collect_whole_assignment<'a>(
+    target: &'a AssignTarget,
+    value: &'a Expr,
+    index: &LocalIndex<'a>,
+    uses: &mut [LocalUse<'a>],
 ) -> bool {
     let AssignTarget::Ident(name) = target else {
         return false;
     };
-    if !uses.contains_key(name) {
+    let name = name.as_str();
+    let Some(id) = index.get(name) else {
         return false;
-    }
+    };
     match value {
         Expr::Object(entries) => {
-            let mentions_self = entries.iter().any(|(_, value)| mentions(value, name));
-            if let Some(use_) = uses.get_mut(name) {
+            let use_ = &mut uses[id as usize];
+            if !use_.is_opaque() {
+                let mentions_self = entries.iter().any(|(_, value)| mentions(value, name));
                 if mentions_self
                     && !entries
                         .iter()
@@ -1470,7 +1963,7 @@ fn collect_whole_assignment(
                 } else if let Some(obj) = use_.as_object_mut() {
                     obj.self_update |= mentions_self;
                     obj.written
-                        .push(entries.iter().map(|(key, _)| key.clone()).collect());
+                        .push(entries.iter().map(|(key, _)| key.as_str()).collect());
                     if let Some((_, buf_val)) =
                         entries.iter().find(|(key, _)| key == crate::ptr::BUF)
                     {
@@ -1479,7 +1972,7 @@ fn collect_whole_assignment(
                 }
             }
             for (_, value) in entries {
-                collect_expr(value, uses);
+                collect_expr(value, index, uses);
             }
             true
         }
@@ -1488,8 +1981,9 @@ fn collect_whole_assignment(
                 && elems.len() <= MAX_ARRAY_LEN
                 && !elems.iter().any(ArgOrElem::is_spread) =>
         {
-            let mentions_self = elems.iter().any(|elem| mentions(elem.expr(), name));
-            if let Some(use_) = uses.get_mut(name) {
+            let use_ = &mut uses[id as usize];
+            if !use_.is_opaque() {
+                let mentions_self = elems.iter().any(|elem| mentions(elem.expr(), name));
                 if mentions_self
                     && !elems
                         .iter()
@@ -1503,15 +1997,17 @@ fn collect_whole_assignment(
                 }
             }
             for elem in elems {
-                collect_expr(elem.expr(), uses);
+                collect_expr(elem.expr(), index, uses);
             }
             true
         }
-        Expr::Ident(source) if uses.contains_key(source) => {
-            if let Some(use_) = uses.get_mut(name) {
-                use_.copies.insert(source.clone());
+        Expr::Ident(source) => {
+            if let Some(src_id) = index.get(source.as_str()) {
+                uses[id as usize].add_copy(src_id);
+                true
+            } else {
+                false
             }
-            true
         }
         _ => false,
     }

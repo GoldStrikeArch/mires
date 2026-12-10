@@ -24,10 +24,11 @@
 //!    - Every indirect type NOT in this set lowers writes through direct stores (zero
 //!      `_blk_get`, zero `_boxes` WeakMap lookup/insert).
 
-mod array_identity;
+pub(crate) mod array_identity;
 mod boxes;
 mod containers;
 mod isolation;
+pub(crate) mod partition_facts;
 
 #[cfg(test)]
 #[expect(
@@ -955,17 +956,72 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
     }
 }
 
+/// Runs exact whole-program Tier-A allocator and byte-retype isolation verification
+/// ([`verify_tier_a_isolation`]) over `table` + `funcs` and returns
+/// `(eff_non_rc_raw_alloc, byte_buf_retyped_on_tier_a)` for feeding into
+/// [`partition_facts::solve_heap_and_byte_views_from_partition_facts`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact Tier-A isolation entry threads program tables, options, byte-views, str provenance, and PodFlatPlan"
+)]
+pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    opts: &Opts,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
+    string_provenance_observed: bool,
+    pod_flat: Option<&PodFlatPlan>,
+) -> (bool, bool) {
+    let mut skip_native_string = !fat_str || !string_provenance_observed;
+    let mut skip_native_vec = true;
+    loop {
+        let policy = InterceptedOpPolicy {
+            typed_heap: true,
+            native_string: skip_native_string,
+            native_vec: skip_native_vec,
+            fat_str,
+            skip_fast_str_hooks: true,
+        };
+        let reach = run_reachability(
+            table,
+            funcs,
+            native_bodies,
+            opts,
+            byte_views,
+            policy,
+            pod_flat,
+        );
+        let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach, pod_flat);
+        let next_typed = !iso.non_rc_raw_alloc_reachable && !iso.byte_buf_retyped_on_tier_a;
+        let next_vec = next_typed
+            && skip_native_vec
+            && !reach.vec_internally_accessed
+            && !iso.non_rc_raw_alloc_reachable;
+        let next_string = skip_native_string && !reach.string_internally_accessed;
+        if !next_typed || (next_vec == skip_native_vec && next_string == skip_native_string) {
+            return (
+                iso.non_rc_raw_alloc_reachable,
+                iso.byte_buf_retyped_on_tier_a,
+            );
+        }
+        skip_native_vec = next_vec;
+        skip_native_string = next_string;
+    }
+}
+
 /// Two-colour reachability worklist distinguishing items reached solely inside `alloc::rc` /
 /// `alloc::sync` (`from_non_rc = false`) from items reached from general / user code
 /// (`from_non_rc = true`).
-struct TwoColorBfs {
+pub(super) struct TwoColorBfs {
     visited_rc: BTreeSet<JsName>,
     visited_non_rc: BTreeSet<JsName>,
     queue: VecDeque<(JsName, bool)>,
 }
 
 impl TwoColorBfs {
-    fn new(seeds: impl IntoIterator<Item = JsName>) -> Self {
+    pub(super) fn new(seeds: impl IntoIterator<Item = JsName>) -> Self {
         let mut bfs = Self {
             visited_rc: BTreeSet::new(),
             visited_non_rc: BTreeSet::new(),
@@ -977,7 +1033,7 @@ impl TwoColorBfs {
         bfs
     }
 
-    fn enqueue(&mut self, callee: &JsName, from_non_rc: bool) {
+    pub(super) fn enqueue(&mut self, callee: &JsName, from_non_rc: bool) {
         if from_non_rc {
             if self.visited_non_rc.insert(callee.clone()) {
                 self.queue.push_back((callee.clone(), true));
@@ -987,7 +1043,7 @@ impl TwoColorBfs {
         }
     }
 
-    fn pop(&mut self) -> Option<(JsName, bool)> {
+    pub(super) fn pop(&mut self) -> Option<(JsName, bool)> {
         self.queue.pop_front()
     }
 }
@@ -1614,7 +1670,7 @@ pub(super) fn is_raw_alloc_shim_name(name: &str) -> bool {
         || name.contains("__rust_realloc")
 }
 
-fn is_rc_or_sync_item(item: &LinkItem) -> bool {
+pub(super) fn is_rc_or_sync_item(item: &LinkItem) -> bool {
     let dp = item.debug_path.as_str();
     dp.starts_with("alloc::rc::")
         || dp.starts_with("alloc::sync::")
@@ -1622,7 +1678,7 @@ fn is_rc_or_sync_item(item: &LinkItem) -> bool {
         || item.name.as_str().starts_with("alloc$sync$")
 }
 
-fn is_global_alloc_impl_item(item: &LinkItem) -> bool {
+pub(super) fn is_global_alloc_impl_item(item: &LinkItem) -> bool {
     let dp = item.debug_path.as_str();
     dp.starts_with("alloc::alloc::") || item.name.as_str().starts_with("alloc$alloc$")
 }
@@ -1809,7 +1865,10 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
 /// (`intrinsic_never_uses_fallback`, such as `typed_swap_nonoverlapping`) that are never called
 /// or referenced live anywhere else in `func`, so stale `item.refs` cannot pull dead fallback
 /// bodies into heap reachability or Tier-A isolation audits.
-fn dead_inline_intrinsic_fallbacks<'a>(func: &Func, interns: &'a Interns) -> BTreeSet<&'a str> {
+pub(super) fn dead_inline_intrinsic_fallbacks<'a>(
+    func: &Func,
+    interns: &'a Interns,
+) -> BTreeSet<&'a str> {
     let mut dead: BTreeSet<&'a str> = BTreeSet::new();
     let mut live: BTreeSet<&'a str> = BTreeSet::new();
     let mut has_host = false;
@@ -1991,7 +2050,7 @@ fn is_small_const_addr<'a>(
 
 /// Soundly detects whether any reachable operation in `func` can construct a pointer from an
 /// integer (`>= 4096`), requiring `__rt.resolve_addr` when converting `Vec<u8>` to `String`.
-fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
+pub(super) fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
     let mut defs_cache = None;
     for b_id in reachable_blocks(func, table) {
         let Some(block) = func.blocks.get(b_id) else {

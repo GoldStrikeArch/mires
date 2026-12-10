@@ -213,7 +213,7 @@ impl<'a> ByteViewFuncCx<'a> {
                     Ok(CallEffect::Escape)
                 }
             }
-            RCallee::Direct { link_name, .. } => {
+            RCallee::Direct { item, link_name } => {
                 let name = self.interns.str(*link_name).unwrap_or("");
                 if name.contains("__rust_dealloc") {
                     return Ok(CallEffect::Sink);
@@ -224,9 +224,19 @@ impl<'a> ByteViewFuncCx<'a> {
                 let dp = target.debug_path.as_str();
                 let target_is_std = target.crate_name == "core"
                     || target.crate_name == "alloc"
-                    || target.jir.body().is_some_and(|b| {
-                        self.std_crate_ids.contains(&b.item().definition.crate_id)
-                    });
+                    || self.std_crate_ids.contains(&item.definition.crate_id)
+                    || target
+                        .jir
+                        .body()
+                        .map(|b| b.item().definition.crate_id)
+                        .or_else(|| {
+                            target
+                                .jir
+                                .summary()
+                                .and_then(|s| s.key.item)
+                                .map(|id| id.definition.crate_id)
+                        })
+                        .is_some_and(|cid| self.std_crate_ids.contains(&cid));
                 if dp.starts_with("alloc::alloc::Global::deallocate")
                     || dp.starts_with("alloc::Global::deallocate")
                     || dp
@@ -382,7 +392,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         .is_some_and(|fp| self.table.peeled(fp) == target_tp);
                 }
                 OpKind::Call {
-                    callee: RCallee::Direct { link_name, .. },
+                    callee: RCallee::Direct { item, link_name },
                     args,
                     ..
                 } => {
@@ -395,9 +405,19 @@ impl<'a> ByteViewFuncCx<'a> {
                     };
                     let target_is_std = target.crate_name == "core"
                         || target.crate_name == "alloc"
-                        || target.jir.body().is_some_and(|b| {
-                            self.std_crate_ids.contains(&b.item().definition.crate_id)
-                        });
+                        || self.std_crate_ids.contains(&item.definition.crate_id)
+                        || target
+                            .jir
+                            .body()
+                            .map(|b| b.item().definition.crate_id)
+                            .or_else(|| {
+                                target
+                                    .jir
+                                    .summary()
+                                    .and_then(|s| s.key.item)
+                                    .map(|id| id.definition.crate_id)
+                            })
+                            .is_some_and(|cid| self.std_crate_ids.contains(&cid));
                     if !target_is_std {
                         return false;
                     }
@@ -577,9 +597,12 @@ impl<'a> ByteViewFuncCx<'a> {
                                 }
                             }
                         }
-                        OpKind::Call { callee, .. } => {
+                        OpKind::Call {
+                            callee, semantic, ..
+                        } => {
                             match self.classify_stdlib_ptr_call(
                                 callee,
+                                semantic,
                                 op.result,
                                 Some(elem_size),
                                 Some(eff_from),
@@ -787,9 +810,12 @@ impl<'a> ByteViewFuncCx<'a> {
                                 return true;
                             }
                         }
-                        OpKind::Call { callee, .. } => {
+                        OpKind::Call {
+                            callee, semantic, ..
+                        } => {
                             match self.classify_stdlib_ptr_call(
                                 callee,
+                                semantic,
                                 op.result,
                                 Some(elem_size),
                                 None,

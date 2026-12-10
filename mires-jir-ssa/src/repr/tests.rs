@@ -1203,3 +1203,195 @@ fn verified_func_enforces_verification_and_stage_transitions() {
         OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })
     );
 }
+
+#[test]
+fn verifier_fast_paths_preserve_all_edge_case_invariants() {
+    let table = test_type_table();
+    const I32: TypeId = TypeId(1);
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 202,
+        },
+        instantiation: 0,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    // 1. 1-block self-loop: valid loop, use-after-move in terminator, and cell-before-alloc.
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(FuncBuilder::ENTRY, vec![p0])),
+        );
+        b.finish()
+            .verify(&table)
+            .expect("valid 1-block self-loop verifies");
+    }
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        let _m = b.op(FuncBuilder::ENTRY, OpKind::Move(p0), I32, OriginId(0));
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(FuncBuilder::ENTRY, vec![p0])),
+        );
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("use of moved value on 1-block self-loop edge must fail");
+        assert_eq!(err.kind, VerifyErrorKind::UseAfterMove);
+    }
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        let c0 = b.cell(I32, false, OriginId(0));
+        let loaded = b.op(FuncBuilder::ENTRY, OpKind::CellLoad(c0), I32, OriginId(0));
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), OriginId(0));
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(FuncBuilder::ENTRY, vec![loaded])),
+        );
+        let _ = p0;
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("cell load before alloc in 1-block self-loop must fail");
+        assert!(err.message.contains("before being allocated"), "{err}");
+    }
+
+    // 2. Wide move dataflow (>64 distinct moved values across a diamond CFG).
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        let mut vals = Vec::with_capacity(70);
+        for _ in 0..70 {
+            vals.push(b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                I32,
+                OriginId(0),
+            ));
+        }
+        let left = b.block();
+        let right = b.block();
+        let merge = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, left)],
+                default: BlockTarget::bare(right),
+            },
+        );
+        for &v in &vals {
+            let _ = b.op(left, OpKind::Move(v), I32, OriginId(0));
+        }
+        b.terminate(left, RTerm::Goto(BlockTarget::bare(merge)));
+        b.terminate(right, RTerm::Goto(BlockTarget::bare(merge)));
+        b.terminate(merge, RTerm::Return(Some(vals[69])));
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("70th distinct moved value used in merge must fail");
+        assert_eq!(err.kind, VerifyErrorKind::UseAfterMove);
+    }
+
+    // 3. Switch duplicate detection for sorted, unsorted valid, and unsorted duplicate cases.
+    for (cases_vals, expect_ok) in [
+        (vec![0u128, 1, 2], true),
+        (vec![5u128, 1, 3], true),
+        (vec![1u128, 1], false),
+        (vec![5u128, 1, 5], false),
+    ] {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        let arm = b.block();
+        let cases = cases_vals
+            .into_iter()
+            .map(|v| SwitchCase::bare(v, arm))
+            .collect();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: I32,
+                cases,
+                default: BlockTarget::bare(arm),
+            },
+        );
+        b.terminate(arm, RTerm::Return(Some(p0)));
+        assert_eq!(b.finish().verify(&table).is_ok(), expect_ok);
+    }
+
+    // 4. Invoke privacy rejects shared normal successor; rethrow requires pending exception.
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let p0 = b.param(I32, OriginId(0));
+        let normal = b.block();
+        let unwind = b.block();
+        let other = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, other)],
+                default: BlockTarget::bare(normal),
+            },
+        );
+        b.invoke_effect(
+            other,
+            ThrowingOpKind::Call {
+                callee: RCallee::Nop,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+            BlockTarget::bare(normal),
+            BlockTarget::bare(unwind),
+        );
+        b.terminate(normal, RTerm::Return(Some(p0)));
+        b.terminate(unwind, RTerm::Throw(None));
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("non-private invoke normal block must fail");
+        assert!(err.message.contains("private"), "{err}");
+    }
+    {
+        let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+        let _p0 = b.param(I32, OriginId(0));
+        let normal = b.block();
+        let unwind = b.block();
+        b.invoke_effect(
+            FuncBuilder::ENTRY,
+            ThrowingOpKind::Call {
+                callee: RCallee::Nop,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+            BlockTarget::bare(normal),
+            BlockTarget::bare(unwind),
+        );
+        b.terminate(normal, RTerm::Throw(None));
+        b.terminate(unwind, RTerm::Throw(None));
+        let err = b
+            .finish()
+            .verify(&table)
+            .expect_err("rethrow on normal path with no pending exception must fail");
+        assert!(err.message.contains("pending exception"), "{err}");
+    }
+}

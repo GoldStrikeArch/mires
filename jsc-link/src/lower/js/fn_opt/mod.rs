@@ -10,10 +10,12 @@
 mod misc;
 mod slot_fold;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jsc_runtime::rt_helper::ShimHelper;
-use mires_jsast::jsast::{walk_expr, walk_stmt, AssignTarget, BinOp, Expr, Stmt, Visit};
+use mires_jsast::jsast::{
+    walk_assign_target, walk_expr, walk_stmt, AssignTarget, BinOp, Expr, Stmt, Visit,
+};
 use mires_jsast::ptr;
 
 use super::ast_util;
@@ -80,7 +82,229 @@ fn expr_is_dead_write_candidate(expr: &Expr) -> bool {
     }
 }
 
-fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
+struct FusedPresenceDeadScan<'a> {
+    flags: FnOptPresence,
+    in_closure: bool,
+    /// When `Some`, also collects dead-write `(mentions, simple_writes)` counts in the same walk.
+    counts: Option<HashMap<&'a str, (u32, u32)>>,
+    has_droppable: bool,
+    count_writes: bool,
+    can_remove: bool,
+}
+
+impl FusedPresenceDeadScan<'_> {
+    fn visit_sub_block(&mut self, stmts: &[Stmt], count_writes: bool, can_remove: bool) {
+        let prev_cw = self.count_writes;
+        let prev_cr = self.can_remove;
+        self.count_writes = count_writes;
+        self.can_remove = can_remove;
+        self.visit_stmts(stmts);
+        self.count_writes = prev_cw;
+        self.can_remove = prev_cr;
+    }
+
+    fn visit_expr_stmt_dead(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Assign(AssignTarget::Ident(n), rhs) => {
+                if let Some(counts) = self.counts.as_mut() {
+                    if let Some(c) = counts.get_mut(n.as_str()) {
+                        c.0 += 1;
+                        if self.count_writes {
+                            c.1 += 1;
+                        }
+                    }
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Seq(items) => {
+                if self.can_remove && !self.has_droppable && items.len() <= 1 {
+                    self.has_droppable = true;
+                }
+                for item in items {
+                    self.visit_expr_stmt_dead(item);
+                }
+            }
+            other => {
+                if self.can_remove && !self.has_droppable {
+                    if let Some(counts) = self.counts.as_ref() {
+                        if misc::is_droppable_for_dce(other, counts) {
+                            self.has_droppable = true;
+                        }
+                    }
+                }
+                self.visit_expr(other);
+            }
+        }
+    }
+}
+
+impl Visit for FusedPresenceDeadScan<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::ExprStmt(e) => {
+                if !self.in_closure {
+                    self.flags.set(FnOptPresence::EXPR_STMT);
+                    if let Expr::Assign(AssignTarget::Ident(_), rhs) = e {
+                        if slot_fold::is_potential_slot_def_rhs(rhs) {
+                            self.flags.set(FnOptPresence::SLOT_OBJ);
+                        }
+                    }
+                    if !self.flags.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
+                        && expr_is_dead_write_candidate(e)
+                    {
+                        self.flags.set(FnOptPresence::DEAD_WRITE_CANDIDATE);
+                    }
+                }
+                if self.counts.is_some() {
+                    self.visit_expr_stmt_dead(e);
+                } else {
+                    self.visit_expr(e);
+                }
+            }
+            Stmt::If(test, a, b) => {
+                self.visit_expr(test);
+                let (cw, cr) = (self.count_writes, self.can_remove);
+                self.visit_sub_block(a, cw, cr);
+                if let Some(b) = b {
+                    self.visit_sub_block(b, cw, cr);
+                }
+            }
+            Stmt::Switch(disc, cs) => {
+                self.visit_expr(disc);
+                let (cw, cr) = (self.count_writes, self.can_remove);
+                for c in cs {
+                    for t in c.tests() {
+                        self.visit_expr(t);
+                    }
+                    self.visit_sub_block(c.body(), cw, cr);
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                let cr = self.can_remove
+                    && matches!(
+                        inner.as_ref(),
+                        Stmt::Block(_) | Stmt::LoopForever(_) | Stmt::While(..)
+                    );
+                let prev_cr = self.can_remove;
+                self.can_remove = cr;
+                self.visit_stmt(inner);
+                self.can_remove = prev_cr;
+            }
+            Stmt::LoopForever(b) | Stmt::Block(b) => {
+                let (cw, cr) = (self.count_writes, self.can_remove);
+                self.visit_sub_block(b, cw, cr);
+            }
+            Stmt::While(test, b) => {
+                self.visit_expr(test);
+                let (cw, cr) = (self.count_writes, self.can_remove);
+                self.visit_sub_block(b, cw, cr);
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let cr = self.can_remove;
+                self.visit_sub_block(body, false, cr);
+                self.visit_sub_block(handler, false, cr);
+            }
+            Stmt::FunctionDecl { body, .. } => {
+                let prev_cl = self.in_closure;
+                self.in_closure = true;
+                self.visit_sub_block(body, false, false);
+                self.in_closure = prev_cl;
+            }
+            _ => {
+                if !self.in_closure {
+                    if let Stmt::Let(_, Some(rhs)) = stmt {
+                        if slot_fold::is_potential_slot_def_rhs(rhs) {
+                            self.flags.set(FnOptPresence::SLOT_OBJ);
+                        }
+                    }
+                }
+                let prev_cw = self.count_writes;
+                let prev_cr = self.can_remove;
+                self.count_writes = false;
+                self.can_remove = false;
+                walk_stmt(self, stmt);
+                self.count_writes = prev_cw;
+                self.can_remove = prev_cr;
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(name) => {
+                if let Some(counts) = self.counts.as_mut() {
+                    if let Some(c) = counts.get_mut(name.as_str()) {
+                        c.0 += 1;
+                    }
+                }
+            }
+            Expr::Call(callee, _) => {
+                if let Some(helper) = ast_util::rt_shim_member(callee) {
+                    match helper {
+                        ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
+                        ShimHelper::BstrOf => self.flags.set(FnOptPresence::RT_BYTES_STR),
+                        ShimHelper::BstrBytes => {
+                            self.flags.set(FnOptPresence::RT_STR_VIEW);
+                        }
+                        ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
+                        ShimHelper::BstrIn => self.flags.set(FnOptPresence::RT_BSTR_IN),
+                        _ => {}
+                    }
+                }
+                walk_expr(self, expr);
+            }
+            Expr::Binary(BinOp::Add, l, r) => {
+                if ast_util::is_pos_zero(l) || ast_util::is_pos_zero(r) {
+                    self.flags.set(FnOptPresence::ZERO_ADD);
+                }
+                walk_expr(self, expr);
+            }
+            Expr::Member(obj, prop) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if prop == ptr::BUF || prop == ptr::OFF {
+                        self.flags.set(FnOptPresence::SLOT_PROP_READ);
+                    } else if prop == "length" {
+                        self.flags.set(FnOptPresence::RT_STR_VIEW);
+                    }
+                    if let Some(counts) = self.counts.as_mut() {
+                        if let Some(c) = counts.get_mut(name.as_str()) {
+                            c.0 += 1;
+                        }
+                    }
+                    return;
+                }
+                self.visit_expr(obj);
+            }
+            Expr::Arrow(_, _) => {
+                let prev_cl = self.in_closure;
+                let prev_cw = self.count_writes;
+                let prev_cr = self.can_remove;
+                self.in_closure = true;
+                self.count_writes = false;
+                self.can_remove = false;
+                walk_expr(self, expr);
+                self.in_closure = prev_cl;
+                self.count_writes = prev_cw;
+                self.can_remove = prev_cr;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Ident(name) = target {
+            if let Some(counts) = self.counts.as_mut() {
+                if let Some(c) = counts.get_mut(name.as_str()) {
+                    c.0 += 1;
+                }
+            }
+        } else {
+            walk_assign_target(self, target);
+        }
+    }
+}
+
+fn scan_leading_decl_flags(body: &[Stmt]) -> FnOptPresence {
     let mut flags = FnOptPresence::default();
     for stmt in body {
         match stmt {
@@ -105,88 +329,18 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
             _ => break,
         }
     }
+    flags
+}
 
-    struct Scanner {
-        flags: FnOptPresence,
-        in_closure: bool,
-    }
-    impl Visit for Scanner {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::ExprStmt(e) => {
-                    if !self.in_closure {
-                        self.flags.set(FnOptPresence::EXPR_STMT);
-                        if !self.flags.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
-                            && expr_is_dead_write_candidate(e)
-                        {
-                            self.flags.set(FnOptPresence::DEAD_WRITE_CANDIDATE);
-                        }
-                    }
-                    self.visit_expr(e);
-                }
-                Stmt::FunctionDecl { body, .. } => {
-                    let prev = self.in_closure;
-                    self.in_closure = true;
-                    self.visit_stmts(body);
-                    self.in_closure = prev;
-                }
-                _ => walk_stmt(self, stmt),
-            }
-        }
-
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Call(callee, _) => {
-                    if let Some(helper) = ast_util::rt_shim_member(callee) {
-                        match helper {
-                            ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
-                            ShimHelper::BstrOf => self.flags.set(FnOptPresence::RT_BYTES_STR),
-                            ShimHelper::BstrBytes => {
-                                self.flags.set(FnOptPresence::RT_STR_VIEW);
-                            }
-                            ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
-                            ShimHelper::BstrIn => self.flags.set(FnOptPresence::RT_BSTR_IN),
-                            _ => {}
-                        }
-                    }
-                    walk_expr(self, expr);
-                }
-                Expr::Binary(BinOp::Add, l, r) => {
-                    if ast_util::is_pos_zero(l) || ast_util::is_pos_zero(r) {
-                        self.flags.set(FnOptPresence::ZERO_ADD);
-                    }
-                    walk_expr(self, expr);
-                }
-                Expr::Object(entries) => {
-                    if entries.len() == 2 && entries[0].0 == ptr::BUF && entries[1].0 == ptr::OFF {
-                        self.flags.set(FnOptPresence::SLOT_OBJ);
-                    }
-                    walk_expr(self, expr);
-                }
-                Expr::Member(obj, prop) => {
-                    if matches!(obj.as_ref(), Expr::Ident(_)) {
-                        if prop == ptr::BUF || prop == ptr::OFF {
-                            self.flags.set(FnOptPresence::SLOT_PROP_READ);
-                        } else if prop == "length" {
-                            self.flags.set(FnOptPresence::RT_STR_VIEW);
-                        }
-                    }
-                    self.visit_expr(obj);
-                }
-                Expr::Arrow(_, _) => {
-                    let prev = self.in_closure;
-                    self.in_closure = true;
-                    walk_expr(self, expr);
-                    self.in_closure = prev;
-                }
-                _ => walk_expr(self, expr),
-            }
-        }
-    }
-
-    let mut scanner = Scanner {
-        flags,
+#[cfg(test)]
+fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
+    let mut scanner = FusedPresenceDeadScan {
+        flags: scan_leading_decl_flags(body),
         in_closure: false,
+        counts: None,
+        has_droppable: false,
+        count_writes: false,
+        can_remove: false,
     };
     scanner.visit_stmts(body);
     scanner.flags
@@ -211,17 +365,36 @@ pub(super) fn run_local_passes(
     if !cfg.ast_dce && !cfg.bstr_enabled {
         return;
     }
-    let presence = scan_fn_opt_presence(body);
+    let init_counts = cfg.ast_dce.then(|| {
+        let mut counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(local_names.len());
+        for name in local_names.iter() {
+            counts.insert(name.as_str(), (0, 0));
+        }
+        counts
+    });
+    let mut scanner = FusedPresenceDeadScan {
+        flags: scan_leading_decl_flags(body),
+        in_closure: false,
+        counts: init_counts,
+        has_droppable: false,
+        count_writes: true,
+        can_remove: true,
+    };
+    scanner.visit_stmts(body);
+    let presence = scanner.flags;
     if cfg.ast_dce {
         let has_uninit = declarations.iter().any(|(_, init)| init.is_none());
         let need_box = has_uninit && presence.has(FnOptPresence::RT_BOX);
         let need_bytes_str = has_uninit
             && presence.has(FnOptPresence::RT_BYTES_STR)
             && presence.has(FnOptPresence::RT_STR_VIEW);
+        let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
         let need_slot_derefs = has_uninit
-            && presence.has(FnOptPresence::SLOT_OBJ)
+            && (presence.has(FnOptPresence::SLOT_OBJ) || need_box)
             && presence.has(FnOptPresence::SLOT_PROP_READ);
         let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
+        let ran_pre_dead =
+            need_box || need_bytes_str || need_zero_add || need_slot_derefs || need_sfp;
         if need_box || need_bytes_str || need_slot_derefs || need_sfp {
             let uninit_locals: HashSet<String> = declarations
                 .iter()
@@ -238,7 +411,7 @@ pub(super) fn run_local_passes(
                     misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref);
                 });
             }
-            if presence.has(FnOptPresence::ZERO_ADD) {
+            if need_zero_add {
                 crate::profile::time("fn_opt.zero_offset", || {
                     slot_fold::fold_zero_offset_arith(body);
                 });
@@ -253,7 +426,7 @@ pub(super) fn run_local_passes(
                     slot_fold::fold_sfp_deref_only(body, &uninit_locals);
                 });
             }
-        } else if presence.has(FnOptPresence::ZERO_ADD) {
+        } else if need_zero_add {
             crate::profile::time("fn_opt.zero_offset", || {
                 slot_fold::fold_zero_offset_arith(body);
             });
@@ -261,9 +434,27 @@ pub(super) fn run_local_passes(
         let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
             || ((need_bytes_str || need_slot_derefs) && presence.has(FnOptPresence::EXPR_STMT));
         if need_dead_writes {
-            crate::profile::time("fn_opt.dead_writes", || {
-                misc::eliminate_dead_local_writes(body, local_names);
-            });
+            if !ran_pre_dead {
+                // Reuse the exact dead-write scan already computed in `scanner` (zero second walk
+                // when nothing is unread or droppable).
+                let counts = scanner.counts.expect("ast_dce enabled");
+                let unread: HashSet<&str> = counts
+                    .iter()
+                    .filter(|&(_, &(mentions, writes))| writes > 0 && mentions == writes)
+                    .map(|(&n, _)| n)
+                    .collect();
+                if !unread.is_empty() || scanner.has_droppable {
+                    crate::profile::time("fn_opt.dead_writes", || {
+                        if misc::remove_unread_writes(body, &unread, &*local_names) {
+                            misc::eliminate_dead_local_writes(body, local_names);
+                        }
+                    });
+                }
+            } else {
+                crate::profile::time("fn_opt.dead_writes", || {
+                    misc::eliminate_dead_local_writes(body, local_names);
+                });
+            }
         }
         if declarations
             .iter()
@@ -281,12 +472,77 @@ pub(super) fn run_local_passes(
     }
 }
 
+fn collect_uninit_top_locals(body: &[Stmt]) -> HashSet<String> {
+    let mut uninit = HashSet::new();
+    for stmt in body {
+        match stmt {
+            Stmt::Let(n, None) => {
+                uninit.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if init.is_none() {
+                        uninit.insert(n.clone());
+                    }
+                }
+            }
+            Stmt::Let(_, Some(_)) | Stmt::Const(_, _) => {}
+            _ => break,
+        }
+    }
+    uninit
+}
+
 /// Runs post-SROA slot/offset/dead-write/single-slot cleanup passes inside
 /// [`super::function::finish`].
 pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     let _scope = crate::profile::scope("fn_opt.post_sroa_total");
-    let presence = scan_fn_opt_presence(body);
-    if presence.has(FnOptPresence::ZERO_ADD) {
+    let (presence, prescan_dead) = {
+        let mut counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(params.len() + 8);
+        misc::collect_borrowed_top_locals(params, body, &mut counts);
+        let mut scanner = FusedPresenceDeadScan {
+            flags: scan_leading_decl_flags(body),
+            in_closure: false,
+            counts: Some(counts),
+            has_droppable: false,
+            count_writes: true,
+            can_remove: true,
+        };
+        scanner.visit_stmts(body);
+        let flags = scanner.flags;
+        let has_uninit = flags.has(FnOptPresence::LEADING_UNINIT_LOCAL);
+        let will_mutate_before_dead = flags.has(FnOptPresence::ZERO_ADD)
+            || (has_uninit
+                && flags.has(FnOptPresence::SLOT_OBJ)
+                && flags.has(FnOptPresence::SLOT_PROP_READ))
+            || (has_uninit && flags.has(FnOptPresence::RT_SFP));
+        let prescan_dead =
+            if !will_mutate_before_dead && flags.has(FnOptPresence::DEAD_WRITE_CANDIDATE) {
+                let counts = scanner.counts.expect("post_sroa counts");
+                let mut unread: HashSet<String> = HashSet::new();
+                for (&n, &(mentions, writes)) in &counts {
+                    if writes > 0 && mentions == writes {
+                        unread.insert(n.to_owned());
+                    }
+                }
+                if unread.is_empty() && !scanner.has_droppable {
+                    None
+                } else {
+                    let mut shadowed_ctors: HashSet<String> = HashSet::new();
+                    for &n in counts.keys() {
+                        if misc::is_droppable_ctor_name(n) {
+                            shadowed_ctors.insert(n.to_owned());
+                        }
+                    }
+                    Some((unread, shadowed_ctors))
+                }
+            } else {
+                None
+            };
+        (flags, prescan_dead)
+    };
+    let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
+    if need_zero_add {
         crate::profile::time("fn_opt.zero_offset", || {
             slot_fold::fold_zero_offset_arith(body);
         });
@@ -298,8 +554,8 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
     let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
         || (need_slot_derefs && presence.has(FnOptPresence::EXPR_STMT));
-    if need_slot_derefs || need_sfp || need_dead_writes {
-        let (local_names, uninit_locals) = ast_util::collect_fn_locals(params, body);
+    if need_slot_derefs || need_sfp {
+        let uninit_locals = collect_uninit_top_locals(body);
         if need_slot_derefs {
             crate::profile::time("fn_opt.slot_derefs", || {
                 slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
@@ -310,9 +566,17 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
                 slot_fold::fold_sfp_deref_only(body, &uninit_locals);
             });
         }
-        if need_dead_writes {
+    }
+    if need_dead_writes {
+        if need_zero_add || need_slot_derefs || need_sfp {
             crate::profile::time("fn_opt.dead_writes", || {
-                misc::eliminate_dead_local_writes(body, &local_names);
+                misc::eliminate_dead_local_writes_in_body(params, body);
+            });
+        } else if let Some((unread, shadowed_ctors)) = prescan_dead {
+            crate::profile::time("fn_opt.dead_writes", || {
+                if misc::remove_unread_writes(body, &unread, &shadowed_ctors) {
+                    misc::eliminate_dead_local_writes_in_body(params, body);
+                }
             });
         }
     }

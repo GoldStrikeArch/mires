@@ -64,58 +64,7 @@ impl Analysis {
             return None;
         }
 
-        let local: Vec<usize> = self
-            .facts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, fact)| {
-                matches!(
-                    fact.site,
-                    Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < index && !deleted.contains(&OpSite { block: fb, index: fi })
-                )
-                .then_some(i)
-            })
-            .collect();
-        let active_facts: Vec<usize> = self.entry_facts[block]
-            .iter()
-            .copied()
-            .filter(|&i| match self.facts[i].site {
-                Site::Assert {
-                    block: fb,
-                    index: fi,
-                    ..
-                } => !deleted.contains(&OpSite {
-                    block: fb,
-                    index: fi,
-                }),
-                Site::Edge { .. } => true,
-            })
-            .chain(local.iter().copied())
-            .collect();
-        let active_ne: Vec<usize> = self.entry_ne_facts[block]
-            .iter()
-            .copied()
-            .filter(|&i| match self.ne_facts[i].site {
-                Site::Assert {
-                    block: fb,
-                    index: fi,
-                    ..
-                } => !deleted.contains(&OpSite {
-                    block: fb,
-                    index: fi,
-                }),
-                Site::Edge { .. } => true,
-            })
-            .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
-                matches!(
-                    nf.site,
-                    Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < index && !deleted.contains(&OpSite { block: fb, index: fi })
-                )
-                .then_some(i)
-            }))
-            .collect();
+        let (active_facts, active_ne) = self.active_facts_at(block, index, deleted);
 
         // 1. Numeric: the intervals (refined by dominating entry facts, `!=` disequalities, and
         // earlier non-deleted asserts in this block) alone imply it.
@@ -131,21 +80,8 @@ impl Analysis {
         // 2. Symbolic: a dominating fact over the same base against the same length term.
         let (base, k_index) = self.peel(func, table, block, *idx);
         let length_term = self.canon(*len);
-        for &fact_index in &active_facts {
+        for &fact_index in active_facts.iter() {
             let fact = &self.facts[fact_index];
-            if let Site::Assert {
-                block: fb,
-                index: fi,
-                ..
-            } = fact.site
-            {
-                if deleted.contains(&OpSite {
-                    block: fb,
-                    index: fi,
-                }) {
-                    continue;
-                }
-            }
             let Bound::Value(fact_y) = fact.y else {
                 continue;
             };
@@ -432,6 +368,9 @@ impl Analysis {
         active_facts: &[usize],
         active_ne: &[usize],
     ) -> Option<BoundsFact> {
+        if self.load_to_local_vec.is_empty() {
+            return None;
+        }
         let idx_c = self.canon(idx);
         // Case 0: direct `load` from a `LocalElemBound::Lt` local Vec (`SubOffset::Zero`).
         if let Some(&lvi) = self
@@ -524,6 +463,9 @@ impl Analysis {
         length_term: ValueId,
         active_ne: &[usize],
     ) -> Option<BoundsFact> {
+        if self.ret_vec_elem_len.is_empty() && self.arena_val_origin.is_empty() {
+            return None;
+        }
         let idx_c = self.canon(idx);
         // 1. `ReturnVecElemBound`: `v` loaded from a certified returned `Vec` (e.g. `walk(nodes)`).
         if let Some(&(target_len, callee)) = self
@@ -729,7 +671,7 @@ impl Analysis {
                     queue.push_back(from);
                 }
                 while let Some(at) = queue.pop_front() {
-                    for &pred in &self.preds[at] {
+                    for &pred in &self.doms.preds[at] {
                         push(pred, &mut seen, &mut queue);
                     }
                 }

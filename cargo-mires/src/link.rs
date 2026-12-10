@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use crate::build;
 use crate::cli::{
-    ChunkArg, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection, ResolvedRuntime,
-    RuntimeMode,
+    ChunkArg, EcmaTarget, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection,
+    ResolvedRuntime, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot;
@@ -62,6 +62,7 @@ pub struct ResolvedLinkConfig {
     pub format: OutputFormat,
     pub runtime: ResolvedRuntime,
     pub profile: Option<Profile>,
+    pub ecma_target: EcmaTarget,
     pub opt: bool,
     pub minify: MinifyMode,
     pub dts: bool,
@@ -242,6 +243,9 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     }
 
     let profile = ProfileSelection::resolve_optional(opts.profile);
+    let ecma_target = opts
+        .ecma_target
+        .unwrap_or_else(|| profile.map_or(EcmaTarget::Latest, EcmaTarget::default_for_profile));
     let release_default = profile.is_some_and(Profile::is_release);
     let opt = opts.opt.unwrap_or(release_default);
     let minify = opts.minify.unwrap_or(match profile {
@@ -268,6 +272,7 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
         format,
         runtime,
         profile,
+        ecma_target,
         opt,
         minify,
         dts,
@@ -310,6 +315,8 @@ pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     args.push(if cfg.opt { "on" } else { "off" }.to_owned());
     args.push("--minify".to_owned());
     args.push(cfg.minify.as_str().to_owned());
+    args.push("--ecma-target".to_owned());
+    args.push(cfg.ecma_target.as_str().to_owned());
     args.push("--modules".to_owned());
     args.push(cfg.format.as_str().to_owned());
     args.push("--runtime".to_owned());
@@ -414,6 +421,7 @@ mod tests {
         assert_eq!(cfg.format, OutputFormat::Esm);
         assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert_eq!(cfg.profile, None);
+        assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
         assert!(!cfg.opt);
         assert_eq!(cfg.minify, MinifyMode::Off);
         assert!(!cfg.dts);
@@ -426,6 +434,7 @@ mod tests {
         };
         let rel_cfg = resolve_link_config(&rel).unwrap();
         assert_eq!(rel_cfg.profile, Some(Profile::ReleaseSpeed));
+        assert_eq!(rel_cfg.ecma_target, EcmaTarget::Es2020);
         assert!(rel_cfg.opt);
         assert_eq!(rel_cfg.minify, MinifyMode::All);
 
@@ -439,6 +448,7 @@ mod tests {
         };
         let fast_cfg = resolve_link_config(&fast).unwrap();
         assert_eq!(fast_cfg.profile, Some(Profile::ReleaseFast));
+        assert_eq!(fast_cfg.ecma_target, EcmaTarget::Es2020);
         assert!(fast_cfg.opt);
         assert_eq!(fast_cfg.minify, MinifyMode::Locals);
 
@@ -448,6 +458,7 @@ mod tests {
                 profile: Profile::ReleaseSize,
                 cargo_release: true,
             }),
+            ecma_target: Some(EcmaTarget::Es2020),
             opt: Some(false),
             minify: Some(MinifyMode::Locals),
             runtime: Some(RuntimeMode::External),
@@ -455,6 +466,7 @@ mod tests {
         };
         let ov_cfg = resolve_link_config(&overridden).unwrap();
         assert_eq!(ov_cfg.profile, Some(Profile::ReleaseSize));
+        assert_eq!(ov_cfg.ecma_target, EcmaTarget::Es2020);
         assert!(!ov_cfg.opt);
         assert_eq!(ov_cfg.minify, MinifyMode::Locals);
         assert_eq!(
@@ -516,6 +528,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--profile", "release-size"]));
         assert!(args.windows(2).any(|w| w == ["--opt", "on"]));
         assert!(args.windows(2).any(|w| w == ["--minify", "on"]));
+        assert!(args.windows(2).any(|w| w == ["--ecma-target", "2018"]));
         assert!(args.windows(2).any(|w| w == ["--modules", "esm"]));
         assert!(args.windows(2).any(|w| w == ["--runtime", "external"]));
         assert!(args.windows(2).any(|w| w == ["--shim-module", "./rt.mjs"]));

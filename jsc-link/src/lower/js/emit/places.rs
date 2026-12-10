@@ -96,6 +96,9 @@ fn cell_type_eligible_for_identity(
 
 impl<'a> JsCx<'a> {
     pub(super) fn try_ptr_to_int_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        if !self.has_ptr_to_int_ops {
+            return Ok(None);
+        }
         let Some(result) = op.result else {
             return Ok(None);
         };
@@ -237,14 +240,25 @@ impl<'a> JsCx<'a> {
     }
 
     pub(super) fn try_physical_lane_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        if self.plan.physical_slices.is_empty() && self.plan.physical_slots.is_empty() {
+            return Ok(None);
+        }
+        let Some(result) = op.result else {
+            return Ok(None);
+        };
+        let is_slice =
+            !self.plan.physical_slices.is_empty() && self.plan.physical_slices.contains(&result);
+        let is_slot = !is_slice
+            && !self.plan.physical_slots.is_empty()
+            && self.plan.physical_slots.contains(&result);
+        if !is_slice && !is_slot {
+            return Ok(None);
+        }
         let is_call_like = matches!(
             op.kind,
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
         ) && !self.is_byte_view_intrinsic(op);
-        if let Some(result) = op
-            .result
-            .filter(|result| self.plan.physical_slices.contains(result))
-        {
+        if is_slice {
             if is_call_like {
                 let (mut prelude, value) = match self.lower_call_like(op)? {
                     Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
@@ -271,46 +285,38 @@ impl<'a> JsCx<'a> {
             self.record_allocation_origin(result, &value);
             return self.assign_physical_slice(result, value).map(Some);
         }
-        if let Some(result) = op
-            .result
-            .filter(|result| self.plan.physical_slots.contains(result))
-        {
-            if let Some(bv) = self.byte_view(result) {
-                let off = match &op.kind {
-                    OpKind::Copy(source) | OpKind::Move(source) => {
-                        self.byte_view_off_expr(*source)?
-                    }
-                    _ => self.op_expr(op, result)?,
-                };
-                let value = mires_jsast::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
-                self.record_allocation_origin(result, &value);
-                return self.assign_physical_slot(result, value).map(Some);
-            }
-            if is_call_like {
-                let (mut prelude, value) = match self.lower_call_like(op)? {
-                    Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
-                        (prelude, value)
-                    }
-                    Lowered::Done(stmts) => return Ok(Some(stmts)),
-                    Lowered::Pair(..) => {
-                        return Err(decline(
-                            OpClass::Call,
-                            "physical slot call unexpectedly returned i64 pair",
-                        ));
-                    }
-                };
-                self.record_allocation_origin(result, &value);
-                prelude.extend(self.assign_physical_slot(result, value)?);
-                return Ok(Some(prelude));
-            }
-            let value = match &op.kind {
-                OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
+        if let Some(bv) = self.byte_view(result) {
+            let off = match &op.kind {
+                OpKind::Copy(source) | OpKind::Move(source) => self.byte_view_off_expr(*source)?,
                 _ => self.op_expr(op, result)?,
             };
+            let value = mires_jsast::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
             self.record_allocation_origin(result, &value);
             return self.assign_physical_slot(result, value).map(Some);
         }
-        Ok(None)
+        if is_call_like {
+            let (mut prelude, value) = match self.lower_call_like(op)? {
+                Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
+                    (prelude, value)
+                }
+                Lowered::Done(stmts) => return Ok(Some(stmts)),
+                Lowered::Pair(..) => {
+                    return Err(decline(
+                        OpClass::Call,
+                        "physical slot call unexpectedly returned i64 pair",
+                    ));
+                }
+            };
+            self.record_allocation_origin(result, &value);
+            prelude.extend(self.assign_physical_slot(result, value)?);
+            return Ok(Some(prelude));
+        }
+        let value = match &op.kind {
+            OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
+            _ => self.op_expr(op, result)?,
+        };
+        self.record_allocation_origin(result, &value);
+        self.assign_physical_slot(result, value).map(Some)
     }
 
     /// Assigns the `buf`/`off`/`len` locals that physically carry one logical fat slice.
@@ -331,8 +337,11 @@ impl<'a> JsCx<'a> {
             ("$off", ptr::slot_off(value.clone())),
             ("$len", ptr::slot_len(value)),
         ] {
+            let mut lane_name = String::with_capacity(name.len() + suffix.len());
+            lane_name.push_str(name);
+            lane_name.push_str(suffix);
             out.push(jsast::assign_stmt(
-                jsast::AssignTarget::ident(format!("{name}{suffix}")),
+                jsast::AssignTarget::ident(lane_name),
                 lane,
             ));
         }
@@ -356,8 +365,11 @@ impl<'a> JsCx<'a> {
             ("$buf", ptr::slot_buf(value.clone())),
             ("$off", ptr::slot_off(value)),
         ] {
+            let mut lane_name = String::with_capacity(name.len() + suffix.len());
+            lane_name.push_str(name);
+            lane_name.push_str(suffix);
             out.push(jsast::assign_stmt(
-                jsast::AssignTarget::ident(format!("{name}{suffix}")),
+                jsast::AssignTarget::ident(lane_name),
                 lane,
             ));
         }
@@ -373,78 +385,84 @@ impl<'a> JsCx<'a> {
         result_ty: TypeId,
     ) -> Res<Expr> {
         let table = self.table;
-        if let Some(&pair) = self.carried_pairs.get(&base) {
-            return self.carried_pair_field(pair, base, field);
+        if !self.carried_pairs.is_empty() {
+            if let Some(&pair) = self.carried_pairs.get(&base) {
+                return self.carried_pair_field(pair, base, field);
+            }
         }
-        match self.special_value(base).cloned() {
-            Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
-                if table.is_zst(result_ty) {
-                    return Ok(jsast::undefined());
-                }
-                let resolved = self.resolve_virtual_sentinel(base);
-                let super::super::VirtualSentinelRep::Slot { val_var, err_var } =
-                    self.virtual_sentinel(resolved).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Place,
-                        "virtual sentinel field read has no backing slot",
-                    ));
-                };
-                let vi = variant.unwrap_or(0);
-                if vi == vs.shape.ok_variant && vs.shape.ok_field.is_some_and(|(f, _)| f == field) {
-                    return Ok(jsast::id(val_var));
-                }
-                if vi == vs.shape.err_variant && vs.shape.err_field.is_some_and(|(f, _)| f == field)
-                {
-                    let Some(ev) = err_var else {
+        self.ensure_virtual_carriers();
+        if self.state.has_special_values() {
+            match self.state.special_value(base) {
+                Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                    if table.is_zst(result_ty) {
+                        return Ok(jsast::undefined());
+                    }
+                    let shape = vs.shape;
+                    let resolved = self.resolve_virtual_sentinel(base);
+                    let super::super::VirtualSentinelRep::Slot { val_var, err_var } =
+                        self.virtual_sentinel(resolved).expect("checked").rep
+                    else {
                         return Err(decline(
                             OpClass::Place,
-                            "virtual sentinel err payload slot missing",
+                            "virtual sentinel field read has no backing slot",
                         ));
                     };
-                    return Ok(jsast::id(ev));
-                }
-                return Err(decline(
-                    OpClass::Place,
-                    format!("field {field} on variant {vi} of virtual sentinel result"),
-                ));
-            }
-            Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
-                if table.is_zst(result_ty) {
-                    return Ok(jsast::undefined());
-                }
-                let resolved = self.resolve_virtual_niche_product(base);
-                let super::super::VirtualNicheProductRep::Slot { lane_vars } =
-                    self.virtual_niche_product(resolved).expect("checked").rep
-                else {
+                    let vi = variant.unwrap_or(0);
+                    if vi == shape.ok_variant && shape.ok_field.is_some_and(|(f, _)| f == field) {
+                        return Ok(jsast::id(val_var));
+                    }
+                    if vi == shape.err_variant && shape.err_field.is_some_and(|(f, _)| f == field) {
+                        let Some(ev) = err_var else {
+                            return Err(decline(
+                                OpClass::Place,
+                                "virtual sentinel err payload slot missing",
+                            ));
+                        };
+                        return Ok(jsast::id(ev));
+                    }
                     return Err(decline(
                         OpClass::Place,
-                        "virtual niche product field read has no backing slot",
+                        format!("field {field} on variant {vi} of virtual sentinel result"),
                     ));
-                };
-                let vi = variant.unwrap_or(0);
-                if vi == vnp.shape.some_variant && field == vnp.shape.some_field {
-                    let lanes = lane_vars.into_iter().map(jsast::id).collect();
-                    let Some(expr) = value::niche_payload_canonical_value(
-                        self.table,
-                        self.interns,
-                        &vnp.shape.payload,
-                        lanes,
-                        self.opts.is_optimized(),
-                    ) else {
+                }
+                Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                    if table.is_zst(result_ty) {
+                        return Ok(jsast::undefined());
+                    }
+                    let shape = vnp.shape.clone();
+                    let resolved = self.resolve_virtual_niche_product(base);
+                    let super::super::VirtualNicheProductRep::Slot { lane_vars } =
+                        self.virtual_niche_product(resolved).expect("checked").rep
+                    else {
                         return Err(decline(
                             OpClass::Place,
-                            "virtual niche product payload reconstruction failed",
+                            "virtual niche product field read has no backing slot",
                         ));
                     };
-                    return Ok(expr);
+                    let vi = variant.unwrap_or(0);
+                    if vi == shape.some_variant && field == shape.some_field {
+                        let lanes = lane_vars.into_iter().map(jsast::id).collect();
+                        let Some(expr) = value::niche_payload_canonical_value(
+                            self.table,
+                            self.interns,
+                            &shape.payload,
+                            lanes,
+                            self.opts.is_optimized(),
+                        ) else {
+                            return Err(decline(
+                                OpClass::Place,
+                                "virtual niche product payload reconstruction failed",
+                            ));
+                        };
+                        return Ok(expr);
+                    }
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("field {field} on variant {vi} of virtual niche product result"),
+                    ));
                 }
-                return Err(decline(
-                    OpClass::Place,
-                    format!("field {field} on variant {vi} of virtual niche product result"),
-                ));
+                _ => {}
             }
-            _ => {}
         }
         if let Some(info) = self.null_niche_i64_info(base) {
             if table.is_zst(result_ty) {

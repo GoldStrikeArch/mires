@@ -5,7 +5,15 @@
 //!   deserializing lowered JS strings.
 //! - `parts/<full_key>.part`: full lowered partition payload (items, synthesized const/clone
 //!   helpers, source maps, `.d.ts`, zombies, and ES2018 BigInt digits).
+//! - `repr/<repr_key>.repr`: serialized per-partition [`PartitionReprFacts`] blob scanned once
+//!   per partition and merged in Stage 1 to solve whole-program `EnumReprPlan` + `PodFlatPlan`.
+//! - `heap/<heap_key>.heap`: serialized per-partition heap-analysis facts blob scanned once per
+//!   partition and merged in Stage 1 to solve whole-program `HeapPlan`.
+//! - `heap/<iso_key>.iso`: cached exact Tier-A isolation verdict
+//!   `(eff_non_rc_raw_alloc, byte_buf_retyped_on_tier_a)`.
 //! - `strprov/<program_key>.hint`: cached exact whole-program `fat_str` verdict.
+//! - `strprov/<program_key>.state`: cached exact whole-program
+//!   `(fat_str, string_provenance_observed)` verdict.
 //! - `strprov/<context_key>.witness`: bounded MRU list of minimal monotonic `fat_str = true`
 //!   partition witnesses reusable across unrelated edits.
 //!
@@ -24,13 +32,17 @@ use rcgjs_object::jir::hash::{Hash128, Hasher128};
 
 use crate::item::{FlatZombie, ItemKind, ItemMap, JsName, ZombieKind};
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 4;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 7;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
 const PART_MAGIC: [u8; 8] = *b"MRSPART\0";
 const META_MAGIC: [u8; 8] = *b"MRSMETA\0";
+const REPR_MAGIC: [u8; 8] = *b"MRSREPR\0";
+const HEAP_MAGIC: [u8; 8] = *b"MRSHEAP\0";
+const ISO_MAGIC: [u8; 8] = *b"MRSHISO\0";
 const HINT_MAGIC: [u8; 8] = *b"MRSHINT\0";
+const STATE_MAGIC: [u8; 8] = *b"MRSSTPV\0";
 const WITNESS_MAGIC: [u8; 8] = *b"MRSWITN\0";
 const ENVELOPE_LEN: usize = 8 + 4 + 16 + 16;
 
@@ -128,6 +140,8 @@ pub(crate) struct CachedPartition {
     pub(crate) declined_any: bool,
     pub(crate) witnesses_recorded: u32,
     pub(crate) witnesses_failed: u32,
+    pub(crate) spills_used: u32,
+    pub(crate) uses_sentinel_err: bool,
 }
 
 /// Compact Stage-1 metadata sidecar (`meta/<content_key>.meta`).
@@ -184,9 +198,13 @@ type WirePartition = (
     bool,
     u32,
     u32,
+    u32,
+    bool,
 );
 type WireMeta = (u32, Hash128, bool, bool, bool, bool, bool);
 type WireStrProvHint = (u32, Hash128, bool);
+type WireStrProvStateHint = (u32, Hash128, bool, bool);
+type WireHeapIsolation = (u32, Hash128, bool, bool);
 type WireStrProvWitnessSet = (u32, Hash128, Vec<Vec<(String, u32, Hash128)>>);
 
 /// Content-addressed disk cache rooted at a single directory.
@@ -208,8 +226,24 @@ impl PartitionCache {
         self.root.join("parts").join(format!("{full_key}.part"))
     }
 
+    pub(crate) fn repr_path(&self, key: Hash128) -> PathBuf {
+        self.root.join("repr").join(format!("{key}.repr"))
+    }
+
+    pub(crate) fn heap_path(&self, key: Hash128) -> PathBuf {
+        self.root.join("heap").join(format!("{key}.heap"))
+    }
+
+    pub(crate) fn heap_iso_path(&self, key: Hash128) -> PathBuf {
+        self.root.join("heap").join(format!("{key}.iso"))
+    }
+
     pub(crate) fn strprov_path(&self, prog_key: Hash128) -> PathBuf {
         self.root.join("strprov").join(format!("{prog_key}.hint"))
+    }
+
+    pub(crate) fn strprov_state_path(&self, prog_key: Hash128) -> PathBuf {
+        self.root.join("strprov").join(format!("{prog_key}.state"))
     }
 
     pub(crate) fn strprov_witness_path(&self, context_key: Hash128) -> PathBuf {
@@ -297,6 +331,8 @@ impl PartitionCache {
                 declined_any,
                 witnesses_recorded,
                 witnesses_failed,
+                spills_used,
+                uses_sentinel_err,
             ),
             rest,
         ) = postcard::take_from_bytes::<WirePartition>(payload).ok()?;
@@ -363,6 +399,8 @@ impl PartitionCache {
             declined_any,
             witnesses_recorded,
             witnesses_failed,
+            spills_used,
+            uses_sentinel_err,
         };
         if let Some(caches) = daemon {
             caches
@@ -426,11 +464,59 @@ impl PartitionCache {
             part.declined_any,
             part.witnesses_recorded,
             part.witnesses_failed,
+            part.spills_used,
+            part.uses_sentinel_err,
         );
         let payload = postcard::to_allocvec(&wire)
             .map_err(|err| io::Error::other(format!("encode cached partition: {err}")))?;
         let bytes = encode_envelope(PART_MAGIC, part.schema, part.key, &payload);
         write_atomic(&self.part_path(part.key), &bytes)
+    }
+
+    pub(crate) fn read_repr_facts(&self, key: Hash128) -> Option<Vec<u8>> {
+        let bytes = fs::read(self.repr_path(key)).ok()?;
+        let payload = decode_envelope(&bytes, REPR_MAGIC, key)?;
+        Some(payload.to_vec())
+    }
+
+    pub(crate) fn write_repr_facts(&self, key: Hash128, payload: &[u8]) -> io::Result<()> {
+        let bytes = encode_envelope(REPR_MAGIC, PARTITION_CACHE_SCHEMA, key, payload);
+        write_atomic(&self.repr_path(key), &bytes)
+    }
+
+    pub(crate) fn read_heap_facts(&self, key: Hash128) -> Option<Vec<u8>> {
+        let bytes = fs::read(self.heap_path(key)).ok()?;
+        let payload = decode_envelope(&bytes, HEAP_MAGIC, key)?;
+        Some(payload.to_vec())
+    }
+
+    pub(crate) fn write_heap_facts(&self, key: Hash128, payload: &[u8]) -> io::Result<()> {
+        let bytes = encode_envelope(HEAP_MAGIC, PARTITION_CACHE_SCHEMA, key, payload);
+        write_atomic(&self.heap_path(key), &bytes)
+    }
+
+    pub(crate) fn read_heap_isolation(&self, key: Hash128) -> Option<(bool, bool)> {
+        let bytes = fs::read(self.heap_iso_path(key)).ok()?;
+        let payload = decode_envelope(&bytes, ISO_MAGIC, key)?;
+        let ((schema, stored_key, eff_non_rc, byte_retype), rest) =
+            postcard::take_from_bytes::<WireHeapIsolation>(payload).ok()?;
+        if !rest.is_empty() || schema != PARTITION_CACHE_SCHEMA || stored_key != key {
+            return None;
+        }
+        Some((eff_non_rc, byte_retype))
+    }
+
+    pub(crate) fn write_heap_isolation(
+        &self,
+        key: Hash128,
+        eff_non_rc: bool,
+        byte_retype: bool,
+    ) -> io::Result<()> {
+        let wire: WireHeapIsolation = (PARTITION_CACHE_SCHEMA, key, eff_non_rc, byte_retype);
+        let payload = postcard::to_allocvec(&wire)
+            .map_err(|err| io::Error::other(format!("encode heap isolation: {err}")))?;
+        let bytes = encode_envelope(ISO_MAGIC, PARTITION_CACHE_SCHEMA, key, &payload);
+        write_atomic(&self.heap_iso_path(key), &bytes)
     }
 
     pub(crate) fn read_strprov_hint(&self, prog_key: Hash128) -> Option<ProgramStrProvHint> {
@@ -467,6 +553,31 @@ impl PartitionCache {
             .map_err(|err| io::Error::other(format!("encode str_prov hint: {err}")))?;
         let bytes = encode_envelope(HINT_MAGIC, hint.schema, hint.key, &payload);
         write_atomic(&self.strprov_path(hint.key), &bytes)
+    }
+
+    pub(crate) fn read_strprov_state_hint(&self, prog_key: Hash128) -> Option<(bool, bool)> {
+        let bytes = fs::read(self.strprov_state_path(prog_key)).ok()?;
+        let payload = decode_envelope(&bytes, STATE_MAGIC, prog_key)?;
+        let ((schema, key, fat_str, string_prov_obs), rest) =
+            postcard::take_from_bytes::<WireStrProvStateHint>(payload).ok()?;
+        if !rest.is_empty() || schema != PARTITION_CACHE_SCHEMA || key != prog_key {
+            return None;
+        }
+        Some((fat_str, string_prov_obs))
+    }
+
+    pub(crate) fn write_strprov_state_hint(
+        &self,
+        prog_key: Hash128,
+        fat_str: bool,
+        string_prov_obs: bool,
+    ) -> io::Result<()> {
+        let wire: WireStrProvStateHint =
+            (PARTITION_CACHE_SCHEMA, prog_key, fat_str, string_prov_obs);
+        let payload = postcard::to_allocvec(&wire)
+            .map_err(|err| io::Error::other(format!("encode str_prov state hint: {err}")))?;
+        let bytes = encode_envelope(STATE_MAGIC, PARTITION_CACHE_SCHEMA, prog_key, &payload);
+        write_atomic(&self.strprov_state_path(prog_key), &bytes)
     }
 
     pub(crate) fn read_strprov_witnesses(&self, context_key: Hash128) -> Option<StrProvWitnessSet> {
@@ -675,6 +786,8 @@ mod tests {
             declined_any: false,
             witnesses_recorded: 3,
             witnesses_failed: 0,
+            spills_used: 2,
+            uses_sentinel_err: true,
         }
     }
 
@@ -818,6 +931,252 @@ mod tests {
         bytes[last] ^= 0xFF;
         fs::write(&path, &bytes).expect("write corrupt witness");
         assert_eq!(cache.read_strprov_witnesses(ctx), None);
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn repr_facts_round_trips_and_fails_closed_on_corruption() {
+        let dir = temp_cache_dir("repr");
+        let cache = PartitionCache::new(dir.clone());
+        let key = Hash128::of(b"repr-key-1");
+        let payload = b"partition-repr-facts-payload-v1".to_vec();
+
+        assert_eq!(cache.read_repr_facts(key), None);
+        cache
+            .write_repr_facts(key, &payload)
+            .expect("write repr facts");
+        assert_eq!(cache.read_repr_facts(key), Some(payload.clone()));
+        assert_eq!(cache.read_repr_facts(Hash128::of(b"other-repr")), None);
+
+        let path = cache.repr_path(key);
+        let original = fs::read(&path).expect("read repr file");
+
+        // Truncated file -> miss.
+        fs::write(&path, &original[..original.len() / 2]).expect("write truncated repr");
+        assert_eq!(cache.read_repr_facts(key), None);
+
+        // Single bit flip in payload -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped repr");
+        assert_eq!(cache.read_repr_facts(key), None);
+
+        // Trailing garbage byte -> checksum mismatch -> miss.
+        let mut trailing = original.clone();
+        trailing.push(0xCC);
+        fs::write(&path, &trailing).expect("write trailing repr");
+        assert_eq!(cache.read_repr_facts(key), None);
+
+        // Schema mismatch in envelope -> miss.
+        let mut bad_schema = original;
+        bad_schema[8..12].copy_from_slice(&(PARTITION_CACHE_SCHEMA + 1).to_le_bytes());
+        fs::write(&path, &bad_schema).expect("write bad schema repr");
+        assert_eq!(cache.read_repr_facts(key), None);
+
+        // Overwriting recovers cleanly.
+        cache
+            .write_repr_facts(key, &payload)
+            .expect("overwrite repr facts");
+        assert_eq!(cache.read_repr_facts(key), Some(payload));
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn heap_facts_round_trips_and_fails_closed_on_corruption_and_key_mismatch() {
+        let dir = temp_cache_dir("heap");
+        let cache = PartitionCache::new(dir.clone());
+        let key = Hash128::of(b"heap-key-1");
+        let other = Hash128::of(b"heap-key-other");
+        let payload = b"partition-heap-facts-payload-v1".to_vec();
+
+        assert_eq!(cache.read_heap_facts(key), None);
+        cache
+            .write_heap_facts(key, &payload)
+            .expect("write heap facts");
+        assert_eq!(cache.read_heap_facts(key), Some(payload.clone()));
+        assert_eq!(cache.read_heap_facts(other), None);
+
+        let path = cache.heap_path(key);
+        let original = fs::read(&path).expect("read heap file");
+
+        // Copying bytes under a different key path must fail closed on envelope key mismatch.
+        fs::write(cache.heap_path(other), &original).expect("copy heap file under other key");
+        assert_eq!(cache.read_heap_facts(other), None);
+
+        // Wrong magic (e.g. a `.repr` blob placed at a `.heap` path) -> miss.
+        let mut wrong_magic = original.clone();
+        wrong_magic[..8].copy_from_slice(&REPR_MAGIC);
+        fs::write(&path, &wrong_magic).expect("write wrong magic");
+        assert_eq!(cache.read_heap_facts(key), None);
+
+        // Truncated file -> miss.
+        fs::write(&path, &original[..original.len() / 2]).expect("write truncated heap");
+        assert_eq!(cache.read_heap_facts(key), None);
+
+        // Single bit flip in payload -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped heap");
+        assert_eq!(cache.read_heap_facts(key), None);
+
+        // Trailing garbage byte -> checksum mismatch -> miss.
+        let mut trailing = original.clone();
+        trailing.push(0xDD);
+        fs::write(&path, &trailing).expect("write trailing heap");
+        assert_eq!(cache.read_heap_facts(key), None);
+
+        // Schema mismatch in envelope -> miss.
+        let mut bad_schema = original;
+        bad_schema[8..12].copy_from_slice(&(PARTITION_CACHE_SCHEMA + 1).to_le_bytes());
+        fs::write(&path, &bad_schema).expect("write bad schema heap");
+        assert_eq!(cache.read_heap_facts(key), None);
+
+        // Overwriting recovers cleanly.
+        cache
+            .write_heap_facts(key, &payload)
+            .expect("overwrite heap facts");
+        assert_eq!(cache.read_heap_facts(key), Some(payload));
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn heap_isolation_round_trips_and_fails_closed_on_corruption_and_key_mismatch() {
+        let dir = temp_cache_dir("heap-iso");
+        let cache = PartitionCache::new(dir.clone());
+
+        for (idx, &(eff_non_rc, byte_retype)) in
+            [(false, false), (true, false), (false, true), (true, true)]
+                .iter()
+                .enumerate()
+        {
+            let key = Hash128::of(format!("heap-iso-key-{idx}").as_bytes());
+            assert_eq!(cache.read_heap_isolation(key), None);
+            cache
+                .write_heap_isolation(key, eff_non_rc, byte_retype)
+                .expect("write heap isolation");
+            assert_eq!(
+                cache.read_heap_isolation(key),
+                Some((eff_non_rc, byte_retype))
+            );
+        }
+
+        let key = Hash128::of(b"heap-iso-corrupt");
+        let other = Hash128::of(b"heap-iso-other");
+        cache
+            .write_heap_isolation(key, true, false)
+            .expect("write heap iso corrupt seed");
+        let path = cache.heap_iso_path(key);
+        let original = fs::read(&path).expect("read iso file");
+        assert_eq!(cache.read_heap_isolation(key), Some((true, false)));
+
+        // Key mismatch when copied under another key -> miss.
+        fs::write(cache.heap_iso_path(other), &original).expect("copy iso file under other key");
+        assert_eq!(cache.read_heap_isolation(other), None);
+
+        // Truncated file -> miss.
+        fs::write(&path, &original[..original.len() / 2]).expect("write truncated iso");
+        assert_eq!(cache.read_heap_isolation(key), None);
+
+        // Single bit flip -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped iso");
+        assert_eq!(cache.read_heap_isolation(key), None);
+
+        // Trailing garbage inside valid envelope -> postcard trailing-bytes check -> miss.
+        let mut inner_payload =
+            postcard::to_allocvec(&(PARTITION_CACHE_SCHEMA, key, true, false)).expect("wire");
+        inner_payload.push(0x99);
+        let bad_trailing = encode_envelope(ISO_MAGIC, PARTITION_CACHE_SCHEMA, key, &inner_payload);
+        fs::write(&path, &bad_trailing).expect("write inner trailing iso");
+        assert_eq!(cache.read_heap_isolation(key), None);
+
+        // Schema mismatch in envelope -> miss.
+        let mut bad_schema = original;
+        bad_schema[8..12].copy_from_slice(&(PARTITION_CACHE_SCHEMA + 1).to_le_bytes());
+        fs::write(&path, &bad_schema).expect("write bad schema iso");
+        assert_eq!(cache.read_heap_isolation(key), None);
+
+        // Overwriting recovers cleanly.
+        cache
+            .write_heap_isolation(key, false, true)
+            .expect("overwrite iso");
+        assert_eq!(cache.read_heap_isolation(key), Some((false, true)));
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn strprov_state_hint_round_trips_and_fails_closed_on_corruption_and_key_mismatch() {
+        let dir = temp_cache_dir("strprov-state");
+        let cache = PartitionCache::new(dir.clone());
+
+        for (idx, &(fat_str, string_prov_obs)) in [(false, false), (true, false), (true, true)]
+            .iter()
+            .enumerate()
+        {
+            let key = Hash128::of(format!("strprov-state-key-{idx}").as_bytes());
+            assert_eq!(cache.read_strprov_state_hint(key), None);
+            cache
+                .write_strprov_state_hint(key, fat_str, string_prov_obs)
+                .expect("write strprov state hint");
+            assert_eq!(
+                cache.read_strprov_state_hint(key),
+                Some((fat_str, string_prov_obs))
+            );
+        }
+
+        let key = Hash128::of(b"strprov-state-corrupt");
+        let other = Hash128::of(b"strprov-state-other");
+        cache
+            .write_strprov_state_hint(key, true, true)
+            .expect("write strprov state seed");
+        let path = cache.strprov_state_path(key);
+        let original = fs::read(&path).expect("read state file");
+        assert_eq!(cache.read_strprov_state_hint(key), Some((true, true)));
+
+        // Key mismatch when copied under another key -> miss.
+        fs::write(cache.strprov_state_path(other), &original)
+            .expect("copy state file under other key");
+        assert_eq!(cache.read_strprov_state_hint(other), None);
+
+        // Truncated file -> miss.
+        fs::write(&path, &original[..original.len() / 2]).expect("write truncated state");
+        assert_eq!(cache.read_strprov_state_hint(key), None);
+
+        // Single bit flip -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped state");
+        assert_eq!(cache.read_strprov_state_hint(key), None);
+
+        // Trailing garbage inside valid envelope -> postcard trailing-bytes check -> miss.
+        let mut inner_payload =
+            postcard::to_allocvec(&(PARTITION_CACHE_SCHEMA, key, true, true)).expect("wire");
+        inner_payload.push(0x77);
+        let bad_trailing =
+            encode_envelope(STATE_MAGIC, PARTITION_CACHE_SCHEMA, key, &inner_payload);
+        fs::write(&path, &bad_trailing).expect("write inner trailing state");
+        assert_eq!(cache.read_strprov_state_hint(key), None);
+
+        // Schema mismatch in envelope -> miss.
+        let mut bad_schema = original;
+        bad_schema[8..12].copy_from_slice(&(PARTITION_CACHE_SCHEMA + 1).to_le_bytes());
+        fs::write(&path, &bad_schema).expect("write bad schema state");
+        assert_eq!(cache.read_strprov_state_hint(key), None);
+
+        // Overwriting recovers cleanly.
+        cache
+            .write_strprov_state_hint(key, true, false)
+            .expect("overwrite state");
+        assert_eq!(cache.read_strprov_state_hint(key), Some((true, false)));
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
     }

@@ -1,7 +1,7 @@
 //! CFG and merge-shape optimizations over JIR-R: discriminant jump-threading, payload merge
 //! splitting, and unreachable-block pruning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -10,7 +10,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
 use super::super::witness::{IntBytes, Witness};
-use super::{CfgCache, CfgMutation, RoundCache};
+use super::{CfgCache, CfgMutation, OpPresence, RoundCache};
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own
 /// parameter has each incoming edge with a statically known variant retargeted to its arm.
@@ -87,22 +87,20 @@ pub(super) fn thread_one_merge(
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
 ) -> bool {
-    if cache.built(func, table).is_empty() {
-        return false;
-    }
-
     let n_blocks = func.blocks.len();
     let mut candidates: Vec<(RBlockId, usize, IntBytes)> = Vec::new();
-    let mut is_candidate: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
     for merge_index in 1..n_blocks {
         let merge_id = RBlockId(merge_index as u32);
         if let Some((position, width)) = merge_candidate(func, table, merge_id) {
-            is_candidate[merge_id] = true;
             candidates.push((merge_id, position, width));
         }
     }
-    if candidates.is_empty() {
+    if candidates.is_empty() || cache.built(func, table).is_empty() {
         return false;
+    }
+    let mut is_candidate: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for &(merge_id, _, _) in &candidates {
+        is_candidate[merge_id] = true;
     }
 
     let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
@@ -201,7 +199,7 @@ pub(super) fn thread_one_merge(
             retargets.push((pred, edge, taken, mapped));
         }
         if retargets.is_empty() {
-            cache.invalidate();
+            cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
             continue;
         }
         for (pred, edge, target, args) in retargets {
@@ -217,7 +215,7 @@ pub(super) fn thread_one_merge(
                 idx += 1;
             });
         }
-        cache.invalidate();
+        cache.record_ops(true, OpPresence::NON_ENTRY_PARAMS);
         return cfg.record(CfgMutation::CfgChanged);
     }
     false
@@ -264,33 +262,35 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
         .first()
         .and_then(|op| op.result)
         .expect("a merge candidate has the discriminant op");
-    let defined: BTreeSet<ValueId> = func.blocks[merge_id]
-        .params
-        .iter()
-        .copied()
-        .chain(std::iter::once(discr))
-        .collect();
+    let n_values = func.values.len();
+    let n_blocks = func.blocks.len();
+    let mut is_defined: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    for &p in &func.blocks[merge_id].params {
+        is_defined[p] = true;
+    }
+    is_defined[discr] = true;
 
-    // Every outside use, by using block.
-    let mut use_blocks: BTreeMap<RBlockId, BTreeSet<ValueId>> = BTreeMap::new();
+    // Every outside use, by using block (in ascending RBlockId order).
+    let mut use_blocks: Vec<(RBlockId, Vec<ValueId>)> = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         if block_id == merge_id {
             continue;
         }
-        let mut used: BTreeSet<ValueId> = BTreeSet::new();
+        let mut used: Vec<ValueId> = Vec::new();
         block.for_each_use(|v| {
-            if defined.contains(&v) {
-                used.insert(v);
+            if is_defined[v] && !used.contains(&v) {
+                used.push(v);
             }
         });
         if !used.is_empty() {
-            use_blocks.insert(block_id, used);
+            used.sort_unstable();
+            use_blocks.push((block_id, used));
         }
     }
     if use_blocks.is_empty() {
         return true;
     }
-    if use_blocks.values().any(|used| used.contains(&discr)) {
+    if use_blocks.iter().any(|(_, used)| used.contains(&discr)) {
         // Threading an edge cannot supply the discriminant the arm reads.
         return false;
     }
@@ -298,17 +298,18 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
     // Reuse the cached dominators and predecessor/successor adjacency lists to hold arms to
     // "only the merge" and locate each use block's nearest covering arm.
     let doms = cfg.doms(func);
-    let arm_targets: BTreeSet<RBlockId> = doms.succs[merge_id]
-        .iter()
-        .copied()
-        .filter(|&target| target != merge_id && doms.preds[target].as_slice() == [merge_id])
-        .collect();
+    let mut is_arm_target: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+    for &target in &doms.succs[merge_id] {
+        if target != merge_id && doms.preds[target].as_slice() == [merge_id] {
+            is_arm_target[target] = true;
+        }
+    }
 
-    let mut covering: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
-    for &use_block in use_blocks.keys() {
+    let mut covering: Vec<RBlockId> = Vec::with_capacity(use_blocks.len());
+    for &(use_block, _) in &use_blocks {
         let mut at = use_block;
         let arm = loop {
-            if arm_targets.contains(&at) {
+            if is_arm_target[at] {
                 break Some(at);
             }
             match doms.idom.get(at).copied().flatten() {
@@ -319,13 +320,12 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
         let Some(arm) = arm else {
             return false;
         };
-        covering.insert(use_block, arm);
+        covering.push(arm);
     }
 
     // One fresh parameter per (arm, value) pair, in deterministic order.
     let mut needed: BTreeMap<(RBlockId, ValueId), ValueId> = BTreeMap::new();
-    for (use_block, used) in &use_blocks {
-        let arm = covering[use_block];
+    for ((_, used), &arm) in use_blocks.iter().zip(&covering) {
         for &v in used {
             needed.entry((arm, v)).or_insert_with(|| {
                 let def = func.values[v];
@@ -341,12 +341,17 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
             }
         });
     }
-    for (&use_block, used) in &use_blocks {
-        let arm = covering[&use_block];
-        let map: BTreeMap<ValueId, ValueId> =
-            used.iter().map(|&v| (v, needed[&(arm, v)])).collect();
-        let rewrite = |v: ValueId| map.get(&v).copied().unwrap_or(v);
-        func.blocks[use_block].visit_values_mut(|v| *v = rewrite(*v));
+    for ((use_block, used), arm) in use_blocks.into_iter().zip(covering) {
+        let pairs: Vec<(ValueId, ValueId)> =
+            used.into_iter().map(|v| (v, needed[&(arm, v)])).collect();
+        func.blocks[use_block].visit_values_mut(|v| {
+            for &(old, new) in &pairs {
+                if *v == old {
+                    *v = new;
+                    break;
+                }
+            }
+        });
     }
     true
 }
@@ -401,12 +406,13 @@ struct PayloadProj {
 
 struct PayloadMergeIndex<'a> {
     pinned: &'a IndexVec<ValueId, bool>,
-    agg_fields: BTreeMap<ValueId, (u32, Vec<ValueId>)>,
+    agg_def: IndexVec<ValueId, Option<(RBlockId, usize)>>,
     discr_base: IndexVec<ValueId, Option<ValueId>>,
     is_merge_param: IndexVec<ValueId, bool>,
     invalid: IndexVec<ValueId, bool>,
     param_variant: IndexVec<ValueId, Option<u32>>,
-    param_projs: BTreeMap<ValueId, Vec<PayloadProj>>,
+    param_proj_slot: IndexVec<ValueId, Option<u32>>,
+    proj_pool: Vec<Vec<PayloadProj>>,
     incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>>,
 }
 
@@ -428,58 +434,76 @@ fn index_payload_merges<'a>(
     table: &TypeTable,
     cache: &'a mut RoundCache,
 ) -> Option<PayloadMergeIndex<'a>> {
-    // The unpinned enum aggregates, with their field values: the direct-pass edges.
-    let (pinned, built) = cache.pinned_and_built(func, table);
-    if built.is_empty() {
-        return None;
-    }
     let n_values = func.values.len();
-    let mut agg_fields: BTreeMap<ValueId, (u32, Vec<ValueId>)> = BTreeMap::new();
-    // Every `Discriminant`, by its result: the switch-proven edges.
-    let mut discr_base: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n_values);
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let Some(result) = op.result else {
-                continue;
-            };
-            match &op.kind {
-                OpKind::Aggregate {
-                    variant,
-                    active_field: None,
-                    fields,
-                    ..
-                } if built.contains(result) => {
-                    agg_fields.insert(result, (*variant, fields.clone()));
-                }
-                OpKind::Discriminant(base) => {
-                    discr_base[result] = Some(*base);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if agg_fields.is_empty() {
-        return None;
-    }
-
-    // Pre-index all merge-block parameters, their uses, and incoming block edges in one linear
-    // pass over `func.blocks` instead of scanning every op in the function per parameter.
     let mut is_merge_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let mut any_merge_param = false;
     for block in func.blocks.iter().skip(1) {
         for &param in &block.params {
             if func.values[param].carrier == Carrier::Baseline {
                 is_merge_param[param] = true;
+                any_merge_param = true;
             }
         }
     }
+    if !any_merge_param {
+        return None;
+    }
+
+    // Fast pre-check before computing `pinned`/`built`: a candidate merge parameter must be the
+    // base of at least one downcast `Field` projection.
+    let mut any_param_field = false;
+    'scan: for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let OpKind::Field {
+                base,
+                variant: Some(_),
+                ..
+            } = op.kind
+            {
+                if is_merge_param[base] {
+                    any_param_field = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if !any_param_field {
+        return None;
+    }
+
+    // The unpinned enum aggregates, with their defining site: the direct-pass edges.
+    let (pinned, built) = cache.pinned_and_built(func, table);
+    if built.is_empty() {
+        return None;
+    }
+    let mut agg_def: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, n_values);
+    let mut any_agg = false;
+    // Every `Discriminant`, by its result: the switch-proven edges.
+    let mut discr_base: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n_values);
     let mut invalid: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     let mut param_variant: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
-    let mut param_projs: BTreeMap<ValueId, Vec<PayloadProj>> = BTreeMap::new();
+    let mut param_proj_slot: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
+    let mut proj_pool: Vec<Vec<PayloadProj>> = Vec::new();
     let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
         IndexVec::from_elem(Vec::new(), func.blocks.len());
+
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.all_ops().enumerate() {
+            if let Some(result) = op.result {
+                match &op.kind {
+                    OpKind::Aggregate {
+                        active_field: None, ..
+                    } if built.contains(result) => {
+                        agg_def[result] = Some((block_id, op_index));
+                        any_agg = true;
+                    }
+                    OpKind::Discriminant(base) => {
+                        discr_base[result] = Some(*base);
+                    }
+                    _ => {}
+                }
+            }
             if let OpKind::Field {
                 base,
                 variant: Some(k),
@@ -494,7 +518,16 @@ fn index_payload_merges<'a>(
                             if func.values[result].carrier != Carrier::Baseline {
                                 invalid[*base] = true;
                             } else {
-                                param_projs.entry(*base).or_default().push(PayloadProj {
+                                let slot = match param_proj_slot[*base] {
+                                    Some(idx) => idx as usize,
+                                    None => {
+                                        let idx = proj_pool.len();
+                                        proj_pool.push(Vec::new());
+                                        param_proj_slot[*base] = Some(idx as u32);
+                                        idx
+                                    }
+                                };
+                                proj_pool[slot].push(PayloadProj {
                                     block: block_id,
                                     op: op_index,
                                     field: *field,
@@ -536,14 +569,19 @@ fn index_payload_merges<'a>(
         }
     }
 
+    if !any_agg {
+        return None;
+    }
+
     Some(PayloadMergeIndex {
         pinned,
-        agg_fields,
+        agg_def,
         discr_base,
         is_merge_param,
         invalid,
         param_variant,
-        param_projs,
+        param_proj_slot,
+        proj_pool,
         incoming,
     })
 }
@@ -567,7 +605,15 @@ fn plan_payload_merge_edges(
         let pred = &func.blocks[pred_id];
         let args = term_edge_args(&pred.term, edge)?;
         let &arg = args.get(position)?;
-        if let Some((built_variant, fields)) = index.agg_fields.get(&arg) {
+        if let Some((ab, aoi)) = index.agg_def[arg] {
+            let OpKind::Aggregate {
+                variant: built_variant,
+                fields,
+                ..
+            } = &func.blocks[ab].plain_ops[aoi].kind
+            else {
+                return None;
+            };
             if *built_variant != variant {
                 return None;
             }
@@ -630,9 +676,10 @@ fn find_splittable_payload_merge(
             let Some(variant) = index.param_variant[param] else {
                 continue;
             };
-            let Some(projections) = index.param_projs.get(&param) else {
+            let Some(slot) = index.param_proj_slot[param] else {
                 continue;
             };
+            let projections = &index.proj_pool[slot as usize];
             // Every projection's result becomes a parameter of its own — two reads of one field
             // simply bind the same passed value twice, which spares the rewrite any use
             // tracking (and a `Move` it must not duplicate).
@@ -766,7 +813,10 @@ fn split_one_payload_merge(
     };
     let changed = cfg.record(apply_payload_merge_split(func, plan));
     if changed {
-        cache.invalidate();
+        cache.record_ops(
+            true,
+            OpPresence::NON_ENTRY_PARAMS | OpPresence::VARIANT_FIELD | OpPresence::PLAIN_OPS,
+        );
     }
     changed
 }

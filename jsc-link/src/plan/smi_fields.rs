@@ -18,7 +18,38 @@ use rcgjs_object::jir::types::{
     WireEnumRepr,
 };
 
-use crate::analysis::type_escape::{lookup_desc, peel_global, TypeEscapeAudit, TypeEscapeFlags};
+use crate::analysis::type_escape::{
+    lookup_desc, peel_global, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
+};
+
+/// Sink receiving escape facts discovered while scanning MIR items for `smi_u32_fields`.
+pub(crate) trait SmiEscapeSink {
+    fn mark_direct_raw_ptr(&mut self, ty: TypeId);
+    fn mark_transmuted_closure(
+        &mut self,
+        ty: TypeId,
+        interns: &Interns,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    );
+    /// Defers a cast safety check when a required descriptor was absent from both `local` and
+    /// `global_types` (used during partition-local scanning without a whole-program type map).
+    fn defer_smi_cast(&mut self, _is_transmute: bool, _from_ty: TypeId, _to_ty: TypeId) {}
+}
+
+impl SmiEscapeSink for TypeEscapeAudit {
+    fn mark_direct_raw_ptr(&mut self, ty: TypeId) {
+        self.mark_direct(ty, TypeEscapeFlags::RAW_PTR_TAKEN);
+    }
+
+    fn mark_transmuted_closure(
+        &mut self,
+        ty: TypeId,
+        interns: &Interns,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ) {
+        self.mark_closure(ty, TypeEscapeFlags::TRANSMUTED, interns, global_types);
+    }
+}
 
 /// Mutable scan state accumulated across live MIR items for `smi_u32_fields` selection.
 #[derive(Default)]
@@ -41,6 +72,32 @@ pub(crate) struct SmiFuncScanner<'a> {
 }
 
 impl SmiScanState {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.bad_fields.extend(other.bad_fields);
+        self.high_bit_structs.extend(other.high_bit_structs);
+    }
+
+    pub(crate) fn into_parts(self) -> (BTreeSet<TypeId>, BTreeSet<(TypeId, u32)>) {
+        (self.high_bit_structs, self.bad_fields)
+    }
+
+    pub(crate) fn from_parts_peeled(
+        high_bit_structs: impl IntoIterator<Item = TypeId>,
+        bad_fields: impl IntoIterator<Item = (TypeId, u32)>,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ) -> Self {
+        Self {
+            high_bit_structs: high_bit_structs
+                .into_iter()
+                .map(|ty| peel_global(ty, global_types))
+                .collect(),
+            bad_fields: bad_fields
+                .into_iter()
+                .map(|(ty, field)| (peel_global(ty, global_types), field))
+                .collect(),
+        }
+    }
+
     /// Opens a fresh per-function scanner scoped to one MIR function's `table` and `locals`.
     pub(crate) fn for_function<'a>(
         &'a mut self,
@@ -77,7 +134,7 @@ impl SmiScanState {
         if depth > 32 {
             return;
         }
-        let peeled = peel_global(ty, global_types);
+        let (peeled, _) = peel_local_or_global(ty, local, global_types);
         let Some(desc) = lookup_desc(peeled, local, global_types) else {
             return;
         };
@@ -172,9 +229,9 @@ impl SmiScanState {
                 let elem_ty = match desc.kind {
                     TypeKind::Slice(e) | TypeKind::Array { element: e, .. } => Some(e),
                     TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                        match lookup_desc(peel_global(pointee, global_types), local, global_types)
-                            .map(|d| &d.kind)
-                        {
+                        let (pointee_peeled, _) =
+                            peel_local_or_global(pointee, local, global_types);
+                        match lookup_desc(pointee_peeled, local, global_types).map(|d| &d.kind) {
                             Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
                                 Some(*e)
                             }
@@ -200,16 +257,6 @@ impl SmiScanState {
             }
             _ => {}
         }
-    }
-
-    /// Marks every struct reachable from a `Static` item's type as ineligible for Smi storage.
-    pub(crate) fn record_static(
-        ty: TypeId,
-        interns: &Interns,
-        global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        audit: &mut TypeEscapeAudit,
-    ) {
-        audit.mark_closure(ty, TypeEscapeFlags::STATIC_INIT, interns, global_types);
     }
 
     /// Selects internal multi-field struct `u32` fields eligible for signed-`Int32` Smi storage.
@@ -274,23 +321,30 @@ impl SmiFuncScanner<'_> {
         result: TypeId,
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        audit: &mut TypeEscapeAudit,
+        audit: &mut impl SmiEscapeSink,
     ) {
         debug_assert!(std::ptr::eq(self.table, &interns.types));
         self.state
             .record_const_memory_operand(op, self.table, global_types);
-        let bad_cast = match kind {
-            CastKind::Transmute => {
-                peel_global(op.ty, global_types) != peel_global(result, global_types)
-                    && !is_harmless_ptr_to_ptr(op.ty, result, self.table, global_types)
-                    && !is_ptr_addr_transmute(op.ty, result, self.table, global_types)
-            }
-            CastKind::PtrToPtr => !is_harmless_ptr_to_ptr(op.ty, result, self.table, global_types),
-            _ => false,
+        let is_transmute = match kind {
+            CastKind::Transmute => true,
+            CastKind::PtrToPtr => false,
+            _ => return,
         };
-        if bad_cast {
-            audit.mark_closure(op.ty, TypeEscapeFlags::TRANSMUTED, interns, global_types);
-            audit.mark_closure(result, TypeEscapeFlags::TRANSMUTED, interns, global_types);
+        match check_smi_cast_safety(is_transmute, op.ty, result, self.table, global_types) {
+            SmiCastSafety::Safe => {}
+            SmiCastSafety::Unsafe => {
+                audit.mark_transmuted_closure(op.ty, interns, global_types);
+                audit.mark_transmuted_closure(result, interns, global_types);
+            }
+            SmiCastSafety::MissingDescriptor => {
+                if global_types.is_empty() {
+                    audit.defer_smi_cast(is_transmute, op.ty, result);
+                } else {
+                    audit.mark_transmuted_closure(op.ty, interns, global_types);
+                    audit.mark_transmuted_closure(result, interns, global_types);
+                }
+            }
         }
     }
 
@@ -336,9 +390,8 @@ impl SmiFuncScanner<'_> {
         self.state
             .record_const_memory_operand(op, self.table, global_types);
         if is_high_bit_u32_operand(op, &self.high_bit_locals, self.table, global_types) {
-            self.state
-                .high_bit_structs
-                .insert(peel_global(result, global_types));
+            let (peeled, _) = peel_local_or_global(result, self.table, global_types);
+            self.state.high_bit_structs.insert(peeled);
         }
     }
 
@@ -347,9 +400,9 @@ impl SmiFuncScanner<'_> {
         &mut self,
         place: &Place,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        audit: &mut TypeEscapeAudit,
+        audit: &mut impl SmiEscapeSink,
     ) {
-        audit.mark_direct(place.ty, TypeEscapeFlags::RAW_PTR_TAKEN);
+        audit.mark_direct_raw_ptr(place.ty);
         walk_place_struct_fields(
             place,
             self.locals,
@@ -367,7 +420,7 @@ impl SmiFuncScanner<'_> {
         call: &Call,
         interns: &Interns,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        audit: &mut TypeEscapeAudit,
+        audit: &mut impl SmiEscapeSink,
     ) {
         debug_assert!(std::ptr::eq(self.table, &interns.types));
         if call.destination.projection.is_empty() {
@@ -377,107 +430,249 @@ impl SmiFuncScanner<'_> {
             self.state
                 .record_const_memory_operand(arg, self.table, global_types);
         }
-        let is_smi_raw_call = matches!(
+        let is_transmute_intrinsic = matches!(
             &call.callee,
             Callee::Intrinsic { name, .. }
                 if matches!(
                     interns.str(*name).unwrap_or(""),
                     "transmute" | "transmute_unchecked"
                 )
-        ) && !(call.arguments.len() == 1
-            && (peel_global(call.arguments[0].ty, global_types)
-                == peel_global(call.destination.ty, global_types)
-                || is_harmless_ptr_to_ptr(
-                    call.arguments[0].ty,
-                    call.destination.ty,
-                    self.table,
-                    global_types,
-                )
-                || is_ptr_addr_transmute(
-                    call.arguments[0].ty,
-                    call.destination.ty,
-                    self.table,
-                    global_types,
-                )));
-        if is_smi_raw_call {
+        );
+        if !is_transmute_intrinsic {
+            return;
+        }
+        if call.arguments.len() != 1 {
             for arg in &call.arguments {
-                audit.mark_closure(arg.ty, TypeEscapeFlags::TRANSMUTED, interns, global_types);
+                audit.mark_transmuted_closure(arg.ty, interns, global_types);
             }
-            audit.mark_closure(
-                call.destination.ty,
-                TypeEscapeFlags::TRANSMUTED,
-                interns,
-                global_types,
-            );
+            audit.mark_transmuted_closure(call.destination.ty, interns, global_types);
+            return;
+        }
+        let from_ty = call.arguments[0].ty;
+        let to_ty = call.destination.ty;
+        match check_smi_cast_safety(true, from_ty, to_ty, self.table, global_types) {
+            SmiCastSafety::Safe => {}
+            SmiCastSafety::Unsafe => {
+                audit.mark_transmuted_closure(from_ty, interns, global_types);
+                audit.mark_transmuted_closure(to_ty, interns, global_types);
+            }
+            SmiCastSafety::MissingDescriptor => {
+                if global_types.is_empty() {
+                    audit.defer_smi_cast(true, from_ty, to_ty);
+                } else {
+                    audit.mark_transmuted_closure(from_ty, interns, global_types);
+                    audit.mark_transmuted_closure(to_ty, interns, global_types);
+                }
+            }
         }
     }
 }
 
-fn is_ptr_addr_transmute(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SmiCastSafety {
+    Safe,
+    Unsafe,
+    MissingDescriptor,
+}
+
+/// Peels transparent/pattern wrappers through `local` then `global`, returning `(peeled, complete)`
+/// where `complete` is `true` iff the fixed-point descriptor was present in `local` or `global`.
+fn peel_local_or_global(
+    mut ty: TypeId,
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> (TypeId, bool) {
+    let Some(first) = lookup_desc(ty, local, global) else {
+        return (ty, false);
+    };
+    if first.js.peeled == ty {
+        return (ty, true);
+    }
+    let start = ty;
+    ty = first.js.peeled;
+    let Some(second) = lookup_desc(ty, local, global) else {
+        return (ty, false);
+    };
+    if second.js.peeled == ty {
+        return (ty, true);
+    }
+    let mut seen = TypeCycleGuard::default();
+    seen.insert(start);
+    while seen.insert(ty) {
+        let Some(desc) = lookup_desc(ty, local, global) else {
+            return (ty, false);
+        };
+        if desc.js.peeled == ty {
+            return (ty, true);
+        }
+        ty = desc.js.peeled;
+    }
+    (ty, true)
+}
+
+fn check_smi_cast_safety(
+    is_transmute: bool,
     from_ty: TypeId,
     to_ty: TypeId,
     local_table: &TypeTable,
     global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> SmiCastSafety {
+    let (from_p, from_ok) = peel_local_or_global(from_ty, local_table, global);
+    let (to_p, to_ok) = peel_local_or_global(to_ty, local_table, global);
+    if is_transmute && from_p == to_p && from_ok && to_ok {
+        return SmiCastSafety::Safe;
+    }
+    let mut missing = !from_ok || !to_ok;
+    match check_harmless_ptr_to_ptr(from_p, to_p, local_table, global) {
+        SmiCastSafety::Safe => return SmiCastSafety::Safe,
+        SmiCastSafety::MissingDescriptor => missing = true,
+        SmiCastSafety::Unsafe => {}
+    }
+    if is_transmute {
+        match check_ptr_addr_transmute(from_p, to_p, local_table, global) {
+            SmiCastSafety::Safe => return SmiCastSafety::Safe,
+            SmiCastSafety::MissingDescriptor => missing = true,
+            SmiCastSafety::Unsafe => {}
+        }
+    }
+    if missing {
+        SmiCastSafety::MissingDescriptor
+    } else {
+        SmiCastSafety::Unsafe
+    }
+}
+
+/// Evaluates whether a deferred `Transmute` or `PtrToPtr` cast disqualifies `from_ty` / `to_ty`
+/// from Smi `u32` struct-field storage against the merged `global_types` map.
+pub(crate) fn is_bad_smi_cast_global(
+    is_transmute: bool,
+    from_ty: TypeId,
+    to_ty: TypeId,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
 ) -> bool {
-    let is_ptr = |ty: TypeId| -> bool {
+    let empty = TypeTable::new();
+    !matches!(
+        check_smi_cast_safety(is_transmute, from_ty, to_ty, &empty, global),
+        SmiCastSafety::Safe
+    )
+}
+
+fn check_ptr_addr_transmute(
+    from_peeled: TypeId,
+    to_peeled: TypeId,
+    local_table: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> SmiCastSafety {
+    let Some(from_desc) = lookup_desc(from_peeled, local_table, global) else {
+        return SmiCastSafety::MissingDescriptor;
+    };
+    let Some(to_desc) = lookup_desc(to_peeled, local_table, global) else {
+        return SmiCastSafety::MissingDescriptor;
+    };
+    let is_ptr = |d: &TypeDescriptor| {
         matches!(
-            lookup_desc(peel_global(ty, global), local_table, global).map(|d| &d.kind),
-            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+            d.kind,
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. }
         )
     };
-    let is_addr_scalar = |ty: TypeId| -> bool {
-        let Some(d) = lookup_desc(peel_global(ty, global), local_table, global) else {
-            return false;
-        };
+    let is_addr_scalar = |d: &TypeDescriptor| {
         matches!(d.kind, TypeKind::Integer { .. })
             || matches!(d.js.enum_repr, Some(WireEnumRepr::Number { .. }))
     };
-    (is_ptr(from_ty) && is_addr_scalar(to_ty)) || (is_addr_scalar(from_ty) && is_ptr(to_ty))
+    if (is_ptr(from_desc) && is_addr_scalar(to_desc))
+        || (is_addr_scalar(from_desc) && is_ptr(to_desc))
+    {
+        SmiCastSafety::Safe
+    } else {
+        SmiCastSafety::Unsafe
+    }
 }
 
-fn is_harmless_ptr_to_ptr(
-    from_ty: TypeId,
-    to_ty: TypeId,
+fn check_harmless_ptr_to_ptr(
+    from_peeled: TypeId,
+    to_peeled: TypeId,
     local_table: &TypeTable,
     global: &BTreeMap<TypeId, TypeDescriptor>,
-) -> bool {
-    let pointee = |ty: TypeId| -> Option<TypeId> {
-        let peeled = peel_global(ty, global);
-        match lookup_desc(peeled, local_table, global).map(|d| &d.kind)? {
+) -> SmiCastSafety {
+    let pointee = |peeled: TypeId| -> Result<Option<TypeId>, ()> {
+        let Some(desc) = lookup_desc(peeled, local_table, global) else {
+            return Err(());
+        };
+        match desc.kind {
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                Some(peel_global(*pointee, global))
+                let (p, ok) = peel_local_or_global(pointee, local_table, global);
+                if !ok {
+                    return Err(());
+                }
+                Ok(Some(p))
             }
-            _ => None,
+            _ => Ok(None),
         }
     };
-    let (Some(a), Some(b)) = (pointee(from_ty), pointee(to_ty)) else {
-        return false;
+    let (a, b) = match (pointee(from_peeled), pointee(to_peeled)) {
+        (Ok(Some(a)), Ok(Some(b))) => (a, b),
+        (Err(()), _) | (_, Err(())) => return SmiCastSafety::MissingDescriptor,
+        _ => return SmiCastSafety::Unsafe,
     };
     if a == b {
-        return true;
+        return SmiCastSafety::Safe;
     }
-    let is_zst_elem = |ty: TypeId| -> bool {
-        matches!(lookup_desc(ty, local_table, global), Some(d) if d.layout.is_zst())
+    let Some(da) = lookup_desc(a, local_table, global) else {
+        return SmiCastSafety::MissingDescriptor;
     };
-    let elem_of = |ty: TypeId| -> Option<TypeId> {
-        match lookup_desc(ty, local_table, global).map(|d| &d.kind)? {
+    let Some(db) = lookup_desc(b, local_table, global) else {
+        return SmiCastSafety::MissingDescriptor;
+    };
+    let elem_of = |d: &TypeDescriptor| -> Result<Option<TypeId>, ()> {
+        match d.kind {
             TypeKind::Slice(e) | TypeKind::Array { element: e, .. } => {
-                Some(peel_global(*e, global))
+                let (ep, ok) = peel_local_or_global(e, local_table, global);
+                if !ok {
+                    return Err(());
+                }
+                Ok(Some(ep))
             }
-            _ => None,
+            _ => Ok(None),
         }
+    };
+    let ea = match elem_of(da) {
+        Ok(ea) => ea,
+        Err(()) => return SmiCastSafety::MissingDescriptor,
+    };
+    let eb = match elem_of(db) {
+        Ok(eb) => eb,
+        Err(()) => return SmiCastSafety::MissingDescriptor,
+    };
+    let is_zst_ty = |ty: TypeId| -> Result<bool, ()> {
+        lookup_desc(ty, local_table, global)
+            .map(|d| d.layout.is_zst())
+            .ok_or(())
     };
     // Only ZST/type-erased `*const ()` / `*const c_void` pointers are harmless here; byte-pointer
     // casts (`*const S <-> *const u8`) can observe or unpack the raw `u32` representation through
     // byte views or chained pointer casts, so disqualify structs involved in byte-pointer casts.
-    let is_zst_erased =
-        |ty: TypeId| -> bool { is_zst_elem(ty) || elem_of(ty).is_some_and(is_zst_elem) };
-    if is_zst_erased(a) || is_zst_erased(b) {
-        return true;
+    if da.layout.is_zst() || db.layout.is_zst() {
+        return SmiCastSafety::Safe;
     }
-    let ea = elem_of(a);
-    let eb = elem_of(b);
-    ea == Some(b) || eb == Some(a) || (ea.is_some() && ea == eb)
+    if let Some(e) = ea {
+        match is_zst_ty(e) {
+            Ok(true) => return SmiCastSafety::Safe,
+            Err(()) => return SmiCastSafety::MissingDescriptor,
+            Ok(false) => {}
+        }
+    }
+    if let Some(e) = eb {
+        match is_zst_ty(e) {
+            Ok(true) => return SmiCastSafety::Safe,
+            Err(()) => return SmiCastSafety::MissingDescriptor,
+            Ok(false) => {}
+        }
+    }
+    if ea == Some(b) || eb == Some(a) || (ea.is_some() && ea == eb) {
+        SmiCastSafety::Safe
+    } else {
+        SmiCastSafety::Unsafe
+    }
 }
 
 fn is_u32_ty(
@@ -485,7 +680,7 @@ fn is_u32_ty(
     local_table: &TypeTable,
     global: &BTreeMap<TypeId, TypeDescriptor>,
 ) -> bool {
-    let peeled = peel_global(ty, global);
+    let (peeled, _) = peel_local_or_global(ty, local_table, global);
     matches!(
         lookup_desc(peeled, local_table, global).map(|d| &d.kind),
         Some(TypeKind::Integer {
@@ -535,7 +730,7 @@ fn walk_place_struct_fields(
         match proj {
             Projection::Deref => {
                 downcast = false;
-                let peeled = peel_global(cur_ty, global);
+                let (peeled, _) = peel_local_or_global(cur_ty, local_table, global);
                 let Some(desc) = lookup_desc(peeled, local_table, global) else {
                     return;
                 };
@@ -548,14 +743,15 @@ fn walk_place_struct_fields(
             }
             Projection::Field { field, ty } => {
                 if !downcast {
-                    on_field(peel_global(cur_ty, global), *field);
+                    let (peeled, _) = peel_local_or_global(cur_ty, local_table, global);
+                    on_field(peeled, *field);
                 }
                 downcast = false;
                 cur_ty = *ty;
             }
             Projection::Index(_) | Projection::ConstantIndex { .. } => {
                 downcast = false;
-                let peeled = peel_global(cur_ty, global);
+                let (peeled, _) = peel_local_or_global(cur_ty, local_table, global);
                 let Some(desc) = lookup_desc(peeled, local_table, global) else {
                     return;
                 };

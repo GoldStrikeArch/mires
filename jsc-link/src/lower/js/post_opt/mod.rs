@@ -15,7 +15,8 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, Expr, Stmt};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, Visit};
 
 use super::ast_util::collect_fn_locals;
 use super::loop_opt;
@@ -49,6 +50,153 @@ pub(super) fn run_speed_post_opts(decl: &mut Stmt) {
     run_speed_post_opts_with_mode(decl, PostOptMode::SpeedFirst, &empty);
 }
 
+#[derive(Default)]
+struct PostOptFeatures {
+    has_loop: bool,
+    has_if: bool,
+    has_unwindow: bool,
+    has_array_ref: bool,
+    has_ascii_lut_cand: bool,
+}
+
+impl PostOptFeatures {
+    #[inline]
+    const fn all_set(&self) -> bool {
+        self.has_loop
+            && self.has_if
+            && self.has_unwindow
+            && self.has_array_ref
+            && self.has_ascii_lut_cand
+    }
+}
+
+fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
+    struct Scanner {
+        in_fn: bool,
+        out: PostOptFeatures,
+    }
+    impl Visit for Scanner {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.out.all_set() {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDecl { body, .. } => {
+                    if !self.out.has_if || !self.out.has_ascii_lut_cand {
+                        let prev = self.in_fn;
+                        self.in_fn = true;
+                        self.visit_stmts(body);
+                        self.in_fn = prev;
+                    }
+                }
+                Stmt::If(..) => {
+                    self.out.has_if = true;
+                    if !self.out.all_set() {
+                        jsast::walk_stmt(self, stmt);
+                    }
+                }
+                Stmt::While(..) | Stmt::LoopForever(..) => {
+                    if !self.in_fn {
+                        self.out.has_loop = true;
+                    }
+                    if !self.out.all_set() {
+                        jsast::walk_stmt(self, stmt);
+                    }
+                }
+                Stmt::Labeled(..) => {
+                    self.out.has_ascii_lut_cand = true;
+                    if !self.out.all_set() {
+                        jsast::walk_stmt(self, stmt);
+                    }
+                }
+                Stmt::Switch(_, cases) => {
+                    if !self.out.has_ascii_lut_cand {
+                        let mut tests = 0usize;
+                        for case in cases {
+                            tests += case.tests().count();
+                            if tests >= 6 {
+                                self.out.has_ascii_lut_cand = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !self.out.all_set() {
+                        jsast::walk_stmt(self, stmt);
+                    }
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            let need_shim = !self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref);
+            let need_lut = !self.out.has_ascii_lut_cand;
+            if !need_shim && !need_lut {
+                return;
+            }
+            match expr {
+                Expr::Ident(_)
+                | Expr::Num(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::BigInt(_)
+                | Expr::Raw(_) => {}
+                Expr::Arrow(_, arrow_body) => {
+                    if need_lut {
+                        let prev = self.in_fn;
+                        self.in_fn = true;
+                        match arrow_body {
+                            ArrowBody::Expr(e) => self.visit_expr(e),
+                            ArrowBody::Block(stmts) => self.visit_stmts(stmts),
+                        }
+                        self.in_fn = prev;
+                    }
+                }
+                Expr::Call(callee, _) => {
+                    if need_shim {
+                        if let Expr::Member(recv, prop) = callee.as_ref() {
+                            if matches!(recv.as_ref(), Expr::Ident(id) if id == "__rt") {
+                                if prop == ShimHelper::Unwindow.name() {
+                                    self.out.has_unwindow = true;
+                                } else if prop == ShimHelper::ArrayRef.name() {
+                                    self.out.has_array_ref = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref))
+                        || !self.out.has_ascii_lut_cand
+                    {
+                        jsast::walk_expr(self, expr);
+                    }
+                }
+                Expr::Binary(op @ (BinOp::And | BinOp::Or), l, r) => {
+                    if need_lut
+                        && (matches!(l.as_ref(), Expr::Binary(lop, _, _) if lop == op)
+                            || matches!(r.as_ref(), Expr::Binary(rop, _, _) if rop == op))
+                    {
+                        self.out.has_ascii_lut_cand = true;
+                    }
+                    if (!self.in_fn && !(self.out.has_unwindow && self.out.has_array_ref))
+                        || !self.out.has_ascii_lut_cand
+                    {
+                        jsast::walk_expr(self, expr);
+                    }
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scanner = Scanner {
+        in_fn: false,
+        out: PostOptFeatures::default(),
+    };
+    scanner.visit_stmts(body);
+    scanner.out
+}
+
 /// Entry point called from `function::finish` on a lowered `Stmt::FunctionDecl`.
 pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
@@ -71,16 +219,19 @@ pub(super) fn run_speed_post_opts_with_mode(
     }
     let speed_first = mode == PostOptMode::SpeedFirst;
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
+    let features = scan_post_opt_features(body);
 
     // 1b. Elide `.subarray(0, N)` view allocations on full-buffer `raw_array_to_ref` window slots.
     //     Runs after inline pricing (`mode != Probe`) in both `SizeFirst` and `SpeedFirst` so
     //     downstream LICM also hoists the zero-alloc form.
-    crate::profile::time("post_opt.raw_array_subarray", || {
-        dce_copy::elide_full_length_raw_array_subarray(body);
-    });
+    if features.has_array_ref {
+        crate::profile::time("post_opt.raw_array_subarray", || {
+            dce_copy::elide_full_length_raw_array_subarray(body);
+        });
+    }
 
     // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
-    if speed_first && !super::PassGroup::LoopOpt.is_disabled() {
+    if speed_first && features.has_loop && !super::PassGroup::LoopOpt.is_disabled() {
         crate::profile::time("post_opt.hoist_props", || {
             loop_opt::hoist_loop_invariant_props(
                 body,
@@ -92,20 +243,25 @@ pub(super) fn run_speed_post_opts_with_mode(
     }
 
     // 2b. Inline zero-alloc `$w` fast path for remaining non-hoisted `__rt.unwindow` accesses.
-    if speed_first {
+    if speed_first && features.has_unwindow {
         crate::profile::time("post_opt.unwindow_fast", || {
             dce_copy::inline_unwindow_fast_path(body);
         });
     }
 
     // 3. Clean up dead pure local assignments and single-write copies inside loops.
-    crate::profile::time("post_opt.cleanup_loop_copies", || {
-        dce_copy::cleanup_dead_local_assigns(body, &local_names);
-    });
+    if features.has_loop {
+        crate::profile::time("post_opt.cleanup_loop_copies", || {
+            dce_copy::cleanup_dead_local_assigns(body, &local_names);
+        });
+    }
 
     // 4. Lower dense ASCII byte membership (`>= 6` byte constants in `0..=255` tested against a
     //    proven-numeric value) into a 128- or 256-byte `Uint8Array` LUT.
-    if speed_first && !local_names.contains("Uint8Array") {
+    if speed_first
+        && (features.has_loop || features.has_ascii_lut_cand)
+        && !local_names.contains("Uint8Array")
+    {
         crate::profile::time("post_opt.ascii_luts", || {
             switch_lut::lower_dense_ascii_luts(body);
         });
@@ -113,9 +269,11 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 5. Lower chained string/integer equality `if / else if` and guard chains (`>= 4` arms on
     //    the same pure identifier) into `switch (x)`.
-    crate::profile::time("post_opt.chained_eq", || {
-        switch_lut::lower_chained_eq_to_switch(body);
-    });
+    if features.has_if {
+        crate::profile::time("post_opt.chained_eq", || {
+            switch_lut::lower_chained_eq_to_switch(body);
+        });
+    }
 
     if !extra_decls.is_empty() {
         prepend_decls(body, extra_decls);

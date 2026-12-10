@@ -48,6 +48,68 @@ const STRAIGHT_LINE_MIN_CHUNKS: usize = 2;
 const STRAIGHT_LINE_MAX_CHUNKS: usize = 16;
 const STRAIGHT_LINE_MAX_DIRECT_VAL_PARAMS: usize = 8;
 
+/// Upper bound on `collect_fn_locals(params, body).0.len()` computed without allocating sets.
+fn count_top_level_local_decls(params: &[String], body: &[Stmt]) -> usize {
+    let mut count = params.len();
+    for stmt in body {
+        match stmt {
+            Stmt::Let(_, _) | Stmt::Const(_, _) => count += 1,
+            Stmt::Lets(decls) => count += decls.len(),
+            _ => break,
+        }
+    }
+    count
+}
+
+/// Mirrors [`visit_blocks_for_switches`] to cheaply reject functions with no `switch` meeting
+/// `min_cases` before allocating `local_names` / `fn_mentions` hash tables.
+fn has_switch_with_min_cases(stmts: &[Stmt], min_cases: usize) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Switch(_, cases) => {
+                if cases.len() >= min_cases {
+                    return true;
+                }
+            }
+            Stmt::Labeled(_, inner) => match inner.as_ref() {
+                Stmt::Block(inner_stmts)
+                | Stmt::While(_, inner_stmts)
+                | Stmt::LoopForever(inner_stmts) => {
+                    if has_switch_with_min_cases(inner_stmts, min_cases) {
+                        return true;
+                    }
+                }
+                Stmt::Switch(_, cases) if cases.len() >= min_cases => {
+                    return true;
+                }
+                _ => {}
+            },
+            Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+                if has_switch_with_min_cases(inner, min_cases) {
+                    return true;
+                }
+            }
+            Stmt::If(_, tb, eb) => {
+                if has_switch_with_min_cases(tb, min_cases)
+                    || eb
+                        .as_ref()
+                        .is_some_and(|e| has_switch_with_min_cases(e, min_cases))
+                {
+                    return true;
+                }
+            }
+            Stmt::TryCatch { body, handler, .. }
+                if has_switch_with_min_cases(body, min_cases)
+                    || has_switch_with_min_cases(handler, min_cases) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Outlines heavy or `try/catch`-bearing `switch` arms and huge (`> 24 KB`) straight-line
 /// statement runs of a function into module-level `const` arrow helpers stored in
 /// `hoisted_consts`.
@@ -58,39 +120,43 @@ pub(crate) fn outline_large_switch_arms(
 ) {
     let mut helper_idx = 0usize;
     if let Stmt::FunctionDecl { params, body, .. } = decl {
-        let (local_names, uninit_locals) = collect_fn_locals(params, body);
-        if local_names.len() >= MIN_PARENT_LOCALS {
-            // Tally identifier mentions across the function body excluding the top-level `let ...;`
-            // declaration statement so declared-only variables have 0 mentions.
-            let mut fn_mentions: HashMap<String, usize> = HashMap::new();
-            for stmt in body.iter() {
-                if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
-                    continue;
-                }
-                jsast::visit_idents(stmt, &mut |id| {
-                    if let Some(cnt) = fn_mentions.get_mut(id) {
-                        *cnt += 1;
-                    } else {
-                        fn_mentions.insert(id.to_owned(), 1);
+        if count_top_level_local_decls(params, body) >= MIN_PARENT_LOCALS
+            && has_switch_with_min_cases(body, MIN_SWITCH_CASES)
+        {
+            let (local_names, uninit_locals) = collect_fn_locals(params, body);
+            if local_names.len() >= MIN_PARENT_LOCALS {
+                // Tally identifier mentions across the function body excluding the top-level `let ...;`
+                // declaration statement so declared-only variables have 0 mentions.
+                let mut fn_mentions: HashMap<String, usize> = HashMap::new();
+                for stmt in body.iter() {
+                    if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
+                        continue;
                     }
-                });
-            }
+                    jsast::visit_idents(stmt, &mut |id| {
+                        if let Some(cnt) = fn_mentions.get_mut(id) {
+                            *cnt += 1;
+                        } else {
+                            fn_mentions.insert(id.to_owned(), 1);
+                        }
+                    });
+                }
 
-            let mut removed_from_parent: HashSet<String> = HashSet::new();
-            let mut ctx = OutlineCtx {
-                fn_name,
-                local_names: &local_names,
-                uninit_locals: &uninit_locals,
-                fn_mentions: &fn_mentions,
-                helper_idx: &mut helper_idx,
-                hoisted_consts,
-                removed_from_parent: &mut removed_from_parent,
-            };
+                let mut removed_from_parent: HashSet<String> = HashSet::new();
+                let mut ctx = OutlineCtx {
+                    fn_name,
+                    local_names: &local_names,
+                    uninit_locals: &uninit_locals,
+                    fn_mentions: &fn_mentions,
+                    helper_idx: &mut helper_idx,
+                    hoisted_consts,
+                    removed_from_parent: &mut removed_from_parent,
+                };
 
-            visit_blocks_for_switches(body, None, false, &mut ctx);
+                visit_blocks_for_switches(body, None, false, &mut ctx);
 
-            if !removed_from_parent.is_empty() {
-                strip_removed_locals_from_decls(body, &removed_from_parent);
+                if !removed_from_parent.is_empty() {
+                    strip_removed_locals_from_decls(body, &removed_from_parent);
+                }
             }
         }
     }
@@ -668,134 +734,260 @@ fn outline_switch_cases(
 // General straight-line sequence outliner (V8 TurboFan bytecode-cliff mitigation)
 // =============================================================================================
 
-/// Fast zero-allocation lower-bound estimate of a statement slice's compact JS byte length, used
-/// to reject normal-sized functions before printing any statements.
-fn estimate_stmts_bytes(stmts: &[Stmt]) -> usize {
-    stmts.iter().map(estimate_stmt_bytes).sum()
+/// Fast zero-allocation short-circuiting lower-bound check for whether a statement slice's compact
+/// JS byte length reaches `limit`, rejecting normal-sized functions before printing any statements
+/// and stopping immediately once `limit` is reached on giant functions.
+fn estimate_stmts_bytes_reaches(stmts: &[Stmt], limit: usize) -> bool {
+    let mut acc = 0usize;
+    add_stmts_bytes_capped(stmts, limit, &mut acc)
 }
 
-fn estimate_stmt_bytes(stmt: &Stmt) -> usize {
+fn estimate_expr_bytes_reaches(expr: &Expr, limit: usize) -> bool {
+    let mut acc = 0usize;
+    add_expr_bytes_capped(expr, limit, &mut acc)
+}
+
+fn add_stmts_bytes_capped(stmts: &[Stmt], limit: usize, acc: &mut usize) -> bool {
+    for stmt in stmts {
+        if add_stmt_bytes_capped(stmt, limit, acc) {
+            return true;
+        }
+    }
+    *acc >= limit
+}
+
+fn add_stmt_bytes_capped(stmt: &Stmt, limit: usize, acc: &mut usize) -> bool {
     match stmt {
-        Stmt::ExprStmt(e) => estimate_expr_bytes(e) + 1,
-        Stmt::Return(Some(e)) => 7 + estimate_expr_bytes(e),
-        Stmt::Return(None) => 7,
-        Stmt::Throw(e) => 6 + estimate_expr_bytes(e),
-        Stmt::Let(n, Some(e)) => 5 + n.len() + estimate_expr_bytes(e),
-        Stmt::Let(n, None) => 5 + n.len(),
-        Stmt::Const(n, e) => 7 + n.len() + estimate_expr_bytes(e),
+        Stmt::ExprStmt(e) => {
+            *acc += 1;
+            add_expr_bytes_capped(e, limit, acc)
+        }
+        Stmt::Return(Some(e)) => {
+            *acc += 7;
+            add_expr_bytes_capped(e, limit, acc)
+        }
+        Stmt::Return(None) => {
+            *acc += 7;
+            *acc >= limit
+        }
+        Stmt::Throw(e) => {
+            *acc += 6;
+            add_expr_bytes_capped(e, limit, acc)
+        }
+        Stmt::Let(n, Some(e)) => {
+            *acc += 5 + n.len();
+            add_expr_bytes_capped(e, limit, acc)
+        }
+        Stmt::Let(n, None) => {
+            *acc += 5 + n.len();
+            *acc >= limit
+        }
+        Stmt::Const(n, e) => {
+            *acc += 7 + n.len();
+            add_expr_bytes_capped(e, limit, acc)
+        }
         Stmt::Lets(decls) => {
-            4 + decls
-                .iter()
-                .map(|(n, init)| {
-                    n.len() + 1 + init.as_ref().map_or(0, |e| 1 + estimate_expr_bytes(e))
-                })
-                .sum::<usize>()
+            *acc += 4;
+            for (n, init) in decls {
+                *acc += n.len() + 1;
+                if let Some(e) = init {
+                    *acc += 1;
+                    if add_expr_bytes_capped(e, limit, acc) {
+                        return true;
+                    }
+                } else if *acc >= limit {
+                    return true;
+                }
+            }
+            *acc >= limit
         }
-        Stmt::Block(b) => 2 + estimate_stmts_bytes(b),
+        Stmt::Block(b) => {
+            *acc += 2;
+            add_stmts_bytes_capped(b, limit, acc)
+        }
         Stmt::If(c, tb, eb) => {
-            5 + estimate_expr_bytes(c)
-                + estimate_stmts_bytes(tb)
-                + eb.as_ref().map_or(0, |e| 6 + estimate_stmts_bytes(e))
+            *acc += 5;
+            if add_expr_bytes_capped(c, limit, acc) || add_stmts_bytes_capped(tb, limit, acc) {
+                return true;
+            }
+            if let Some(e) = eb {
+                *acc += 6;
+                return add_stmts_bytes_capped(e, limit, acc);
+            }
+            *acc >= limit
         }
-        Stmt::While(c, b) => 8 + estimate_expr_bytes(c) + estimate_stmts_bytes(b),
-        Stmt::LoopForever(b) => 8 + estimate_stmts_bytes(b),
-        Stmt::Labeled(l, inner) => l.len() + 1 + estimate_stmt_bytes(inner),
+        Stmt::While(c, b) => {
+            *acc += 8;
+            add_expr_bytes_capped(c, limit, acc) || add_stmts_bytes_capped(b, limit, acc)
+        }
+        Stmt::LoopForever(b) => {
+            *acc += 8;
+            add_stmts_bytes_capped(b, limit, acc)
+        }
+        Stmt::Labeled(l, inner) => {
+            *acc += l.len() + 1;
+            add_stmt_bytes_capped(inner, limit, acc)
+        }
         Stmt::Switch(d, cases) => {
-            10 + estimate_expr_bytes(d)
-                + cases
-                    .iter()
-                    .map(|c| {
-                        8 + c.tests().map(estimate_expr_bytes).sum::<usize>()
-                            + estimate_stmts_bytes(c.body())
-                    })
-                    .sum::<usize>()
+            *acc += 10;
+            if add_expr_bytes_capped(d, limit, acc) {
+                return true;
+            }
+            for c in cases {
+                *acc += 8;
+                for t in c.tests() {
+                    if add_expr_bytes_capped(t, limit, acc) {
+                        return true;
+                    }
+                }
+                if add_stmts_bytes_capped(c.body(), limit, acc) {
+                    return true;
+                }
+            }
+            *acc >= limit
         }
         Stmt::TryCatch {
             body,
             binding,
             handler,
-        } => 14 + binding.len() + estimate_stmts_bytes(body) + estimate_stmts_bytes(handler),
-        Stmt::Break(l) => 6 + l.as_ref().map_or(0, String::len),
-        Stmt::Continue(l) => 9 + l.as_ref().map_or(0, String::len),
+        } => {
+            *acc += 14 + binding.len();
+            add_stmts_bytes_capped(body, limit, acc) || add_stmts_bytes_capped(handler, limit, acc)
+        }
+        Stmt::Break(l) => {
+            *acc += 6 + l.as_ref().map_or(0, String::len);
+            *acc >= limit
+        }
+        Stmt::Continue(l) => {
+            *acc += 9 + l.as_ref().map_or(0, String::len);
+            *acc >= limit
+        }
         Stmt::FunctionDecl { name, params, body } => {
-            12 + name.len()
-                + params.iter().map(|p| p.len() + 1).sum::<usize>()
-                + estimate_stmts_bytes(body)
+            *acc += 12 + name.len() + params.iter().map(|p| p.len() + 1).sum::<usize>();
+            add_stmts_bytes_capped(body, limit, acc)
         }
-        Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => 0,
+        Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => *acc >= limit,
     }
 }
 
-fn estimate_assign_target_bytes(target: &AssignTarget) -> usize {
+fn add_assign_target_bytes_capped(target: &AssignTarget, limit: usize, acc: &mut usize) -> bool {
     match target {
-        AssignTarget::Ident(n) => n.len(),
-        AssignTarget::Member(o, p) => estimate_expr_bytes(o) + 1 + p.len(),
-        AssignTarget::Index(o, i) => estimate_expr_bytes(o) + 2 + estimate_expr_bytes(i),
+        AssignTarget::Ident(n) => {
+            *acc += n.len();
+            *acc >= limit
+        }
+        AssignTarget::Member(o, p) => {
+            *acc += 1 + p.len();
+            add_expr_bytes_capped(o, limit, acc)
+        }
+        AssignTarget::Index(o, i) => {
+            *acc += 2;
+            add_expr_bytes_capped(o, limit, acc) || add_expr_bytes_capped(i, limit, acc)
+        }
     }
 }
 
-fn estimate_expr_bytes(expr: &Expr) -> usize {
+fn add_expr_bytes_capped(expr: &Expr, limit: usize, acc: &mut usize) -> bool {
     match expr {
-        Expr::Ident(n) => n.len(),
-        Expr::Num(_) => 1,
-        Expr::Raw(s) => s.len(),
-        Expr::BigInt(s) => s.len() + 1,
-        Expr::Str(s) => s.len() + 2,
-        Expr::Bool(b) => {
-            if *b {
-                4
-            } else {
-                5
-            }
+        Expr::Ident(n) => *acc += n.len(),
+        Expr::Num(_) => *acc += 1,
+        Expr::Raw(s) => *acc += s.len(),
+        Expr::BigInt(s) => *acc += s.len() + 1,
+        Expr::Str(s) => *acc += s.len() + 2,
+        Expr::Bool(b) => *acc += if *b { 4 } else { 5 },
+        Expr::Null => *acc += 4,
+        Expr::Undefined => *acc += 6,
+        Expr::Unary(_, e) => {
+            *acc += 1;
+            return add_expr_bytes_capped(e, limit, acc);
         }
-        Expr::Null => 4,
-        Expr::Undefined => 6,
-        Expr::Unary(_, e) => 1 + estimate_expr_bytes(e),
-        Expr::Binary(_, l, r) => 1 + estimate_expr_bytes(l) + estimate_expr_bytes(r),
-        Expr::Assign(l, r) => 1 + estimate_assign_target_bytes(l) + estimate_expr_bytes(r),
+        Expr::Binary(_, l, r) => {
+            *acc += 1;
+            return add_expr_bytes_capped(l, limit, acc) || add_expr_bytes_capped(r, limit, acc);
+        }
+        Expr::Assign(l, r) => {
+            *acc += 1;
+            return add_assign_target_bytes_capped(l, limit, acc)
+                || add_expr_bytes_capped(r, limit, acc);
+        }
         Expr::CompoundAssign(_, l, r) => {
-            2 + estimate_assign_target_bytes(l) + estimate_expr_bytes(r)
+            *acc += 2;
+            return add_assign_target_bytes_capped(l, limit, acc)
+                || add_expr_bytes_capped(r, limit, acc);
         }
         Expr::Cond(c, t, e) => {
-            2 + estimate_expr_bytes(c) + estimate_expr_bytes(t) + estimate_expr_bytes(e)
+            *acc += 2;
+            return add_expr_bytes_capped(c, limit, acc)
+                || add_expr_bytes_capped(t, limit, acc)
+                || add_expr_bytes_capped(e, limit, acc);
         }
-        Expr::Member(o, p) => estimate_expr_bytes(o) + 1 + p.len(),
-        Expr::Index(o, i) => estimate_expr_bytes(o) + 2 + estimate_expr_bytes(i),
+        Expr::Member(o, p) => {
+            *acc += 1 + p.len();
+            return add_expr_bytes_capped(o, limit, acc);
+        }
+        Expr::Index(o, i) => {
+            *acc += 2;
+            return add_expr_bytes_capped(o, limit, acc) || add_expr_bytes_capped(i, limit, acc);
+        }
         Expr::Call(c, args) => {
-            2 + estimate_expr_bytes(c)
-                + args
-                    .iter()
-                    .map(|a| estimate_expr_bytes(a.expr()) + 1)
-                    .sum::<usize>()
+            *acc += 2;
+            if add_expr_bytes_capped(c, limit, acc) {
+                return true;
+            }
+            for a in args {
+                *acc += 1;
+                if add_expr_bytes_capped(a.expr(), limit, acc) {
+                    return true;
+                }
+            }
         }
         Expr::New(c, args) => {
-            6 + estimate_expr_bytes(c)
-                + args
-                    .iter()
-                    .map(|a| estimate_expr_bytes(a.expr()) + 1)
-                    .sum::<usize>()
+            *acc += 6;
+            if add_expr_bytes_capped(c, limit, acc) {
+                return true;
+            }
+            for a in args {
+                *acc += 1;
+                if add_expr_bytes_capped(a.expr(), limit, acc) {
+                    return true;
+                }
+            }
         }
         Expr::Array(items) => {
-            2 + items
-                .iter()
-                .map(|a| estimate_expr_bytes(a.expr()) + 1)
-                .sum::<usize>()
+            *acc += 2;
+            for a in items {
+                *acc += 1;
+                if add_expr_bytes_capped(a.expr(), limit, acc) {
+                    return true;
+                }
+            }
         }
         Expr::Object(entries) => {
-            2 + entries
-                .iter()
-                .map(|(k, v)| k.len() + 2 + estimate_expr_bytes(v))
-                .sum::<usize>()
-        }
-        Expr::Seq(items) => items.iter().map(|e| estimate_expr_bytes(e) + 1).sum(),
-        Expr::Arrow(params, body) => {
-            4 + params.iter().map(|p| p.len() + 1).sum::<usize>()
-                + match body {
-                    ArrowBody::Expr(e) => estimate_expr_bytes(e),
-                    ArrowBody::Block(b) => estimate_stmts_bytes(b),
+            *acc += 2;
+            for (k, v) in entries {
+                *acc += k.len() + 2;
+                if add_expr_bytes_capped(v, limit, acc) {
+                    return true;
                 }
+            }
+        }
+        Expr::Seq(items) => {
+            for e in items {
+                *acc += 1;
+                if add_expr_bytes_capped(e, limit, acc) {
+                    return true;
+                }
+            }
+        }
+        Expr::Arrow(params, body) => {
+            *acc += 4 + params.iter().map(|p| p.len() + 1).sum::<usize>();
+            return match body {
+                ArrowBody::Expr(e) => add_expr_bytes_capped(e, limit, acc),
+                ArrowBody::Block(b) => add_stmts_bytes_capped(b, limit, acc),
+            };
         }
     }
+    *acc >= limit
 }
 
 fn is_scratch_global_name(name: &str) -> bool {
@@ -1784,7 +1976,7 @@ fn expr_contains_large_const_table<F: Fn(&str) -> bool>(expr: &Expr, is_local: &
                 _ => false,
             };
             if is_candidate_container
-                && estimate_expr_bytes(expr) >= STRAIGHT_LINE_CONST_TABLE_BYTES
+                && estimate_expr_bytes_reaches(expr, STRAIGHT_LINE_CONST_TABLE_BYTES)
                 && is_pure_const_literal_tree(expr, self.is_local, 0)
             {
                 self.found = true;
@@ -1812,7 +2004,7 @@ fn is_straight_line_stmt<F: Fn(&str) -> bool>(
     let Stmt::ExprStmt(expr) = stmt else {
         return matches!(stmt, Stmt::Comment(_) | Stmt::Loc(_));
     };
-    if estimate_expr_bytes(expr) >= STRAIGHT_LINE_CONST_TABLE_BYTES
+    if estimate_expr_bytes_reaches(expr, STRAIGHT_LINE_CONST_TABLE_BYTES)
         && expr_contains_large_const_table(expr, is_local)
     {
         return false;
@@ -2067,7 +2259,7 @@ fn block_has_candidate_straight_line_run(
     disqualified_locals: &HashSet<String>,
     short_local_lens: &HashMap<String, usize>,
 ) -> bool {
-    if estimate_stmts_bytes(stmts) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+    if !estimate_stmts_bytes_reaches(stmts, STRAIGHT_LINE_TRIGGER_BYTES / 2) {
         return false;
     }
     for stmt in stmts {
@@ -2143,7 +2335,7 @@ fn block_has_candidate_straight_line_run(
             .filter(|s| matches!(s, Stmt::ExprStmt(_)))
             .count();
         if exec_stmts >= 2
-            && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2
+            && estimate_stmts_bytes_reaches(&stmts[lo..hi], STRAIGHT_LINE_TRIGGER_BYTES / 2)
         {
             let run_bytes: usize = stmts[lo..hi]
                 .iter()
@@ -2216,7 +2408,7 @@ pub(super) fn outline_large_straight_line_runs(
             return;
         };
         // Zero-allocation pre-filter: skip normal functions immediately.
-        if estimate_stmts_bytes(body) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+        if !estimate_stmts_bytes_reaches(body, STRAIGHT_LINE_TRIGGER_BYTES / 2) {
             return;
         }
         // Only pre-coalesce and outline if at least one maximal straight-line run actually
@@ -2329,7 +2521,7 @@ fn outline_straight_line_in_block(
     scratch_after_block: &[u64],
     ctx: &mut StraightLineCtx<'_>,
 ) {
-    if estimate_stmts_bytes(stmts) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+    if !estimate_stmts_bytes_reaches(stmts, STRAIGHT_LINE_TRIGGER_BYTES / 2) {
         return;
     }
 
@@ -2487,7 +2679,7 @@ fn outline_straight_line_in_block(
             .filter(|s| matches!(s, Stmt::ExprStmt(_)))
             .count();
         if exec_stmts >= 2
-            && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2
+            && estimate_stmts_bytes_reaches(&stmts[lo..hi], STRAIGHT_LINE_TRIGGER_BYTES / 2)
         {
             let live_out = live_after_stmt.row(hi - 1);
             let scratch_out = scratch_after_stmt.row(hi - 1);

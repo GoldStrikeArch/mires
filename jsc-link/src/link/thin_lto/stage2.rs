@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
-use rcgjs_object::index_vec::IndexVec;
+use mires_jir_ssa::repr::{AbiRewritten, Func, OpKind, PreAbi, RBlockId, RCallee, VerifiedFunc};
+use rcgjs_object::index_vec::{Idx, IndexVec};
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
@@ -25,12 +25,14 @@ use rcgjs_object::jir::summary::{ItemClass, ItemSummary};
 use rcgjs_object::jir::types::TypeId;
 use rcgjs_object::object::ItemKind;
 
-use crate::analysis::byte_views::ByteViewPlan;
+use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
 use crate::analysis::callgraph;
+use crate::analysis::heap::partition_facts as heap_partition_facts;
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::type_escape::InternsKey;
 use crate::diag::Sink;
 use crate::item::{FlatZombie, ItemMap, JsName, LinkItem, LinkJir, Linkage};
+use crate::link::lane::fat_region::{FatRegionEnv, InstalledFatRegion};
 use crate::link::partition::cache::{
     CachedItem, CachedPartition, CachedSynthesizedItem, PartitionCache, PARTITION_CACHE_SCHEMA,
 };
@@ -39,15 +41,20 @@ use crate::link::partition::{
     is_offered_item,
 };
 use crate::lower::bigint::BigIntNames;
+use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::opt::devirtualize::{DevirtStats, WorldClosure};
 use crate::opt::inline::{InlineConfig, InlineStats, Metadata};
 use crate::opt::pipeline::OPass;
 use crate::opt::OptStats;
-use crate::opts::{EcmaTarget, OptimizerPass, Opts};
+use crate::opts::{OptimizerPass, Opts};
 use crate::plan::abi_flat::AbiPlan;
+use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::ir_cost::estimate_inline_cost;
+use crate::plan::native_types::ReprOutcome;
+use crate::plan::pod_flat::PodFlatPlan;
+use crate::plan::soa_vec::SoaPlan;
 use crate::rt_helper::RtHelper;
 
 use super::stage1::{ThinLtoPartitionSlice, ThinLtoPlan};
@@ -95,8 +102,64 @@ pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) vtables: &'a VtableIndex,
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: &'a HeapPlan,
+    pub(crate) pod_flat: &'a PodFlatPlan,
+    pub(crate) fat_region: &'a InstalledFatRegion,
+    pub(crate) has_native_map: bool,
+    pub(crate) sentinel_none: Option<&'a JsName>,
     pub(crate) fat_str: bool,
     pub(crate) track_panic_unwind: bool,
+}
+
+/// Inputs to [`ThinLtoLowerer::probe_stage1_fat_str`] for fast Stage 1 `fat_str = true` proving
+/// without whole-program SSA construction.
+pub(crate) struct ThinLtoStrProvProbeInput<'a> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) probe_names: &'a [JsName],
+    pub(crate) complete_candidates: &'a BTreeSet<JsName>,
+    pub(crate) s2_core_and_alloc_ids: &'a BTreeSet<u64>,
+    pub(crate) need_type_id_fold: bool,
+    pub(crate) total_thin_type_id_fns: usize,
+    pub(crate) probe_thin_type_id_fns: usize,
+    pub(crate) fold_unused_panic_hook: bool,
+    pub(crate) opts: &'a Opts,
+}
+
+/// Output of [`ThinLtoLowerer::analyze_stage1_fat_str`] for exact whole-program `fat_str`
+/// resolution on small/medium programs.
+pub(crate) struct ThinLtoStrProvAnalysis {
+    pub(crate) fat_str: bool,
+    pub(crate) string_provenance_observed: bool,
+    pub(crate) witnesses: Vec<BTreeSet<JsName>>,
+}
+
+/// One disjoint miss partition (or the uncached extra-miss group) handed to Phase C lowering,
+/// partition-scoped constant hoisting, and fail-closed flat-ABI fallback.
+pub(crate) struct ThinLtoMissGroup {
+    /// Original partition index in `partitions`, or `None` for the `extra_miss_offered` group.
+    pub(crate) part_idx: Option<usize>,
+    /// Offered items owned by this group.
+    pub(crate) offered_items: Vec<JsName>,
+    /// Partition-private ABI clone names (`<callee>$n1*`) installed for `abi_plan`.
+    pub(crate) abi_clones: Vec<JsName>,
+    /// Finalized and screened partition-local flat ABI plan (`AbiPlan::default()` when empty).
+    pub(crate) abi_plan: AbiPlan,
+    /// Pre-ABI backup of ONLY the owned items rewritten by `abi_plan`, enabling fail-closed
+    /// fallback to `AbiPlan::default()` if any item in this partition declines or fails
+    /// verification during Phase C / Stage 7.
+    pub(crate) pre_abi_touched: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    /// Per-partition identity-free array parameter bitmasks (used in incremental mode so sibling
+    /// miss partitions never observe each other's array-parameter proofs).
+    pub(crate) id_free_array_params: BTreeMap<JsName, u64>,
+    /// Per-partition windowed chunk-slice parameter bitmasks (incremental mode).
+    pub(crate) windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+}
+
+/// Final surviving partition-local flat-ABI facts for one miss partition (after any fallback).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PartitionAbiSummary {
+    pub(crate) spills_used: u32,
+    pub(crate) uses_sentinel_err: bool,
+    pub(crate) abi_clones: Vec<JsName>,
 }
 
 /// Inputs passed to [`ThinLtoLowerer::lower_miss_batch`] for all cache-miss offered items.
@@ -106,15 +169,33 @@ pub(crate) struct ThinLtoLowerBatchInput<'a> {
     pub(crate) defined: &'a mut BTreeSet<JsName>,
     pub(crate) live: &'a mut BTreeSet<JsName>,
     pub(crate) miss_offered: &'a [JsName],
-    /// Disjoint per-partition item groups so speed local-coalescing recursion detection stays
-    /// strictly partition-independent (cold == warm bit-identical JS).
-    pub(crate) miss_partition_groups: &'a [Vec<JsName>],
+    /// Disjoint miss partition groups with their partition-local `AbiPlan`, private ABI clones,
+    /// and fail-closed PreAbi backups.
+    pub(crate) miss_groups: Vec<ThinLtoMissGroup>,
     pub(crate) funcs: BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
     pub(crate) env: ThinLtoLowerEnv<'a>,
+    pub(crate) repr: &'a ReprOutcome,
+    pub(crate) soa: &'a SoaPlan,
+    pub(crate) fat_region: &'a InstalledFatRegion,
+    pub(crate) fat_str_opt: &'a FatStrOptCtx,
+    pub(crate) windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
+    pub(crate) plain_box_only: bool,
+    pub(crate) spill_prefix: &'a str,
+    pub(crate) sentinel_err: &'a JsName,
+    /// Partition-hoisted `$ht_h*`/`$hc_h*`/`$fn_h*`/`$hu_h*` names newly spliced from cache-hit
+    /// partitions so miss partitions exclude them from `reserved_names` and deduplicate
+    /// identically across cold and warm builds.
+    pub(crate) hit_hoist_synth_names: &'a BTreeSet<JsName>,
     pub(crate) has_int_to_ptr: bool,
     pub(crate) bigint_names: Option<&'a BigIntNames>,
     pub(crate) bstr_const_items: Vec<LinkItem>,
     pub(crate) all_bigints: &'a mut BTreeSet<String>,
+    /// Whether bounded whole-program B1 mode is active (all partitions decoded), enabling
+    /// whole-program `hoist_consts::run` (slice pooling, internal tag encoding, const compaction).
+    pub(crate) whole_program_b1_active: bool,
+    /// Whether clean miss partitions will be persisted to the disk cache after Phase C commit.
+    /// When `false`, skips cloning `CachedItem` payloads and scanning `needs_box_sym_non_enum`.
+    pub(crate) cache_enabled: bool,
 }
 
 /// Output of [`ThinLtoLowerer::lower_miss_batch`] installed into `table` and persisted per clean
@@ -126,6 +207,7 @@ pub(crate) struct ThinLtoLowerBatchOutput {
     pub(crate) synthesized_names: BTreeSet<JsName>,
     pub(crate) hoisted_consts_by_item: BTreeMap<JsName, Vec<JsName>>,
     pub(crate) item_witnesses: BTreeMap<JsName, (u32, u32)>,
+    pub(crate) part_abi_summary: BTreeMap<usize, PartitionAbiSummary>,
     pub(crate) added_items: bool,
 }
 
@@ -144,7 +226,22 @@ pub(crate) struct ThinLtoIndexInput<'a> {
 /// Callback boundary implemented by `link/lane/driver.rs` so Stage 2 reuses the driver's exact
 /// index builders, `build_funcs`, `prepare_opt_func`, `lower_one_item`, and `prepare_apply`
 /// without duplicating driver lowering logic.
-pub(crate) trait ThinLtoLowerer {
+pub(crate) trait ThinLtoLowerer: Sync {
+    fn probe_stage1_fat_str(
+        &self,
+        input: ThinLtoStrProvProbeInput<'_>,
+    ) -> Option<Vec<BTreeSet<JsName>>>;
+
+    fn analyze_stage1_fat_str(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        live: &BTreeSet<JsName>,
+        offered_names: &[JsName],
+        fold_unused_panic_hook: bool,
+        opts: &Opts,
+        prebuilt_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    ) -> ThinLtoStrProvAnalysis;
+
     fn build_indexes(
         &self,
         input: ThinLtoIndexInput<'_>,
@@ -156,6 +253,14 @@ pub(crate) trait ThinLtoLowerer {
         names: &[JsName],
         env: &ThinLtoLowerEnv<'_>,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>;
+
+    fn screen_partition_abi(
+        &self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        env: &ThinLtoLowerEnv<'_>,
+        candidate: &AbiPlan,
+    ) -> AbiPlan;
 
     fn lower_miss_batch(&self, input: ThinLtoLowerBatchInput<'_>) -> ThinLtoLowerBatchOutput;
 }
@@ -196,31 +301,53 @@ struct PreparedCachedPartition {
     hoisted_consts: Vec<PreparedCachedSynth>,
     bigints: BTreeSet<String>,
     witnesses_recorded: u32,
+    spills_used: u32,
+    uses_sentinel_err: bool,
 }
 
 fn str_range_from(prefix: &str) -> (Bound<&str>, Bound<&str>) {
     (Bound::Included(prefix), Bound::Unbounded)
 }
 
+fn is_partition_hoist_name(name: &str) -> bool {
+    name.starts_with("$ht_h")
+        || name.starts_with("$hc_h")
+        || name.starts_with("$fn_h")
+        || name.starts_with("$hu_h")
+}
+
 struct HitSpliceState {
     outcomes: BTreeMap<JsName, ThinLtoItemOutcome>,
     all_bigints: BTreeSet<String>,
     hit_synth_names: BTreeSet<JsName>,
+    hit_hoist_synth_names: BTreeSet<JsName>,
     hit_extra_refs: Vec<JsName>,
     miss_indices: Vec<usize>,
     witnesses_recorded: u64,
+    max_spills: u32,
+    any_sentinel_err: bool,
     added_items: bool,
+}
+
+type PreAbiFuncMap = BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>;
+type AbiRewrittenFuncMap = BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>;
+type ArrayParamMaps = (BTreeMap<JsName, u64>, BTreeMap<JsName, u64>);
+
+struct PartitionPreAbi {
+    part_idx: usize,
+    funcs: PreAbiFuncMap,
 }
 
 struct PartitionPhaseOOutput {
     part_idx: usize,
-    funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    funcs: PreAbiFuncMap,
     interns: BTreeMap<JsName, Arc<Interns>>,
     origins: BTreeMap<JsName, OriginTable>,
     summaries: BTreeMap<JsName, ItemSummary>,
     inline_stats: InlineStats,
     devirt_stats: DevirtStats,
     dce_items: BTreeSet<JsName>,
+    fmt_touched: BTreeSet<JsName>,
     witnesses_recorded: u32,
     witnesses_failed: u32,
 }
@@ -236,9 +363,10 @@ pub(crate) fn run_thin_lto_with_cgu(
 ) -> ThinLtoRunResult {
     let _total_scope = crate::profile::scope("thin_lto.total");
 
-    // Step 1: Stage 1 summary-only solve (zero body decoding).
+    // Step 1: Stage 1 summary + cached PartitionReprFacts + precise `fat_str` solve.
+    let cache = active_cache_dir_for_thin_lto(opts).map(PartitionCache::new);
     let bigint_names = crate::profile::time("thin_lto.bigint_alloc", || {
-        if opts.link.ecma_target == EcmaTarget::Es2018 {
+        if !opts.link.ecma_target.supports_bigint_literals() {
             BigIntNames::allocate(table, &[])
         } else {
             None
@@ -247,11 +375,14 @@ pub(crate) fn run_thin_lto_with_cgu(
     let bigint_prefix = bigint_names.as_ref().map(BigIntNames::ok);
     let global_plan =
         partition::GlobalPlan::ThinLto(Box::new(super::stage1::solve_stage1_with_cgu(
+            dcx,
             table,
             reachable,
             opts,
             bigint_prefix.as_deref(),
             cgu_map,
+            cache.as_ref(),
+            runner,
         )));
     let partition::GlobalPlan::ThinLto(mut plan) = global_plan else {
         unreachable!("invariant: ThinLTO Stage 1 always constructs GlobalPlan::ThinLto");
@@ -271,11 +402,24 @@ pub(crate) fn run_thin_lto_with_cgu(
     });
 
     // Step 2: Parallel disk cache probe + hit splicing.
-    let cache = active_cache_dir_for_thin_lto(opts).map(PartitionCache::new);
-    let part_lookups = match &cache {
+    let mut part_lookups = match &cache {
         Some(cache) => lookup_cached_partitions(cache, &partitions),
         None => (0..partitions.len()).map(|_| None).collect(),
     };
+    // Bounded whole-program B1 passes (`native_types`, `FatStrRegion`, `SoaPlan`) require either
+    // 100% cache hits or 100% decoded misses; enforce all-or-nothing splicing even after partial
+    // cache writes.
+    if plan.whole_program_b1_active {
+        let any_offered_miss = partitions
+            .iter()
+            .zip(part_lookups.iter())
+            .any(|(work, hit)| !work.offered_items.is_empty() && hit.is_none());
+        if any_offered_miss {
+            for slot in &mut part_lookups {
+                *slot = None;
+            }
+        }
+    }
     let mut spliced = crate::profile::time("thin_lto.hit_splice", || {
         splice_hit_partitions(
             table,
@@ -341,7 +485,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 extra_reachable: &extra_reachable,
                 extra_live: &extra_live,
                 partitions: &partitions,
-                plan: &plan,
+                plan: &mut plan,
                 opts,
                 runner,
                 cache: cache.as_ref(),
@@ -376,6 +520,11 @@ pub(crate) fn run_thin_lto_with_cgu(
             &combined_reachable,
             opts,
             had_misses,
+            &plan.enum_repr,
+            &plan.spill_prefix,
+            &plan.sentinel_err,
+            spliced.max_spills,
+            spliced.any_sentinel_err,
             bigint_names.as_ref(),
             &spliced.all_bigints,
             bstr_const_items_pending,
@@ -389,6 +538,7 @@ pub(crate) fn run_thin_lto_with_cgu(
                 work.offered_items.clear();
                 work.slice.items.clear();
                 work.slice.inline_imports.clear();
+                work.slice.imported_sole_callers.clear();
                 work.slice.external_deps.clear();
                 work.slice.relevant_cha.clear();
                 work.slice.local_only_callees.clear();
@@ -436,16 +586,129 @@ struct ThinLtoMissCtx<'a> {
     extra_reachable: &'a [JsName],
     extra_live: &'a HashSet<JsName>,
     partitions: &'a [PartitionWork],
-    plan: &'a ThinLtoPlan,
+    plan: &'a mut ThinLtoPlan,
     opts: &'a Opts,
     runner: &'a dyn ThinLtoLowerer,
     cache: Option<&'a PartitionCache>,
     bigint_names: Option<&'a BigIntNames>,
 }
 
+struct EffectiveHeapState {
+    byte_views: ByteViewPlan,
+    heap: HeapPlan,
+    plain_box_only: bool,
+    has_int_to_ptr: bool,
+    locked_native_modes: (bool, bool),
+}
+
+impl EffectiveHeapState {
+    fn from_plan(plan: &ThinLtoPlan) -> Self {
+        let locked_native_modes = (
+            plan.heap.native_string_enabled,
+            plan.heap.native_vec_enabled,
+        );
+        Self {
+            byte_views: plan.byte_views,
+            heap: plan.heap.clone(),
+            plain_box_only: plan.plain_box_only,
+            has_int_to_ptr: plan.has_int_to_ptr,
+            locked_native_modes,
+        }
+    }
+
+    fn refresh_from_partition_facts(
+        &mut self,
+        plan: &ThinLtoPlan,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        opts: &Opts,
+    ) {
+        let Some(ref facts) = plan.part_heap_facts else {
+            return;
+        };
+        let fact_refs: Vec<&heap_partition_facts::PartitionHeapFacts> = facts.iter().collect();
+        let solved =
+            heap_partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
+                &fact_refs,
+                plan.allocator_provider,
+                opts,
+                plan.str_prov.is_fat(),
+                plan.str_prov.string_observed(),
+                repr_bodies,
+                plan.heap_iso_override,
+            );
+        self.byte_views = solved.byte_views;
+        self.heap = solved.analysis.plan;
+        if !repr_bodies.is_empty() {
+            self.heap.native_string_enabled &= self.locked_native_modes.0;
+            self.heap.native_vec_enabled &= self.locked_native_modes.1;
+        }
+        if self.byte_views.mode() != ByteViewMode::RawByteDerefs {
+            self.heap.smi_u32_fields = plan.enum_repr.smi_u32_fields.clone();
+        }
+        self.plain_box_only = solved.analysis.plain_box_only;
+        self.has_int_to_ptr = solved.analysis.has_int_to_ptr;
+    }
+
+    fn refresh_from_funcs<F: std::borrow::Borrow<Func> + Sync>(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        plan: &ThinLtoPlan,
+        opts: &Opts,
+    ) {
+        let byte_views = crate::analysis::byte_views::analyze_reachable(
+            table,
+            funcs,
+            repr_bodies,
+            &opts.link.roots,
+            Some(&plan.pod_flat),
+        );
+        let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_and_pod_flat_ex(
+            table,
+            funcs,
+            repr_bodies,
+            opts,
+            byte_views,
+            plan.str_prov.is_fat(),
+            plan.str_prov.string_observed(),
+            Some(&plan.pod_flat),
+        );
+        self.byte_views = byte_views;
+        self.heap = analysis.plan;
+        if !repr_bodies.is_empty() {
+            self.heap.native_string_enabled &= self.locked_native_modes.0;
+            self.heap.native_vec_enabled &= self.locked_native_modes.1;
+        }
+        self.heap.smi_u32_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
+            || plan.enum_repr.smi_u32_fields.is_empty()
+        {
+            BTreeSet::new()
+        } else {
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+                table,
+                funcs,
+                &plan.enum_repr.smi_u32_fields,
+            )
+        };
+        self.plain_box_only = analysis.plain_box_only;
+        self.has_int_to_ptr = analysis.has_int_to_ptr;
+    }
+
+    fn fast_direct_bytes(&self) -> bool {
+        self.heap.typed_heap_enabled
+            && !self.heap.non_rc_raw_alloc_reachable()
+            && self.byte_views.mode() != ByteViewMode::RawByteDerefs
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates ThinLTO miss decode, Stage 1 prebuilt reuse, Phase O, bounded whole-program B1 passes, ABI flat, Phase C, and cache persistence"
+)]
 fn run_thin_lto_misses(
     ctx: ThinLtoMissCtx<'_>,
-    bstr_const_items: Vec<LinkItem>,
+    mut bstr_const_items: Vec<LinkItem>,
     mut extra_miss_offered: Vec<JsName>,
     spliced: &mut HitSpliceState,
     stats: &mut ThinLtoAccumulatedStats,
@@ -464,6 +727,8 @@ fn run_thin_lto_misses(
         bigint_names,
     } = ctx;
 
+    let run_whole_program_b1 = plan.whole_program_b1_active && spliced.outcomes.is_empty();
+
     let mut reachable_mut: Vec<JsName> =
         Vec::with_capacity(reachable.len() + extra_reachable.len());
     reachable_mut.extend(reachable.iter().cloned());
@@ -475,7 +740,7 @@ fn run_thin_lto_misses(
 
     // Step 3a: Minimal decode set for miss partitions + their imports/deps/CHA targets.
     let MissDecodeSet {
-        miss_offered,
+        mut miss_offered,
         import_names,
         cha_vtable_names,
         cha_target_methods,
@@ -490,6 +755,7 @@ fn run_thin_lto_misses(
             &mut extra_miss_offered,
             plan,
             opts,
+            run_whole_program_b1,
         )
     });
 
@@ -497,9 +763,33 @@ fn run_thin_lto_misses(
     let mut build_names: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
     build_names.extend(import_names.iter().cloned());
     build_names.extend(cha_target_methods.iter().cloned());
+    if opts.is_optimized() && !plan.hook_install_reachable {
+        for hook in &plan.unused_custom_panic_hook_names {
+            if table.get(hook).is_some_and(|it| it.jir.body().is_some()) {
+                build_names.insert(hook.clone());
+            }
+        }
+    }
     let build_list: Vec<JsName> = build_names.into_iter().collect();
 
-    let (item_index, drop_glue_index, vtable_index) =
+    // Specialize `TypeTable`s and `ConstTree`s for every miss item, inline import, CHA target,
+    // CHA vtable, and miss external dep BEFORE `build_indexes`, `build_funcs`, and Phase O,
+    // skipping items already specialized in Stage 1.
+    specialize_miss_enum_repr(
+        table,
+        &plan.enum_repr,
+        &mut plan.specialized_items,
+        &build_list,
+        &miss_offered,
+        &import_names,
+        &cha_vtable_names,
+        &cha_target_methods,
+        partitions,
+        &spliced.miss_indices,
+        run_whole_program_b1.then_some(reachable_mut.as_slice()),
+    );
+
+    let (mut item_index, drop_glue_index, vtable_index) =
         crate::profile::time("thin_lto.build_indexes", || {
             runner.build_indexes(ThinLtoIndexInput {
                 table,
@@ -511,51 +801,153 @@ fn run_thin_lto_misses(
             })
         });
 
-    let env = ThinLtoLowerEnv {
-        opts,
-        items: &item_index,
-        drop_glue: &drop_glue_index,
-        vtables: &vtable_index,
-        byte_views: plan.byte_views,
-        heap: &plan.heap,
-        fat_str: plan.fat_str,
-        track_panic_unwind: plan.track_panic_unwind,
-    };
-    let built_funcs = crate::profile::time("thin_lto.build_funcs", || {
-        runner.build_funcs(table, &build_list, &env)
-    });
-
-    let need_prune_invoke = opts.applies(OptimizerPass::AstDce)
-        && OPass::Dce.enabled()
-        && built_funcs
-            .values()
-            .any(|res| res.as_ref().is_ok_and(|func| func.has_invoke()));
-    let has_custom_allocator = need_prune_invoke
-        && table.values().any(|item| {
-            matches!(
-                item.allocator_provider,
-                AllocatorProvider::Custom | AllocatorProvider::Conflict
-            )
+    let empty_fat_region = InstalledFatRegion::default();
+    let mut built_funcs = std::mem::take(&mut plan.prebuilt_funcs);
+    let missing_build_list: Vec<JsName> = build_list
+        .iter()
+        .filter(|name| !built_funcs.contains_key(*name))
+        .cloned()
+        .collect();
+    if !missing_build_list.is_empty() {
+        let build_env = ThinLtoLowerEnv {
+            opts,
+            items: &item_index,
+            drop_glue: &drop_glue_index,
+            vtables: &vtable_index,
+            byte_views: plan.byte_views,
+            heap: &plan.heap,
+            pod_flat: &plan.pod_flat,
+            fat_region: &empty_fat_region,
+            has_native_map: false,
+            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            fat_str: plan.fat_str,
+            track_panic_unwind: plan.track_panic_unwind,
+        };
+        let newly_built = crate::profile::time("thin_lto.build_funcs", || {
+            runner.build_funcs(table, &missing_build_list, &build_env)
         });
+        built_funcs.extend(newly_built);
+        if run_whole_program_b1 {
+            let any_new_tid = missing_build_list.iter().any(|name| {
+                let thin_tid = table
+                    .get(name)
+                    .and_then(|it| it.jir.summary())
+                    .and_then(|s| s.thin())
+                    .is_some_and(|t| {
+                        t.flags
+                            .contains(crate::jir::summary::ThinFlags::HAS_TYPE_ID)
+                    });
+                thin_tid
+                    || built_funcs
+                        .get(name)
+                        .and_then(|r| r.as_ref().ok())
+                        .zip(table.get(name).and_then(|it| it.jir.interns()))
+                        .is_some_and(|(func, interns)| partition::func_uses_type_id(func, interns))
+            });
+            if any_new_tid {
+                crate::opt::type_id_fold::fold_const_type_id_branches(
+                    table,
+                    &live,
+                    &mut built_funcs,
+                );
+            }
+        }
+    }
 
-    // Step 3b: Partition-independent Phase O across miss partitions.
-    let phase_o_results = crate::profile::time("thin_lto.phase_o", || {
-        run_miss_partitions_phase_o(
+    if opts.is_optimized()
+        && !plan.hook_install_reachable
+        && !plan.unused_custom_panic_hook_names.is_empty()
+    {
+        let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+            table,
+            &plan.unused_custom_panic_hook_names,
+            &mut built_funcs,
+        );
+        for name in folded_hooks {
+            if let Some(item) = table.get_mut(&name) {
+                item.refs.clear();
+            }
+        }
+    }
+
+    let mut eff_heap = EffectiveHeapState::from_plan(plan);
+
+    // Whole-program B1 #1: `plan::native_types` (`Box`/`BTreeMap`/`HashMap`) before Phase O so
+    // committed `repr.bodies` are excluded from Phase O inlining and refresh `HeapPlan` before
+    // `prune_drops`.
+    let mut repr = if run_whole_program_b1 && plan.may_run_native_types {
+        let repr_live = crate::analysis::heap::filter_live_for_repr(
             table,
             &built_funcs,
-            partitions,
-            &spliced.miss_indices,
-            plan,
-            &env,
-            has_custom_allocator,
+            &live,
+            opts,
+            &eff_heap.heap,
+        );
+        let repr_cx = crate::plan::native_types::ReprCx {
+            opts,
+            drop_glue: &drop_glue_index,
+            heap: &eff_heap.heap,
+        };
+        let outcome = crate::profile::time("thin_lto.b1_native_types", || {
+            crate::plan::native_types::plan_and_commit(table, &built_funcs, &repr_live, &repr_cx)
+        });
+        if !outcome.bodies.is_empty() {
+            eff_heap.refresh_from_partition_facts(plan, &outcome.bodies, opts);
+        }
+        outcome
+    } else {
+        ReprOutcome::default()
+    };
+
+    let has_custom_allocator = table.values().any(|item| {
+        matches!(
+            item.allocator_provider,
+            AllocatorProvider::Custom | AllocatorProvider::Conflict
         )
     });
 
-    // Apply each miss partition's Phase O metadata updates strictly to its own disjoint items,
-    // and collect the optimized `PreAbi` funcs.
-    let mut final_pre_abi_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
-        BTreeMap::new();
+    // Step 3b: Partition-independent Phase O across miss partitions.
+    let repr_body_names: BTreeSet<JsName> = repr.bodies.keys().cloned().collect();
+    let run_partition_fmt_kernel = opts.is_optimized()
+        && eff_heap.heap.native_string_enabled
+        && !plan.fat_str
+        && !(run_whole_program_b1 && plan.may_run_fat_region);
+    let phase_o_results = {
+        let phase_o_env = ThinLtoLowerEnv {
+            opts,
+            items: &item_index,
+            drop_glue: &drop_glue_index,
+            vtables: &vtable_index,
+            byte_views: eff_heap.byte_views,
+            heap: &eff_heap.heap,
+            pod_flat: &plan.pod_flat,
+            fat_region: &empty_fat_region,
+            has_native_map: repr.has_native_map(),
+            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            fat_str: plan.fat_str,
+            track_panic_unwind: plan.track_panic_unwind,
+        };
+        crate::profile::time("thin_lto.phase_o", || {
+            run_miss_partitions_phase_o(
+                table,
+                &built_funcs,
+                partitions,
+                &spliced.miss_indices,
+                plan,
+                &phase_o_env,
+                has_custom_allocator,
+                &repr_body_names,
+                run_partition_fmt_kernel,
+            )
+        })
+    };
+
+    // Apply each miss partition's Phase O metadata updates strictly to its own disjoint items
+    // before post-O B1 passes and parallel partition-local ABI planning.
+    let mut part_pre_abi: Vec<PartitionPreAbi> = Vec::with_capacity(phase_o_results.len());
+    let mut owned_in_miss_parts: BTreeSet<JsName> = BTreeSet::new();
     let mut part_o_witnesses: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+    let mut all_fmt_touched: BTreeSet<JsName> = BTreeSet::new();
     for res in phase_o_results {
         part_o_witnesses.insert(res.part_idx, (res.witnesses_recorded, res.witnesses_failed));
         stats.witnesses_recorded += u64::from(res.witnesses_recorded);
@@ -564,6 +956,7 @@ fn run_thin_lto_misses(
         stats.devirt_stats.applied += res.devirt_stats.applied;
         stats.devirt_stats.items.extend(res.devirt_stats.items);
         stats.dce_items.extend(res.dce_items);
+        all_fmt_touched.extend(res.fmt_touched);
 
         for (name, arc) in res.interns {
             if let Some(item) = table.get_mut(&name) {
@@ -580,31 +973,224 @@ fn run_thin_lto_misses(
                 let _ = item.jir.replace_summary(summary);
             }
         }
-        final_pre_abi_funcs.extend(res.funcs);
+        owned_in_miss_parts.extend(res.funcs.keys().cloned());
+        part_pre_abi.push(PartitionPreAbi {
+            part_idx: res.part_idx,
+            funcs: res.funcs,
+        });
     }
-    // Include any uncached extra miss items (not owned by a regular miss partition).
+    if run_whole_program_b1 && !all_fmt_touched.is_empty() {
+        repr.touched.extend(all_fmt_touched.iter().cloned());
+    }
+
+    // Collect any uncached extra miss items (not owned by a regular miss partition).
+    let mut extra_pre_abi: PreAbiFuncMap = BTreeMap::new();
     for name in &extra_miss_offered {
-        if !final_pre_abi_funcs.contains_key(name) {
+        if !owned_in_miss_parts.contains(name) {
             if let Some(built) = built_funcs.get(name) {
-                final_pre_abi_funcs.insert(name.clone(), built.clone());
+                extra_pre_abi.insert(name.clone(), built.clone());
             }
         }
     }
     drop(built_funcs);
 
-    let rewritten_funcs = AbiPlan::default().rewrite_verified(final_pre_abi_funcs, table);
+    // Whole-program B1 post-Phase-O refresh: recompute exact `str_prov` string observation,
+    // `ByteViewPlan`, `HeapPlan` (clamped to pre-`native_types` locked modes), and post-SSA
+    // `smi_u32_fields` over post-O functions, then run whole-program coinductive `prune_drops`
+    // (and `prune_invoke` when drops were pruned) BEFORE `FatStrRegion` / `abi_flat` / Phase C.
+    let post_o_witnesses_failed = if run_whole_program_b1 {
+        run_whole_program_post_o_refresh(
+            table,
+            &live,
+            &mut part_pre_abi,
+            &mut extra_pre_abi,
+            &repr,
+            &mut eff_heap,
+            plan,
+            opts,
+            stats,
+        )
+    } else {
+        0
+    };
 
-    let mut miss_partition_groups: Vec<Vec<JsName>> = spliced
-        .miss_indices
-        .iter()
-        .map(|&idx| partitions[idx].offered_items.clone())
-        .collect();
-    if !extra_miss_offered.is_empty() {
-        miss_partition_groups.push(extra_miss_offered);
+    // Whole-program B1 #2: `FatStrRegion` + post-O `fmt_kernel` + fast-str/nstr bridge bodies.
+    let (fat_region, fat_str_opt) = if run_whole_program_b1 && plan.may_run_fat_region {
+        run_whole_program_fat_region(
+            table,
+            &mut defined,
+            &mut live,
+            &mut miss_offered,
+            &mut extra_miss_offered,
+            &mut item_index,
+            &vtable_index,
+            &mut part_pre_abi,
+            &mut extra_pre_abi,
+            &mut repr,
+            &mut eff_heap,
+            plan,
+            opts,
+            &mut bstr_const_items,
+            spliced,
+            stats,
+        )
+    } else {
+        (InstalledFatRegion::default(), FatStrOptCtx::default())
+    };
+
+    // Step 3b-1b: Identity-free array parameters, windowed chunk-slice parameters, and post-SSA
+    // SMI `u32` field filtering.
+    let mut global_windowed: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut part_array_params: Vec<ArrayParamMaps> = Vec::new();
+    if opts.is_optimized() && !eff_heap.byte_views.raw_byte_derefs() {
+        if run_whole_program_b1 {
+            let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
+            let scope: BTreeSet<JsName> = all_refs
+                .keys()
+                .filter(|name| !repr.bodies.contains_key(*name))
+                .cloned()
+                .collect();
+            let (id_free, windowed) =
+                crate::analysis::heap::array_identity::compute_partition_array_params(
+                    table,
+                    &all_refs,
+                    &scope,
+                    Some(&plan.pod_flat),
+                );
+            eff_heap.heap.identity_free_array_params = id_free;
+            global_windowed = windowed;
+            if fat_region.has_added_items() && !plan.enum_repr.smi_u32_fields.is_empty() {
+                eff_heap.heap.smi_u32_fields =
+                    crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+                        table,
+                        &all_refs,
+                        &plan.enum_repr.smi_u32_fields,
+                    );
+            }
+        } else if !part_pre_abi.is_empty() {
+            let compute_one = |entry: &PartitionPreAbi| {
+                let scope: BTreeSet<JsName> = entry.funcs.keys().cloned().collect();
+                crate::analysis::heap::array_identity::compute_partition_array_params(
+                    table,
+                    &entry.funcs,
+                    &scope,
+                    Some(&plan.pod_flat),
+                )
+            };
+            part_array_params = if part_pre_abi.len() > 1 && crate::par::num_threads() > 1 {
+                crate::par::map(&part_pre_abi, compute_one)
+            } else {
+                part_pre_abi.iter().map(compute_one).collect()
+            };
+        }
     }
 
+    // Step 3b-2: Parallel partition-local `AbiPlan` + `LocalAbiScreener` over immutable `table`.
+    let run_abi_flat = opts.is_optimized()
+        && opts.link.flat_abi
+        && opts.applies(OptimizerPass::Sroa)
+        && !crate::link::is_chunked(opts, table)
+        && !crate::lower::js::PassGroup::AbiFlat.is_disabled();
+    let part_abis: Vec<AbiPlan> = if run_abi_flat && !part_pre_abi.is_empty() {
+        let base_abi_excluded = collect_base_abi_excluded(
+            &part_pre_abi,
+            &extra_pre_abi,
+            &repr,
+            &fat_region,
+            &global_windowed,
+        );
+        let phase_b2_env = ThinLtoLowerEnv {
+            opts,
+            items: &item_index,
+            drop_glue: &drop_glue_index,
+            vtables: &vtable_index,
+            byte_views: eff_heap.byte_views,
+            heap: &eff_heap.heap,
+            pod_flat: &plan.pod_flat,
+            fat_region: &fat_region,
+            has_native_map: repr.has_native_map(),
+            sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
+            fat_str: plan.fat_str,
+            track_panic_unwind: plan.track_panic_unwind,
+        };
+        crate::profile::time("thin_lto.abi_flat", || {
+            plan_and_screen_miss_partitions(
+                table,
+                partitions,
+                &part_pre_abi,
+                plan,
+                &phase_b2_env,
+                runner,
+                has_custom_allocator,
+                &base_abi_excluded,
+                &repr.committed_native_types,
+                &part_array_params,
+            )
+        })
+    } else {
+        (0..part_pre_abi.len())
+            .map(|_| AbiPlan::default())
+            .collect()
+    };
+
+    let (rewritten_funcs, miss_groups) = install_and_rewrite_partition_abis(
+        table,
+        &mut defined,
+        &mut live,
+        partitions,
+        part_pre_abi,
+        part_abis,
+        part_array_params,
+        extra_miss_offered,
+        extra_pre_abi,
+    );
+
+    // Whole-program B1 #3: `SoaPlan` over `AbiRewritten` functions.
+    let soa_plan = if run_whole_program_b1
+        && plan.may_run_soa
+        && eff_heap.heap.native_vec_enabled
+        && !crate::lower::js::PassGroup::SoaVec.is_disabled()
+    {
+        let planned = crate::profile::time("thin_lto.b1_soa_plan", || {
+            crate::plan::soa_vec::plan_with_pod_flat(
+                table,
+                &rewritten_funcs,
+                &repr.bodies,
+                &live,
+                opts,
+                &eff_heap.heap,
+                Some(&plan.pod_flat),
+            )
+        });
+        for helper in planned.all_helper_names() {
+            defined.insert(helper.clone());
+            live.insert(helper);
+        }
+        planned
+    } else {
+        SoaPlan::default()
+    };
+
+    // Skip disk persistence whenever region-scoped `fat_str` mutates global vtables/adapters,
+    // post-O `prune_invoke` saw a witness failure, or post-O `byte_views`/`HeapPlan` diverged on
+    // link-facade-observable flags from Stage 1's warm-hit plan.
+    let post_o_facade_changed = eff_heap.byte_views.raw_byte_derefs()
+        != plan.byte_views.raw_byte_derefs()
+        || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
+        || eff_heap.heap.native_vec_enabled != plan.heap.native_vec_enabled
+        || eff_heap.heap.native_string_enabled != plan.heap.native_string_enabled
+        || eff_heap.heap.fat_str != plan.heap.fat_str
+        || eff_heap.heap.any_boxed != plan.heap.any_boxed
+        || eff_heap.heap.all_adts_boxed != plan.heap.all_adts_boxed
+        || eff_heap.heap.all_non_adt_boxed != plan.heap.all_non_adt_boxed
+        || eff_heap.heap.boxed_defs != plan.heap.boxed_defs
+        || eff_heap.heap.boxed_non_adt_keys != plan.heap.boxed_non_adt_keys
+        || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types;
+    let skip_disk_persist =
+        fat_region.is_enabled() || post_o_witnesses_failed > 0 || post_o_facade_changed;
+    let cache_enabled = cache.is_some() && !skip_disk_persist;
+
     // Step 3c: Partition-independent Phase C (LPT-sorted across all cores) + Stage 6/7 commit.
-    let has_int_to_ptr = !plan.heap.typed_heap_enabled;
     let miss_out = crate::profile::time("thin_lto.phase_c", || {
         runner.lower_miss_batch(ThinLtoLowerBatchInput {
             dcx,
@@ -612,24 +1198,44 @@ fn run_thin_lto_misses(
             defined: &mut defined,
             live: &mut live,
             miss_offered: &miss_offered,
-            miss_partition_groups: &miss_partition_groups,
+            miss_groups,
             funcs: rewritten_funcs,
             env: ThinLtoLowerEnv {
                 opts,
                 items: &item_index,
                 drop_glue: &drop_glue_index,
                 vtables: &vtable_index,
-                byte_views: plan.byte_views,
-                heap: &plan.heap,
+                byte_views: eff_heap.byte_views,
+                heap: &eff_heap.heap,
+                pod_flat: &plan.pod_flat,
+                fat_region: &fat_region,
+                has_native_map: repr.has_native_map(),
+                sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
                 fat_str: plan.fat_str,
                 track_panic_unwind: plan.track_panic_unwind,
             },
-            has_int_to_ptr,
+            repr: &repr,
+            soa: &soa_plan,
+            fat_region: &fat_region,
+            fat_str_opt: &fat_str_opt,
+            windowed_chunk_slice_params: &global_windowed,
+            plain_box_only: eff_heap.plain_box_only,
+            spill_prefix: &plan.spill_prefix,
+            sentinel_err: &plan.sentinel_err,
+            hit_hoist_synth_names: &spliced.hit_hoist_synth_names,
+            has_int_to_ptr: eff_heap.has_int_to_ptr,
             bigint_names,
             bstr_const_items,
             all_bigints: &mut spliced.all_bigints,
+            whole_program_b1_active: run_whole_program_b1,
+            cache_enabled,
         })
     });
+
+    for abi_summary in miss_out.part_abi_summary.values() {
+        spliced.max_spills = spliced.max_spills.max(abi_summary.spills_used);
+        spliced.any_sentinel_err |= abi_summary.uses_sentinel_err;
+    }
 
     for outcome in miss_out.outcomes.values() {
         if let ThinLtoItemOutcome::Applied {
@@ -647,22 +1253,421 @@ fn run_thin_lto_misses(
 
     // Step 3d: Persist clean miss partitions atomically to disk cache.
     if let Some(cache) = cache {
-        let mut all_known_synth = std::mem::take(&mut spliced.hit_synth_names);
-        all_known_synth.extend(miss_out.synthesized_names.iter().cloned());
-        persist_clean_miss_partitions(
-            cache,
-            table,
-            partitions,
-            &spliced.miss_indices,
-            &miss_out,
-            &part_o_witnesses,
-            &all_known_synth,
-        );
+        if !skip_disk_persist {
+            let mut all_known_synth = std::mem::take(&mut spliced.hit_synth_names);
+            all_known_synth.extend(miss_out.synthesized_names.iter().cloned());
+            persist_clean_miss_partitions(
+                cache,
+                table,
+                partitions,
+                &spliced.miss_indices,
+                &miss_out,
+                &part_o_witnesses,
+                &all_known_synth,
+            );
+        }
     }
+
+    if fat_region.is_enabled() {
+        eff_heap.heap.fat_str = false;
+    }
+    plan.byte_views = eff_heap.byte_views;
+    plan.heap = eff_heap.heap;
 
     spliced.added_items |= miss_out.added_items;
     spliced.outcomes.extend(miss_out.outcomes);
     reachable_mut
+}
+
+fn collect_all_pre_abi_refs<'a>(
+    part_pre_abi: &'a [PartitionPreAbi],
+    extra_pre_abi: &'a PreAbiFuncMap,
+) -> BTreeMap<JsName, Result<&'a Func, Decline>> {
+    let mut out = BTreeMap::new();
+    for entry in part_pre_abi {
+        for (name, res) in &entry.funcs {
+            out.insert(
+                name.clone(),
+                match res {
+                    Ok(vf) => Ok(vf.as_func()),
+                    Err(d) => Err(d.clone()),
+                },
+            );
+        }
+    }
+    for (name, res) in extra_pre_abi {
+        out.insert(
+            name.clone(),
+            match res {
+                Ok(vf) => Ok(vf.as_func()),
+                Err(d) => Err(d.clone()),
+            },
+        );
+    }
+    out
+}
+
+fn collect_base_abi_excluded(
+    part_pre_abi: &[PartitionPreAbi],
+    extra_pre_abi: &PreAbiFuncMap,
+    repr: &ReprOutcome,
+    fat_region: &InstalledFatRegion,
+    global_windowed: &BTreeMap<JsName, u64>,
+) -> BTreeSet<ItemId> {
+    let mut abi_excluded: BTreeSet<ItemId> = fat_region.abi_excluded_ids().collect();
+    if repr.bodies.is_empty() && global_windowed.is_empty() {
+        return abi_excluded;
+    }
+    let mut name_to_id: BTreeMap<&str, ItemId> = BTreeMap::new();
+    for entry in part_pre_abi {
+        for (name, res) in &entry.funcs {
+            if let Ok(func) = res {
+                name_to_id.insert(name.as_str(), func.item);
+            }
+        }
+    }
+    for (name, res) in extra_pre_abi {
+        if let Ok(func) = res {
+            name_to_id.insert(name.as_str(), func.item);
+        }
+    }
+    for source in repr.bodies.keys() {
+        if let Some(&id) = name_to_id.get(source.as_str()) {
+            abi_excluded.insert(id);
+        }
+    }
+    for body in repr.bodies.values() {
+        for stmt in &body.statements {
+            crate::jsast::visit_idents(stmt, &mut |ident| {
+                if let Some(&id) = name_to_id.get(ident) {
+                    abi_excluded.insert(id);
+                }
+            });
+        }
+    }
+    for name in global_windowed.keys() {
+        if let Some(&id) = name_to_id.get(name.as_str()) {
+            abi_excluded.insert(id);
+        }
+    }
+    abi_excluded
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "refreshes post-Phase-O str_prov, byte_views, HeapPlan, and whole-program coinductive prune_drops in bounded B1 mode"
+)]
+fn run_whole_program_post_o_refresh(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    part_pre_abi: &mut [PartitionPreAbi],
+    extra_pre_abi: &mut PreAbiFuncMap,
+    repr: &ReprOutcome,
+    eff_heap: &mut EffectiveHeapState,
+    plan: &mut ThinLtoPlan,
+    opts: &Opts,
+    stats: &mut ThinLtoAccumulatedStats,
+) -> u32 {
+    crate::profile::time("thin_lto.b1_post_o_heap", || {
+        let all_refs = collect_all_pre_abi_refs(part_pre_abi, extra_pre_abi);
+        if plan.str_prov.is_fat_decoupled() {
+            let post_prov = crate::analysis::str_provenance::analyze_plan(
+                table,
+                &all_refs,
+                &repr.bodies,
+                &opts.link.roots,
+            );
+            plan.str_prov
+                .observe_string_provenance(post_prov.string_provenance_observed());
+        }
+        eff_heap.refresh_from_funcs(table, &all_refs, &repr.bodies, plan, opts);
+    });
+
+    if !opts.applies(OptimizerPass::AstDce) {
+        return 0;
+    }
+
+    let mut owner_part_pos: BTreeMap<JsName, usize> = BTreeMap::new();
+    let mut all_funcs: PreAbiFuncMap = BTreeMap::new();
+    let mut excluded_repr: PreAbiFuncMap = BTreeMap::new();
+    for (pos, entry) in part_pre_abi.iter_mut().enumerate() {
+        for (name, res) in std::mem::take(&mut entry.funcs) {
+            owner_part_pos.insert(name.clone(), pos);
+            if repr.bodies.contains_key(&name) {
+                excluded_repr.insert(name, res);
+            } else {
+                all_funcs.insert(name, res);
+            }
+        }
+    }
+    for (name, res) in std::mem::take(extra_pre_abi) {
+        if repr.bodies.contains_key(&name) {
+            excluded_repr.insert(name, res);
+        } else {
+            all_funcs.insert(name, res);
+        }
+    }
+
+    let post_pruned_drops = crate::profile::time("thin_lto.b1_post_prune_drops", || {
+        crate::opt::prune_drops::run(table, &mut all_funcs, &eff_heap.heap)
+    });
+    let mut witnesses_failed = 0u32;
+    if !post_pruned_drops.is_empty() {
+        stats.dce_items.extend(post_pruned_drops);
+        if OPass::Dce.enabled() {
+            let pruned = crate::profile::time("thin_lto.b1_post_prune_invoke", || {
+                crate::opt::prune_invoke::run_checked(table, &mut all_funcs, live, &opts.link.roots)
+            });
+            stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
+            stats.witnesses_failed += u64::from(pruned.witnesses_failed);
+            witnesses_failed = pruned.witnesses_failed;
+        }
+    }
+
+    all_funcs.extend(excluded_repr);
+    for (name, res) in all_funcs {
+        if let Some(&pos) = owner_part_pos.get(&name) {
+            part_pre_abi[pos].funcs.insert(name, res);
+        } else {
+            extra_pre_abi.insert(name, res);
+        }
+    }
+    witnesses_failed
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "installs bounded whole-program FatStrRegion, post-O fmt_kernel, and byte-string consts"
+)]
+fn run_whole_program_fat_region(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    miss_offered: &mut Vec<JsName>,
+    extra_miss_offered: &mut Vec<JsName>,
+    item_index: &mut ItemIndex,
+    vtable_index: &VtableIndex,
+    part_pre_abi: &mut [PartitionPreAbi],
+    extra_pre_abi: &mut PreAbiFuncMap,
+    repr: &mut ReprOutcome,
+    eff_heap: &mut EffectiveHeapState,
+    plan: &ThinLtoPlan,
+    opts: &Opts,
+    bstr_const_items: &mut Vec<LinkItem>,
+    spliced: &mut HitSpliceState,
+    stats: &mut ThinLtoAccumulatedStats,
+) -> (InstalledFatRegion, FatStrOptCtx) {
+    let mut owner_part_pos: BTreeMap<JsName, usize> = BTreeMap::new();
+    let mut all_funcs: PreAbiFuncMap = BTreeMap::new();
+    for (pos, entry) in part_pre_abi.iter_mut().enumerate() {
+        for (name, res) in std::mem::take(&mut entry.funcs) {
+            owner_part_pos.insert(name.clone(), pos);
+            all_funcs.insert(name, res);
+        }
+    }
+    for (name, res) in std::mem::take(extra_pre_abi) {
+        all_funcs.insert(name, res);
+    }
+
+    let fast_direct_bytes = eff_heap.fast_direct_bytes();
+    let region_plan = crate::profile::time("thin_lto.b1_fat_region_plan", || {
+        crate::analysis::str_provenance::compute_fat_region(
+            table,
+            &all_funcs,
+            &repr.bodies,
+            vtable_index,
+            &opts.link.roots,
+            eff_heap.heap.native_string_enabled,
+            fast_direct_bytes,
+        )
+    });
+
+    if let crate::analysis::str_provenance::FatStrRegion::Active(active) = &region_plan {
+        if eff_heap.heap.native_string_enabled {
+            let mut skip_bodies: BTreeSet<JsName> = repr.bodies.keys().cloned().collect();
+            skip_bodies.extend(active.fat_only.iter().cloned());
+            skip_bodies.extend(active.shared_clones.iter().cloned());
+            let fmt_touched = crate::profile::time("thin_lto.b1_fmt_kernel", || {
+                crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
+                    table,
+                    &mut all_funcs,
+                    live,
+                    &skip_bodies,
+                    item_index,
+                )
+            });
+            if !fmt_touched.is_empty() {
+                if opts.applies(OptimizerPass::AstDce) && OPass::Dce.enabled() {
+                    let mut excluded = PreAbiFuncMap::new();
+                    for name in repr.bodies.keys() {
+                        if let Some(entry) = all_funcs.remove(name) {
+                            excluded.insert(name.clone(), entry);
+                        }
+                    }
+                    let pruned = crate::opt::prune_invoke::run_checked(
+                        table,
+                        &mut all_funcs,
+                        live,
+                        &opts.link.roots,
+                    );
+                    stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
+                    stats.witnesses_failed += u64::from(pruned.witnesses_failed);
+                    all_funcs.extend(excluded);
+                }
+                eff_heap.refresh_from_funcs(table, &all_funcs, &repr.bodies, plan, opts);
+                repr.touched.extend(fmt_touched);
+            }
+        }
+    }
+
+    let mut fat_env = FatRegionEnv {
+        table,
+        defined,
+        live,
+        names: miss_offered,
+        items: item_index,
+        vtables: vtable_index,
+        byte_views: eff_heap.byte_views,
+        heap: &mut eff_heap.heap,
+        fat_str: plan.fat_str,
+        opts,
+    };
+    let (fat_region, fat_str_opt) = crate::profile::time("thin_lto.b1_install_fat_region", || {
+        crate::link::lane::fat_region::install_fat_region_and_bodies_no_undo(
+            &mut fat_env,
+            &mut all_funcs,
+            &mut repr.bodies,
+            &region_plan,
+        )
+    });
+
+    if fat_region.has_added_items() {
+        spliced.added_items = true;
+        extra_miss_offered.extend(fat_region.added_items().cloned());
+        extra_miss_offered.sort();
+        extra_miss_offered.dedup();
+    }
+
+    if plan.fat_str
+        && fat_region.is_enabled()
+        && !crate::lower::js::PassGroup::BstrOpt.is_disabled()
+    {
+        let extra_bstr = prepare_bstr_const_items_for_live(table, defined, live, opts);
+        bstr_const_items.extend(extra_bstr);
+    }
+
+    for (name, res) in all_funcs {
+        if let Some(&pos) = owner_part_pos.get(&name) {
+            part_pre_abi[pos].funcs.insert(name, res);
+        } else {
+            extra_pre_abi.insert(name, res);
+        }
+    }
+
+    (fat_region, fat_str_opt)
+}
+
+fn prepare_bstr_const_items_for_live(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    opts: &Opts,
+) -> Vec<LinkItem> {
+    let mut bstr_const_items = Vec::new();
+    for (name, item) in table
+        .range_mut::<str, _>(str_range_from("loc$h"))
+        .take_while(|(name, _)| name.as_str().starts_with("loc$h"))
+    {
+        if item.kind == ItemKind::Const && live.contains(name) {
+            if let Some(rewritten) =
+                crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
+            {
+                item.js = rewritten;
+            }
+        }
+    }
+    for (name, item) in table
+        .range::<str, _>(str_range_from("s$h"))
+        .take_while(|(name, _)| name.as_str().starts_with("s$h"))
+    {
+        if item.kind == ItemKind::Const && live.contains(name) {
+            if let Some(bs_item) =
+                crate::link::hoist_consts::synthesize_bstr_const_item(name.as_str(), &item.js, opts)
+            {
+                if !table.contains_key(&bs_item.name) && !defined.contains(&bs_item.name) {
+                    bstr_const_items.push(bs_item);
+                }
+            }
+        }
+    }
+    for bs_item in &bstr_const_items {
+        defined.insert(bs_item.name.clone());
+        live.insert(bs_item.name.clone());
+    }
+    bstr_const_items
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "specializes TypeTables and ConstTrees for the minimal miss closure before Phase O without re-specializing Stage 1 items"
+)]
+fn specialize_miss_enum_repr(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    enum_repr: &EnumReprPlan,
+    specialized_items: &mut BTreeSet<JsName>,
+    build_list: &[JsName],
+    miss_offered: &[JsName],
+    import_names: &BTreeSet<JsName>,
+    cha_vtable_names: &BTreeSet<JsName>,
+    cha_target_methods: &BTreeSet<JsName>,
+    partitions: &[PartitionWork],
+    miss_indices: &[usize],
+    whole_program_reachable: Option<&[JsName]>,
+) {
+    if enum_repr.decisions.is_empty()
+        && enum_repr.newtype_erasures.is_empty()
+        && enum_repr.immutable_int_tag_enums.is_empty()
+    {
+        return;
+    }
+    crate::profile::time("thin_lto.apply_enum", || {
+        let mut specialize_names: BTreeSet<JsName> = build_list.iter().cloned().collect();
+        specialize_names.extend(cha_vtable_names.iter().cloned());
+        for name in miss_offered
+            .iter()
+            .chain(import_names.iter())
+            .chain(cha_target_methods.iter())
+        {
+            if let Some(item) = table.get(name) {
+                for dep in &item.refs {
+                    if table.get(dep).is_some_and(|it| it.jir.interns().is_some()) {
+                        specialize_names.insert(dep.clone());
+                    }
+                }
+            }
+        }
+        for &idx in miss_indices {
+            for dep in &partitions[idx].slice.external_deps {
+                if table.get(dep).is_some_and(|it| it.jir.interns().is_some()) {
+                    specialize_names.insert(dep.clone());
+                }
+            }
+        }
+        if let Some(all_reach) = whole_program_reachable {
+            for name in all_reach {
+                if table.get(name).is_some_and(|it| it.jir.interns().is_some()) {
+                    specialize_names.insert(name.clone());
+                }
+            }
+        }
+        let specialize_list: Vec<JsName> = specialize_names.into_iter().collect();
+        super::stage1::specialize_enum_subset_once(
+            table,
+            enum_repr,
+            &specialize_list,
+            specialized_items,
+        );
+    });
 }
 
 fn prepare_partitions(
@@ -822,6 +1827,8 @@ fn lookup_cached_partitions(
                 hoisted_consts,
                 bigints,
                 witnesses_recorded: cached.witnesses_recorded,
+                spills_used: cached.spills_used,
+                uses_sentinel_err: cached.uses_sentinel_err,
             })
         })
     })
@@ -838,9 +1845,12 @@ fn splice_hit_partitions(
         outcomes: BTreeMap::new(),
         all_bigints: BTreeSet::new(),
         hit_synth_names: BTreeSet::new(),
+        hit_hoist_synth_names: BTreeSet::new(),
         hit_extra_refs: Vec::new(),
         miss_indices: Vec::new(),
         witnesses_recorded: 0,
+        max_spills: 0,
+        any_sentinel_err: false,
         added_items: false,
     };
 
@@ -858,6 +1868,8 @@ fn splice_hit_partitions(
         match cached_opt {
             Some(cached) => {
                 state.witnesses_recorded += u64::from(cached.witnesses_recorded);
+                state.max_spills = state.max_spills.max(cached.spills_used);
+                state.any_sentinel_err |= cached.uses_sentinel_err;
                 state
                     .all_bigints
                     .extend(std::mem::take(&mut cached.bigints));
@@ -967,6 +1979,9 @@ fn splice_hit_partitions(
             state.hit_synth_names.insert(synth.name.clone());
             extra_live.insert(synth.name.clone());
             if !table.contains_key(&synth.name) {
+                if is_partition_hoist_name(synth.name.as_str()) {
+                    state.hit_hoist_synth_names.insert(synth.name.clone());
+                }
                 for r in &synth.refs {
                     if !initial_live.contains(r.as_str())
                         && !extra_live.contains(r)
@@ -1047,6 +2062,55 @@ fn collect_extra_hit_misses(
 // Step 3a: Minimal decode for miss partitions
 // -------------------------------------------------------------------------------------------
 
+fn item_needs_decode(item: &LinkItem, load_origins: bool) -> bool {
+    match &item.jir {
+        LinkJir::Encoded { summary, .. } => summary.has_body(),
+        LinkJir::Decoded { origins, .. } => load_origins && origins.is_none(),
+        LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => false,
+    }
+}
+
+/// Scans decoded JIR bodies in `names` for semantic link dependencies not yet in `live`, running
+/// in parallel across chunks for large waves while preserving exact deterministic output order.
+fn collect_new_jir_link_deps(
+    table: &BTreeMap<JsName, LinkItem>,
+    names: &[JsName],
+    live: &BTreeSet<JsName>,
+) -> Vec<JsName> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let scan_slice = |slice: &[JsName]| -> Vec<JsName> {
+        let mut found: Vec<JsName> = Vec::new();
+        for name in slice {
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            for dep in crate::link::collect_jir_link_dependencies(&item.jir) {
+                if !live.contains(&dep) && table.contains_key(&dep) {
+                    found.push(dep);
+                }
+            }
+        }
+        found
+    };
+    let n_threads = crate::par::num_threads();
+    if names.len() > 256 && n_threads > 1 {
+        let n_chunks = (n_threads * 4).clamp(1, names.len());
+        let chunk_size = names.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[JsName]> = names.chunks(chunk_size).collect();
+        let per_chunk = crate::par::map(&chunks, |chunk| scan_slice(chunk));
+        let total: usize = per_chunk.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for mut local in per_chunk {
+            flat.append(&mut local);
+        }
+        flat
+    } else {
+        scan_slice(names)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "decodes the exact minimal closure for cache-miss partitions while keeping hit partitions untouched"
@@ -1061,7 +2125,9 @@ fn decode_for_miss_partitions(
     extra_miss_offered: &mut Vec<JsName>,
     plan: &ThinLtoPlan,
     opts: &Opts,
+    run_whole_program_b1: bool,
 ) -> MissDecodeSet {
+    let load_origins = partition::needs_origins(opts);
     let mut miss_offered: Vec<JsName> = Vec::new();
     let mut miss_set: BTreeSet<JsName> = BTreeSet::new();
     for &idx in miss_indices {
@@ -1081,18 +2147,24 @@ fn decode_for_miss_partitions(
     let mut cursor = 0usize;
     while cursor < miss_offered.len() {
         let wave_end = miss_offered.len();
-        let wave: Vec<JsName> = miss_offered[cursor..wave_end].to_vec();
-        decode_name_set(dcx, table, &wave, opts);
+        let wave_to_decode: Vec<JsName> = miss_offered[cursor..wave_end]
+            .iter()
+            .filter(|name| {
+                table
+                    .get(*name)
+                    .is_some_and(|item| item_needs_decode(item, load_origins))
+            })
+            .cloned()
+            .collect();
+        if !wave_to_decode.is_empty() {
+            decode_name_set(dcx, table, &wave_to_decode, opts);
+        }
+        let new_deps = collect_new_jir_link_deps(table, &miss_offered[cursor..wave_end], live);
         let mut s2_queue: VecDeque<JsName> = VecDeque::new();
-        for name in &wave {
-            let Some(item) = table.get(name) else {
-                continue;
-            };
-            for dep in crate::link::collect_jir_link_dependencies(&item.jir) {
-                if table.contains_key(&dep) && live.insert(dep.clone()) {
-                    reachable.push(dep.clone());
-                    s2_queue.push_back(dep);
-                }
+        for dep in new_deps {
+            if live.insert(dep.clone()) {
+                reachable.push(dep.clone());
+                s2_queue.push_back(dep);
             }
         }
         while let Some(dep) = s2_queue.pop_front() {
@@ -1113,49 +2185,54 @@ fn decode_for_miss_partitions(
     }
 
     // 2. Collect inline imports, external deps, direct refs of inline imports, and relevant CHA
-    //    vtables + their target methods.
+    //    vtables + their target methods, queueing only undecoded items into `extra_to_decode`.
     let mut import_names: BTreeSet<JsName> = BTreeSet::new();
     let mut cha_vtable_names: BTreeSet<JsName> = BTreeSet::new();
     let mut extra_to_decode: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue_if_undecoded = |name: &JsName, item: &LinkItem| {
+        if item_needs_decode(item, load_origins) && !miss_set.contains(name) {
+            extra_to_decode.insert(name.clone());
+        }
+    };
 
     for &idx in miss_indices {
         let slice = &partitions[idx].slice;
         for imp in &slice.inline_imports {
-            if table.contains_key(imp) {
+            if let Some(imp_item) = table.get(imp) {
                 import_names.insert(imp.clone());
-                extra_to_decode.insert(imp.clone());
-                if let Some(imp_item) = table.get(imp) {
-                    for dep in &imp_item.refs {
-                        if table.contains_key(dep) {
-                            extra_to_decode.insert(dep.clone());
-                        }
+                queue_if_undecoded(imp, imp_item);
+                for dep in &imp_item.refs {
+                    if let Some(dep_item) = table.get(dep) {
+                        queue_if_undecoded(dep, dep_item);
                     }
                 }
             }
         }
         for dep in &slice.external_deps {
-            if table.contains_key(dep) {
-                extra_to_decode.insert(dep.clone());
+            if let Some(dep_item) = table.get(dep) {
+                queue_if_undecoded(dep, dep_item);
             }
         }
         for vtable_name in slice.relevant_cha.values() {
-            if table.contains_key(vtable_name) {
+            if let Some(vt_item) = table.get(vtable_name) {
                 cha_vtable_names.insert(vtable_name.clone());
-                extra_to_decode.insert(vtable_name.clone());
+                queue_if_undecoded(vtable_name, vt_item);
             }
         }
     }
     for name in extra_miss_offered.iter() {
         if let Some(item) = table.get(name) {
             for dep in &item.refs {
-                if table.contains_key(dep) {
-                    extra_to_decode.insert(dep.clone());
+                if let Some(dep_item) = table.get(dep) {
+                    queue_if_undecoded(dep, dep_item);
                 }
             }
         }
     }
 
-    // Collect CHA method targets from S2 `ThinVtableFact` without waiting for vtable decoding.
+    // Collect CHA method targets from S2 `ThinVtableFact` without waiting for vtable decoding,
+    // plus their direct `refs` so `ItemEntry::standard` stays populated for `fmt_kernel` even
+    // after CHA devirtualization.
     let mut cha_target_methods: BTreeSet<JsName> = BTreeSet::new();
     for vtable_name in &cha_vtable_names {
         if let Some(vtable_item) = table.get(vtable_name) {
@@ -1166,10 +2243,35 @@ fn decode_for_miss_partitions(
                 .and_then(|t| t.vtable_fact.as_ref())
             {
                 for method in vfact.methods.iter().flatten() {
-                    if table.contains_key(method) {
+                    if let Some(method_item) = table.get(method) {
                         cha_target_methods.insert(method.clone());
-                        extra_to_decode.insert(method.clone());
+                        queue_if_undecoded(method, method_item);
+                        for dep in &method_item.refs {
+                            if let Some(dep_item) = table.get(dep) {
+                                queue_if_undecoded(dep, dep_item);
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    if opts.is_optimized() && !plan.hook_install_reachable && run_whole_program_b1 {
+        for hook in &plan.unused_custom_panic_hook_names {
+            if let Some(hook_item) = table.get(hook) {
+                queue_if_undecoded(hook, hook_item);
+            }
+        }
+    }
+
+    // Bounded whole-program B1 passes (`native_types`, `FatStrRegion`, `SoaPlan`) inspect all
+    // reachable vtables, statics, and drop-glues alongside offered functions.
+    if run_whole_program_b1 {
+        for name in reachable.iter() {
+            if let Some(item) = table.get(name) {
+                if matches!(item.jir, LinkJir::Encoded { .. }) {
+                    queue_if_undecoded(name, item);
                 }
             }
         }
@@ -1192,27 +2294,29 @@ fn decode_for_miss_partitions(
             if item.kind == ItemKind::Vtable
                 || (any_miss_host && item.debug_path.contains("drop_in_place"))
             {
-                extra_to_decode.insert(name.clone());
+                queue_if_undecoded(name, item);
             }
         }
     }
 
-    extra_to_decode.retain(|n| !miss_set.contains(n));
     let extra_vec: Vec<JsName> = extra_to_decode.into_iter().collect();
     if !extra_vec.is_empty() {
         decode_name_set(dcx, table, &extra_vec, opts);
     }
 
-    // Collect any semantic link dependencies revealed by decoded `inline_imports`.
+    // Collect any semantic link dependencies revealed by decoded `inline_imports` not already
+    // scanned as part of `miss_set`.
+    let unscanned_imports: Vec<JsName> = import_names
+        .iter()
+        .filter(|imp| !miss_set.contains(*imp))
+        .cloned()
+        .collect();
+    let imp_new_deps = collect_new_jir_link_deps(table, &unscanned_imports, live);
     let mut imp_deps_queue: VecDeque<JsName> = VecDeque::new();
-    for imp in &import_names {
-        if let Some(item) = table.get(imp) {
-            for dep in crate::link::collect_jir_link_dependencies(&item.jir) {
-                if table.contains_key(&dep) && live.insert(dep.clone()) {
-                    reachable.push(dep.clone());
-                    imp_deps_queue.push_back(dep);
-                }
-            }
+    for dep in imp_new_deps {
+        if live.insert(dep.clone()) {
+            reachable.push(dep.clone());
+            imp_deps_queue.push_back(dep);
         }
     }
     let mut newly_added_offered: Vec<JsName> = Vec::new();
@@ -1253,6 +2357,10 @@ fn decode_for_miss_partitions(
 // Step 3b: Partition-independent parallel Phase O
 // -------------------------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches partition-independent Phase O across miss partitions with optional repr-body exclusions and partition-local fmt_kernel"
+)]
 fn run_miss_partitions_phase_o(
     table: &BTreeMap<JsName, LinkItem>,
     built_funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -1261,6 +2369,8 @@ fn run_miss_partitions_phase_o(
     plan: &ThinLtoPlan,
     env: &ThinLtoLowerEnv<'_>,
     has_custom_allocator: bool,
+    skip_repr_bodies: &BTreeSet<JsName>,
+    run_partition_fmt_kernel: bool,
 ) -> Vec<PartitionPhaseOOutput> {
     if miss_indices.is_empty() {
         return Vec::new();
@@ -1279,6 +2389,8 @@ fn run_miss_partitions_phase_o(
                     plan,
                     env,
                     has_custom_allocator,
+                    skip_repr_bodies,
+                    run_partition_fmt_kernel,
                 )
             })
             .collect();
@@ -1313,12 +2425,18 @@ fn run_miss_partitions_phase_o(
             plan,
             env,
             has_custom_allocator,
+            skip_repr_bodies,
+            run_partition_fmt_kernel,
         )
     });
     results.sort_by_key(|r| r.part_idx);
     results
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs isolated per-partition Phase O with repr-body exclusions and optional partition-local fmt_kernel"
+)]
 fn run_one_partition_phase_o(
     part_idx: usize,
     work: &PartitionWork,
@@ -1327,12 +2445,19 @@ fn run_one_partition_phase_o(
     plan: &ThinLtoPlan,
     env: &ThinLtoLowerEnv<'_>,
     has_custom_allocator: bool,
+    skip_repr_bodies: &BTreeSet<JsName>,
+    run_partition_fmt_kernel: bool,
 ) -> PartitionPhaseOOutput {
     let slice = &work.slice;
     let mut own_fn_set: BTreeSet<JsName> = BTreeSet::new();
     let mut part_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut excluded_repr_funcs: PreAbiFuncMap = BTreeMap::new();
     for name in &work.offered_items {
         if let Some(res) = built_funcs.get(name) {
+            if skip_repr_bodies.contains(name) {
+                excluded_repr_funcs.insert(name.clone(), res.clone());
+                continue;
+            }
             if res.is_ok() {
                 own_fn_set.insert(name.clone());
             }
@@ -1340,6 +2465,7 @@ fn run_one_partition_phase_o(
         }
     }
     if own_fn_set.is_empty() {
+        part_funcs.extend(excluded_repr_funcs);
         return PartitionPhaseOOutput {
             part_idx,
             funcs: part_funcs,
@@ -1349,6 +2475,7 @@ fn run_one_partition_phase_o(
             inline_stats: InlineStats::default(),
             devirt_stats: DevirtStats::default(),
             dce_items: BTreeSet::new(),
+            fmt_touched: BTreeSet::new(),
             witnesses_recorded: 0,
             witnesses_failed: 0,
         };
@@ -1356,7 +2483,7 @@ fn run_one_partition_phase_o(
 
     let mut import_fn_set: BTreeSet<JsName> = BTreeSet::new();
     for imp in &slice.inline_imports {
-        if own_fn_set.contains(imp) {
+        if own_fn_set.contains(imp) || skip_repr_bodies.contains(imp) {
             continue;
         }
         if let Some(Ok(func)) = built_funcs.get(imp) {
@@ -1374,6 +2501,7 @@ fn run_one_partition_phase_o(
     let mut inline_stats = InlineStats::default();
     let mut devirt_stats = DevirtStats::default();
     let mut dce_items = BTreeSet::new();
+    let mut fmt_touched = BTreeSet::new();
     let mut witnesses_recorded = 0u32;
     let mut witnesses_failed = 0u32;
 
@@ -1404,9 +2532,9 @@ fn run_one_partition_phase_o(
     let run_dce = run_ast_dce && OPass::Dce.enabled();
 
     // 2. Partition-local no-op drop-glue pruning under active `native_string` / `native_vec` /
-    //    `typed_heap` flags (depends strictly on `part_funcs` and `plan.heap`).
+    //    `typed_heap` flags (depends strictly on `part_funcs` and `env.heap`).
     if run_dce {
-        let pruned_drops = crate::opt::prune_drops::run(table, &mut part_funcs, &plan.heap);
+        let pruned_drops = crate::opt::prune_drops::run(table, &mut part_funcs, env.heap);
         for name in pruned_drops {
             if own_fn_set.contains(&name) {
                 dce_items.insert(name);
@@ -1455,12 +2583,18 @@ fn run_one_partition_phase_o(
     // 5. Partition-local cost-guided inlining (`eligible_callers = Some(own_fn_set)`,
     //    `sole_referrer` restricted to `slice.local_only_callees`, `estimate_inline_cost`).
     if run_inline {
+        let inline_fat_str = if plan.str_prov.is_fat_decoupled() && env.opts.is_optimized() {
+            false
+        } else {
+            env.fat_str
+        };
         let round_inline = run_partition_inline(
             slice,
             &own_fn_set,
             &part_scope,
             table,
             env,
+            inline_fat_str,
             &mut part_funcs,
             &mut part_interns,
             &mut part_origins,
@@ -1519,9 +2653,38 @@ fn run_one_partition_phase_o(
         }
     }
 
-    // Discard read-only `inline_imports` clones: retain ONLY this partition's own offered items.
+    // 8. Partition-local `fmt_kernel` (under `native_string_enabled && !fat_str`; when
+    //    whole-program `FatStrRegion` is active, `fmt_kernel` runs after `compute_fat_region` so
+    //    only `!R` items are committed).
+    if run_partition_fmt_kernel {
+        fmt_touched = crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites_with_interns(
+            table,
+            &mut part_funcs,
+            &own_fn_set,
+            skip_repr_bodies,
+            env.items,
+            &part_interns,
+        );
+        if !fmt_touched.is_empty() && run_dce {
+            let pruned = run_partition_prune_invoke(
+                table,
+                &part_scope,
+                &part_interns,
+                &mut part_funcs,
+                plan.track_panic_unwind,
+                has_custom_allocator,
+                &env.opts.link.roots,
+            );
+            witnesses_recorded += pruned.witnesses_recorded;
+            witnesses_failed += pruned.witnesses_failed;
+        }
+    }
+
+    // Discard read-only `inline_imports` clones: retain ONLY this partition's own offered items,
+    // restoring any excluded `repr.bodies` entries so ownership stays complete.
     let offered_set: BTreeSet<&JsName> = work.offered_items.iter().collect();
     part_funcs.retain(|name, _| offered_set.contains(name));
+    part_funcs.extend(excluded_repr_funcs);
     part_interns.retain(|name, _| offered_set.contains(name));
     part_origins.retain(|name, _| offered_set.contains(name));
     part_summaries.retain(|name, _| offered_set.contains(name));
@@ -1535,6 +2698,7 @@ fn run_one_partition_phase_o(
         inline_stats,
         devirt_stats,
         dce_items,
+        fmt_touched,
         witnesses_recorded,
         witnesses_failed,
     }
@@ -1807,7 +2971,8 @@ fn run_partition_devirt(
         }
     }
 
-    // Include decoded vtables from `slice.items`, `slice.external_deps`, and `slice.relevant_cha`.
+    // Include decoded vtables from `slice.items`, `slice.external_deps`, direct refs of
+    // `slice.inline_imports` (post-inline devirt), and `slice.relevant_cha`.
     for vname in slice
         .items
         .iter()
@@ -1820,6 +2985,21 @@ fn run_partition_devirt(
         if let Some(item) = table.get(vname) {
             if item.kind == ItemKind::Vtable {
                 devirt_items.insert(vname.clone(), item.clone());
+            }
+        }
+    }
+    for imp in &slice.inline_imports {
+        let Some(imp_item) = table.get(imp) else {
+            continue;
+        };
+        for dep in &imp_item.refs {
+            if devirt_items.contains_key(dep) {
+                continue;
+            }
+            if let Some(item) = table.get(dep) {
+                if item.kind == ItemKind::Vtable {
+                    devirt_items.insert(dep.clone(), item.clone());
+                }
             }
         }
     }
@@ -1906,9 +3086,162 @@ fn run_partition_devirt(
     stats
 }
 
+fn compute_live_partition_items(
+    slice: &ThinLtoPartitionSlice,
+    own_refs: &BTreeMap<JsName, BTreeSet<JsName>>,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> BTreeSet<JsName> {
+    if slice.local_only_callees.is_empty() {
+        return slice.items.iter().cloned().collect();
+    }
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue: VecDeque<JsName> = VecDeque::new();
+    for item_name in &slice.items {
+        if !slice.local_only_callees.contains(item_name) && live.insert(item_name.clone()) {
+            queue.push_back(item_name.clone());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let refs_iter: Box<dyn Iterator<Item = &JsName>> = if let Some(refs) = own_refs.get(&cur) {
+            Box::new(refs.iter())
+        } else if let Some(item) = table.get(&cur) {
+            Box::new(item.refs.iter())
+        } else {
+            continue;
+        };
+        for target in refs_iter {
+            if slice.local_only_callees.contains(target) && live.insert(target.clone()) {
+                queue.push_back(target.clone());
+            }
+        }
+    }
+    live
+}
+
+fn compute_partition_sole_maps(
+    slice: &ThinLtoPartitionSlice,
+    own_refs: &BTreeMap<JsName, BTreeSet<JsName>>,
+    table: &BTreeMap<JsName, LinkItem>,
+    live_items: Option<&BTreeSet<JsName>>,
+) -> (BTreeMap<JsName, Option<JsName>>, BTreeMap<JsName, JsName>) {
+    let mut local_referrers: BTreeMap<JsName, Option<JsName>> = BTreeMap::new();
+    let mut live_imp_refs: BTreeMap<JsName, Option<JsName>> = BTreeMap::new();
+    let track_local = !slice.local_only_callees.is_empty();
+    let track_imported = live_items.is_some() && !slice.imported_sole_callers.is_empty();
+
+    if track_local || track_imported {
+        for item_name in &slice.items {
+            if live_items.is_some_and(|live| !live.contains(item_name)) {
+                continue;
+            }
+            let refs_iter: Box<dyn Iterator<Item = &JsName>> =
+                if let Some(refs) = own_refs.get(item_name) {
+                    Box::new(refs.iter())
+                } else if let Some(item) = table.get(item_name) {
+                    Box::new(item.refs.iter())
+                } else {
+                    continue;
+                };
+            for target in refs_iter {
+                if target == item_name {
+                    continue;
+                }
+                if track_local && slice.local_only_callees.contains(target) {
+                    match local_referrers.entry(target.clone()) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(item_name.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if slot.get().as_ref() != Some(item_name) {
+                                *slot.get_mut() = None;
+                            }
+                        }
+                    }
+                }
+                if track_imported && slice.imported_sole_callers.contains_key(target) {
+                    match live_imp_refs.entry(target.clone()) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(item_name.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if slot.get().as_ref() != Some(item_name) {
+                                *slot.get_mut() = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let imported_sole = match live_items {
+        None => slice.imported_sole_callers.clone(),
+        Some(live) => {
+            let mut eff = BTreeMap::new();
+            for (callee, orig_owner) in &slice.imported_sole_callers {
+                if live.contains(orig_owner) {
+                    match live_imp_refs.get(callee) {
+                        None => {
+                            eff.insert(callee.clone(), orig_owner.clone());
+                        }
+                        Some(Some(only)) if only == orig_owner => {
+                            eff.insert(callee.clone(), orig_owner.clone());
+                        }
+                        _ => {}
+                    }
+                } else if let Some(Some(only)) = live_imp_refs.get(callee) {
+                    eff.insert(callee.clone(), only.clone());
+                }
+            }
+            eff
+        }
+    };
+
+    (local_referrers, imported_sole)
+}
+
+fn direct_import_calls(
+    func: &Func,
+    interns: &Interns,
+    inline_imports: &BTreeSet<JsName>,
+    own_fn_set: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    let mut calls = BTreeSet::new();
+    if func.blocks.is_empty() || inline_imports.is_empty() {
+        return calls;
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack = vec![RBlockId(0)];
+    visited[0] = true;
+    while let Some(block_id) = stack.pop() {
+        let block = &func.blocks[block_id];
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                ..
+            } = &op.kind
+            {
+                if let Some(callee) = interns.str(*link_name) {
+                    if inline_imports.contains(callee) && !own_fn_set.contains(callee) {
+                        calls.insert(JsName::new(callee.to_owned()));
+                    }
+                }
+            }
+        }
+        block.term.for_each_succ(|succ| {
+            let idx = succ.index();
+            if idx < visited.len() && !visited[idx] {
+                visited[idx] = true;
+                stack.push(succ);
+            }
+        });
+    }
+    calls
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "runs isolated partition inlining with local metadata overlays and analytical sizing"
+    reason = "runs isolated partition inlining with cross-partition sole-caller ownership, bounded multi-round follow-up for transitive imports, and analytical sizing"
 )]
 fn run_partition_inline(
     slice: &ThinLtoPartitionSlice,
@@ -1916,19 +3249,24 @@ fn run_partition_inline(
     part_scope: &BTreeSet<JsName>,
     table: &BTreeMap<JsName, LinkItem>,
     env: &ThinLtoLowerEnv<'_>,
+    inline_fat_str: bool,
     part_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     part_interns: &mut BTreeMap<JsName, Arc<Interns>>,
     part_origins: &mut BTreeMap<JsName, OriginTable>,
     part_summaries: &mut BTreeMap<JsName, ItemSummary>,
 ) -> InlineStats {
+    const MAX_INLINE_ROUNDS: usize = 3;
+
     let empty_renames: BTreeMap<String, String> = BTreeMap::new();
     let opts = env.opts;
+    let has_inline_imports = !slice.inline_imports.is_empty();
 
-    let (graph, sizes, own_refs) = {
+    let (mut graph, mut sizes, mut own_refs, mut seen_import_calls) = {
         let interns_map = build_part_interns_map(part_scope, table, part_interns);
         let graph = callgraph::build(part_funcs, &interns_map);
         let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
         let mut own_refs: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+        let mut seen_import_calls: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
         for (name, res) in part_funcs.iter() {
             let (Ok(func), Some(&interns)) = (res, interns_map.get(name)) else {
                 continue;
@@ -1937,9 +3275,20 @@ fn run_partition_inline(
             sizes.insert(name.clone(), bytes);
             if own_fn_set.contains(name) {
                 own_refs.insert(name.clone(), refs);
+                if has_inline_imports {
+                    let calls = direct_import_calls(
+                        func.as_func(),
+                        interns,
+                        &slice.inline_imports,
+                        own_fn_set,
+                    );
+                    if !calls.is_empty() {
+                        seen_import_calls.insert(name.clone(), calls);
+                    }
+                }
             }
         }
-        (graph, sizes, own_refs)
+        (graph, sizes, own_refs, seen_import_calls)
     };
 
     // Partition-local byte budget denominator: strictly independent of sibling partitions.
@@ -1953,145 +3302,468 @@ fn run_partition_inline(
         })
         .sum();
 
-    // Sole-referrer map restricted strictly to `slice.local_only_callees` (hashed in `full_key`).
-    let mut local_referrers: BTreeMap<JsName, Option<JsName>> = BTreeMap::new();
-    if !slice.local_only_callees.is_empty() {
-        for item_name in &slice.items {
-            let refs_iter: Box<dyn Iterator<Item = &JsName>> =
-                if let Some(refs) = own_refs.get(item_name) {
-                    Box::new(refs.iter())
-                } else if let Some(item) = table.get(item_name) {
-                    Box::new(item.refs.iter())
-                } else {
-                    continue;
-                };
-            for target in refs_iter {
-                if target == item_name || !slice.local_only_callees.contains(target) {
-                    continue;
-                }
-                match local_referrers.entry(target.clone()) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(Some(item_name.clone()));
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut slot) => {
-                        if slot.get().as_ref() != Some(item_name) {
-                            *slot.get_mut() = None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let sole = |callee: &JsName, caller: &JsName| -> bool {
-        slice.local_only_callees.contains(callee)
-            && local_referrers.get(callee).and_then(Option::as_ref) == Some(caller)
-    };
+    let (mut local_referrers, mut imported_sole) =
+        compute_partition_sole_maps(slice, &own_refs, table, None);
     let zombie_free = |name: &JsName| table.get(name).is_some_and(|item| item.zombies.is_empty());
 
-    let (stats, own_universe_keys, shared_interns, owned_origins, owned_summaries) = {
-        let mut metadata: BTreeMap<JsName, Metadata<'_>> = BTreeMap::new();
-        let mut own_universe_keys: Vec<(JsName, usize)> = Vec::with_capacity(own_fn_set.len());
-        for name in part_scope {
-            let Some(item) = table.get(name) else {
-                continue;
+    let mut eligible = own_fn_set.clone();
+    let mut total_stats = InlineStats::default();
+
+    for round in 0..MAX_INLINE_ROUNDS {
+        let (mut round_stats, scope_universe_keys, shared_interns, owned_origins, owned_summaries) = {
+            let sole = |callee: &JsName, caller: &JsName| -> bool {
+                (slice.local_only_callees.contains(callee)
+                    && local_referrers.get(callee).and_then(Option::as_ref) == Some(caller))
+                    || imported_sole.get(callee) == Some(caller)
             };
-            let Some(interns) = part_interns
-                .get(name)
-                .map(Arc::as_ref)
-                .or_else(|| item.jir.interns())
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = BTreeMap::new();
+            let mut scope_universe_keys: Vec<(JsName, usize)> =
+                Vec::with_capacity(part_scope.len());
+            for name in part_scope {
+                let Some(item) = table.get(name) else {
+                    continue;
+                };
+                let Some(interns) = part_interns
+                    .get(name)
+                    .map(Arc::as_ref)
+                    .or_else(|| item.jir.interns())
+                else {
+                    continue;
+                };
+                scope_universe_keys.push((name.clone(), InternsKey::of(interns).as_usize()));
+                let origins = part_origins
+                    .get(name)
+                    .or_else(|| item.jir.origins())
+                    .map(Cow::Borrowed);
+                let summary = part_summaries
+                    .get(name)
+                    .or_else(|| item.jir.summary())
+                    .map(Cow::Borrowed);
+                metadata.insert(
+                    name.clone(),
+                    Metadata {
+                        universe: interns,
+                        interns: Cow::Borrowed(interns),
+                        origins,
+                        header: item.jir.header(),
+                        summary,
+                    },
+                );
+            }
+
+            let measure_imported =
+                |name: &JsName, func: &VerifiedFunc<PreAbi>, meta: &Metadata<'_>| {
+                    let item = table.get(name)?;
+                    item.jir.summary()?;
+                    item.jir.body()?;
+                    Some(estimate_inline_cost(
+                        func.as_func(),
+                        &meta.interns,
+                        &empty_renames,
+                        opts,
+                    ))
+                };
+
+            let (stats, shared_interns) = crate::opt::inline::run_with_shared_interns_filtered(
+                part_funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: env.items,
+                    measure: &measure_imported,
+                    sole_referrer: &sole,
+                    zombie_free: &zombie_free,
+                    program_bytes: part_bytes,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: opts.link.profile,
+                    call_retargets: None,
+                    fat_str: inline_fat_str,
+                },
+                Some(std::mem::take(&mut eligible)),
+            );
+
+            let mut owned_origins: Vec<(JsName, OriginTable)> = Vec::new();
+            let mut owned_summaries: Vec<(JsName, ItemSummary)> = Vec::new();
+            for (name, meta) in metadata {
+                if let Some(Cow::Owned(origins)) = meta.origins {
+                    owned_origins.push((name.clone(), origins));
+                }
+                if let Some(Cow::Owned(summary)) = meta.summary {
+                    owned_summaries.push((name, summary));
+                }
+            }
+            (
+                stats,
+                scope_universe_keys,
+                shared_interns,
+                owned_origins,
+                owned_summaries,
+            )
+        };
+
+        let new_interns: Vec<(JsName, Arc<Interns>)> = scope_universe_keys
+            .into_iter()
+            .filter_map(|(name, uk)| {
+                shared_interns
+                    .get(&uk)
+                    .map(|shared| (name, Arc::clone(shared)))
+            })
+            .collect();
+        for (name, shared) in new_interns {
+            part_interns.insert(name, shared);
+        }
+        for (name, origins) in owned_origins {
+            part_origins.insert(name, origins);
+        }
+        for (name, summary) in owned_summaries {
+            part_summaries.insert(name, summary);
+        }
+
+        let applied = round_stats.applied;
+        let recheck = std::mem::take(&mut round_stats.recheck_next_round);
+        let mut measurements = std::mem::take(&mut round_stats.measurements);
+        let can_continue = round + 1 < MAX_INLINE_ROUNDS
+            && applied > 0
+            && !recheck.is_empty()
+            && has_inline_imports;
+        let changed_items = if can_continue {
+            round_stats.items.clone()
+        } else {
+            BTreeSet::new()
+        };
+        total_stats.merge(round_stats);
+
+        if !can_continue {
+            break;
+        }
+
+        // Only re-run owned callers that actually changed in the previous round AND exposed a
+        // brand-new direct call edge to an imported callee (`slice.inline_imports \ own_fn_set`,
+        // e.g. 2- or 3-hop transitive cross-partition chains `A -> B -> C`). Round 0's bottom-up
+        // Tarjan DAG already converges local-to-local chains within `own_fn_set`.
+        let any_changed_recheck = recheck
+            .iter()
+            .any(|caller| own_fn_set.contains(caller) && changed_items.contains(caller));
+        if !any_changed_recheck {
+            break;
+        }
+
+        let interns_map = build_part_interns_map(part_scope, table, part_interns);
+        let mut next_candidates: Vec<JsName> = Vec::new();
+        for caller in &recheck {
+            if !own_fn_set.contains(caller) || !changed_items.contains(caller) {
+                continue;
+            }
+            let (Some(Ok(func)), Some(&interns)) =
+                (part_funcs.get(caller), interns_map.get(caller))
             else {
                 continue;
             };
-            if own_fn_set.contains(name) {
-                own_universe_keys.push((name.clone(), InternsKey::of(interns).as_usize()));
-            }
-            let origins = part_origins
-                .get(name)
-                .or_else(|| item.jir.origins())
-                .map(Cow::Borrowed);
-            let summary = part_summaries
-                .get(name)
-                .or_else(|| item.jir.summary())
-                .map(Cow::Borrowed);
-            metadata.insert(
-                name.clone(),
-                Metadata {
-                    universe: interns,
-                    interns: Cow::Borrowed(interns),
-                    origins,
-                    header: item.jir.header(),
-                    summary,
-                },
-            );
-        }
-
-        let measure_imported = |name: &JsName, func: &VerifiedFunc<PreAbi>, meta: &Metadata<'_>| {
-            let item = table.get(name)?;
-            item.jir.summary()?;
-            item.jir.body()?;
-            Some(estimate_inline_cost(
-                func.as_func(),
-                &meta.interns,
-                &empty_renames,
-                opts,
-            ))
-        };
-
-        let (stats, shared_interns) = crate::opt::inline::run_with_shared_interns_filtered(
-            part_funcs,
-            &mut metadata,
-            InlineConfig {
-                graph: &graph,
-                items: env.items,
-                measure: &measure_imported,
-                sole_referrer: &sole,
-                zombie_free: &zombie_free,
-                program_bytes: part_bytes,
-                sizes: &sizes,
-                allow_std_post_repr: true,
-                profile: opts.link.profile,
-                call_retargets: None,
-                fat_str: env.fat_str,
-            },
-            Some(own_fn_set.clone()),
-        );
-
-        let mut owned_origins: Vec<(JsName, OriginTable)> = Vec::new();
-        let mut owned_summaries: Vec<(JsName, ItemSummary)> = Vec::new();
-        for (name, meta) in metadata {
-            if !own_fn_set.contains(&name) {
+            let new_calls =
+                direct_import_calls(func.as_func(), interns, &slice.inline_imports, own_fn_set);
+            if new_calls.is_empty() {
                 continue;
             }
-            if let Some(Cow::Owned(origins)) = meta.origins {
-                owned_origins.push((name.clone(), origins));
-            }
-            if let Some(Cow::Owned(summary)) = meta.summary {
-                owned_summaries.push((name, summary));
+            let prev = seen_import_calls.get(caller);
+            let exposed_new_import_call = new_calls
+                .iter()
+                .any(|target| prev.is_none_or(|old| !old.contains(target)));
+            if exposed_new_import_call {
+                seen_import_calls
+                    .entry(caller.clone())
+                    .or_default()
+                    .extend(new_calls);
+                next_candidates.push(caller.clone());
             }
         }
-        (
-            stats,
-            own_universe_keys,
-            shared_interns,
-            owned_origins,
-            owned_summaries,
-        )
+
+        if next_candidates.is_empty() {
+            break;
+        }
+
+        // Fill in any modified caller missing from `measurements` before updating `own_refs` and
+        // recomputing partition liveness / sole-caller ownership for the follow-up round.
+        for name in &changed_items {
+            if measurements.contains_key(name) {
+                continue;
+            }
+            if let (Some(Ok(func)), Some(&interns)) = (part_funcs.get(name), interns_map.get(name))
+            {
+                measurements.insert(
+                    name.clone(),
+                    estimate_inline_cost(func.as_func(), interns, &empty_renames, opts),
+                );
+            }
+        }
+
+        for (name, (bytes, refs)) in measurements {
+            sizes.insert(name.clone(), bytes);
+            if own_fn_set.contains(&name) {
+                own_refs.insert(name, refs);
+            }
+        }
+
+        let live_items = compute_live_partition_items(slice, &own_refs, table);
+        eligible = next_candidates
+            .into_iter()
+            .filter(|name| live_items.contains(name))
+            .collect();
+        if eligible.is_empty() {
+            break;
+        }
+
+        graph = callgraph::build(part_funcs, &interns_map);
+        let (next_local, next_imported) =
+            compute_partition_sole_maps(slice, &own_refs, table, Some(&live_items));
+        local_referrers = next_local;
+        imported_sole = next_imported;
+    }
+
+    total_stats
+}
+
+// -------------------------------------------------------------------------------------------
+// Step 3b-2: Partition-local flat ABI planning + screening
+// -------------------------------------------------------------------------------------------
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "plans and screens partition-local flat ABIs with opaque types and per-partition windowed-slice exclusions"
+)]
+fn plan_and_screen_miss_partitions(
+    table: &BTreeMap<JsName, LinkItem>,
+    partitions: &[PartitionWork],
+    part_pre_abi: &[PartitionPreAbi],
+    plan: &ThinLtoPlan,
+    env: &ThinLtoLowerEnv<'_>,
+    runner: &dyn ThinLtoLowerer,
+    has_custom_allocator: bool,
+    base_abi_excluded: &BTreeSet<ItemId>,
+    committed_native_types: &BTreeSet<TypeId>,
+    part_array_params: &[ArrayParamMaps],
+) -> Vec<AbiPlan> {
+    let op_policy = crate::analysis::reach::InterceptedOpPolicy::from_heap(env.heap, env.fat_str);
+    let opaque_types: Option<BTreeSet<TypeId>> =
+        if committed_native_types.is_empty() && plan.pod_flat.is_empty() {
+            None
+        } else {
+            let mut set = committed_native_types.clone();
+            set.extend(plan.pod_flat.types());
+            Some(set)
+        };
+
+    let run_one = |pos: usize, entry: &PartitionPreAbi| {
+        let part_funcs = &entry.funcs;
+        if !part_funcs.values().any(Result::is_ok) {
+            return AbiPlan::default();
+        }
+        let work = &partitions[entry.part_idx];
+        let part_owned: BTreeSet<JsName> = work.slice.items.iter().cloned().collect();
+        let interns: BTreeMap<JsName, &Interns> = part_funcs
+            .keys()
+            .filter_map(|name| {
+                table
+                    .get(name)
+                    .and_then(|item| item.jir.interns())
+                    .map(|interns| (name.clone(), interns))
+            })
+            .collect();
+        let graph = callgraph::build(part_funcs, &interns);
+        let part_effects = crate::analysis::effects::compute_with_options(
+            part_funcs,
+            &interns,
+            &graph,
+            crate::analysis::effects::EffectsOptions {
+                has_custom_allocator,
+                has_unwinding_panic: plan.track_panic_unwind,
+            },
+        );
+        let part_windowed = part_array_params.get(pos).map(|(_, w)| w);
+        let local_excluded_owned: Option<BTreeSet<ItemId>> =
+            part_windowed.filter(|w| !w.is_empty()).map(|w| {
+                let mut set = base_abi_excluded.clone();
+                for name in w.keys() {
+                    if let Some(Ok(func)) = part_funcs.get(name) {
+                        set.insert(func.item);
+                    }
+                }
+                set
+            });
+        let abi_excluded = local_excluded_owned.as_ref().unwrap_or(base_abi_excluded);
+        let candidate = AbiPlan::plan_partition_local(
+            table,
+            part_funcs,
+            &part_owned,
+            &work.slice.local_only_callees,
+            &plan.spill_prefix,
+            &plan.sentinel_err,
+            env.opts,
+            abi_excluded,
+            op_policy,
+            opaque_types.as_ref(),
+            Some(&part_effects),
+        );
+        if candidate.is_empty() {
+            candidate
+        } else {
+            runner.screen_partition_abi(table, part_funcs, env, &candidate)
+        }
     };
 
-    for (name, uk) in own_universe_keys {
-        if let Some(shared) = shared_interns.get(&uk) {
-            part_interns.insert(name, Arc::clone(shared));
-        }
-    }
-    for (name, origins) in owned_origins {
-        part_origins.insert(name, origins);
-    }
-    for (name, summary) in owned_summaries {
-        part_summaries.insert(name, summary);
+    if part_pre_abi.len() == 1 || crate::par::num_threads() <= 1 {
+        return part_pre_abi
+            .iter()
+            .enumerate()
+            .map(|(pos, entry)| run_one(pos, entry))
+            .collect();
     }
 
-    stats
+    let mut ordered: Vec<(usize, usize)> = part_pre_abi
+        .iter()
+        .enumerate()
+        .map(|(pos, entry)| {
+            let weight: usize = entry
+                .funcs
+                .values()
+                .map(|res| res.as_ref().map_or(1, |f| f.blocks.len()))
+                .sum();
+            (pos, weight)
+        })
+        .collect();
+    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let planned: Vec<(usize, AbiPlan)> = crate::par::map(&ordered, |&(pos, _)| {
+        (pos, run_one(pos, &part_pre_abi[pos]))
+    });
+    let mut slots: Vec<Option<AbiPlan>> = (0..part_pre_abi.len()).map(|_| None).collect();
+    for (pos, abi) in planned {
+        slots[pos] = Some(abi);
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("invariant: every miss partition ABI slot populated"))
+        .collect()
+}
+
+/// Installs disjoint per-partition ABI clones on the main thread, saves PreAbi backups of
+/// rewritten items for fail-closed fallback, and advances `PreAbi -> AbiRewritten`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "installs per-partition ABI clones, updates defined/live, and rewrites PreAbi funcs into ThinLtoMissGroups"
+)]
+fn install_and_rewrite_partition_abis(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    partitions: &[PartitionWork],
+    part_pre_abi: Vec<PartitionPreAbi>,
+    part_abis: Vec<AbiPlan>,
+    mut part_array_params: Vec<ArrayParamMaps>,
+    extra_miss_offered: Vec<JsName>,
+    extra_pre_abi: PreAbiFuncMap,
+) -> (AbiRewrittenFuncMap, Vec<ThinLtoMissGroup>) {
+    let mut rewritten_funcs: AbiRewrittenFuncMap = BTreeMap::new();
+    let mut miss_groups: Vec<ThinLtoMissGroup> =
+        Vec::with_capacity(part_pre_abi.len() + usize::from(!extra_miss_offered.is_empty()));
+    let mut array_params_iter = part_array_params.drain(..);
+    for (
+        PartitionPreAbi {
+            part_idx,
+            funcs: mut part_funcs,
+        },
+        mut part_abi,
+    ) in part_pre_abi.into_iter().zip(part_abis)
+    {
+        let (id_free_array_params, windowed_chunk_slice_params) =
+            array_params_iter.next().unwrap_or_default();
+        let work = &partitions[part_idx];
+        if !part_abi.is_empty() {
+            let mut pre_abi_touched: PreAbiFuncMap = BTreeMap::new();
+            for (name, res) in &part_funcs {
+                let needs_backup = part_abi.touches(name)
+                    || part_abi.target_names().any(|t| t == name)
+                    || part_abi.site_retargeted_callers().any(|c| c == name);
+                if needs_backup {
+                    pre_abi_touched.insert(name.clone(), res.clone());
+                }
+            }
+            let mut abi_clones = part_abi.clone_items(table);
+            part_abi.install_clones(table, &mut part_funcs);
+            let ok_before: Vec<JsName> = part_funcs
+                .iter()
+                .filter(|(_, res)| res.is_ok())
+                .map(|(name, _)| name.clone())
+                .collect();
+            let mut part_rewritten = part_abi.rewrite_verified(part_funcs, table);
+            let rewrite_failed = ok_before
+                .iter()
+                .any(|name| part_rewritten.get(name).is_some_and(Result::is_err));
+            if rewrite_failed {
+                // Fail closed immediately: undo clones and restore untouched baseline IR for P.
+                for clone in &abi_clones {
+                    table.remove(clone);
+                    part_rewritten.remove(clone);
+                }
+                for (name, pre_res) in pre_abi_touched {
+                    part_rewritten.insert(
+                        name,
+                        pre_res.map(VerifiedFunc::into_abi_rewritten_unchanged),
+                    );
+                }
+                part_abi = AbiPlan::default();
+                abi_clones.clear();
+                pre_abi_touched = BTreeMap::new();
+            } else {
+                for clone in &abi_clones {
+                    defined.insert(clone.clone());
+                    live.insert(clone.clone());
+                }
+                for spill in part_abi.spill_names() {
+                    defined.insert(spill.clone());
+                    live.insert(spill.clone());
+                }
+                if let Some(se) = part_abi.sentinel_err_name() {
+                    defined.insert(se.clone());
+                    live.insert(se.clone());
+                }
+            }
+            rewritten_funcs.extend(part_rewritten);
+            miss_groups.push(ThinLtoMissGroup {
+                part_idx: Some(part_idx),
+                offered_items: work.offered_items.clone(),
+                abi_clones,
+                abi_plan: part_abi,
+                pre_abi_touched,
+                id_free_array_params,
+                windowed_chunk_slice_params,
+            });
+        } else {
+            rewritten_funcs.extend(AbiPlan::default().rewrite_verified(part_funcs, table));
+            miss_groups.push(ThinLtoMissGroup {
+                part_idx: Some(part_idx),
+                offered_items: work.offered_items.clone(),
+                abi_clones: Vec::new(),
+                abi_plan: AbiPlan::default(),
+                pre_abi_touched: BTreeMap::new(),
+                id_free_array_params,
+                windowed_chunk_slice_params,
+            });
+        }
+    }
+    if !extra_miss_offered.is_empty() {
+        rewritten_funcs.extend(AbiPlan::default().rewrite_verified(extra_pre_abi, table));
+        miss_groups.push(ThinLtoMissGroup {
+            part_idx: None,
+            offered_items: extra_miss_offered,
+            abi_clones: Vec::new(),
+            abi_plan: AbiPlan::default(),
+            pre_abi_touched: BTreeMap::new(),
+            id_free_array_params: BTreeMap::new(),
+            windowed_chunk_slice_params: BTreeMap::new(),
+        });
+    }
+    (rewritten_funcs, miss_groups)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -2113,9 +3785,13 @@ fn persist_clean_miss_partitions(
         if work.offered_items.is_empty() {
             continue;
         }
+        let abi_summary = miss_out.part_abi_summary.get(&idx);
+        let abi_clones = abi_summary.map_or(&[][..], |s| s.abi_clones.as_slice());
         let declined_any = work.offered_items.iter().any(|name| {
             miss_out.declined_items.contains(name) || !miss_out.cached_items.contains_key(name)
-        });
+        }) || abi_clones
+            .iter()
+            .any(|clone| miss_out.declined_items.contains(clone));
         if declined_any {
             continue;
         }
@@ -2123,7 +3799,7 @@ fn persist_clean_miss_partitions(
         let (o_rec, o_fail) = part_o_witnesses.get(&idx).copied().unwrap_or((0, 0));
         let mut part_witnesses_recorded = o_rec;
         let mut part_witnesses_failed = o_fail;
-        for name in &work.offered_items {
+        for name in work.offered_items.iter().chain(abi_clones.iter()) {
             if let Some(&(rec, fail)) = miss_out.item_witnesses.get(name) {
                 part_witnesses_recorded = part_witnesses_recorded.saturating_add(rec);
                 part_witnesses_failed = part_witnesses_failed.saturating_add(fail);
@@ -2189,6 +3865,8 @@ fn persist_clean_miss_partitions(
             declined_any: false,
             witnesses_recorded: part_witnesses_recorded,
             witnesses_failed: 0,
+            spills_used: abi_summary.map_or(0, |s| s.spills_used),
+            uses_sentinel_err: abi_summary.is_some_and(|s| s.uses_sentinel_err),
         });
     }
 
@@ -2205,7 +3883,7 @@ fn persist_clean_miss_partitions(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "installs global BigInt, bstr, and i64_pair helpers and decodes facade metadata"
+    reason = "installs global enum sentinel, ABI spills/sentinel, BigInt, bstr, and i64_pair helpers and decodes facade metadata"
 )]
 fn splice_stage3(
     dcx: &Sink,
@@ -2213,11 +3891,42 @@ fn splice_stage3(
     reachable: &[JsName],
     opts: &Opts,
     had_misses: bool,
+    enum_repr: &EnumReprPlan,
+    spill_prefix: &str,
+    sentinel_err: &JsName,
+    max_spills: u32,
+    any_sentinel_err: bool,
     bigint_names: Option<&BigIntNames>,
     all_bigints: &BTreeSet<String>,
     bstr_const_items_pending: Vec<LinkItem>,
     added_items: &mut bool,
 ) {
+    if enum_repr.sentinel_none.is_some() {
+        for sentinel in enum_repr.sentinel_items() {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                table.entry(sentinel.name.clone())
+            {
+                slot.insert(sentinel);
+                *added_items = true;
+            }
+        }
+    }
+
+    if max_spills > 0 || any_sentinel_err {
+        for spill_or_sentinel in AbiPlan::synthesize_global_spills_and_sentinel(
+            spill_prefix,
+            max_spills,
+            any_sentinel_err.then_some(sentinel_err),
+        ) {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                table.entry(spill_or_sentinel.name.clone())
+            {
+                slot.insert(spill_or_sentinel);
+                *added_items = true;
+            }
+        }
+    }
+
     if !had_misses {
         if let Some(names) = bigint_names {
             if !all_bigints.is_empty() {
@@ -3059,25 +4768,43 @@ mod tests {
         fs::write(&big_o, &big_bytes).expect("write big.o");
         fs::write(&sib_o, &sibling_v1).expect("write sib.o");
 
-        let link_to = |out_name: &str, cdir: Option<PathBuf>| -> String {
-            let out_js = dir.join(out_name);
-            let manifest = Manifest {
-                version: MANIFEST_VERSION,
-                crate_name: "crate_big".to_owned(),
-                objects: vec![big_o.clone(), sib_o.clone()],
-                sources: Vec::new(),
-                crate_type: "cdylib".to_owned(),
-                output: Some(out_js.clone()),
-                rlibs: Vec::new(),
-                opts: release_fast_opts(cdir),
+        let link_to =
+            |out_name: &str, cdir: Option<PathBuf>, target: crate::opts::EcmaTarget| -> String {
+                let out_js = dir.join(out_name);
+                let mut opts = release_fast_opts(cdir);
+                opts.link.ecma_target = target;
+                let manifest = Manifest {
+                    version: MANIFEST_VERSION,
+                    crate_name: "crate_big".to_owned(),
+                    objects: vec![big_o.clone(), sib_o.clone()],
+                    sources: Vec::new(),
+                    crate_type: "cdylib".to_owned(),
+                    output: Some(out_js.clone()),
+                    rlibs: Vec::new(),
+                    opts,
+                };
+                assert_eq!(crate::link::run(&manifest), 0);
+                fs::read_to_string(&out_js).expect("read linked js")
             };
-            assert_eq!(crate::link::run(&manifest), 0);
-            fs::read_to_string(&out_js).expect("read linked js")
-        };
 
-        let uncached_js = link_to("uncached.js", None);
-        let cold_js = link_to("cold.js", Some(cache_dir.clone()));
-        let warm_js = link_to("warm.js", Some(cache_dir.clone()));
+        // Default `release-fast` targets ES2020 and emits native BigInt literals directly.
+        let default_es2020_js = link_to("default_es2020.js", None, crate::opts::EcmaTarget::Es2020);
+        assert!(
+            default_es2020_js.contains("1000000000000000000000007n"),
+            "ES2020 output should emit native BigInt literal:\n{default_es2020_js}"
+        );
+
+        let uncached_js = link_to("uncached.js", None, crate::opts::EcmaTarget::Es2018);
+        let cold_js = link_to(
+            "cold.js",
+            Some(cache_dir.clone()),
+            crate::opts::EcmaTarget::Es2018,
+        );
+        let warm_js = link_to(
+            "warm.js",
+            Some(cache_dir.clone()),
+            crate::opts::EcmaTarget::Es2018,
+        );
         assert_eq!(uncached_js, cold_js, "ES2018 BigInt uncached != cold");
         assert_eq!(cold_js, warm_js, "ES2018 BigInt cold != warm");
         assert!(
@@ -3092,13 +4819,3049 @@ mod tests {
         // Edit sibling crate so `crate_big` is a cache HIT while `crate_sib` is a cache MISS;
         // `crate_big`'s hoisted ES2018 BigInt constants must still splice cleanly!
         fs::write(&sib_o, &sibling_v2).expect("write sib v2");
-        let warm_v2_js = link_to("warm_v2.js", Some(cache_dir));
-        let cold_v2_js = link_to("cold_v2.js", Some(dir.join("fresh_v2")));
+        let warm_v2_js = link_to(
+            "warm_v2.js",
+            Some(cache_dir),
+            crate::opts::EcmaTarget::Es2018,
+        );
+        let cold_v2_js = link_to(
+            "cold_v2.js",
+            Some(dir.join("fresh_v2")),
+            crate::opts::EcmaTarget::Es2018,
+        );
         assert_eq!(
             warm_v2_js, cold_v2_js,
             "ES2018 BigInt warm HIT + sibling MISS != fresh cold v2"
         );
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end ThinLTO test covering NullNiche, SentinelNiche, IntTag, Newtype, and PodFlat across cold/warm/edit builds"
+    )]
+    fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
+        use rcgjs_object::jir::semantic::{AggregateKind, Projection};
+        use rcgjs_object::jir::types::{
+            AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey,
+            VariantDescriptor, WireEnumRepr,
+        };
+
+        const U8: TypeId = TypeId(11);
+        const OPT_U32: TypeId = TypeId(20);
+        const OPT_OPT_U32: TypeId = TypeId(21);
+        const TWO_ENUM: TypeId = TypeId(22);
+        const NEWTYPE_U32: TypeId = TypeId(23);
+        const POD_BYTES8: TypeId = TypeId(24);
+
+        let dir = temp_dir("enum_pod_e2e");
+        let cache_dir = dir.join("cache");
+
+        // Build `crate_repr`:
+        // - Exported `repr_entry(x: u32) -> u32` calls internal `repr_work$h1(x)`.
+        // - `repr_work$h1(x: u32) -> u32` exercises `Newtype`, `NullNiche`, `SentinelNiche`,
+        //   `IntTag`, and `PodFlat` in real JIR-S statements/terminators so specialization,
+        //   `PodFlatPlan` lowering (`Uint8Array`), and Stage 3 `$sn` sentinel emission all run.
+        let repr_bytes = {
+            let mut interns = Interns::new();
+            interns.intern_type(u32_desc());
+            interns.intern_type(TypeDescriptor {
+                id: U8,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("non-zero")),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W8,
+                    }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: U8,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+
+            let s_none = interns.intern_str("None");
+            let s_some = interns.intern_str("Some");
+            let s_a = interns.intern_str("A");
+            let s_b = interns.intern_str("B");
+            let s_f0 = interns.intern_str("0");
+            let s_wrap = interns.intern_str("Wrap");
+            let s_b8 = interns.intern_str("Bytes8");
+
+            let mk_opt = |id: TypeId, def_hash: u64, payload: TypeId| TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 21,
+                        local_hash: def_hash,
+                    },
+                    args: vec![payload],
+                    kind: AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: Vec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: payload,
+                                    offset: 4,
+                                }],
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: AdtMeta {
+                        boundary_kind: BoundaryKind::None,
+                        ..AdtMeta::default()
+                    },
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: true,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            };
+            interns.intern_type(mk_opt(OPT_U32, 200, U32));
+            interns.intern_type(mk_opt(OPT_OPT_U32, 201, OPT_U32));
+            interns.intern_type(TypeDescriptor {
+                id: TWO_ENUM,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 21,
+                        local_hash: 202,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: s_a,
+                                fields: vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: U32,
+                                    offset: 4,
+                                }],
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_b,
+                                fields: vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: U32,
+                                    offset: 4,
+                                }],
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: true,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: TWO_ENUM,
+                    unsized_tail: None,
+                    enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+
+            let wrap_fields = vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: U32,
+                offset: 0,
+            }];
+            interns.intern_type(TypeDescriptor {
+                id: NEWTYPE_U32,
+                name: Some(s_wrap),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 21,
+                        local_hash: 203,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: s_wrap,
+                        fields: wrap_fields.clone(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: NEWTYPE_U32,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: wrap_fields,
+                },
+            });
+
+            let mut b8_fields = Vec::with_capacity(8);
+            for i in 0..8u64 {
+                let fname = interns.intern_str(&format!("b{i}"));
+                b8_fields.push(FieldDescriptor {
+                    key: FieldKey::Name(fname),
+                    ty: U8,
+                    offset: i,
+                });
+            }
+            interns.intern_type(TypeDescriptor {
+                id: POD_BYTES8,
+                name: Some(s_b8),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 21,
+                        local_hash: 204,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: s_b8,
+                        fields: b8_fields.clone(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(1).expect("non-zero")),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: POD_BYTES8,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: b8_fields,
+                },
+            });
+
+            // Helper `repr_work$h1(x: u32) -> u32`:
+            // - Builds `Wrap(x)`, extracts `w.0`.
+            // - Builds `opt = Some(w.0)` (NullNiche), reads payload.
+            // - Builds `outer = None` or `Some(opt)` depending on `x` (SentinelNiche -> `$sn`),
+            //   switches on `Discriminant(outer)` so `$sn` is live and retained!
+            // - Builds `two = A(x)` (IntTag) and `pod = Bytes8 { 0..7 }` (PodFlat -> `Uint8Array`),
+            //   reads `pod.b3` + `two.0`.
+            let work_path = interns.intern_str("crate_repr::ops::repr_work");
+            let work_body = Body::Function(FnBody {
+                item: fn_item_id(21, 2),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    }, // 0
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    }, // 1: x
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: NEWTYPE_U32,
+                    }, // 2: wrap
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U32,
+                    }, // 3: unwrapped
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: OPT_U32,
+                    }, // 4: opt
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: OPT_OPT_U32,
+                    }, // 5: outer (SentinelNiche)
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U8,
+                    }, // 6: discr
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: TWO_ENUM,
+                    }, // 7: two (IntTag)
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: POD_BYTES8,
+                    }, // 8: pod (PodFlat)
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U8,
+                    }, // 9: byte
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U32,
+                    }, // 10: byte_u32
+                ]),
+                blocks: IndexVec::from(vec![
+                    // bb0: switch on x: 0 -> bb1 (outer = None -> $sn), otherwise -> bb2 (outer = Some(Some(x)))
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(2),
+                                        projection: Vec::new(),
+                                        ty: NEWTYPE_U32,
+                                    },
+                                    value: Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            definition: DefinitionId {
+                                                crate_id: 21,
+                                                local_hash: 203,
+                                            },
+                                            variant: 0,
+                                            active_field: None,
+                                        },
+                                        result: NEWTYPE_U32,
+                                        operands: vec![copy_local(1)],
+                                    },
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(3),
+                                        projection: Vec::new(),
+                                        ty: U32,
+                                    },
+                                    value: Rvalue::Use(Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(2),
+                                            projection: vec![Projection::Field {
+                                                field: 0,
+                                                ty: U32,
+                                            }],
+                                            ty: U32,
+                                        }),
+                                        ty: U32,
+                                    }),
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(4),
+                                        projection: Vec::new(),
+                                        ty: OPT_U32,
+                                    },
+                                    value: Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            definition: DefinitionId {
+                                                crate_id: 21,
+                                                local_hash: 200,
+                                            },
+                                            variant: 1,
+                                            active_field: None,
+                                        },
+                                        result: OPT_U32,
+                                        operands: vec![copy_local(3)],
+                                    },
+                                },
+                            },
+                        ],
+                        terminator: Terminator::Switch {
+                            discriminant: copy_local(1),
+                            targets: vec![(0, BlockId(1))],
+                            otherwise: BlockId(2),
+                        },
+                    },
+                    // bb1: outer = None ($sn)
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: OPT_OPT_U32,
+                                },
+                                value: Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        definition: DefinitionId {
+                                            crate_id: 21,
+                                            local_hash: 201,
+                                        },
+                                        variant: 0,
+                                        active_field: None,
+                                    },
+                                    result: OPT_OPT_U32,
+                                    operands: Vec::new(),
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Goto(BlockId(3)),
+                    },
+                    // bb2: outer = Some(opt)
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: OPT_OPT_U32,
+                                },
+                                value: Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        definition: DefinitionId {
+                                            crate_id: 21,
+                                            local_hash: 201,
+                                        },
+                                        variant: 1,
+                                        active_field: None,
+                                    },
+                                    result: OPT_OPT_U32,
+                                    operands: vec![Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(4),
+                                            projection: Vec::new(),
+                                            ty: OPT_U32,
+                                        }),
+                                        ty: OPT_U32,
+                                    }],
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Goto(BlockId(3)),
+                    },
+                    // bb3: check Discriminant(outer) and also construct IntTag + PodFlat
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(6),
+                                        projection: Vec::new(),
+                                        ty: U8,
+                                    },
+                                    value: Rvalue::Discriminant(Place {
+                                        local: LocalId(5),
+                                        projection: Vec::new(),
+                                        ty: OPT_OPT_U32,
+                                    }),
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(7),
+                                        projection: Vec::new(),
+                                        ty: TWO_ENUM,
+                                    },
+                                    value: Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            definition: DefinitionId {
+                                                crate_id: 21,
+                                                local_hash: 202,
+                                            },
+                                            variant: 0,
+                                            active_field: None,
+                                        },
+                                        result: TWO_ENUM,
+                                        operands: vec![copy_local(1)],
+                                    },
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(8),
+                                        projection: Vec::new(),
+                                        ty: POD_BYTES8,
+                                    },
+                                    value: Rvalue::Aggregate {
+                                        kind: AggregateKind::Adt {
+                                            definition: DefinitionId {
+                                                crate_id: 21,
+                                                local_hash: 204,
+                                            },
+                                            variant: 0,
+                                            active_field: None,
+                                        },
+                                        result: POD_BYTES8,
+                                        operands: (0..8u128)
+                                            .map(|i| Operand {
+                                                kind: OperandKind::Constant(Constant::Scalar {
+                                                    bits: i + 1,
+                                                    bytes: 1,
+                                                }),
+                                                ty: U8,
+                                            })
+                                            .collect(),
+                                    },
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(9),
+                                        projection: Vec::new(),
+                                        ty: U8,
+                                    },
+                                    value: Rvalue::Use(Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(8),
+                                            projection: vec![Projection::Field {
+                                                field: 3,
+                                                ty: U8,
+                                            }],
+                                            ty: U8,
+                                        }),
+                                        ty: U8,
+                                    }),
+                                },
+                            },
+                            Statement {
+                                kind: StatementKind::Assign {
+                                    destination: Place {
+                                        local: LocalId(10),
+                                        projection: Vec::new(),
+                                        ty: U32,
+                                    },
+                                    value: Rvalue::Cast {
+                                        kind: rcgjs_object::jir::semantic::CastKind::IntToInt,
+                                        value: Operand {
+                                            kind: OperandKind::Copy(Place {
+                                                local: LocalId(9),
+                                                projection: Vec::new(),
+                                                ty: U8,
+                                            }),
+                                            ty: U8,
+                                        },
+                                        result: U32,
+                                    },
+                                },
+                            },
+                        ],
+                        terminator: Terminator::Switch {
+                            discriminant: Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(6),
+                                    projection: Vec::new(),
+                                    ty: U8,
+                                }),
+                                ty: U8,
+                            },
+                            targets: vec![(0, BlockId(4))],
+                            otherwise: BlockId(5),
+                        },
+                    },
+                    // bb4: None branch -> return byte_u32
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Use(copy_local(10)),
+                            },
+                        }],
+                        terminator: Terminator::Return,
+                    },
+                    // bb5: Some branch -> return two.0 + byte_u32
+                    BasicBlock {
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(7),
+                                            projection: vec![
+                                                Projection::Downcast { variant: 0 },
+                                                Projection::Field { field: 0, ty: U32 },
+                                            ],
+                                            ty: U32,
+                                        }),
+                                        ty: U32,
+                                    },
+                                    right: copy_local(10),
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let work_origins = make_origins(work_path, &work_body);
+
+            let entry_path = interns.intern_str("crate_repr::ops::repr_entry");
+            let work_link = interns.intern_str("repr_work$h1");
+            let entry_body = Body::Function(FnBody {
+                item: fn_item_id(21, 1),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: U32,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: fn_item_id(21, 2),
+                                link_name: work_link,
+                            }),
+                            semantic: CallSemantic::Ordinary,
+                            arguments: vec![copy_local(1)],
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Unreachable,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let entry_origins = make_origins(entry_path, &entry_body);
+
+            let work_item = rcgjs_object::item::JsItem::new_jir(
+                JsName::new("repr_work$h1".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "crate_repr::ops::repr_work".to_owned(),
+                rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                    body: work_body,
+                    origins: work_origins,
+                }),
+            );
+            let entry_item = rcgjs_object::item::JsItem::new_jir(
+                JsName::new("repr_entry".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::from([JsName::new("repr_work$h1".to_owned())]),
+                Vec::new(),
+                Linkage::exported(JsName::new("repr_entry".to_owned())),
+                "crate_repr::ops::repr_entry".to_owned(),
+                rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                    body: entry_body,
+                    origins: entry_origins,
+                }),
+            );
+            write_object(
+                &[entry_item, work_item],
+                "crate_repr",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        let other_v1 = make_add_const_obj(
+            "crate_other",
+            22,
+            1,
+            "other_entry",
+            "crate_other::api::bump",
+            3,
+            InlineHint::Never,
+            Linkage::exported(JsName::new("other_entry".to_owned())),
+        );
+        let other_v2 = make_add_const_obj(
+            "crate_other",
+            22,
+            1,
+            "other_entry",
+            "crate_other::api::bump",
+            17,
+            InlineHint::Never,
+            Linkage::exported(JsName::new("other_entry".to_owned())),
+        );
+
+        let repr_o = dir.join("repr.o");
+        let other_o = dir.join("other.o");
+        fs::write(&repr_o, &repr_bytes).expect("write repr.o");
+        fs::write(&other_o, &other_v1).expect("write other.o");
+
+        let link_to = |out_name: &str, cdir: Option<PathBuf>| -> String {
+            let out_js = dir.join(out_name);
+            let manifest = Manifest {
+                version: MANIFEST_VERSION,
+                crate_name: "crate_repr".to_owned(),
+                objects: vec![repr_o.clone(), other_o.clone()],
+                sources: Vec::new(),
+                crate_type: "cdylib".to_owned(),
+                output: Some(out_js.clone()),
+                rlibs: Vec::new(),
+                opts: release_fast_opts(cdir),
+            };
+            assert_eq!(crate::link::run(&manifest), 0);
+            fs::read_to_string(&out_js).expect("read linked js")
+        };
+
+        let uncached_js = link_to("uncached.js", None);
+        let cold_js = link_to("cold.js", Some(cache_dir.clone()));
+        let warm_js = link_to("warm.js", Some(cache_dir.clone()));
+        assert_eq!(uncached_js, cold_js, "enum/pod uncached != cold");
+        assert_eq!(cold_js, warm_js, "enum/pod cold != warm");
+        assert!(
+            cold_js.contains("$sn"),
+            "expected SentinelNiche `$sn` sentinel in emitted JS:\n{cold_js}"
+        );
+
+        // Verify via `lane::run` that warm build hits BOTH `repr/` and `parts/` caches with ZERO decoding.
+        let dcx_warm = Sink::new();
+        let (mut warm_table, warm_reach) = read_items_table(&[&repr_bytes, &other_v1]);
+        let warm_run = crate::link::lane::run(
+            &dcx_warm,
+            &mut warm_table,
+            &warm_reach,
+            &release_fast_opts(Some(cache_dir.clone())),
+        );
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(warm_run.witnesses_failed(), 0);
+        assert_eq!(warm_run.declined_count(), 0);
+        assert!(
+            warm_table.contains_key("$sn"),
+            "Stage 3 splice must install `$sn` sentinel item even on 100%-warm hit"
+        );
+        assert!(
+            warm_table["repr_work$h1"].jir.body().is_none(),
+            "warm ThinLTO hit must keep internal item `repr_work$h1` undecoded (both repr/ and parts/ cached)"
+        );
+
+        // Edit unrelated `crate_other` -> v2: `crate_repr` MUST stay undecoded (repr/ + parts/ hit!)
+        // and final JS MUST match fresh cold v2 bit-for-bit!
+        fs::write(&other_o, &other_v2).expect("write other v2");
+        let dcx_v2 = Sink::new();
+        let (mut v2_table, v2_reach) = read_items_table(&[&repr_bytes, &other_v2]);
+        let v2_run = crate::link::lane::run(
+            &dcx_v2,
+            &mut v2_table,
+            &v2_reach,
+            &release_fast_opts(Some(cache_dir.clone())),
+        );
+        assert_eq!(dcx_v2.errors(), 0);
+        assert_eq!(v2_run.witnesses_failed(), 0);
+        assert_eq!(v2_run.declined_count(), 0);
+        assert!(
+            v2_table["repr_work$h1"].jir.body().is_none(),
+            "unrelated edit must hit both repr/ and parts/ caches for untouched internal `repr_work$h1`"
+        );
+        assert!(
+            v2_table.contains_key("$sn"),
+            "Stage 3 splice must retain `$sn` sentinel item when `crate_repr` is a cache HIT"
+        );
+        assert!(
+            v2_table["other_entry"].jir.body().is_some(),
+            "edited crate_other must be decoded and re-lowered"
+        );
+
+        let warm_v2_js = link_to("warm_v2.js", Some(cache_dir));
+        let cold_v2_js = link_to("cold_v2.js", Some(dir.join("fresh_v2")));
+        assert_eq!(
+            warm_v2_js, cold_v2_js,
+            "enum/pod warm HIT + unrelated sibling MISS != fresh cold v2"
+        );
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds a two-crate JIR-S fixture to test end-to-end Stage 1 precise fat_str and warm caching"
+    )]
+    fn thin_lto_stage1_precise_fat_str_end_to_end() {
+        use rcgjs_object::jir::semantic::{CastKind, RawPointerKind};
+        use rcgjs_object::jir::types::PointerForm;
+
+        const U8: TypeId = TypeId(11);
+        const USIZE: TypeId = TypeId(12);
+        const PTR_U8: TypeId = TypeId(13);
+
+        let dir = temp_dir("precise_fat_str");
+        let cache_dir = dir.join("cache");
+
+        // Non-std internal function `byte_ptr_addr$h1` with syntactic `HAS_STR_PROV_SINK`
+        // (`&raw const local_u8 as usize`) that never observes `&str` provenance, called by
+        // exported root `user_entry`.
+        let sink_bytes = {
+            let mut interns = Interns::new();
+            interns.intern_type(TypeDescriptor {
+                id: U8,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("non-zero")),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W8,
+                    }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: U8,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: USIZE,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: USIZE,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: PTR_U8,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: PTR_U8,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: Some(PointerForm::Slot),
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            let path = interns.intern_str("crate_user::ops::byte_ptr_addr");
+            let body = Body::Function(FnBody {
+                item: fn_item_id(31, 1),
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: USIZE,
+                    },
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: U8,
+                    },
+                    Local {
+                        role: LocalRole::Temporary,
+                        ty: PTR_U8,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: U8,
+                                },
+                                value: Rvalue::Use(Operand {
+                                    kind: OperandKind::Constant(Constant::Scalar {
+                                        bits: 5,
+                                        bytes: 1,
+                                    }),
+                                    ty: U8,
+                                }),
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(2),
+                                    projection: Vec::new(),
+                                    ty: PTR_U8,
+                                },
+                                value: Rvalue::RawPointer {
+                                    kind: RawPointerKind::Const,
+                                    place: Place {
+                                        local: LocalId(1),
+                                        projection: Vec::new(),
+                                        ty: U8,
+                                    },
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: USIZE,
+                                },
+                                value: Rvalue::Cast {
+                                    kind: CastKind::PointerExposeProvenance,
+                                    value: Operand {
+                                        kind: OperandKind::Copy(Place {
+                                            local: LocalId(2),
+                                            projection: Vec::new(),
+                                            ty: PTR_U8,
+                                        }),
+                                        ty: PTR_U8,
+                                    },
+                                    result: USIZE,
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: USIZE,
+                    abi: AbiSignature {
+                        parameters: 0,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::Never,
+                    },
+                },
+            });
+            let origins = make_origins(path, &body);
+            let item = rcgjs_object::item::JsItem::new_jir(
+                JsName::new("byte_ptr_addr$h1".to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::internal(),
+                "crate_user::ops::byte_ptr_addr".to_owned(),
+                rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
+            write_object(
+                &[item],
+                "crate_user",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+        let entry_bytes = {
+            let mut interns = Interns::new();
+            interns.intern_type(TypeDescriptor {
+                id: USIZE,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: USIZE,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            });
+            let path = interns.intern_str("crate_entry::api::user_entry");
+            let sink_link = interns.intern_str("byte_ptr_addr$h1");
+            let body = Body::Function(FnBody {
+                item: fn_item_id(32, 1),
+                locals: IndexVec::from(vec![Local {
+                    role: LocalRole::Return,
+                    ty: USIZE,
+                }]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            callee: Callee::Direct(DirectItemRef {
+                                item: fn_item_id(31, 1),
+                                link_name: sink_link,
+                            }),
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: USIZE,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Unreachable,
+                            track_caller: CallerLocation::None,
+                        }),
+                    },
+                    BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: USIZE,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let origins = make_origins(path, &body);
+            let sym = JsName::new("user_entry".to_owned());
+            let item = rcgjs_object::item::JsItem::new_jir(
+                sym.clone(),
+                ItemKind::Fn,
+                BTreeSet::from([JsName::new("byte_ptr_addr$h1".to_owned())]),
+                Vec::new(),
+                Linkage::exported(sym),
+                "crate_entry::api::user_entry".to_owned(),
+                rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
+            write_object(
+                &[item],
+                "crate_entry",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+        let opts = release_fast_opts(Some(cache_dir));
+
+        let dcx_cold = Sink::new();
+        let (mut cold_table, reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
+        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &reach, &opts);
+        assert_eq!(dcx_cold.errors(), 0);
+        assert_eq!(cold_run.witnesses_failed(), 0);
+        assert!(
+            !cold_run.fat_str(),
+            "ThinLTO Stage 1 must prove fat_str=false on non-&str syntactic sink"
+        );
+
+        let dcx_warm = Sink::new();
+        let (mut warm_table, warm_reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
+        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        assert_eq!(dcx_warm.errors(), 0);
+        assert!(!warm_run.fat_str());
+        assert!(
+            warm_table["byte_ptr_addr$h1"].jir.body().is_none(),
+            "warm ThinLTO build must hit strprov hint, repr/, and parts/ without decoding internal sink"
+        );
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    const ABI_BOOL: TypeId = TypeId(40);
+    const ABI_PAIR: TypeId = TypeId(41);
+    const ABI_RES: TypeId = TypeId(42);
+    const ABI_RES_DEF: DefinitionId = DefinitionId {
+        crate_id: 41,
+        local_hash: 900,
+    };
+
+    fn make_abi_test_interns() -> Interns {
+        use rcgjs_object::jir::types::{
+            AdtKind, AdtMeta, DropKind, EnumTagLayout, FieldDescriptor, FieldKey,
+            VariantDescriptor, WireEnumRepr,
+        };
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        interns.intern_type(TypeDescriptor {
+            id: ABI_BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).expect("non-zero")),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ABI_BOOL,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ABI_PAIR,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ABI_PAIR,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ],
+            },
+        });
+        let ok_name = interns.intern_str("Ok");
+        let err_name = interns.intern_str("Err");
+        let f0_name = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: ABI_RES,
+            name: None,
+            kind: TypeKind::Adt {
+                def: ABI_RES_DEF,
+                args: vec![U32, U32],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: U32,
+                                offset: 4,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: U32,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero"))
+                .with_drop(DropKind::Structural),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ABI_RES,
+                unsized_tail: None,
+                enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns
+    }
+
+    fn make_pair_swap_fn_body(item: ItemId, addend: u32) -> Body {
+        use rcgjs_object::jir::semantic::{AggregateKind, Projection};
+        let field = |local: u32, idx: u32| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: vec![Projection::Field {
+                    field: idx,
+                    ty: U32,
+                }],
+                ty: U32,
+            }),
+            ty: U32,
+        };
+        Body::Function(FnBody {
+            item,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: ABI_PAIR,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: ABI_PAIR,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: field(1, 1),
+                                right: const_u32(addend),
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(3),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: field(1, 0),
+                                right: const_u32(1),
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                result: ABI_PAIR,
+                                operands: vec![copy_local(2), copy_local(3)],
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![ABI_PAIR],
+                result: ABI_PAIR,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        })
+    }
+
+    fn make_sentinel_try_fn_body(item: ItemId) -> Body {
+        use rcgjs_object::jir::semantic::AggregateKind;
+        Body::Function(FnBody {
+            item,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: ABI_RES,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_BOOL,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: ABI_BOOL,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: copy_local(1),
+                                right: const_u32(100),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Switch {
+                        discriminant: Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: ABI_BOOL,
+                            }),
+                            ty: ABI_BOOL,
+                        },
+                        targets: vec![(0, BlockId(2))],
+                        otherwise: BlockId(1),
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(3),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(1),
+                                    right: const_u32(5),
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: ABI_RES,
+                                },
+                                value: Rvalue::Aggregate {
+                                    kind: AggregateKind::Adt {
+                                        definition: ABI_RES_DEF,
+                                        variant: 0,
+                                        active_field: None,
+                                    },
+                                    result: ABI_RES,
+                                    operands: vec![copy_local(3)],
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Return,
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ABI_RES,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    definition: ABI_RES_DEF,
+                                    variant: 1,
+                                    active_field: None,
+                                },
+                                result: ABI_RES,
+                                operands: vec![copy_local(1)],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: ABI_RES,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds a multi-function JIR fixture for partition-local ABI flat end-to-end testing"
+    )]
+    fn make_abi_crate_a_obj() -> Vec<u8> {
+        use rcgjs_object::jir::semantic::{AggregateKind, Projection};
+        let mut interns = make_abi_test_interns();
+        let local_path = interns.intern_str("crate_abi_a::ops::local_pair_swap");
+        let shared_path = interns.intern_str("crate_abi_a::ops::shared_pair_swap");
+        let try_path = interns.intern_str("crate_abi_a::ops::local_try");
+        let entry_path = interns.intern_str("crate_abi_a::ops::entry_a");
+        let local_link = interns.intern_str("local_pair_swap$h1");
+        let shared_link = interns.intern_str("shared_pair_swap$h1");
+        let try_link = interns.intern_str("local_try$h1");
+
+        let local_id = fn_item_id(41, 1);
+        let shared_id = fn_item_id(41, 2);
+        let try_id = fn_item_id(41, 3);
+        let entry_id = fn_item_id(41, 4);
+
+        let local_body = make_pair_swap_fn_body(local_id, 2);
+        let shared_body = make_pair_swap_fn_body(shared_id, 3);
+        let try_body = make_sentinel_try_fn_body(try_id);
+
+        // `entry_a(n: u32, a: u32, b: u32) -> u32`: loops `i = 0..n` calling `local_pair_swap$h1`,
+        // `shared_pair_swap$h1`, and `local_try$h1` and reading their fields so all three are hot
+        // and pass `LocalAbiScreener`.
+        let field = |local: u32, idx: u32| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: vec![Projection::Field {
+                    field: idx,
+                    ty: U32,
+                }],
+                ty: U32,
+            }),
+            ty: U32,
+        };
+        let variant_field = |local: u32, variant: u32| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: vec![
+                    Projection::Downcast { variant },
+                    Projection::Field { field: 0, ty: U32 },
+                ],
+                ty: U32,
+            }),
+            ty: U32,
+        };
+        let entry_body = Body::Function(FnBody {
+            item: entry_id,
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                }, // 0: return
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                }, // 1: n
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                }, // 2: a
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                }, // 3: b
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                }, // 4: i
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                }, // 5: acc
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_BOOL,
+                }, // 6: cond
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_PAIR,
+                }, // 7: pair_in
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_PAIR,
+                }, // 8: pair_local
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_PAIR,
+                }, // 9: pair_shared
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_RES,
+                }, // 10: res
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                }, // 11: discr
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                }, // 12: val
+            ]),
+            blocks: IndexVec::from(vec![
+                // bb0: i = 0; acc = 0; goto bb1
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(4),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Use(const_u32(0)),
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Use(const_u32(0)),
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Goto(BlockId(1)),
+                },
+                // bb1: cond = i < n; switch cond -> bb2 / bb8
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(6),
+                                projection: Vec::new(),
+                                ty: ABI_BOOL,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Lt,
+                                left: copy_local(4),
+                                right: copy_local(1),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Switch {
+                        discriminant: Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(6),
+                                projection: Vec::new(),
+                                ty: ABI_BOOL,
+                            }),
+                            ty: ABI_BOOL,
+                        },
+                        targets: vec![(0, BlockId(8))],
+                        otherwise: BlockId(2),
+                    },
+                },
+                // bb2: pair_in = (a, b); pair_local = local_pair_swap(pair_in) -> bb3
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(7),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                result: ABI_PAIR,
+                                operands: vec![copy_local(2), copy_local(3)],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: local_id,
+                            link_name: local_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(Place {
+                                local: LocalId(7),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            }),
+                            ty: ABI_PAIR,
+                        }],
+                        destination: Place {
+                            local: LocalId(8),
+                            projection: Vec::new(),
+                            ty: ABI_PAIR,
+                        },
+                        target: Some(BlockId(3)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                // bb3: pair_shared = shared_pair_swap(pair_local) -> bb4
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: shared_id,
+                            link_name: shared_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(Place {
+                                local: LocalId(8),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            }),
+                            ty: ABI_PAIR,
+                        }],
+                        destination: Place {
+                            local: LocalId(9),
+                            projection: Vec::new(),
+                            ty: ABI_PAIR,
+                        },
+                        target: Some(BlockId(4)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                // bb4: a = pair_shared.0; b = pair_shared.1; res = local_try(a) -> bb5
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(2),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Use(field(9, 0)),
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(3),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Use(field(9, 1)),
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: try_id,
+                            link_name: try_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![copy_local(2)],
+                        destination: Place {
+                            local: LocalId(10),
+                            projection: Vec::new(),
+                            ty: ABI_RES,
+                        },
+                        target: Some(BlockId(5)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                // bb5: discr = discriminant(res); switch discr -> 0: bb6, otherwise: bb7
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(11),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Discriminant(Place {
+                                local: LocalId(10),
+                                projection: Vec::new(),
+                                ty: ABI_RES,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Switch {
+                        discriminant: copy_local(11),
+                        targets: vec![(0, BlockId(6))],
+                        otherwise: BlockId(7),
+                    },
+                },
+                // bb6: Ok(v): acc += v + b; i += 1; goto bb1
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(12),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: variant_field(10, 0),
+                                    right: copy_local(3),
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(5),
+                                    right: copy_local(12),
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(4),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(4),
+                                    right: const_u32(1),
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Goto(BlockId(1)),
+                },
+                // bb7: Err(e): acc += e; i += 1; goto bb1
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(5),
+                                    right: variant_field(10, 1),
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(4),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(4),
+                                    right: const_u32(1),
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Goto(BlockId(1)),
+                },
+                // bb8: return acc
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Use(copy_local(5)),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32, U32, U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+
+        let local_origins = make_origins(local_path, &local_body);
+        let shared_origins = make_origins(shared_path, &shared_body);
+        let try_origins = make_origins(try_path, &try_body);
+        let entry_origins = make_origins(entry_path, &entry_body);
+
+        let local_item = rcgjs_object::item::JsItem::new_jir(
+            JsName::new("local_pair_swap$h1".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_abi_a::ops::local_pair_swap".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: local_body,
+                origins: local_origins,
+            }),
+        );
+        let shared_item = rcgjs_object::item::JsItem::new_jir(
+            JsName::new("shared_pair_swap$h1".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_abi_a::ops::shared_pair_swap".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: shared_body,
+                origins: shared_origins,
+            }),
+        );
+        let try_item = rcgjs_object::item::JsItem::new_jir(
+            JsName::new("local_try$h1".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "crate_abi_a::ops::local_try".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: try_body,
+                origins: try_origins,
+            }),
+        );
+        let entry_sym = JsName::new("entry_a".to_owned());
+        let entry_item = rcgjs_object::item::JsItem::new_jir(
+            entry_sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([
+                JsName::new("local_pair_swap$h1".to_owned()),
+                JsName::new("shared_pair_swap$h1".to_owned()),
+                JsName::new("local_try$h1".to_owned()),
+            ]),
+            Vec::new(),
+            Linkage::exported(entry_sym),
+            "crate_abi_a::ops::entry_a".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: entry_body,
+                origins: entry_origins,
+            }),
+        );
+
+        write_object(
+            &[local_item, shared_item, try_item, entry_item],
+            "crate_abi_a",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn make_abi_crate_b_obj(extra_addend: u32) -> Vec<u8> {
+        use rcgjs_object::jir::semantic::{AggregateKind, Projection};
+        let mut interns = make_abi_test_interns();
+        let path = interns.intern_str("crate_abi_b::api::caller_b");
+        let shared_link = interns.intern_str("shared_pair_swap$h1");
+        let shared_id = fn_item_id(41, 2);
+
+        let field = |local: u32, idx: u32| Operand {
+            kind: OperandKind::Copy(Place {
+                local: LocalId(local),
+                projection: vec![Projection::Field {
+                    field: idx,
+                    ty: U32,
+                }],
+                ty: U32,
+            }),
+            ty: U32,
+        };
+        let body = Body::Function(FnBody {
+            item: fn_item_id(42, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_PAIR,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: ABI_PAIR,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(3),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                result: ABI_PAIR,
+                                operands: vec![copy_local(1), copy_local(2)],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: shared_id,
+                            link_name: shared_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            kind: OperandKind::Move(Place {
+                                local: LocalId(3),
+                                projection: Vec::new(),
+                                ty: ABI_PAIR,
+                            }),
+                            ty: ABI_PAIR,
+                        }],
+                        destination: Place {
+                            local: LocalId(4),
+                            projection: Vec::new(),
+                            ty: ABI_PAIR,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(5),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: field(4, 0),
+                                    right: field(4, 1),
+                                },
+                            },
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: U32,
+                                },
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: copy_local(5),
+                                    right: const_u32(extra_addend),
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32, U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_origins(path, &body);
+        let sym = JsName::new("caller_b".to_owned());
+        let item = rcgjs_object::item::JsItem::new_jir(
+            sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new("shared_pair_swap$h1".to_owned())]),
+            Vec::new(),
+            Linkage::exported(sym),
+            "crate_abi_b::api::caller_b".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[item],
+            "crate_abi_b",
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn thin_lto_partition_local_abi_flat_spills_sentinel_clones_and_warm_cache() {
+        let dir = temp_dir("abi_flat");
+        let cache_dir = dir.join("cache");
+        let crate_a_bytes = make_abi_crate_a_obj();
+        let crate_b_v1_bytes = make_abi_crate_b_obj(10);
+        let crate_b_v2_bytes = make_abi_crate_b_obj(77);
+        let opts = release_fast_opts(Some(cache_dir));
+
+        // 1. Cold build.
+        let dcx_cold = Sink::new();
+        let (mut cold_table, cold_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
+        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        assert_eq!(dcx_cold.errors(), 0);
+        assert_eq!(cold_run.witnesses_failed(), 0);
+        assert!(cold_run.added_items());
+
+        // Local-only `local_pair_swap$h1` is flattened in-place (uses `$r1`, no `$n1` clone).
+        assert!(
+            !cold_table.contains_key("local_pair_swap$h1$n1"),
+            "local-only callee should be flattened in-place without a clone"
+        );
+        assert!(
+            cold_table["local_pair_swap$h1"].refs.contains("$r1"),
+            "local-only pair callee should write spill register $r1: {}",
+            cold_table["local_pair_swap$h1"].js
+        );
+
+        // Cross-partition `shared_pair_swap$h1` keeps its canonical body for `caller_b` AND
+        // gets a partition-private flat clone `shared_pair_swap$h1$n1` called by `entry_a`.
+        assert!(
+            !cold_table["shared_pair_swap$h1"].refs.contains("$r1"),
+            "shared callee canonical body must stay baseline for cross-partition callers: {}",
+            cold_table["shared_pair_swap$h1"].js
+        );
+        assert!(
+            cold_table.contains_key("shared_pair_swap$h1$n1"),
+            "shared callee should get a partition-private flat clone for in-partition callers"
+        );
+        assert!(
+            cold_table["shared_pair_swap$h1$n1"].refs.contains("$r1"),
+            "shared callee flat clone should write spill register $r1: {}",
+            cold_table["shared_pair_swap$h1$n1"].js
+        );
+        assert!(
+            cold_table["entry_a"]
+                .refs
+                .contains("shared_pair_swap$h1$n1"),
+            "in-partition caller should retarget to private flat clone"
+        );
+        assert!(
+            cold_table["caller_b"].refs.contains("shared_pair_swap$h1")
+                && !cold_table["caller_b"]
+                    .refs
+                    .contains("shared_pair_swap$h1$n1"),
+            "cross-partition caller must call canonical baseline body"
+        );
+
+        // Local-only sentinel callee uses `$se`, and Stage 3 synthesized global `$r1` and `$se`.
+        assert!(
+            cold_table["local_try$h1"].refs.contains("$se"),
+            "local sentinel callee should emit sentinel error token $se: {}",
+            cold_table["local_try$h1"].js
+        );
+        assert!(
+            cold_table.contains_key("$r1"),
+            "Stage 3 must synthesize global spill register $r1"
+        );
+        assert!(
+            cold_table.contains_key("$se"),
+            "Stage 3 must synthesize global sentinel error token $se"
+        );
+
+        // 2. 100%-warm cache hit build: zero decoding, bit-identical JS, `$r1`/`$se`/`$n1` restored.
+        let dcx_warm = Sink::new();
+        let (mut warm_table, warm_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
+        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(warm_run.witnesses_failed(), 0);
+        assert!(warm_run.added_items());
+        for name in ["local_pair_swap$h1", "shared_pair_swap$h1", "local_try$h1"] {
+            assert!(
+                warm_table[name].jir.body().is_none(),
+                "100%-warm hit must not decode internal item `{name}`"
+            );
+        }
+        assert_eq!(
+            cold_table.keys().collect::<Vec<_>>(),
+            warm_table.keys().collect::<Vec<_>>(),
+            "warm build must restore exact same item set including $r1, $se, and private ABI clones"
+        );
+        for (name, cold_item) in &cold_table {
+            assert_eq!(
+                cold_item.js,
+                warm_table[name].js,
+                "cold vs warm JS must be bit-identical for `{}`",
+                name.as_str()
+            );
+            assert_eq!(
+                cold_item.refs,
+                warm_table[name].refs,
+                "cold vs warm refs must match for `{}`",
+                name.as_str()
+            );
+        }
+
+        // 3. Partial-warm build (edit `crate_b` only): `crate_a` hits cache and global `$r1`/`$se`
+        //    plus private clone remain intact.
+        let dcx_partial = Sink::new();
+        let (mut partial_table, partial_reach) =
+            read_items_table(&[&crate_a_bytes, &crate_b_v2_bytes]);
+        let partial_run =
+            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+        assert_eq!(dcx_partial.errors(), 0);
+        assert_eq!(partial_run.witnesses_failed(), 0);
+        assert!(
+            partial_table["local_pair_swap$h1"].jir.body().is_none(),
+            "editing crate_b must not invalidate crate_a's flat-ABI cached partition"
+        );
+        assert!(partial_table.contains_key("$r1"));
+        assert!(partial_table.contains_key("$se"));
+        assert!(partial_table.contains_key("shared_pair_swap$h1$n1"));
+        assert_eq!(
+            partial_table["entry_a"].js, cold_table["entry_a"].js,
+            "cached crate_a entry must remain bit-identical across unrelated crate_b edit"
+        );
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    const HOIST_USIZE: TypeId = TypeId(50);
+    const HOIST_ARR4: TypeId = TypeId(51);
+
+    fn make_hoist_lut_obj(
+        crate_name: &str,
+        crate_id: u64,
+        sym: &str,
+        debug_path: &str,
+        lut1: [u32; 4],
+        lut2: Option<[u32; 4]>,
+        addend: u32,
+    ) -> Vec<u8> {
+        use rcgjs_object::jir::semantic::{AggregateKind, Projection};
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        interns.intern_type(TypeDescriptor {
+            id: HOIST_USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: HOIST_USIZE,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: HOIST_ARR4,
+            name: None,
+            kind: TypeKind::Array {
+                element: U32,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: HOIST_ARR4,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let path_id = interns.intern_str(debug_path);
+
+        let mut locals = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: U32,
+            }, // 0
+            Local {
+                role: LocalRole::Argument,
+                ty: HOIST_USIZE,
+            }, // 1: idx
+            Local {
+                role: LocalRole::Temporary,
+                ty: HOIST_ARR4,
+            }, // 2: arr1
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            }, // 3: v1
+        ];
+        let mut stmts = vec![
+            Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(2),
+                        projection: Vec::new(),
+                        ty: HOIST_ARR4,
+                    },
+                    value: Rvalue::Aggregate {
+                        kind: AggregateKind::Array(U32),
+                        result: HOIST_ARR4,
+                        operands: lut1.into_iter().map(const_u32).collect(),
+                    },
+                },
+            },
+            Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(3),
+                        projection: Vec::new(),
+                        ty: U32,
+                    },
+                    value: Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(2),
+                            projection: vec![Projection::Index(LocalId(1))],
+                            ty: U32,
+                        }),
+                        ty: U32,
+                    }),
+                },
+            },
+        ];
+
+        let acc_local = if let Some(lut2) = lut2 {
+            locals.push(Local {
+                role: LocalRole::Temporary,
+                ty: HOIST_ARR4,
+            }); // 4: arr2
+            locals.push(Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            }); // 5: v2
+            locals.push(Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            }); // 6: sum
+            stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(4),
+                        projection: Vec::new(),
+                        ty: HOIST_ARR4,
+                    },
+                    value: Rvalue::Aggregate {
+                        kind: AggregateKind::Array(U32),
+                        result: HOIST_ARR4,
+                        operands: lut2.into_iter().map(const_u32).collect(),
+                    },
+                },
+            });
+            stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(5),
+                        projection: Vec::new(),
+                        ty: U32,
+                    },
+                    value: Rvalue::Use(Operand {
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(4),
+                            projection: vec![Projection::Index(LocalId(1))],
+                            ty: U32,
+                        }),
+                        ty: U32,
+                    }),
+                },
+            });
+            stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(6),
+                        projection: Vec::new(),
+                        ty: U32,
+                    },
+                    value: Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: copy_local(3),
+                        right: copy_local(5),
+                    },
+                },
+            });
+            6
+        } else {
+            3
+        };
+
+        stmts.push(Statement {
+            kind: StatementKind::Assign {
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: U32,
+                },
+                value: Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy_local(acc_local),
+                    right: const_u32(addend),
+                },
+            },
+        });
+
+        let body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 1),
+            locals: IndexVec::from(locals),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: stmts,
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![HOIST_USIZE],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let js_sym = JsName::new(sym.to_owned());
+        let item = rcgjs_object::item::JsItem::new_jir(
+            js_sym.clone(),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::rooted(js_sym),
+            debug_path.to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn thin_lto_partition_scoped_hoist_consts_dedup_warm_and_partial_hit() {
+        let dir = temp_dir("hoist_consts");
+        let cache_dir = dir.join("cache");
+        let cold_v2_cache = dir.join("cache_v2_cold");
+
+        let shared_lut = [10, 20, 30, 40];
+        let unique_lut = [50, 60, 70, 80];
+        let p1_bytes = make_hoist_lut_obj(
+            "crate_hp1",
+            51,
+            "p1_lookup",
+            "crate_hp1::lut::p1_lookup",
+            shared_lut,
+            Some(unique_lut),
+            1,
+        );
+        let p2_v1_bytes = make_hoist_lut_obj(
+            "crate_hp2",
+            52,
+            "p2_lookup",
+            "crate_hp2::lut::p2_lookup",
+            shared_lut,
+            None,
+            2,
+        );
+        let p2_v2_bytes = make_hoist_lut_obj(
+            "crate_hp2",
+            52,
+            "p2_lookup",
+            "crate_hp2::lut::p2_lookup",
+            shared_lut,
+            None,
+            99,
+        );
+
+        let opts = release_fast_opts(Some(cache_dir));
+
+        // 1. Cold build: both partitions hoist `shared_lut` to the exact same content-hashed
+        //    `$ht_h*`/`$hc_h*` binding, deduplicated to ONE table item, plus `unique_lut` for p1.
+        let dcx_cold = Sink::new();
+        let (mut cold_table, cold_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
+        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        assert_eq!(dcx_cold.errors(), 0);
+        assert_eq!(cold_run.witnesses_failed(), 0);
+        assert!(cold_run.added_items());
+
+        let hoisted_names: Vec<JsName> = cold_table
+            .keys()
+            .filter(|k| super::is_partition_hoist_name(k.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(
+            hoisted_names.len(),
+            2,
+            "expected exactly 2 deduplicated partition-hoisted constants (shared + unique), got {hoisted_names:?}"
+        );
+        let shared_ref = cold_table["p2_lookup"]
+            .refs
+            .iter()
+            .find(|r| super::is_partition_hoist_name(r.as_str()))
+            .expect("p2_lookup must reference content-hashed shared LUT")
+            .clone();
+        assert!(
+            cold_table["p1_lookup"].refs.contains(&shared_ref),
+            "p1_lookup and p2_lookup must deduplicate identical LUT onto `{}`",
+            shared_ref.as_str()
+        );
+
+        // 2. 100%-warm cache hit build: zero decoding and all hoisted constants restored cleanly.
+        let dcx_warm = Sink::new();
+        let (mut warm_table, warm_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
+        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(warm_run.witnesses_failed(), 0);
+        assert!(warm_run.added_items());
+        assert!(warm_table["p1_lookup"].jir.body().is_none());
+        assert!(warm_table["p2_lookup"].jir.body().is_none());
+        assert_eq!(
+            cold_table.keys().collect::<Vec<_>>(),
+            warm_table.keys().collect::<Vec<_>>(),
+            "100%-warm hit must restore every hoisted constant item into table"
+        );
+        for (name, cold_item) in &cold_table {
+            assert_eq!(
+                cold_item.js,
+                warm_table[name].js,
+                "cold vs warm JS must be bit-identical for `{}`",
+                name.as_str()
+            );
+        }
+
+        // 3. Partial-warm build (p1 hits cache, p2 misses after addend edit): p2 must STILL hash
+        //    `shared_lut` to the exact same `shared_ref` name (no `_1` collision!) and match a
+        //    fresh cold build bit-for-bit.
+        let dcx_partial = Sink::new();
+        let (mut partial_table, partial_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
+        let partial_run =
+            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+        assert_eq!(dcx_partial.errors(), 0);
+        assert_eq!(partial_run.witnesses_failed(), 0);
+        assert!(
+            partial_table["p1_lookup"].jir.body().is_none(),
+            "p1_lookup must stay a warm cache hit when only p2_lookup changes"
+        );
+        assert!(
+            partial_table["p2_lookup"].refs.contains(&shared_ref),
+            "edited miss partition must reuse `{}` without shifting to `_1`",
+            shared_ref.as_str()
+        );
+        let partial_hoisted: Vec<JsName> = partial_table
+            .keys()
+            .filter(|k| super::is_partition_hoist_name(k.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(partial_hoisted, hoisted_names);
+
+        let opts_cold_v2 = release_fast_opts(Some(cold_v2_cache));
+        let dcx_cold_v2 = Sink::new();
+        let (mut cold_v2_table, cold_v2_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
+        let cold_v2_run = crate::link::lane::run(
+            &dcx_cold_v2,
+            &mut cold_v2_table,
+            &cold_v2_reach,
+            &opts_cold_v2,
+        );
+        assert_eq!(dcx_cold_v2.errors(), 0);
+        assert_eq!(cold_v2_run.witnesses_failed(), 0);
+        assert_eq!(
+            partial_table.keys().collect::<Vec<_>>(),
+            cold_v2_table.keys().collect::<Vec<_>>()
+        );
+        for (name, item) in &cold_v2_table {
+            assert_eq!(
+                item.js,
+                partial_table[name].js,
+                "partial-warm vs fresh-cold JS must be bit-identical for `{}`",
+                name.as_str()
+            );
+        }
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    fn make_sole_chain_node(
+        crate_name: &str,
+        crate_id: u64,
+        sym: &str,
+        debug_path: &str,
+        seed: u32,
+        callee: Option<(u64, &str)>,
+        linkage: Linkage,
+    ) -> Vec<u8> {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let path_id = interns.intern_str(debug_path);
+
+        let rounds = 10u32;
+        let mut locals = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: U32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: U32,
+            },
+        ];
+        for _ in 0..rounds {
+            locals.push(Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            });
+        }
+        let call_res_local = LocalId(2 + rounds);
+        if callee.is_some() {
+            locals.push(Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            });
+        }
+
+        let mut stmts = Vec::new();
+        let mut cur = 1u32;
+        for step in 0..rounds {
+            let dst = 2 + step;
+            let op = match step % 3 {
+                0 => BinaryOp::BitXor,
+                1 => BinaryOp::Mul,
+                _ => BinaryOp::Add,
+            };
+            stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(dst),
+                        projection: Vec::new(),
+                        ty: U32,
+                    },
+                    value: Rvalue::Binary {
+                        op,
+                        left: copy_local(cur),
+                        right: const_u32(seed.wrapping_add(step * 17 + 3)),
+                    },
+                },
+            });
+            cur = dst;
+        }
+
+        let mut refs = BTreeSet::new();
+        let blocks = if let Some((callee_crate, callee_sym)) = callee {
+            refs.insert(JsName::new(callee_sym.to_owned()));
+            let callee_link = interns.intern_str(callee_sym);
+            IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: stmts,
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(callee_crate, 1),
+                            link_name: callee_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![copy_local(cur)],
+                        destination: Place {
+                            local: call_res_local,
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: U32,
+                            },
+                            value: Rvalue::Binary {
+                                op: BinaryOp::BitXor,
+                                left: copy_local(call_res_local.0),
+                                right: const_u32(seed ^ 0x55),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ])
+        } else {
+            stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: U32,
+                    },
+                    value: Rvalue::Binary {
+                        op: BinaryOp::BitXor,
+                        left: copy_local(cur),
+                        right: const_u32(seed ^ 0xaa),
+                    },
+                },
+            });
+            IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: stmts,
+                terminator: Terminator::Return,
+            }])
+        };
+
+        let body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 1),
+            locals: IndexVec::from(locals),
+            blocks,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![U32],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let js_item = rcgjs_object::item::JsItem::new_jir(
+            JsName::new(sym.to_owned()),
+            ItemKind::Fn,
+            refs,
+            Vec::new(),
+            linkage,
+            debug_path.to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        );
+        write_object(
+            &[js_item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn thin_lto_cross_partition_two_hop_sole_caller_inlines_and_revokes_on_second_caller() {
+        let dir = temp_dir("two_hop_sole");
+        let cache_dir = dir.join("cache");
+
+        // Build medium-sized (~300B+) u32 mixer functions that exceed `general_max_bytes` (160B),
+        // `pure_leaf_max_bytes` (256B), and `SHARED_CALLEE_FOOTPRINT` (96B) so they only qualify
+        // for cross-partition import and `ReleaseSize` inlining via global sole-caller credit.
+        let app_bytes = make_sole_chain_node(
+            "crate_app",
+            101,
+            "app_entry",
+            "crate_app::api::entry",
+            11,
+            Some((102, "mid_step$h2")),
+            Linkage::exported(JsName::new("app_entry".to_owned())),
+        );
+        let mid_bytes = make_sole_chain_node(
+            "crate_mid",
+            102,
+            "mid_step$h2",
+            "crate_mid::pipe::step",
+            23,
+            Some((103, "leaf_step$h3")),
+            Linkage::internal(),
+        );
+        let leaf_bytes = make_sole_chain_node(
+            "crate_leaf",
+            103,
+            "leaf_step$h3",
+            "crate_leaf::core::leaf",
+            37,
+            None,
+            Linkage::internal(),
+        );
+        let other_bytes = make_sole_chain_node(
+            "crate_other",
+            104,
+            "other_entry",
+            "crate_other::api::other",
+            59,
+            Some((103, "leaf_step$h3")),
+            Linkage::exported(JsName::new("other_entry".to_owned())),
+        );
+
+        let app_o = dir.join("app.o");
+        let mid_o = dir.join("mid.o");
+        let leaf_o = dir.join("leaf.o");
+        let other_o = dir.join("other.o");
+        fs::write(&app_o, &app_bytes).expect("write app.o");
+        fs::write(&mid_o, &mid_bytes).expect("write mid.o");
+        fs::write(&leaf_o, &leaf_bytes).expect("write leaf.o");
+        fs::write(&other_o, &other_bytes).expect("write other.o");
+
+        let size_thin_opts = |cdir: Option<PathBuf>| -> Opts {
+            let mut raw = RawOpts::default();
+            raw.apply_profile(Profile::ReleaseSize);
+            raw.thin_lto = rcgjs_object::opts::ThinLtoMode::On;
+            raw.runtime = rcgjs_object::opts::RuntimeMode::None;
+            raw.minify = rcgjs_object::opts::MinifyMode::Off;
+            raw.cache_dir = cdir;
+            let opts = raw.validate().expect("valid ReleaseSize ThinLTO opts");
+            assert!(opts.use_thin_lto());
+            opts
+        };
+
+        let link_js = |out_name: &str, objects: Vec<PathBuf>, cdir: Option<PathBuf>| -> String {
+            let out_js = dir.join(out_name);
+            let manifest = Manifest {
+                version: MANIFEST_VERSION,
+                crate_name: "crate_app".to_owned(),
+                objects,
+                sources: Vec::new(),
+                crate_type: "cdylib".to_owned(),
+                output: Some(out_js.clone()),
+                rlibs: Vec::new(),
+                opts: size_thin_opts(cdir),
+            };
+            assert_eq!(crate::link::run(&manifest), 0);
+            fs::read_to_string(&out_js).expect("read linked js")
+        };
+
+        // 1. Unique 2-hop chain `app_entry -> mid_step$h2 -> leaf_step$h3`: BOTH cross-partition
+        //    callees must inline into `app_entry` in `ReleaseSize` and match cold == warm.
+        let cold_js = link_js(
+            "chain_cold.js",
+            vec![app_o.clone(), mid_o.clone(), leaf_o.clone()],
+            Some(cache_dir.clone()),
+        );
+        let warm_js = link_js(
+            "chain_warm.js",
+            vec![app_o.clone(), mid_o.clone(), leaf_o.clone()],
+            Some(cache_dir.clone()),
+        );
+        assert_eq!(
+            cold_js, warm_js,
+            "cold vs warm 2-hop sole-caller JS must match"
+        );
+        assert!(
+            !cold_js.contains("mid_step$h2("),
+            "expected cross-partition sole-caller mid_step$h2 to inline into app_entry:\n{cold_js}"
+        );
+        assert!(
+            !cold_js.contains("leaf_step$h3("),
+            "expected 2-hop transitive sole-caller leaf_step$h3 to inline into app_entry:\n{cold_js}"
+        );
+
+        // 2. Adding a second exported caller to `leaf_step$h3` revokes its sole-caller credit:
+        //    `mid_step$h2` still inlines into `app_entry`, while shared `leaf_step$h3` stays a call!
+        let shared_js = link_js(
+            "chain_shared.js",
+            vec![app_o, mid_o, leaf_o, other_o],
+            Some(cache_dir),
+        );
+        assert!(
+            !shared_js.contains("mid_step$h2("),
+            "mid_step$h2 remains sole-caller of app_entry and must still inline:\n{shared_js}"
+        );
+        assert!(
+            shared_js.contains("leaf_step$h3("),
+            "shared leaf_step$h3 must NOT get sole-caller credit in ReleaseSize:\n{shared_js}"
+        );
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn direct_import_calls_excludes_local_and_unreachable_edges() {
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, RCallee, RTerm, ThrowingOpKind,
+        };
+        use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+        use rcgjs_object::jir::semantic::{CallSemantic, Signature};
+
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        let imp_direct = interns.intern_str("imp_direct$h1");
+        let imp_invoke = interns.intern_str("imp_invoke$h2");
+        let local_callee = interns.intern_str("local_fn$h3");
+        let ext_unimported = interns.intern_str("ext_other$h4");
+        let imp_dead = interns.intern_str("imp_dead$h5");
+
+        let sig = Signature {
+            arguments: vec![U32],
+            result: U32,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(fn_item_id(10, 1), sig);
+        let p0 = b.param(U32, OriginId(0));
+        let cont = b.block();
+        let unwind = b.block();
+        let dead = b.block();
+
+        let r1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fn_item_id(11, 1),
+                    link_name: imp_direct,
+                },
+                args: vec![p0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            OriginId(0),
+        );
+        let r2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fn_item_id(12, 1),
+                    link_name: local_callee,
+                },
+                args: vec![r1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            OriginId(0),
+        );
+        let r3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fn_item_id(13, 1),
+                    link_name: ext_unimported,
+                },
+                args: vec![r2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            OriginId(0),
+        );
+        let inv_res = b.invoke_op(
+            FuncBuilder::ENTRY,
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
+                    item: fn_item_id(14, 1),
+                    link_name: imp_invoke,
+                },
+                args: vec![r3],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            OriginId(0),
+            BlockTarget {
+                block: cont,
+                args: Vec::new(),
+            },
+            BlockTarget {
+                block: unwind,
+                args: Vec::new(),
+            },
+        );
+        b.terminate(cont, RTerm::Return(Some(inv_res)));
+        b.terminate(unwind, RTerm::Unreachable);
+
+        let dead_res = b.op(
+            dead,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: fn_item_id(15, 1),
+                    link_name: imp_dead,
+                },
+                args: vec![p0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(dead, RTerm::Return(Some(dead_res)));
+
+        let func = b.finish();
+        let own_fn_set: BTreeSet<JsName> = [JsName::new("local_fn$h3".to_owned())].into();
+        let inline_imports: BTreeSet<JsName> = [
+            JsName::new("imp_direct$h1".to_owned()),
+            JsName::new("imp_invoke$h2".to_owned()),
+            JsName::new("local_fn$h3".to_owned()),
+            JsName::new("imp_dead$h5".to_owned()),
+        ]
+        .into();
+
+        let got = super::direct_import_calls(&func, &interns, &inline_imports, &own_fn_set);
+        let expected: BTreeSet<JsName> = [
+            JsName::new("imp_direct$h1".to_owned()),
+            JsName::new("imp_invoke$h2".to_owned()),
+        ]
+        .into();
+        assert_eq!(got, expected);
     }
 }

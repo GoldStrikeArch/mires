@@ -258,107 +258,106 @@ fn check_identity_free_param(
     true
 }
 
-pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + Sync>(
+pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
     pod_flat: Option<&PodFlatPlan>,
 ) -> BTreeMap<JsName, u64> {
-    let candidates: Vec<&JsName> = reachable_jir
+    let candidates: Vec<(&JsName, &Func, &Interns)> = reachable_jir
         .iter()
-        .filter(|name| {
-            table
-                .get(*name)
-                .is_some_and(|item| item.kind == ItemKind::Fn && item.jir.interns().is_some())
-                && funcs
-                    .get(*name)
-                    .and_then(|r| r.as_ref().ok())
-                    .is_some_and(|f| !f.borrow().params().is_empty())
+        .filter_map(|name| {
+            let item = table.get(name)?;
+            if item.kind != ItemKind::Fn {
+                return None;
+            }
+            let interns = item.jir.interns()?;
+            let func: &Func = funcs.get(name)?.as_ref().ok()?.borrow();
+            (!func.params().is_empty()).then_some((name, func, interns))
         })
         .collect();
     if candidates.is_empty() {
         return BTreeMap::new();
     }
 
-    let built: Vec<(JsName, u64, IdFreeFnUses<'_>)> = crate::par::map(&candidates, |&name| {
-        let item = &table[name];
-        let func: &Func = funcs[name].as_ref().expect("filtered Ok func").borrow();
-        let interns = item.jir.interns().expect("filtered interns");
-        let n_params = func.params().len().min(64);
-        let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
-        let mut cell_uses: Vec<Vec<&mires_jir_ssa::repr::Op>> = vec![Vec::new(); func.cells.len()];
-        let push_edge =
-            |val_uses: &mut [Vec<IdFreeUse<'_>>], target_id: RBlockId, args: &[ValueId]| {
-                let target = &func.blocks[target_id];
-                for (arg, param) in args.iter().zip(target.params.iter()) {
-                    val_uses[arg.0 as usize].push(IdFreeUse::EdgeArg(*param));
-                }
-            };
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                op.kind.for_each_use(|v| {
-                    val_uses[v.0 as usize].push(IdFreeUse::Op(op));
-                });
-                match &op.kind {
-                    OpKind::CellLoad(c)
-                    | OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        ..
+    let built: Vec<(JsName, u64, IdFreeFnUses<'_>)> =
+        crate::par::map(&candidates, |&(name, func, interns)| {
+            let n_params = func.params().len().min(64);
+            let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
+            let mut cell_uses: Vec<Vec<&mires_jir_ssa::repr::Op>> =
+                vec![Vec::new(); func.cells.len()];
+            let push_edge =
+                |val_uses: &mut [Vec<IdFreeUse<'_>>], target_id: RBlockId, args: &[ValueId]| {
+                    let target = &func.blocks[target_id];
+                    for (arg, param) in args.iter().zip(target.params.iter()) {
+                        val_uses[arg.0 as usize].push(IdFreeUse::EdgeArg(*param));
                     }
-                    | OpKind::RawView {
-                        root: Root::Cell(c),
+                };
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|v| {
+                        val_uses[v.0 as usize].push(IdFreeUse::Op(op));
+                    });
+                    match &op.kind {
+                        OpKind::CellLoad(c)
+                        | OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            ..
+                        } => {
+                            cell_uses[c.0 as usize].push(op);
+                        }
+                        _ => {}
+                    }
+                }
+                match &block.term {
+                    RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
+                    RTerm::Switch {
+                        scrut,
+                        cases,
+                        default,
                         ..
                     } => {
-                        cell_uses[c.0 as usize].push(op);
+                        val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
+                        for case in cases {
+                            push_edge(&mut val_uses, case.target.block, &case.target.args);
+                        }
+                        push_edge(&mut val_uses, default.block, &default.args);
                     }
-                    _ => {}
+                    RTerm::Invoke { normal, unwind, .. } => {
+                        // `op` is already visited via `block.all_ops()` above.
+                        push_edge(&mut val_uses, normal.block, &normal.args);
+                        push_edge(&mut val_uses, unwind.block, &unwind.args);
+                    }
+                    RTerm::Return(Some(v)) => {
+                        val_uses[v.0 as usize].push(IdFreeUse::Return);
+                    }
+                    RTerm::Throw(Some(v)) => {
+                        val_uses[v.0 as usize].push(IdFreeUse::Escape);
+                    }
+                    RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
                 }
             }
-            match &block.term {
-                RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
-                RTerm::Switch {
-                    scrut,
-                    cases,
-                    default,
-                    ..
-                } => {
-                    val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
-                    for case in cases {
-                        push_edge(&mut val_uses, case.target.block, &case.target.args);
-                    }
-                    push_edge(&mut val_uses, default.block, &default.args);
-                }
-                RTerm::Invoke { normal, unwind, .. } => {
-                    // `op` is already visited via `block.all_ops()` above.
-                    push_edge(&mut val_uses, normal.block, &normal.args);
-                    push_edge(&mut val_uses, unwind.block, &unwind.args);
-                }
-                RTerm::Return(Some(v)) => {
-                    val_uses[v.0 as usize].push(IdFreeUse::Return);
-                }
-                RTerm::Throw(Some(v)) => {
-                    val_uses[v.0 as usize].push(IdFreeUse::Escape);
-                }
-                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
-            }
-        }
-        let init_mask = if n_params == 64 {
-            u64::MAX
-        } else {
-            (1u64 << n_params) - 1
-        };
-        (
-            name.clone(),
-            init_mask,
-            IdFreeFnUses {
-                func,
-                interns,
-                pod_flat,
-                val_uses,
-                cell_uses,
-            },
-        )
-    });
+            let init_mask = if n_params == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n_params) - 1
+            };
+            (
+                name.clone(),
+                init_mask,
+                IdFreeFnUses {
+                    func,
+                    interns,
+                    pod_flat,
+                    val_uses,
+                    cell_uses,
+                },
+            )
+        });
 
     let mut id_free: BTreeMap<JsName, u64> = BTreeMap::new();
     let mut ret_ok: BTreeMap<JsName, u64> = BTreeMap::new();
@@ -470,6 +469,8 @@ struct WinChunkTarget {
 
 struct WinChunkCandidate<'a> {
     name: &'a JsName,
+    func: &'a Func,
+    interns: &'a Interns,
     init_mask: u64,
     param_shapes: Vec<Option<WinChunkTarget>>,
 }
@@ -1292,7 +1293,7 @@ fn check_windowed_chunk_slice_param(
 /// Computes the greatest-fixpoint per-function bitmask (bits `0..64`) of `&[[E; N]]` /
 /// `&mut [[E; N]]` chunk-slice parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }`
 /// records directly without `__rt.chunk_slice` `Proxy` wrapping.
-pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> + Sync>(
+pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
@@ -1328,6 +1329,8 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
             }
             (init_mask != 0).then_some(WinChunkCandidate {
                 name,
+                func,
+                interns,
                 init_mask,
                 param_shapes,
             })
@@ -1339,11 +1342,10 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
 
     let built: Vec<(JsName, u64, WinChunkFnUses<'_>)> = crate::par::map(&candidates, |cand| {
         let name = cand.name;
+        let func = cand.func;
+        let interns = cand.interns;
         let init_mask = cand.init_mask;
         let param_shapes = &cand.param_shapes;
-        let item = &table[name];
-        let func: &Func = funcs[name].as_ref().expect("filtered Ok func").borrow();
-        let interns = item.jir.interns().expect("filtered interns");
         let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
         let mut cell_loads: Vec<Vec<&mires_jir_ssa::repr::Op>> = vec![Vec::new(); func.cells.len()];
         let mut cell_addr_taken = vec![false; func.cells.len()];
@@ -1473,6 +1475,21 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
 
     win_map.retain(|_, mask| *mask != 0);
     win_map
+}
+
+/// Computes partition-local `(identity_free_array_params, windowed_chunk_slice_params)` over
+/// `own_and_imported`. Callees absent from `own_and_imported` (cross-partition callees) have no
+/// entry in the greatest-fixpoint maps and are therefore treated conservatively (`0` / unsafe).
+pub(crate) fn compute_partition_array_params<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    own_and_imported: &BTreeSet<JsName>,
+    pod_flat: Option<&PodFlatPlan>,
+) -> (BTreeMap<JsName, u64>, BTreeMap<JsName, u64>) {
+    (
+        compute_identity_free_array_params(table, funcs, own_and_imported, pod_flat),
+        compute_windowed_chunk_slice_params(table, funcs, own_and_imported, pod_flat),
+    )
 }
 
 #[cfg(test)]

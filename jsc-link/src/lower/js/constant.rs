@@ -123,6 +123,7 @@ impl<'a> JsCx<'a> {
         }
         match cur_tree {
             ConstTree::Scalar { bits, .. } => Some(super::i64_pair::literal_pair(*bits)),
+            ConstTree::Unit => Some((jsast::num(0.0), jsast::num(0.0))),
             _ => None,
         }
     }
@@ -184,13 +185,10 @@ impl<'a> JsCx<'a> {
         }
         match tree {
             ConstTree::Unit => {
-                if let Some(layout) = self.pod_flat_layout(ty) {
-                    return Ok(jsast::new(
-                        jsast::id(layout.elem.ta_ctor()),
-                        vec![jsast::num(layout.len as f64)],
-                    ));
+                if table.is_zst(ty) {
+                    return Ok(jsast::undefined());
                 }
-                Ok(jsast::undefined())
+                Ok(self.uninit_value(ty))
             }
             ConstTree::Scalar { bits, .. } => self.scalar_expr(*bits, ty),
             ConstTree::Str(id) => {

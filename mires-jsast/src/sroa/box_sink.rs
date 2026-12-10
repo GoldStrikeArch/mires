@@ -1,12 +1,12 @@
 //! Cold-panic and branch-local boxed-cell (`let x = [];`) allocation sinking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::jsast::{
     self, walk_assign_target, walk_expr, walk_stmt, AssignTarget, Expr, Stmt, Visit,
 };
 
-use super::analyze::{mentions, TryCatchOpaqueCache};
+use super::analyze::{mentions, LocalIndex, TryCatchOpaqueCache};
 use super::pod_slot::{match_index_zero_target, ScanScope};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -84,34 +84,180 @@ enum InitSink {
     MoveTo(BlockPos),
 }
 
-/// Single `O(AST)` pre-order LCA scan that computes the deepest enclosing block path and first
-/// statement index for every surviving boxed-array candidate simultaneously.
-struct LcaScan<'a> {
-    cand_to_idx: &'a BTreeMap<&'a str, usize>,
-    bad: &'a [bool],
-    cur_path: Vec<BlockStep>,
-    lcas: Vec<Option<BlockPos>>,
+/// Fast borrowed candidate-name lookup preserving original declaration order (`cand_idx`).
+struct CandLookup<'a> {
+    candidates: Vec<&'a str>,
+    index: Option<(LocalIndex<'a>, Vec<usize>)>,
 }
 
-impl<'a> LcaScan<'a> {
-    fn new(cand_to_idx: &'a BTreeMap<&'a str, usize>, bad: &'a [bool]) -> Self {
+impl<'a> CandLookup<'a> {
+    fn new(candidates: Vec<&'a str>) -> Self {
+        if candidates.len() <= 8 {
+            return Self {
+                candidates,
+                index: None,
+            };
+        }
+        let sorted = LocalIndex::from_unsorted(candidates.clone());
+        let mut sorted_to_cand = vec![usize::MAX; sorted.len()];
+        for (cand_idx, &name) in candidates.iter().enumerate() {
+            if let Some(sid) = sorted.get(name) {
+                if sorted_to_cand[sid as usize] == usize::MAX {
+                    sorted_to_cand[sid as usize] = cand_idx;
+                }
+            }
+        }
         Self {
-            cand_to_idx,
-            bad,
-            cur_path: Vec::new(),
-            lcas: (0..bad.len()).map(|_| None).collect(),
+            candidates,
+            index: Some((sorted, sorted_to_cand)),
         }
     }
 
     #[inline]
-    fn record_ident(&mut self, name: &str, stmt_idx: usize, skip: Option<&str>) {
-        if skip == Some(name) {
+    fn get(&self, name: &str) -> Option<usize> {
+        if let Some((sorted, map)) = &self.index {
+            let sid = sorted.get(name)?;
+            Some(map[sid as usize])
+        } else {
+            self.candidates.iter().position(|&c| c == name)
+        }
+    }
+}
+
+struct NodeScanner<'s, 'a> {
+    scan: &'s mut BoxSinkScan<'a>,
+    stmt_idx: usize,
+}
+
+impl Visit for NodeScanner<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.scan.saw_raw {
             return;
         }
-        let Some(&id) = self.cand_to_idx.get(name) else {
+        match stmt {
+            Stmt::Let(n, init) => {
+                if !self.scan.scope.is_top_level() {
+                    self.scan.mark_bad(n);
+                }
+                if let Some(init) = init {
+                    self.visit_expr(init);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if !self.scan.scope.is_top_level() {
+                        self.scan.mark_bad(n);
+                    }
+                    if let Some(init) = init {
+                        self.visit_expr(init);
+                    }
+                }
+            }
+            Stmt::Const(n, init) => {
+                self.scan.mark_bad(n);
+                self.visit_expr(init);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                self.scan.mark_bad(name);
+                for p in params {
+                    self.scan.mark_bad(p);
+                }
+                let prev = self.scan.scope;
+                self.scan.scope = ScanScope::Closure;
+                self.visit_stmts(body);
+                self.scan.scope = prev;
+            }
+            _ => {
+                let prev = self.scan.scope;
+                self.scan.scope = prev.enter_block();
+                walk_stmt(self, stmt);
+                self.scan.scope = prev;
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if self.scan.saw_raw {
+            return;
+        }
+        match expr {
+            Expr::Raw(_) => self.scan.saw_raw = true,
+            Expr::Ident(n) => {
+                self.scan.record_ident(n, self.stmt_idx);
+            }
+            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                if let AssignTarget::Ident(n) = lhs {
+                    self.scan.mark_bad(n);
+                } else {
+                    self.visit_assign_target(lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Arrow(params, _) => {
+                for p in params {
+                    self.scan.mark_bad(p);
+                }
+                let prev = self.scan.scope;
+                self.scan.scope = ScanScope::Closure;
+                walk_expr(self, expr);
+                self.scan.scope = prev;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.scan.saw_raw {
+            return;
+        }
+        if let AssignTarget::Ident(n) = target {
+            self.scan.record_ident(n, self.stmt_idx);
+            return;
+        }
+        walk_assign_target(self, target);
+    }
+}
+
+/// Single fused `O(AST)` safety + pre-order LCA scan over all boxed-array candidates.
+struct BoxSinkScan<'a> {
+    lookup: &'a CandLookup<'a>,
+    bad: Vec<bool>,
+    lcas: Vec<Option<BlockPos>>,
+    cur_path: Vec<BlockStep>,
+    scope: ScanScope,
+    saw_raw: bool,
+}
+
+impl<'a> BoxSinkScan<'a> {
+    fn new(lookup: &'a CandLookup<'a>) -> Self {
+        let n = lookup.candidates.len();
+        Self {
+            lookup,
+            bad: vec![false; n],
+            lcas: (0..n).map(|_| None).collect(),
+            cur_path: Vec::new(),
+            scope: ScanScope::TopLevel,
+            saw_raw: false,
+        }
+    }
+
+    #[inline]
+    fn mark_bad(&mut self, name: &str) {
+        if let Some(id) = self.lookup.get(name) {
+            self.bad[id] = true;
+        }
+    }
+
+    #[inline]
+    fn record_ident(&mut self, name: &str, stmt_idx: usize) {
+        let Some(id) = self.lookup.get(name) else {
             return;
         };
         if self.bad[id] {
+            return;
+        }
+        if self.scope.is_closure() {
+            self.bad[id] = true;
             return;
         }
         match &mut self.lcas[id] {
@@ -139,58 +285,16 @@ impl<'a> LcaScan<'a> {
         }
     }
 
-    fn record_expr(&mut self, expr: &Expr, stmt_idx: usize, skip: Option<&str>) {
-        struct ExprRecorder<'s, 'a> {
-            scan: &'s mut LcaScan<'a>,
-            stmt_idx: usize,
-            skip: Option<&'s str>,
-        }
-        impl Visit for ExprRecorder<'_, '_> {
-            fn visit_expr(&mut self, expr: &Expr) {
-                if let Expr::Ident(n) = expr {
-                    self.scan.record_ident(n, self.stmt_idx, self.skip);
-                    return;
-                }
-                walk_expr(self, expr);
-            }
-            fn visit_assign_target(&mut self, target: &AssignTarget) {
-                if let AssignTarget::Ident(n) = target {
-                    self.scan.record_ident(n, self.stmt_idx, self.skip);
-                    return;
-                }
-                walk_assign_target(self, target);
-            }
-        }
-        ExprRecorder {
+    fn scan_expr(&mut self, expr: &Expr, stmt_idx: usize) {
+        NodeScanner {
             scan: self,
             stmt_idx,
-            skip,
         }
         .visit_expr(expr);
     }
 
-    fn record_stmt(&mut self, stmt: &Stmt, stmt_idx: usize) {
-        struct StmtRecorder<'s, 'a> {
-            scan: &'s mut LcaScan<'a>,
-            stmt_idx: usize,
-        }
-        impl Visit for StmtRecorder<'_, '_> {
-            fn visit_expr(&mut self, expr: &Expr) {
-                if let Expr::Ident(n) = expr {
-                    self.scan.record_ident(n, self.stmt_idx, None);
-                    return;
-                }
-                walk_expr(self, expr);
-            }
-            fn visit_assign_target(&mut self, target: &AssignTarget) {
-                if let AssignTarget::Ident(n) = target {
-                    self.scan.record_ident(n, self.stmt_idx, None);
-                    return;
-                }
-                walk_assign_target(self, target);
-            }
-        }
-        StmtRecorder {
+    fn scan_stmt_at(&mut self, stmt: &Stmt, stmt_idx: usize) {
+        NodeScanner {
             scan: self,
             stmt_idx,
         }
@@ -199,15 +303,22 @@ impl<'a> LcaScan<'a> {
 
     fn walk_block(&mut self, stmts: &[Stmt], top_level: bool) {
         for (idx, stmt) in stmts.iter().enumerate() {
+            if self.saw_raw {
+                return;
+            }
             if top_level && matches!(stmt, Stmt::Let(_, _) | Stmt::Lets(_)) {
                 match stmt {
                     Stmt::Let(n, Some(init)) => {
-                        self.record_expr(init, idx, Some(n.as_str()));
+                        if self.lookup.get(n.as_str()).is_none() {
+                            self.scan_expr(init, idx);
+                        }
                     }
                     Stmt::Lets(decls) => {
                         for (n, init) in decls {
                             if let Some(init) = init {
-                                self.record_expr(init, idx, Some(n.as_str()));
+                                if self.lookup.get(n.as_str()).is_none() {
+                                    self.scan_expr(init, idx);
+                                }
                             }
                         }
                     }
@@ -217,7 +328,9 @@ impl<'a> LcaScan<'a> {
             }
             match stmt {
                 Stmt::If(test, then_b, else_b) => {
-                    self.record_expr(test, idx, None);
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
+                    self.scan_expr(test, idx);
                     self.cur_path.push(BlockStep::IfThen(idx));
                     self.walk_block(then_b, false);
                     self.cur_path.pop();
@@ -226,54 +339,72 @@ impl<'a> LcaScan<'a> {
                         self.walk_block(eb, false);
                         self.cur_path.pop();
                     }
+                    self.scope = prev;
                 }
                 Stmt::Switch(disc, cases) => {
-                    self.record_expr(disc, idx, None);
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
+                    self.scan_expr(disc, idx);
                     for (ci, case) in cases.iter().enumerate() {
                         for t in case.tests() {
-                            self.record_expr(t, idx, None);
+                            self.scan_expr(t, idx);
                         }
                         self.cur_path.push(BlockStep::SwitchCase(idx, ci));
                         self.walk_block(case.body(), false);
                         self.cur_path.pop();
                     }
+                    self.scope = prev;
                 }
                 Stmt::Block(inner) => {
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
                     self.cur_path.push(BlockStep::Block(idx));
                     self.walk_block(inner, false);
                     self.cur_path.pop();
+                    self.scope = prev;
                 }
-                Stmt::Labeled(_, inner) => match inner.as_ref() {
-                    Stmt::Block(block) => {
-                        self.cur_path.push(BlockStep::LabeledBlock(idx));
-                        self.walk_block(block, false);
-                        self.cur_path.pop();
+                Stmt::Labeled(_, inner) => {
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
+                    match inner.as_ref() {
+                        Stmt::Block(block) => {
+                            self.cur_path.push(BlockStep::LabeledBlock(idx));
+                            self.walk_block(block, false);
+                            self.cur_path.pop();
+                        }
+                        Stmt::LoopForever(body) => {
+                            self.cur_path.push(BlockStep::LoopBody(idx));
+                            self.walk_block(body, false);
+                            self.cur_path.pop();
+                        }
+                        Stmt::While(test, body) => {
+                            self.scan_expr(test, idx);
+                            self.cur_path.push(BlockStep::WhileBody(idx));
+                            self.walk_block(body, false);
+                            self.cur_path.pop();
+                        }
+                        other => self.scan_stmt_at(other, idx),
                     }
-                    Stmt::LoopForever(body) => {
-                        self.cur_path.push(BlockStep::LoopBody(idx));
-                        self.walk_block(body, false);
-                        self.cur_path.pop();
-                    }
-                    Stmt::While(test, body) => {
-                        self.record_expr(test, idx, None);
-                        self.cur_path.push(BlockStep::WhileBody(idx));
-                        self.walk_block(body, false);
-                        self.cur_path.pop();
-                    }
-                    other => self.record_stmt(other, idx),
-                },
+                    self.scope = prev;
+                }
                 Stmt::While(test, body) => {
-                    self.record_expr(test, idx, None);
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
+                    self.scan_expr(test, idx);
                     self.cur_path.push(BlockStep::WhileBody(idx));
                     self.walk_block(body, false);
                     self.cur_path.pop();
+                    self.scope = prev;
                 }
                 Stmt::LoopForever(body) => {
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
                     self.cur_path.push(BlockStep::LoopBody(idx));
                     self.walk_block(body, false);
                     self.cur_path.pop();
+                    self.scope = prev;
                 }
-                other => self.record_stmt(other, idx),
+                other => self.scan_stmt_at(other, idx),
             }
         }
     }
@@ -419,6 +550,12 @@ fn block_at_path_mut<'a>(root: &'a mut Vec<Stmt>, path: &[BlockStep]) -> Option<
     Some(cur)
 }
 
+#[derive(Clone, Copy)]
+struct BlockEdit {
+    stmt_idx: usize,
+    cand_idx: usize,
+}
+
 /// Sinks prelude `let x = [];` boxed-cell allocations into the deepest branch/switch-case or cold
 /// diverging panic block (even inside a loop when the target block unconditionally diverges),
 /// folds `x = []; x[0] = v;` -> `x = [v];`, and strips `= []` from unused boxed cells.
@@ -429,199 +566,96 @@ pub(super) fn sink_boxed_array_inits_in_place(
     let Stmt::FunctionDecl { params, body, .. } = decl else {
         return false;
     };
-    let mut candidates: Vec<String> = Vec::new();
-    for stmt in body.iter() {
-        match stmt {
-            Stmt::Let(n, Some(Expr::Array(elems))) if elems.is_empty() && !params.contains(n) => {
-                candidates.push(n.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if matches!(init, Some(Expr::Array(elems)) if elems.is_empty())
-                        && !params.contains(n)
-                    {
-                        candidates.push(n.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if candidates.is_empty() {
-        return false;
-    }
-    let try_opaque = try_cache.get(body);
-    if !try_opaque.is_empty() {
-        candidates.retain(|n| !try_opaque.contains(n));
-        if candidates.is_empty() {
-            return false;
-        }
-    }
 
-    let mut cand_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
-    for (idx, name) in candidates.iter().enumerate() {
-        cand_to_idx.entry(name.as_str()).or_insert(idx);
-    }
-
-    struct SafetyScan<'a> {
-        cand_to_idx: &'a BTreeMap<&'a str, usize>,
-        bad: Vec<bool>,
-        scope: ScanScope,
-        saw_raw: bool,
-    }
-    impl SafetyScan<'_> {
-        #[inline]
-        fn mark_bad(&mut self, name: &str) {
-            if let Some(&id) = self.cand_to_idx.get(name) {
-                self.bad[id] = true;
-            }
-        }
-    }
-    impl Visit for SafetyScan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.saw_raw {
-                return;
-            }
+    let (owned_candidates, mut stripped_prelude, blocks) = {
+        let mut candidates: Vec<&str> = Vec::new();
+        for stmt in body.iter() {
             match stmt {
-                Stmt::Let(n, init) => {
-                    if !self.scope.is_top_level() {
-                        self.mark_bad(n);
-                    }
-                    if let Some(init) = init {
-                        if !(self.scope.is_top_level() && self.cand_to_idx.contains_key(n.as_str()))
-                        {
-                            self.visit_expr(init);
-                        }
-                    }
+                Stmt::Let(n, Some(Expr::Array(elems)))
+                    if elems.is_empty() && !params.contains(n) =>
+                {
+                    candidates.push(n.as_str());
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
-                        if !self.scope.is_top_level() {
-                            self.mark_bad(n);
-                        }
-                        if let Some(init) = init {
-                            if !(self.scope.is_top_level()
-                                && self.cand_to_idx.contains_key(n.as_str()))
-                            {
-                                self.visit_expr(init);
-                            }
+                        if matches!(init, Some(Expr::Array(elems)) if elems.is_empty())
+                            && !params.contains(n)
+                        {
+                            candidates.push(n.as_str());
                         }
                     }
                 }
-                Stmt::Const(n, init) => {
-                    self.mark_bad(n);
-                    self.visit_expr(init);
-                }
-                Stmt::FunctionDecl { name, params, body } => {
-                    self.mark_bad(name);
-                    for p in params {
-                        self.mark_bad(p);
+                _ => {}
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let try_opaque = try_cache.get(body);
+        if !try_opaque.is_empty() {
+            candidates.retain(|&n| !try_opaque.contains(n));
+            if candidates.is_empty() {
+                return false;
+            }
+        }
+
+        let lookup = CandLookup::new(candidates);
+        let mut scan = BoxSinkScan::new(&lookup);
+        scan.walk_block(body, true);
+        if scan.saw_raw || scan.bad.iter().all(|&b| b) {
+            return false;
+        }
+
+        let mut stripped_prelude: Vec<String> = Vec::new();
+        let mut edits_by_path: BTreeMap<Vec<BlockStep>, Vec<BlockEdit>> = BTreeMap::new();
+        for (cand_idx, &var) in lookup.candidates.iter().enumerate() {
+            if scan.bad[cand_idx] {
+                continue;
+            }
+            let sink = match scan.lcas[cand_idx].take().map(classify_enclosing) {
+                None => Some(InitSink::DropDeadInit),
+                Some(EnclosingBlock::InLoop { deepest, pre_loop }) => {
+                    let diverges = block_at_path(body, &deepest.path)
+                        .is_some_and(|target| block_always_diverges(&target[deepest.index..]));
+                    if diverges {
+                        Some(InitSink::MoveTo(deepest))
+                    } else {
+                        pre_loop.map(InitSink::MoveTo)
                     }
-                    let prev = self.scope;
-                    self.scope = ScanScope::Closure;
-                    self.visit_stmts(body);
-                    self.scope = prev;
                 }
-                _ => {
-                    let prev = self.scope;
-                    self.scope = prev.enter_block();
-                    walk_stmt(self, stmt);
-                    self.scope = prev;
+                Some(EnclosingBlock::StraightLine(pos)) => {
+                    (!pos.path.is_empty()).then_some(InitSink::MoveTo(pos))
+                }
+            };
+            match sink {
+                None => {}
+                Some(InitSink::DropDeadInit) => {
+                    stripped_prelude.push(var.to_owned());
+                }
+                Some(InitSink::MoveTo(pos)) => {
+                    edits_by_path.entry(pos.path).or_default().push(BlockEdit {
+                        stmt_idx: pos.index,
+                        cand_idx,
+                    });
                 }
             }
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.saw_raw {
-                return;
-            }
-            match expr {
-                Expr::Raw(_) => self.saw_raw = true,
-                Expr::Ident(n) if self.scope.is_closure() => {
-                    self.mark_bad(n);
-                }
-                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let AssignTarget::Ident(n) = lhs {
-                        self.mark_bad(n);
-                    }
-                    self.visit_assign_target(lhs);
-                    self.visit_expr(rhs);
-                }
-                Expr::Arrow(params, _) => {
-                    for p in params {
-                        self.mark_bad(p);
-                    }
-                    let prev = self.scope;
-                    self.scope = ScanScope::Closure;
-                    walk_expr(self, expr);
-                    self.scope = prev;
-                }
-                _ => walk_expr(self, expr),
-            }
+        if stripped_prelude.is_empty() && edits_by_path.is_empty() {
+            return false;
         }
-    }
-
-    let mut scan = SafetyScan {
-        cand_to_idx: &cand_to_idx,
-        bad: vec![false; candidates.len()],
-        scope: ScanScope::TopLevel,
-        saw_raw: false,
-    };
-    scan.visit_stmts(body);
-    if scan.saw_raw || scan.bad.iter().all(|&b| b) {
-        return false;
-    }
-
-    let mut lca_scan = LcaScan::new(&cand_to_idx, &scan.bad);
-    lca_scan.walk_block(body, true);
-
-    #[derive(Clone, Copy)]
-    struct BlockEdit {
-        stmt_idx: usize,
-        cand_idx: usize,
-    }
-
-    let mut stripped_prelude: BTreeSet<String> = BTreeSet::new();
-    let mut edits_by_path: BTreeMap<Vec<BlockStep>, Vec<BlockEdit>> = BTreeMap::new();
-    let mut changed = false;
-
-    for (cand_idx, var) in candidates.iter().enumerate() {
-        if scan.bad[cand_idx] {
-            continue;
-        }
-        let sink = match lca_scan.lcas[cand_idx].take().map(classify_enclosing) {
-            None => Some(InitSink::DropDeadInit),
-            Some(EnclosingBlock::InLoop { deepest, pre_loop }) => {
-                let diverges = block_at_path(body, &deepest.path)
-                    .is_some_and(|target| block_always_diverges(&target[deepest.index..]));
-                if diverges {
-                    Some(InitSink::MoveTo(deepest))
-                } else {
-                    pre_loop.map(InitSink::MoveTo)
-                }
-            }
-            Some(EnclosingBlock::StraightLine(pos)) => {
-                (!pos.path.is_empty()).then_some(InitSink::MoveTo(pos))
-            }
+        let owned_candidates: Vec<String> = if edits_by_path.is_empty() {
+            Vec::new()
+        } else {
+            lookup.candidates.into_iter().map(str::to_owned).collect()
         };
-        match sink {
-            None => {}
-            Some(InitSink::DropDeadInit) => {
-                stripped_prelude.insert(var.clone());
-                changed = true;
-            }
-            Some(InitSink::MoveTo(pos)) => {
-                edits_by_path.entry(pos.path).or_default().push(BlockEdit {
-                    stmt_idx: pos.index,
-                    cand_idx,
-                });
-            }
-        }
-    }
+        let mut blocks: Vec<(Vec<BlockStep>, Vec<BlockEdit>)> = edits_by_path.into_iter().collect();
+        blocks.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        (owned_candidates, stripped_prelude, blocks)
+    };
 
+    let mut changed = !stripped_prelude.is_empty();
     // Apply edits deepest-path-first so inserting statements into a child block never shifts
     // statement indices in any ancestor block whose path has yet to be resolved.
-    let mut blocks: Vec<(Vec<BlockStep>, Vec<BlockEdit>)> = edits_by_path.into_iter().collect();
-    blocks.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
     for (path, mut edits) in blocks {
         let Some(target) = block_at_path_mut(body, &path) else {
             continue;
@@ -633,7 +667,7 @@ pub(super) fn sink_boxed_array_inits_in_place(
             let mut folded = false;
             while let Some(&edit) = edit_iter.peek().filter(|e| e.stmt_idx == idx) {
                 edit_iter.next();
-                let var = &candidates[edit.cand_idx];
+                let var = &owned_candidates[edit.cand_idx];
                 let can_fold = !folded
                     && matches!(
                         &stmt,
@@ -654,7 +688,7 @@ pub(super) fn sink_boxed_array_inits_in_place(
                         jsast::array(Vec::new()),
                     ));
                 }
-                stripped_prelude.insert(var.clone());
+                stripped_prelude.push(var.clone());
                 changed = true;
             }
             out.push(stmt);
@@ -663,14 +697,16 @@ pub(super) fn sink_boxed_array_inits_in_place(
     }
 
     if !stripped_prelude.is_empty() {
+        let strip_idx =
+            LocalIndex::from_unsorted(stripped_prelude.iter().map(String::as_str).collect());
         for stmt in body.iter_mut() {
             match stmt {
-                Stmt::Let(n, init) if stripped_prelude.contains(n) => {
+                Stmt::Let(n, init) if strip_idx.contains(n.as_str()) => {
                     *init = None;
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls.iter_mut() {
-                        if stripped_prelude.contains(n) {
+                        if strip_idx.contains(n.as_str()) {
                             *init = None;
                         }
                     }

@@ -93,6 +93,40 @@ pub struct PodFlatLayout {
     pub nested_pod_flat: Vec<TypeId>,
 }
 
+/// Kind of cast/view operation recorded for link-time `PodFlat` custom-DST disqualification and
+/// C1 reinterpretation profitability across partitions.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PodReinterpKind {
+    PtrToPtr,
+    PointerCoercion,
+    Transmute,
+    SliceView,
+    CustomDstOnly,
+}
+
+impl PodReinterpKind {
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::PtrToPtr => 0,
+            Self::PointerCoercion => 1,
+            Self::Transmute => 2,
+            Self::SliceView => 3,
+            Self::CustomDstOnly => 4,
+        }
+    }
+
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::PtrToPtr),
+            1 => Some(Self::PointerCoercion),
+            2 => Some(Self::Transmute),
+            3 => Some(Self::SliceView),
+            4 => Some(Self::CustomDstOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Whole-program plan of zero-padding homogeneous-byte structs and tuples lowered as flat
 /// `Uint8Array` / `Int8Array` buffers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -125,15 +159,81 @@ impl PodFlatPlan {
         self.layouts.keys().copied()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "layout map accessor exposed for PodFlat JS op lowering and diagnostics"
-        )
-    )]
     pub fn layouts(&self) -> &BTreeMap<TypeId, PodFlatLayout> {
         &self.layouts
+    }
+
+    /// Solves [`PodFlatPlan`] from pre-merged global type descriptors, boundary audit,
+    /// disqualifications, and cast/view reinterpretation facts (used by ThinLTO partition-facts
+    /// merging after newtype erasure has been applied to `global`).
+    pub(crate) fn solve_from_global(
+        global: &BTreeMap<TypeId, TypeDescriptor>,
+        unsafe_cells: &BTreeSet<TypeId>,
+        boundary_audit: &crate::analysis::type_escape::TypeEscapeAudit,
+        mut disqualified: BTreeSet<TypeId>,
+        reinterp_ops: &[(PodReinterpKind, TypeId, TypeId)],
+    ) -> Self {
+        let debug = pod_flat_debug();
+        let mut candidates =
+            classify_all_structural(global.keys().copied(), |ty| global.get(&ty), unsafe_cells);
+        for &bad in &disqualified {
+            candidates.remove(&bad);
+        }
+        if candidates.is_empty() {
+            return Self::default();
+        }
+
+        let empty_local = TypeTable::new();
+        for &(kind, from, to) in reinterp_ops {
+            if !matches!(kind, PodReinterpKind::SliceView) && from != to {
+                disqualify_custom_dst_unsizing(from, to, &empty_local, global, &mut disqualified);
+            }
+        }
+        for &ty in candidates.keys() {
+            if boundary_audit.intersects(ty, TypeEscapeFlags::BOUNDARY_WALK) {
+                disqualified.insert(ty);
+            }
+        }
+
+        let parents = build_parent_map(&candidates);
+        propagate_upward_disqualification(&mut candidates, &parents, &mut disqualified);
+        if candidates.is_empty() {
+            return Self::default();
+        }
+
+        let mut reinterp_hits = BTreeSet::new();
+        for &(kind, from, to) in reinterp_ops {
+            record_reinterp_op_global(kind, from, to, global, &candidates, &mut reinterp_hits);
+        }
+        let reinterp_tree = propagate_reinterp_tree(&reinterp_hits, &candidates, &parents);
+
+        let roots: Vec<TypeId> = candidates
+            .iter()
+            .filter_map(|(&ty, layout)| {
+                if layout.len < MIN_POD_FLAT_ROOT_BYTES {
+                    return None;
+                }
+                let profitable = reinterp_tree.contains(&ty)
+                    || layout.depth >= PROFITABLE_MIN_DEPTH
+                    || layout.len >= PROFITABLE_MIN_BYTES;
+                profitable.then_some(ty)
+            })
+            .collect();
+
+        let layouts = select_downward_closure(&roots, &candidates);
+        if debug && !layouts.is_empty() {
+            for (ty, layout) in &layouts {
+                eprintln!(
+                    "[pod_flat] SELECTED (partition-facts) {:?}: elem={:?} len={} depth={} fields={}",
+                    ty,
+                    layout.elem,
+                    layout.len,
+                    layout.depth,
+                    layout.fields.len(),
+                );
+            }
+        }
+        Self { layouts }
     }
 
     /// Locates the canonical `u8` or `i8` [`TypeId`] in `table` matching `elem`.
@@ -322,7 +422,7 @@ impl PodFlatPlan {
     }
 }
 
-fn is_synthesized_opaque(name: &str, item: &LinkItem) -> bool {
+pub(crate) fn is_synthesized_opaque(name: &str, item: &LinkItem) -> bool {
     match item.kind {
         ItemKind::Fn => crate::lower::js::i64_pair::HELPER_NAMES.contains(&name),
         _ => {
@@ -332,7 +432,7 @@ fn is_synthesized_opaque(name: &str, item: &LinkItem) -> bool {
     }
 }
 
-fn is_raw_alloc_symbol(name: &str) -> bool {
+pub(crate) fn is_raw_alloc_symbol(name: &str) -> bool {
     (name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler"))
         || name.contains("__rust_dealloc")
         || name.contains("__rust_realloc")
@@ -399,7 +499,7 @@ fn merge_universes<'a>(universes: &[&'a Interns]) -> MergedUniverse<'a> {
 
 /// Cross-crate structural agreement check comparing layout facts and field `(ty, offset)` pairs
 /// while ignoring crate-local `StrId` indices.
-fn descriptors_structurally_agree(a: &TypeDescriptor, b: &TypeDescriptor) -> bool {
+pub(crate) fn descriptors_structurally_agree(a: &TypeDescriptor, b: &TypeDescriptor) -> bool {
     if a.layout != b.layout
         || a.js.is_indirect != b.js.is_indirect
         || a.js.transparent != b.js.transparent
@@ -756,6 +856,131 @@ fn build_structural_layout<'a>(
         fields,
         nested_pod_flat,
     })
+}
+
+/// Checks that every `Struct` / `Tuple` descriptor in `interns.types` has all of its structural
+/// field/transparent/array child descriptors present locally in `interns.types`, disqualifying any
+/// aggregate with missing local child descriptors (mirroring `check_universe_consistency`).
+pub(crate) fn check_local_universe_completeness(
+    interns: &Interns,
+    disqualified: &mut BTreeSet<TypeId>,
+) {
+    enum Frame {
+        Enter(TypeId),
+        Finish(TypeId),
+    }
+
+    let types = &interns.types;
+    fn raw_fields_of(desc: &TypeDescriptor) -> Option<&[FieldDescriptor]> {
+        match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => Some(fields.as_slice()),
+            TypeKind::Tuple(elems) if !elems.is_empty() && desc.js.fields.len() == elems.len() => {
+                Some(desc.js.fields.as_slice())
+            }
+            _ => None,
+        }
+    }
+    let peel_local_step = |mut ty: TypeId| -> Option<TypeId> {
+        let mut guard = TypeCycleGuard::default();
+        while guard.insert(ty) {
+            let desc = types.get(ty)?;
+            if let Some(next) = transparent_step(desc) {
+                ty = next;
+                continue;
+            }
+            return Some(ty);
+        }
+        Some(ty)
+    };
+
+    let mut complete: BTreeMap<TypeId, bool> = BTreeMap::new();
+    let mut visiting: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<Frame> = Vec::new();
+
+    for desc in types.descriptors() {
+        if raw_fields_of(desc).is_none() || complete.contains_key(&desc.id) {
+            continue;
+        }
+        stack.push(Frame::Enter(desc.id));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(ty) => {
+                    if complete.contains_key(&ty) {
+                        continue;
+                    }
+                    let Some(d) = types.get(ty) else {
+                        complete.insert(ty, false);
+                        continue;
+                    };
+                    let Some(fields) = raw_fields_of(d) else {
+                        complete.insert(ty, true);
+                        continue;
+                    };
+                    if !visiting.insert(ty) {
+                        continue;
+                    }
+                    stack.push(Frame::Finish(ty));
+                    for field in fields {
+                        let Some(f_desc) = types.get(field.ty) else {
+                            continue;
+                        };
+                        if f_desc.layout.is_zst() {
+                            continue;
+                        }
+                        if let Some(leaf) = peel_local_step(field.ty) {
+                            if let Some(leaf_desc) = types.get(leaf) {
+                                if raw_fields_of(leaf_desc).is_some()
+                                    && !complete.contains_key(&leaf)
+                                    && !visiting.contains(&leaf)
+                                {
+                                    stack.push(Frame::Enter(leaf));
+                                }
+                            }
+                        }
+                    }
+                }
+                Frame::Finish(ty) => {
+                    visiting.remove(&ty);
+                    let ok = types.get(ty).and_then(raw_fields_of).is_some_and(|fields| {
+                        fields.iter().all(|field| {
+                            let Some(f_desc) = types.get(field.ty) else {
+                                return false;
+                            };
+                            if f_desc.layout.is_zst() {
+                                return true;
+                            }
+                            let Some(leaf) = peel_local_step(field.ty) else {
+                                return false;
+                            };
+                            let Some(leaf_desc) = types.get(leaf) else {
+                                return false;
+                            };
+                            match &leaf_desc.kind {
+                                TypeKind::Array { element, .. } => {
+                                    peel_local_step(*element).is_some()
+                                }
+                                TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                }
+                                | TypeKind::Tuple(_) => {
+                                    complete.get(&leaf).copied().unwrap_or(true)
+                                }
+                                _ => true,
+                            }
+                        })
+                    });
+                    complete.insert(ty, ok);
+                    if !ok {
+                        disqualified.insert(ty);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn check_universe_consistency(
@@ -1132,6 +1357,151 @@ fn propagate_upward_disqualification(
                 }
             }
         }
+    }
+}
+
+fn pointee_of_global(global: &BTreeMap<TypeId, TypeDescriptor>, ty: TypeId) -> Option<TypeId> {
+    let peeled = peel_global(ty, global);
+    match global.get(&peeled)?.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => Some(pointee),
+        _ => None,
+    }
+}
+
+fn peel_ptr_pointee_global(
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    mut ty: TypeId,
+) -> Option<TypeId> {
+    for _ in 0..8 {
+        let peeled = peel_global(ty, global);
+        match global.get(&peeled).map(|d| &d.kind)? {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                return Some(peel_global(*pointee, global));
+            }
+            TypeKind::Adt { kind, .. } => {
+                let fields = match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        fields.as_slice()
+                    }
+                    AdtKind::Enum { variants, .. } if variants.len() == 1 => {
+                        variants[0].fields.as_slice()
+                    }
+                    AdtKind::Enum { .. } | AdtKind::Opaque => return None,
+                };
+                let mut non_zst = fields
+                    .iter()
+                    .filter(|f| !global.get(&f.ty).is_some_and(|d| d.layout.is_zst()));
+                let first = non_zst.next()?;
+                if non_zst.next().is_some() {
+                    return None;
+                }
+                ty = first.ty;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn unwrap_slice_or_array_elem_global(
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    mut ty: TypeId,
+) -> TypeId {
+    let mut guard = TypeCycleGuard::default();
+    loop {
+        ty = peel_global(ty, global);
+        if !guard.insert(ty) {
+            return ty;
+        }
+        match global.get(&ty).map(|d| &d.kind) {
+            Some(TypeKind::Slice(el) | TypeKind::Array { element: el, .. }) => ty = *el,
+            _ => return ty,
+        }
+    }
+}
+
+fn record_reinterp_pair_global(
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    from_ty: TypeId,
+    to_ty: TypeId,
+    candidates: &BTreeMap<TypeId, PodFlatLayout>,
+    hits: &mut BTreeSet<TypeId>,
+) {
+    let a = unwrap_slice_or_array_elem_global(global, from_ty);
+    let b = unwrap_slice_or_array_elem_global(global, to_ty);
+    if a == b {
+        return;
+    }
+    if candidates.contains_key(&a) {
+        hits.insert(a);
+    }
+    if candidates.contains_key(&b) {
+        hits.insert(b);
+    }
+    if let (Some(inner_a), Some(inner_b)) =
+        (pointee_of_global(global, a), pointee_of_global(global, b))
+    {
+        let ia = unwrap_slice_or_array_elem_global(global, inner_a);
+        let ib = unwrap_slice_or_array_elem_global(global, inner_b);
+        if ia != ib {
+            if candidates.contains_key(&ia) {
+                hits.insert(ia);
+            }
+            if candidates.contains_key(&ib) {
+                hits.insert(ib);
+            }
+        }
+    }
+}
+
+fn record_reinterp_op_global(
+    kind: PodReinterpKind,
+    from: TypeId,
+    to: TypeId,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    candidates: &BTreeMap<TypeId, PodFlatLayout>,
+    hits: &mut BTreeSet<TypeId>,
+) {
+    match kind {
+        PodReinterpKind::PtrToPtr | PodReinterpKind::PointerCoercion => {
+            if let (Some(fp), Some(tp)) = (
+                pointee_of_global(global, from),
+                pointee_of_global(global, to),
+            ) {
+                let tp_peeled = peel_global(tp, global);
+                if kind == PodReinterpKind::PointerCoercion
+                    && matches!(
+                        global.get(&tp_peeled).map(|d| &d.kind),
+                        Some(TypeKind::Dynamic { .. })
+                    )
+                {
+                    return;
+                }
+                record_reinterp_pair_global(global, fp, tp, candidates, hits);
+            }
+        }
+        PodReinterpKind::Transmute => {
+            let fp =
+                pointee_of_global(global, from).or_else(|| peel_ptr_pointee_global(global, from));
+            let tp = pointee_of_global(global, to).or_else(|| peel_ptr_pointee_global(global, to));
+            match (fp, tp) {
+                (Some(a), Some(b)) => {
+                    record_reinterp_pair_global(global, a, b, candidates, hits);
+                }
+                _ => {
+                    record_reinterp_pair_global(global, from, to, candidates, hits);
+                }
+            }
+        }
+        PodReinterpKind::SliceView => {
+            if let (Some(fp), Some(tp)) = (
+                pointee_of_global(global, from),
+                pointee_of_global(global, to),
+            ) {
+                record_reinterp_pair_global(global, fp, tp, candidates, hits);
+            }
+        }
+        PodReinterpKind::CustomDstOnly => {}
     }
 }
 

@@ -13,6 +13,7 @@ use rcgjs_object::jir::types::{
     TypeTable, VariantDescriptor,
 };
 
+use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
 use crate::plan::abi_flat::{
     LaneComponent, NichePayloadShape, ProductNode, RecursiveShape, TaggedShape,
@@ -2097,7 +2098,7 @@ pub fn all_large_enum_clone_helper_names(
     work_table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
 ) -> Vec<JsName> {
-    let mut seen_tables: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_interns: HashSet<InternsKey> = HashSet::new();
     let mut seen_types: HashSet<TypeId> = HashSet::new();
     let mut out = Vec::new();
     for name in reachable {
@@ -2107,14 +2108,10 @@ pub fn all_large_enum_clone_helper_names(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let table = &interns.types;
-        let key = (
-            std::ptr::from_ref(interns) as usize,
-            table.descriptors().as_ptr() as usize,
-        );
-        if !seen_tables.insert(key) {
+        if !seen_interns.insert(InternsKey::of(interns)) {
             continue;
         }
+        let table = &interns.types;
         for desc in table.descriptors() {
             let peeled = table.peeled(desc.id);
             if !seen_types.insert(peeled) {
@@ -2377,9 +2374,9 @@ fn build_clone_helper_lowering(
     }
 }
 
-fn needed_enum_clone_lowerings_inner(
+fn needed_enum_clone_lowerings_inner<'a>(
     work_table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
+    reachable: impl IntoIterator<Item = &'a JsName>,
     referenced: &BTreeSet<JsName>,
     is_existing: impl Fn(&JsName) -> bool,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
@@ -2392,8 +2389,11 @@ fn needed_enum_clone_lowerings_inner(
     if queue.is_empty() {
         return Vec::new();
     }
-    let mut type_sources: BTreeMap<TypeId, (&TypeTable, &Interns)> = BTreeMap::new();
-    let mut seen_tables: HashSet<(usize, usize)> = HashSet::new();
+    // Deduplicate borrowed `Interns` once by `InternsKey` (preserving deterministic first-seen
+    // order in `reachable`) and resolve only the requested `TypeId`s on demand via `TypeTable::get`
+    // instead of scanning every descriptor across every `TypeTable`.
+    let mut unique_interns: Vec<&Interns> = Vec::new();
+    let mut seen_interns: HashSet<InternsKey> = HashSet::new();
     for name in reachable {
         let Some(item) = work_table.get(name) else {
             continue;
@@ -2401,21 +2401,11 @@ fn needed_enum_clone_lowerings_inner(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let table = &interns.types;
-        let key = (
-            std::ptr::from_ref(interns) as usize,
-            table.descriptors().as_ptr() as usize,
-        );
-        if !seen_tables.insert(key) {
-            continue;
-        }
-        for desc in table.descriptors() {
-            let peeled = table.peeled(desc.id);
-            if type_needs_clone_helper(table, interns, peeled, ClonePolicy::Size) {
-                type_sources.entry(peeled).or_insert((table, interns));
-            }
+        if seen_interns.insert(InternsKey::of(interns)) {
+            unique_interns.push(interns);
         }
     }
+    let mut type_sources: BTreeMap<TypeId, Option<&Interns>> = BTreeMap::new();
     let mut emitted: BTreeSet<JsName> = BTreeSet::new();
     let mut out = Vec::new();
     while let Some(name) = queue.pop_front() {
@@ -2426,9 +2416,17 @@ fn needed_enum_clone_lowerings_inner(
         else {
             continue;
         };
-        let Some(&(table, interns)) = type_sources.get(&ty) else {
+        let Some(interns) = *type_sources.entry(ty).or_insert_with(|| {
+            unique_interns.iter().copied().find(|interns| {
+                let table = &interns.types;
+                table.get(ty).is_some()
+                    && table.peeled(ty) == ty
+                    && type_needs_clone_helper(table, interns, ty, ClonePolicy::Size)
+            })
+        }) else {
             continue;
         };
+        let table = &interns.types;
         let Some(lowering) =
             build_clone_helper_lowering(&name, table, interns, ty, nested_clone, policy, pod_flat)
         else {
@@ -2471,9 +2469,9 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
 /// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
 /// referenced by `referenced` that is not already present in `work_table`, checking
 /// `work_table.contains_key` directly so callers never have to clone all `work_table.keys()`.
-pub fn needed_enum_clone_lowerings_for_table(
+pub fn needed_enum_clone_lowerings_for_table<'a>(
     work_table: &BTreeMap<JsName, LinkItem>,
-    candidate_items: &[JsName],
+    candidate_items: impl IntoIterator<Item = &'a JsName>,
     referenced: &BTreeSet<JsName>,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
@@ -5257,5 +5255,144 @@ mod tests {
             jsast::stmt_to_string(&actual2[0].1.decl),
             jsast::stmt_to_string(&expected2[0].1.decl)
         );
+    }
+
+    #[test]
+    fn needed_enum_clone_lowerings_dedups_shared_interns_and_resolves_across_tables() {
+        use std::sync::Arc;
+
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
+        use crate::jir::summary::ItemSummary;
+
+        let u32_ty = TypeId(1);
+        let arr_ty = TypeId(2);
+        let enum_a = TypeId(50);
+        let enum_b = TypeId(51);
+
+        let mut interns_a = Interns::new();
+        interns_a.intern_type(mk_u32(u32_ty));
+        interns_a.intern_type(mk_arr(arr_ty, u32_ty, 4));
+        let desc_a = mk_int_tag_enum(
+            &mut interns_a,
+            enum_a,
+            50,
+            &[
+                ("A0", &[("x", arr_ty)]),
+                ("A1", &[("y", u32_ty)]),
+                ("A2", &[]),
+                ("A3", &[]),
+                ("A4", &[]),
+                ("A5", &[]),
+                ("A6", &[]),
+                ("A7", &[]),
+                ("A8", &[]),
+            ],
+        );
+        interns_a.intern_type(desc_a);
+        let shared_a = Arc::new(interns_a);
+
+        let mut interns_b = Interns::new();
+        interns_b.intern_type(mk_u32(u32_ty));
+        interns_b.intern_type(mk_arr(arr_ty, u32_ty, 4));
+        let desc_b = mk_int_tag_enum(
+            &mut interns_b,
+            enum_b,
+            51,
+            &[
+                ("B0", &[("a", enum_a)]),
+                ("B1", &[("x", arr_ty)]),
+                ("B2", &[]),
+                ("B3", &[]),
+                ("B4", &[]),
+                ("B5", &[]),
+                ("B6", &[]),
+                ("B7", &[]),
+                ("B8", &[]),
+            ],
+        );
+        interns_b.intern_type(desc_b);
+        let desc_a_in_b = mk_int_tag_enum(
+            &mut interns_b,
+            enum_a,
+            50,
+            &[
+                ("A0", &[("x", arr_ty)]),
+                ("A1", &[("y", u32_ty)]),
+                ("A2", &[]),
+                ("A3", &[]),
+                ("A4", &[]),
+                ("A5", &[]),
+                ("A6", &[]),
+                ("A7", &[]),
+                ("A8", &[]),
+            ],
+        );
+        interns_b.intern_type(desc_a_in_b);
+        let shared_b = Arc::new(interns_b);
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut candidates: Vec<JsName> = Vec::new();
+        for i in 0..16 {
+            let name = JsName::new(format!("app$fn_a_{i}$h1"));
+            let summary = ItemSummary::synthetic_available(name.clone(), None);
+            table.insert(
+                name.clone(),
+                LinkItem {
+                    name: name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: format!("app::fn_a_{i}"),
+                    crate_name: "app".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_summary_with_interns(summary, Arc::clone(&shared_a)),
+                },
+            );
+            candidates.push(name);
+        }
+        let fn_b = JsName::new("app$fn_b$h2".to_owned());
+        table.insert(
+            fn_b.clone(),
+            LinkItem {
+                name: fn_b.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "app::fn_b".to_owned(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_summary_with_interns(
+                    ItemSummary::synthetic_available(fn_b.clone(), None),
+                    shared_b,
+                ),
+            },
+        );
+        let extra = [fn_b];
+
+        let nc = crate::lower::NestedClone::default();
+        let helper_b = JsName::new(clone_helper_name(enum_b, nc, ClonePolicy::Speed));
+        let helper_a = JsName::new(clone_helper_name(enum_a, nc, ClonePolicy::Speed));
+        let referenced = BTreeSet::from([helper_b.clone()]);
+
+        let lowered = needed_enum_clone_lowerings_for_table(
+            &table,
+            candidates.iter().chain(extra.iter()),
+            &referenced,
+            None,
+        );
+        let names: BTreeSet<JsName> = lowered.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, BTreeSet::from([helper_b, helper_a]));
     }
 }

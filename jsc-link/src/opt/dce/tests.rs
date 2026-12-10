@@ -3703,6 +3703,7 @@ fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
         &tbl,
         &mut witnesses,
         &mut RoundCache::new(),
+        &mut super::DceScratch::default(),
     )));
     assert!(cfg.get_cached().is_none());
     assert_eq!(cfg.doms(&func).rpo.len(), 2);
@@ -4022,6 +4023,8 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
         &mut func,
         &types,
         &mut RoundCache::new(),
+        true,
+        &mut super::DceScratch::default(),
     ));
     let low_op = func.blocks[entry]
         .plain_ops
@@ -4916,7 +4919,8 @@ fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
     let mut func = finished(b);
     func.verify(&tbl).expect("initial IR verifies");
 
-    assert!(cleanup::remove_dead_ops(&mut func, None));
+    let mut scratch = super::DceScratch::default();
+    assert!(cleanup::remove_dead_ops(&mut func, None, &mut scratch).changed);
     cleanup::compact_values(&mut func);
     func.verify(&tbl).expect("swept IR verifies");
     assert_eq!(func.blocks[entry].plain_ops.len(), 1);
@@ -4926,5 +4930,5 @@ fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
     ));
     assert_eq!(func.values.len(), 1);
     // Second sweep is a clean no-op.
-    assert!(!cleanup::remove_dead_ops(&mut func, None));
+    assert!(!cleanup::remove_dead_ops(&mut func, None, &mut scratch).changed);
 }

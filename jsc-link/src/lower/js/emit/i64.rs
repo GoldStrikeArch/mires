@@ -700,6 +700,9 @@ impl<'a> JsCx<'a> {
     }
 
     pub(super) fn try_i64_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        if !self.has_i64_ops {
+            return Ok(None);
+        }
         if let OpKind::Drop {
             root: Root::Value(r),
             path,

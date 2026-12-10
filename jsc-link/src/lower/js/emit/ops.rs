@@ -18,21 +18,43 @@ use super::spill_name_of;
 impl<'a> JsCx<'a> {
     /// The statements one op becomes: nothing for an inlined value (its expression is cached), an
     /// assignment for a named one, the effect's statements otherwise.
+    #[cfg(test)]
     pub fn op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+        let mut out = Vec::new();
+        self.op_stmts_into(op, &mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the statements one op becomes directly into `out`, avoiding temporary single-element
+    /// `Vec<Stmt>` heap allocations on the common assignment and effect paths.
+    pub(super) fn op_stmts_into(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<()> {
         if let Some(stmts) = self.try_sentinel_or_virtual_op_stmts(op)? {
-            return Ok(stmts);
+            out.extend(stmts);
+            return Ok(());
         }
-        if let Some(stmts) = self.try_pair_array_op_stmts(op)? {
-            return Ok(stmts);
+        if !self.pair_arrays().arrays.is_empty() {
+            if let Some(stmts) = self.try_pair_array_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
         }
-        if let Some(stmts) = self.try_i64_op_stmts(op)? {
-            return Ok(stmts);
+        if self.has_i64_ops {
+            if let Some(stmts) = self.try_i64_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
         }
-        if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
-            return Ok(stmts);
+        if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
+            if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
         }
-        if let Some(stmts) = self.try_ptr_to_int_op_stmts(op)? {
-            return Ok(stmts);
+        if self.has_ptr_to_int_ops {
+            if let Some(stmts) = self.try_ptr_to_int_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
         }
         // A call, an intrinsic, a host operation and a drop are lowered as statements plus a
         // value (`call.rs`): whatever the lowering has to run before the result is bound.
@@ -44,15 +66,15 @@ impl<'a> JsCx<'a> {
                 | OpKind::Drop { .. }
         ) && !self.is_byte_view_intrinsic(op)
         {
-            return self.emit_call_like_op_stmts(op);
+            return self.emit_call_like_op_stmts_into(op, out);
         }
         match op.result {
-            Some(result) => self.emit_value_op_stmts(op, result),
-            None => self.effect_stmts(op),
+            Some(result) => self.emit_value_op_stmts_into(op, result, out),
+            None => self.effect_stmts_into(op, out),
         }
     }
 
-    fn emit_call_like_op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+    fn emit_call_like_op_stmts_into(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<()> {
         if let Some(result) = op.result.filter(|result| self.is_inline(*result)) {
             // Spelled at its one use site (`JsCx::expr_of`) — but the statements its lowering
             // needs have no position there, so they are emitted here, at the definition, and
@@ -69,9 +91,11 @@ impl<'a> JsCx<'a> {
                                 .unwrap_or(false);
                         let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
                         self.cache_expr(result, packed);
-                        return Ok(prelude);
+                        out.extend(prelude);
+                        return Ok(());
                     }
-                    return self.bind_i64_pair_result(result, prelude, pair);
+                    out.extend(self.bind_i64_pair_result(result, prelude, pair)?);
+                    return Ok(());
                 }
                 Lowered::Done(_) => {
                     return Err(decline(
@@ -81,20 +105,22 @@ impl<'a> JsCx<'a> {
                 }
             };
             if self.is_i64_pair_value(result) {
-                let mut out = prelude;
-                let value = super::super::i64_pair::materialize(self, &mut out, value);
+                let mut pair_prelude = prelude;
+                let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
                 let pair = super::super::i64_pair::unpack_bigint_exprs(value);
-                return self.bind_i64_pair_result(result, out, pair);
+                out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
+                return Ok(());
             }
             if virtual_tagged {
                 self.bind_tagged_expr(result, value);
-                return Ok(prelude);
+                out.extend(prelude);
+                return Ok(());
             }
             let repeated = self.reads_pointer_twice(result)?;
             if prelude.is_empty() && !repeated {
-                return Ok(Vec::new());
+                return Ok(());
             }
-            let mut out = prelude;
+            out.extend(prelude);
             let value = if repeated {
                 let (bind, name) = self.temp(value);
                 out.push(bind);
@@ -103,49 +129,57 @@ impl<'a> JsCx<'a> {
                 value
             };
             self.cache_expr(result, value);
-            return Ok(out);
+            return Ok(());
         }
-        self.call_stmts(op)
+        self.call_stmts_into(op, out)
     }
 
-    fn emit_value_op_stmts(&mut self, op: &Op, result: ValueId) -> Res<Vec<Stmt>> {
+    fn emit_value_op_stmts_into(
+        &mut self,
+        op: &Op,
+        result: ValueId,
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         let result_ty = self.ty_of(result)?;
-        if self.is_i64_pair_value(result) {
-            return self.emit_i64_value_op_stmts(op, result, result_ty);
+        if self.has_i64_values && self.is_i64_pair_value(result) {
+            out.extend(self.emit_i64_value_op_stmts(op, result, result_ty)?);
+            return Ok(());
         }
         // An inline value is spelled at its use site (`JsCx::expr_of`).
         if self.is_inline(result) {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        if let Some(stmts) = self.try_scalarize_soa_view(op, result)? {
-            return Ok(stmts);
+        if self.soa.is_some() {
+            if let Some(stmts) = self.try_scalarize_soa_view(op, result)? {
+                out.extend(stmts);
+                return Ok(());
+            }
         }
         let expr = self.op_expr(op, result)?;
         self.record_allocation_origin(result, &expr);
         // A zero-sized value reads as `undefined` everywhere (`expr_of`), so its assignment has
         // nothing to say; a call's effects still run.
-        if self.table.is_zst(self.ty_of(result)?)
+        if self.is_zst_value(result)
             && !matches!(
                 op.kind,
                 OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
             )
         {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let Some(name) = self.name_of(result) else {
             // A value nobody reads and the plan did not name: evaluated for its effects, which for
             // the ops of this module there are none of, but a call has.
-            return Ok(match &op.kind {
-                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
-                    vec![jsast::expr_stmt(expr)]
-                }
-                _ => Vec::new(),
-            });
+            if matches!(
+                op.kind,
+                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+            ) {
+                out.push(jsast::expr_stmt(expr));
+            }
+            return Ok(());
         };
-        Ok(vec![jsast::assign_stmt(
-            jsast::AssignTarget::ident(name),
-            expr,
-        )])
+        out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), expr));
+        Ok(())
     }
 
     pub(super) fn bind_scalar_result(
@@ -174,7 +208,7 @@ impl<'a> JsCx<'a> {
         // Every zero-sized value is `undefined` (`rvalue.rs:35-37`), whatever op produced it —
         // except a call, whose effects run either way, and a view, which describes a place even
         // when the SSA builder uses its zero-sized pointee type as a placeholder.
-        let zst = table.is_zst(result_ty)
+        let zst = self.is_zst_value(result)
             && !matches!(
                 op.kind,
                 OpKind::Call { .. }
@@ -473,80 +507,67 @@ impl<'a> JsCx<'a> {
         result_ty: TypeId,
     ) -> Res<Expr> {
         let table = self.table;
-        match self.special_value(base).cloned() {
-            Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
-                let resolved = self.resolve_virtual_sentinel(base);
-                let super::super::VirtualSentinelRep::Slot { val_var, .. } =
-                    self.virtual_sentinel(resolved).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Rvalue,
-                        "virtual sentinel discriminant read has no backing slot",
+        self.ensure_virtual_carriers();
+        if self.state.has_special_values() {
+            match self.state.special_value(base) {
+                Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                    let shape = vs.shape;
+                    let resolved = self.resolve_virtual_sentinel(base);
+                    let super::super::VirtualSentinelRep::Slot { val_var, .. } =
+                        self.virtual_sentinel(resolved).expect("checked").rep
+                    else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel discriminant read has no backing slot",
+                        ));
+                    };
+                    if self.plan.tag_values.contains(&result) {
+                        return Ok(jsast::id(val_var));
+                    }
+                    let Some(se) = self.sentinel_err_expr() else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel discriminant missing sentinel binding",
+                        ));
+                    };
+                    let discr_repr = table.int_repr(result_ty);
+                    return Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
+                        value::discriminant_literal(table, shape.ty, shape.err_variant, discr_repr),
+                        value::discriminant_literal(table, shape.ty, shape.ok_variant, discr_repr),
                     ));
-                };
-                if self.plan.tag_values.contains(&result) {
-                    return Ok(jsast::id(val_var));
                 }
-                let Some(se) = self.sentinel_err_expr() else {
-                    return Err(decline(
-                        OpClass::Rvalue,
-                        "virtual sentinel discriminant missing sentinel binding",
+                Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                    let shape_ty = vnp.shape.ty;
+                    let none_variant = vnp.shape.none_variant;
+                    let some_variant = vnp.shape.some_variant;
+                    let resolved = self.resolve_virtual_niche_product(base);
+                    let super::super::VirtualNicheProductRep::Slot { lane_vars } =
+                        self.virtual_niche_product(resolved).expect("checked").rep
+                    else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual niche product discriminant read has no backing slot",
+                        ));
+                    };
+                    if self.plan.tag_values.contains(&result) {
+                        return Ok(jsast::id(lane_vars[0].clone()));
+                    }
+                    let Some(se) = self.sentinel_err_expr() else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual niche product discriminant missing sentinel binding",
+                        ));
+                    };
+                    let discr_repr = table.int_repr(result_ty);
+                    return Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                        value::discriminant_literal(table, shape_ty, none_variant, discr_repr),
+                        value::discriminant_literal(table, shape_ty, some_variant, discr_repr),
                     ));
-                };
-                let discr_repr = table.int_repr(result_ty);
-                return Ok(jsast::cond(
-                    jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
-                    value::discriminant_literal(
-                        table,
-                        vs.shape.ty,
-                        vs.shape.err_variant,
-                        discr_repr,
-                    ),
-                    value::discriminant_literal(
-                        table,
-                        vs.shape.ty,
-                        vs.shape.ok_variant,
-                        discr_repr,
-                    ),
-                ));
-            }
-            Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
-                let resolved = self.resolve_virtual_niche_product(base);
-                let super::super::VirtualNicheProductRep::Slot { lane_vars } =
-                    self.virtual_niche_product(resolved).expect("checked").rep
-                else {
-                    return Err(decline(
-                        OpClass::Rvalue,
-                        "virtual niche product discriminant read has no backing slot",
-                    ));
-                };
-                if self.plan.tag_values.contains(&result) {
-                    return Ok(jsast::id(lane_vars[0].clone()));
                 }
-                let Some(se) = self.sentinel_err_expr() else {
-                    return Err(decline(
-                        OpClass::Rvalue,
-                        "virtual niche product discriminant missing sentinel binding",
-                    ));
-                };
-                let discr_repr = table.int_repr(result_ty);
-                return Ok(jsast::cond(
-                    jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
-                    value::discriminant_literal(
-                        table,
-                        vnp.shape.ty,
-                        vnp.shape.none_variant,
-                        discr_repr,
-                    ),
-                    value::discriminant_literal(
-                        table,
-                        vnp.shape.ty,
-                        vnp.shape.some_variant,
-                        discr_repr,
-                    ),
-                ));
+                _ => {}
             }
-            _ => {}
         }
         if let Some(info) = self.null_niche_i64_info(base) {
             let (lo, hi) = self.null_niche_pair_of(base)?;
@@ -583,17 +604,24 @@ impl<'a> JsCx<'a> {
         result: ValueId,
         result_ty: TypeId,
     ) -> Res<Expr> {
-        if let Some(&pair) = self.carried_pairs.get(&result) {
-            let (lhs, rhs) = (self.expr_of(l)?, self.expr_of(r)?);
-            return self.carried_pair_value(pair.carrier, bin, ty, lhs, rhs);
+        if !self.carried_pairs.is_empty() {
+            if let Some(&pair) = self.carried_pairs.get(&result) {
+                let (lhs, rhs) = (self.expr_of(l)?, self.expr_of(r)?);
+                return self.carried_pair_value(pair.carrier, bin, ty, lhs, rhs);
+            }
         }
-        if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
-            return self.emit_addr_diff_expr(info);
+        if !self.ptr_to_int().addr_diffs.is_empty() {
+            if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
+                return self.emit_addr_diff_expr(info);
+            }
         }
-        if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
-            return self.emit_addr_zero_eq_expr(info);
+        if !self.ptr_to_int().addr_zero_eqs.is_empty() {
+            if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
+                return self.emit_addr_zero_eq_expr(info);
+            }
         }
-        if matches!(bin, BinaryOp::BitAnd | BinaryOp::Rem)
+        if !self.ptr_to_int().align_masked_values.is_empty()
+            && matches!(bin, BinaryOp::BitAnd | BinaryOp::Rem)
             && self.table.int_repr(result_ty) == IntRepr::Number
         {
             if let Some((res_signed, res_bits)) = self.table.int_info(result_ty) {
@@ -707,27 +735,27 @@ impl<'a> JsCx<'a> {
         Ok(vec![jsast::assign_stmt(self.cell_target(cell)?, container)])
     }
 
-    /// The statements of an op with no result.
-    fn effect_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+    /// Appends the statements of an op with no result directly into `out`.
+    fn effect_stmts_into(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<()> {
         match &op.kind {
             OpKind::SetField {
                 base,
                 variant,
                 field,
                 v,
-            } => self.emit_set_field_stmts(*base, *variant, *field, *v),
+            } => out.extend(self.emit_set_field_stmts(*base, *variant, *field, *v)?),
             OpKind::SetDiscriminant { base, variant } => {
                 let base_ty = self.ty_of(*base)?;
                 let target = self.expr_of(*base)?;
-                self.set_discriminant(JsPlace::Var(target), base_ty, *variant)
+                out.extend(self.set_discriminant(JsPlace::Var(target), base_ty, *variant)?);
             }
             // The prelude declares the cell (`let x = []` when boxed); bringing it into existence
             // emits nothing at the alloc site. The allocs that make an aggregate's container are
             // handled in `payload` (`fresh_container`).
-            OpKind::CellAlloc(_) => Ok(Vec::new()),
+            OpKind::CellAlloc(_) => {}
             OpKind::CellStore { cell, v } => {
                 if self.is_dead_encode_utf8_scratch_cell(*cell) {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 let value = self.expr_of(*v)?;
                 // A boxed parameter cell is initialized in the prelude (`x = [x];`), so the
@@ -737,12 +765,13 @@ impl<'a> JsCx<'a> {
                     let cell_name = self.cell_name(*cell)?;
                     if self.is_formal_param_name(cell_name) {
                         if !self.cell_boxed(*cell) {
-                            return Ok(Vec::new());
+                            return Ok(());
                         }
-                        return Ok(vec![jsast::assign_stmt(
+                        out.push(jsast::assign_stmt(
                             jsast::AssignTarget::ident(cell_name),
                             jsast::array(vec![value]),
-                        )]);
+                        ));
+                        return Ok(());
                     }
                 }
                 let cell_target = self.cell_target(*cell)?;
@@ -751,33 +780,45 @@ impl<'a> JsCx<'a> {
                     let cell_expr = cell_target.to_expr();
                     let overwrite =
                         self.overwrite_indirect(cell_ty, cell_expr.clone(), value.clone())?;
-                    return Ok(vec![jsast::if_else(
+                    out.push(jsast::if_else(
                         jsast::binary(BinOp::StrictNe, cell_expr, jsast::undefined()),
                         overwrite,
                         vec![jsast::assign_stmt(cell_target, value)],
-                    )]);
+                    ));
+                    return Ok(());
                 }
-                Ok(vec![jsast::assign_stmt(cell_target, value)])
+                out.push(jsast::assign_stmt(cell_target, value));
             }
-            OpKind::StoreThrough { ptr: pointer, v } => self.emit_store_through_stmts(*pointer, *v),
+            OpKind::StoreThrough { ptr: pointer, v } => {
+                out.extend(self.emit_store_through_stmts(*pointer, *v)?);
+            }
             OpKind::Assert {
                 cond,
                 expected,
                 msg,
                 track_caller,
-            } => self.assert_stmts(*cond, *expected, msg, *track_caller),
+            } => {
+                let condition = self.expr_of(*cond)?;
+                let failed = if *expected {
+                    jsast::not(condition)
+                } else {
+                    condition
+                };
+                out.push(jsast::if_(failed, self.assert_failure(msg, *track_caller)?));
+            }
             OpKind::Zombie(message) => {
                 let message = self.interns.str(*message).unwrap_or("").to_owned();
-                Ok(vec![jsast::expr_stmt(self.zombie(message))])
+                out.push(jsast::expr_stmt(self.zombie(message)));
             }
-            OpKind::SpillWrite { index, v } => Ok(vec![jsast::assign_stmt(
+            OpKind::SpillWrite { index, v } => out.push(jsast::assign_stmt(
                 jsast::AssignTarget::ident(spill_name_of(self.spills(), index.get())),
                 self.expr_of(*v)?,
-            )]),
+            )),
             // A call, an intrinsic, a host operation and a drop never reach here: `op_stmts`
             // routes them through `call.rs` before it looks at the result.
-            _ => Err(decline(OpClass::Statement, "a value op carries no result")),
+            _ => return Err(decline(OpClass::Statement, "a value op carries no result")),
         }
+        Ok(())
     }
 
     /// The expression of a call-shaped op at a use site the plan inlined it into.
@@ -794,19 +835,21 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    /// The statements of a call-shaped op: what its lowering has to run, then the binding of its
-    /// result.
-    fn call_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
-        let (mut out, value) = match self.lower_call_like(op)? {
-            Lowered::Done(stmts) => return Ok(stmts),
+    /// Appends the statements of a call-shaped op directly into `out`.
+    fn call_stmts_into(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<()> {
+        let (prelude, value) = match self.lower_call_like(op)? {
+            Lowered::Done(stmts) => {
+                out.extend(stmts);
+                return Ok(());
+            }
             Lowered::Value(prelude, value) => (prelude, value),
             Lowered::Pair(prelude, pair) => {
                 let Some(result) = op.result else {
-                    let mut out = prelude;
+                    out.extend(prelude);
                     if !super::super::i64_pair::is_trivial(&pair.0) {
                         out.push(jsast::expr_stmt(pair.0));
                     }
-                    return Ok(out);
+                    return Ok(());
                 };
                 if self.is_bigint_native(result) {
                     let signed =
@@ -815,7 +858,8 @@ impl<'a> JsCx<'a> {
                     let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
                     (prelude, packed)
                 } else {
-                    return self.bind_i64_pair_result(result, prelude, pair);
+                    out.extend(self.bind_i64_pair_result(result, prelude, pair)?);
+                    return Ok(());
                 }
             }
             Lowered::Virtual(prelude, value) => {
@@ -826,24 +870,29 @@ impl<'a> JsCx<'a> {
                     ));
                 };
                 self.bind_tagged_expr(result, value);
-                return Ok(prelude);
+                out.extend(prelude);
+                return Ok(());
             }
         };
         if let Some(result) = op.result {
             if self.is_i64_pair_value(result) {
-                let value = super::super::i64_pair::materialize(self, &mut out, value);
+                let mut pair_prelude = prelude;
+                let value = super::super::i64_pair::materialize(self, &mut pair_prelude, value);
                 let pair = super::super::i64_pair::unpack_bigint_exprs(value);
-                return self.bind_i64_pair_result(result, out, pair);
+                out.extend(self.bind_i64_pair_result(result, pair_prelude, pair)?);
+                return Ok(());
             }
         }
+        out.extend(prelude);
         // A `Callee::Nop` call is nothing at all, and a zero-sized result is `undefined`
         // everywhere (`expr_of`), so neither is worth a statement of its own.
         if matches!(value, Expr::Undefined) {
-            return Ok(out);
+            return Ok(());
         }
         let mut named = None;
         if let Some(result) = op.result {
-            if !self.table.is_zst(self.ty_of(result)?) {
+            let _ = self.ty_of(result)?;
+            if !self.is_zst_value(result) {
                 named = self.name_of(result);
             }
         }
@@ -852,30 +901,7 @@ impl<'a> JsCx<'a> {
             // Evaluated for its effects, which a call has and nothing else reaching here does.
             None => out.push(jsast::expr_stmt(value)),
         }
-        Ok(out)
-    }
-
-    /// Lowers an `Assert` terminator to `if (!cond) { <panic> }`.
-    /// Optional overflow checks from crates compiled with `-Coverflow-checks=off` are already
-    /// dropped at JIR encode time (`backend/src/jir/encode/mir.rs`), so every `Assert` reaching
-    /// `jsc-link` is active and emitted faithfully.
-    fn assert_stmts(
-        &mut self,
-        cond: ValueId,
-        expected: bool,
-        msg: &RAssertMessage,
-        track_caller: CallerLocation,
-    ) -> Res<Vec<Stmt>> {
-        let condition = self.expr_of(cond)?;
-        let failed = if expected {
-            jsast::not(condition)
-        } else {
-            condition
-        };
-        Ok(vec![jsast::if_(
-            failed,
-            self.assert_failure(msg, track_caller)?,
-        )])
+        Ok(())
     }
 
     /// The body of the `if` guarded by an `Assert`.
@@ -984,7 +1010,10 @@ pub(crate) fn names_lang_fn(name: &str, lang_fn: &str) -> bool {
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    stem == lang_fn || stem.ends_with(&format!("${lang_fn}"))
+    stem == lang_fn
+        || stem
+            .strip_suffix(lang_fn)
+            .is_some_and(|prefix| prefix.ends_with('$'))
 }
 
 /// The lang item function name of an `AssertKind` (`AssertKind::panic_function`).

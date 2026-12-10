@@ -335,7 +335,7 @@ pub(crate) fn active_cache_dir(opts: &Opts) -> Option<PathBuf> {
 /// Unlike baseline (`dev`) builds, ThinLTO still executes its Stage 1 -> Stage 2 partitioned
 /// pipeline when this returns `None`, skipping only disk cache reads and writes.
 pub(crate) fn active_cache_dir_for_thin_lto(opts: &Opts) -> Option<PathBuf> {
-    if !opts.use_thin_lto() || disk_cache_bypassed(opts) {
+    if !crate::link::thin_lto_enabled(opts) || disk_cache_bypassed(opts) {
         return None;
     }
     configured_cache_dir(opts)
@@ -599,7 +599,7 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
 /// printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v4\0");
+    hasher.write(b"mires.partition.opts.v5\0");
     let link_tuple = (
         opts.link.comments,
         opts.link.source_map,
@@ -608,7 +608,7 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
         opts.link.profile,
         opts.link.boundary_checks,
         opts.link.optimizer,
-        opts.use_thin_lto(),
+        crate::link::thin_lto_enabled(opts),
         opts.use_fast_dev(),
         opts.is_esm(),
         opts.runtime_mode(),
@@ -827,7 +827,7 @@ pub(crate) fn compute_full_key(
     let mut hasher = Hasher128::new();
     match plan {
         GlobalPlan::Baseline(bp) => {
-            hasher.write(b"mires.partition.full.baseline.v1\0");
+            hasher.write(b"mires.partition.full.baseline.v2\0");
             hasher.write(&content_key.to_bytes());
             hasher.write(&[
                 u8::from(bp.fat_str),
@@ -835,7 +835,8 @@ pub(crate) fn compute_full_key(
                 u8::from(bp.bstr_bytes_enabled),
                 match bp.ecma_target {
                     EcmaTarget::Es2018 => 0,
-                    EcmaTarget::Latest => 1,
+                    EcmaTarget::Es2020 => 1,
+                    EcmaTarget::Latest => 2,
                 },
             ]);
             match &bp.bigint_prefix {
@@ -1550,7 +1551,7 @@ impl<'a> PartitionedSession<'a> {
     fn plan_stage1(mut self, runner: &dyn BaselineLowerer) -> Stage1Planned<'a> {
         let _scope = crate::profile::scope("partition.stage1");
         let opts_digest = compute_opts_hash(self.opts);
-        let bigint_names = if self.opts.link.ecma_target == EcmaTarget::Es2018 {
+        let bigint_names = if !self.opts.link.ecma_target.supports_bigint_literals() {
             BigIntNames::allocate(self.table, &[])
         } else {
             None
@@ -2989,6 +2990,8 @@ fn persist_clean_miss_partitions(
             declined_any: false,
             witnesses_recorded: 0,
             witnesses_failed: 0,
+            spills_used: 0,
+            uses_sentinel_err: false,
         };
         to_write.push((cached_part, meta));
     }
@@ -3529,8 +3532,8 @@ mod tests {
         let key_v2 = compute_content_key(&pid, &names, &table_v2, &opts, opts_digest, &no_std);
         assert_ne!(key_v1, key_v2);
 
-        // 2. Lowering-affecting option change invalidates `content_key`.
-        let mut opts_es2018 = opts;
+        // 2. Lowering-affecting option change invalidates `content_key` across all ECMA targets.
+        let mut opts_es2018 = opts.clone();
         opts_es2018.link.ecma_target = EcmaTarget::Es2018;
         let key_es2018 = compute_content_key(
             &pid,
@@ -3540,13 +3543,39 @@ mod tests {
             opts_hash(&opts_es2018),
             &no_std,
         );
+        let mut opts_es2020 = opts;
+        opts_es2020.link.ecma_target = EcmaTarget::Es2020;
+        let key_es2020 = compute_content_key(
+            &pid,
+            &names,
+            &table,
+            &opts_es2020,
+            opts_hash(&opts_es2020),
+            &no_std,
+        );
         assert_ne!(key_v1, key_es2018);
+        assert_ne!(key_v1, key_es2020);
+        assert_ne!(key_es2018, key_es2020);
 
-        // 3. `fat_str` / `track_panic_unwind` change invalidates `full_key`.
+        // 3. `fat_str` / `track_panic_unwind` / `ecma_target` change invalidates `full_key`.
         let plan_prim = GlobalPlan::Baseline(BaselinePlan {
             fat_str: false,
             track_panic_unwind: false,
             ecma_target: EcmaTarget::Latest,
+            bigint_prefix: None,
+            bstr_bytes_enabled: true,
+        });
+        let plan_es2020 = GlobalPlan::Baseline(BaselinePlan {
+            fat_str: false,
+            track_panic_unwind: false,
+            ecma_target: EcmaTarget::Es2020,
+            bigint_prefix: None,
+            bstr_bytes_enabled: true,
+        });
+        let plan_es2018 = GlobalPlan::Baseline(BaselinePlan {
+            fat_str: false,
+            track_panic_unwind: false,
+            ecma_target: EcmaTarget::Es2018,
             bigint_prefix: None,
             bstr_bytes_enabled: true,
         });
@@ -3565,8 +3594,13 @@ mod tests {
             bstr_bytes_enabled: true,
         });
         let full_prim = compute_full_key(key_v1, &plan_prim, None);
+        let full_es2020 = compute_full_key(key_v1, &plan_es2020, None);
+        let full_es2018 = compute_full_key(key_v1, &plan_es2018, None);
         let full_fat = compute_full_key(key_v1, &plan_fat, None);
         let full_unwind = compute_full_key(key_v1, &plan_unwind, None);
+        assert_ne!(full_prim, full_es2020);
+        assert_ne!(full_prim, full_es2018);
+        assert_ne!(full_es2020, full_es2018);
         assert_ne!(full_prim, full_fat);
         assert_ne!(full_prim, full_unwind);
         assert_ne!(full_fat, full_unwind);

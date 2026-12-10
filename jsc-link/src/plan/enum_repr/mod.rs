@@ -33,6 +33,7 @@
 
 mod analyze;
 mod apply;
+pub mod partition_facts;
 mod scan;
 
 #[cfg(test)]
@@ -45,16 +46,20 @@ use rcgjs_object::jir::semantic::{Body, TypeId};
 use rcgjs_object::jir::types::{SpecializedEnumRepr, TransparentField};
 
 use crate::analysis::type_escape::{
-    build_global_type_map, build_global_type_map_from_interns, visit_type_closure,
+    build_global_type_map, build_global_type_map_from_interns, visit_type_closure, TypeEscapeAudit,
+    TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::opts::Opts;
 use crate::plan::names::synthesized_static_item;
-use crate::plan::smi_fields::SmiScanState;
 
 use self::analyze::{select_enum_reprs, select_newtype_erasures};
 use self::apply::{apply_newtype_erasures_to_global, rewrite_shared_interns};
-use self::scan::EnumBoundaryScanner;
+use self::scan::{
+    apply_global_descriptor_pins, collect_table_map_entry_options,
+    exclude_boundary_host_hashmap_entry_options_from_facts, propagate_closure_seeds,
+    scan_items_chunk, RawScanOutput, ScanSharedCtx,
+};
 
 pub use self::apply::EnumUndoSnapshot;
 pub(crate) use self::scan::is_representation_opaque_runtime;
@@ -62,7 +67,7 @@ pub(crate) use self::scan::is_representation_opaque_runtime;
 /// Outcome of link-time enum representation specialization, single-non-ZST-field newtype erasure,
 /// deep-immutability analysis for `IntTag` enums, and signed-`Int32` Smi `u32` struct field
 /// analysis.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EnumReprPlan {
     pub decisions: BTreeMap<TypeId, SpecializedEnumRepr>,
     /// Internal single-non-ZST-field newtype structs (e.g. `Rc<T>`, `Arc<T>`, user newtypes)
@@ -209,14 +214,53 @@ pub fn specialize_table_with_undo(
 
     let mut global_types = build_global_type_map(table);
     let (audit, cast_pairs, mut smi_u32_fields) = {
-        let mut scanner =
-            EnumBoundaryScanner::new(table, offered, extra_excluded, &global_types, opts);
-        let mut smi = SmiScanState::default();
+        let ctx = ScanSharedCtx::new(table, offered, &global_types, opts);
         let live_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
-        scanner.scan_live_items(&live_set, &mut smi);
-        scanner.exclude_boundary_host_hashmap_entry_options();
-        let smi_u32_fields = smi.select(&global_types, &scanner.audit);
-        (scanner.audit, scanner.cast_pairs, smi_u32_fields)
+        let live_items: Vec<&LinkItem> = table
+            .values()
+            .filter(|item| live_set.contains(item.name.as_str()))
+            .collect();
+        let workers = crate::par::num_threads();
+        let mut merged = if live_items.len() > 256 && workers > 1 {
+            let n_chunks = (workers * 4).clamp(1, live_items.len());
+            let chunk_size = live_items.len().div_ceil(n_chunks).max(1);
+            let chunks: Vec<&[&LinkItem]> = live_items.chunks(chunk_size).collect();
+            let partials = crate::par::map(&chunks, |chunk| scan_items_chunk(&ctx, chunk));
+            let mut acc = RawScanOutput::default();
+            for partial in partials {
+                acc.merge(partial);
+            }
+            acc
+        } else {
+            scan_items_chunk(&ctx, &live_items)
+        };
+
+        let mut audit = TypeEscapeAudit::default();
+        for &ty in extra_excluded {
+            merged
+                .closure_seeds
+                .entry(ty)
+                .or_default()
+                .insert(TypeEscapeFlags::UNLOWERED_REF);
+        }
+        apply_global_descriptor_pins(&global_types, &mut audit);
+        for (ty, flags) in merged.direct_flags {
+            audit.mark_direct(ty, flags);
+        }
+        propagate_closure_seeds(
+            &global_types,
+            &merged.fn_sig_edges,
+            &merged.closure_seeds,
+            &mut audit,
+        );
+        let map_entry_options = collect_table_map_entry_options(table);
+        exclude_boundary_host_hashmap_entry_options_from_facts(
+            &global_types,
+            &map_entry_options,
+            &mut audit,
+        );
+        let smi_u32_fields = merged.smi.select(&global_types, &audit);
+        (audit, merged.cast_pairs, smi_u32_fields)
     };
 
     // Erase eligible single-non-ZST-field newtypes BEFORE enum niche selection so `Option<Wrap>`

@@ -32,7 +32,7 @@ use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
     TypeTable,
 };
-use rcgjs_object::opts::{EcmaTarget, Opts};
+use rcgjs_object::opts::Opts;
 
 use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
 use crate::lower::js::emit::names_lang_fn;
@@ -914,7 +914,7 @@ fn screen_type(
             TypeKind::Integer { width, .. } => match width {
                 IntWidth::W8 | IntWidth::W16 | IntWidth::W32 => {}
                 IntWidth::W64 => {
-                    if ecma_target == EcmaTarget::Es2018 {
+                    if !ecma_target.supports_bigint_literals() {
                         return None;
                     }
                 }
@@ -970,7 +970,8 @@ fn screen_type(
                     match repr {
                         EnumRepr::Number { width, .. } => {
                             if width == IntWidth::W128
-                                || (width == IntWidth::W64 && ecma_target == EcmaTarget::Es2018)
+                                || (width == IntWidth::W64
+                                    && !ecma_target.supports_bigint_literals())
                             {
                                 return None;
                             }

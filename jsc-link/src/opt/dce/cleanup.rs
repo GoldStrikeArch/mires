@@ -9,8 +9,7 @@ use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, TypeId};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
-use super::super::cfg::Cfg;
-use super::substitute;
+use super::{is_rematerializable_const_ty, reset_index_vec, substitute, DceScratch};
 
 fn is_deletable_value_op(kind: &OpKind, pure_call: Option<&dyn Fn(&RCallee) -> bool>) -> bool {
     match kind {
@@ -88,56 +87,49 @@ fn record_cell_counts(
     }
 }
 
-struct DeadWorklist {
-    block_offsets: IndexVec<RBlockId, usize>,
-    dead_mask: Vec<bool>,
-    block_has_dead: IndexVec<RBlockId, bool>,
-    queue: Vec<(RBlockId, usize)>,
-}
+#[derive(Clone, Copy)]
+pub(super) struct DefLoc(u64);
 
-impl DeadWorklist {
-    fn new(func: &Func) -> Option<Self> {
-        let n_blocks = func.blocks.len();
-        let mut block_offsets: IndexVec<RBlockId, usize> = IndexVec::with_capacity(n_blocks);
-        let mut total_plain_ops = 0usize;
-        for block in &func.blocks {
-            block_offsets.push(total_plain_ops);
-            total_plain_ops += block.plain_ops.len();
-        }
-        if total_plain_ops == 0 {
-            return None;
-        }
-        Some(Self {
-            block_offsets,
-            dead_mask: vec![false; total_plain_ops],
-            block_has_dead: IndexVec::from_elem(false, n_blocks),
-            queue: Vec::new(),
-        })
+impl DefLoc {
+    const NONE: Self = Self(u64::MAX);
+
+    #[inline]
+    fn from_pair(block: RBlockId, idx: usize) -> Option<Self> {
+        let idx = u32::try_from(idx).ok()?;
+        let packed = (u64::from(block.0) << 32) | u64::from(idx);
+        (packed != u64::MAX).then_some(Self(packed))
     }
 
     #[inline]
-    fn push(&mut self, b_id: RBlockId, op_idx: usize) {
-        let flat = self.block_offsets[b_id] + op_idx;
-        if !self.dead_mask[flat] {
-            self.dead_mask[flat] = true;
-            self.block_has_dead[b_id] = true;
-            self.queue.push((b_id, op_idx));
-        }
+    fn get(self) -> Option<(RBlockId, usize)> {
+        (self.0 != u64::MAX).then_some((RBlockId((self.0 >> 32) as u32), (self.0 as u32) as usize))
     }
 
-    fn sweep_blocks(&self, func: &mut Func) {
-        for (b_id, block) in func.blocks.iter_enumerated_mut() {
-            if !self.block_has_dead[b_id] {
-                continue;
-            }
-            let base = self.block_offsets[b_id];
-            let mut idx = 0usize;
-            block.plain_ops.retain(|_| {
-                let keep = !self.dead_mask[base + idx];
-                idx += 1;
-                keep
-            });
-        }
+    #[inline]
+    const fn is_some(self) -> bool {
+        self.0 != u64::MAX
+    }
+}
+
+pub(super) struct DeadOpsOutcome {
+    pub(super) changed: bool,
+    pub(super) all_values_alive: bool,
+}
+
+#[inline]
+fn push_dead(
+    b_id: RBlockId,
+    op_idx: usize,
+    block_offsets: &IndexVec<RBlockId, usize>,
+    dead_mask: &mut [bool],
+    block_has_dead: &mut IndexVec<RBlockId, bool>,
+    queue: &mut Vec<(RBlockId, usize)>,
+) {
+    let flat = block_offsets[b_id] + op_idx;
+    if !dead_mask[flat] {
+        dead_mask[flat] = true;
+        block_has_dead[b_id] = true;
+        queue.push((b_id, op_idx));
     }
 }
 
@@ -148,36 +140,73 @@ impl DeadWorklist {
 /// swept in one linear pass. When `pure_call` is provided, a `Call` with an unused result
 /// (normally `Effect` to [`op_purity`]) is also deleted if the effects-summary oracle vouches that
 /// its callee neither writes nor observes state.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fused use/cell-count scan and backward worklist sweep sharing scratch buffers"
+)]
 pub(super) fn remove_dead_ops(
     func: &mut Func,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,
-) -> bool {
-    let Some(mut work) = DeadWorklist::new(func) else {
-        return false;
-    };
-
+    scratch: &mut DceScratch,
+) -> DeadOpsOutcome {
     let n_values = func.values.len();
     let n_cells = func.cells.len();
-    let mut val_uses: IndexVec<ValueId, u32> = IndexVec::from_elem(0, n_values);
-    let mut deletable_def: IndexVec<ValueId, Option<(RBlockId, usize)>> =
-        IndexVec::from_elem(None, n_values);
-    let mut cell_used: IndexVec<CellId, u32> = IndexVec::from_elem(0, n_cells);
-    let mut cell_observed: IndexVec<CellId, u32> = IndexVec::from_elem(0, n_cells);
-    let mut cell_stores: IndexVec<CellId, Vec<(RBlockId, usize)>> =
-        IndexVec::from_elem(Vec::new(), n_cells);
-    let mut cell_allocs: IndexVec<CellId, Vec<(RBlockId, usize)>> =
-        IndexVec::from_elem(Vec::new(), n_cells);
+    let has_cells = n_cells > 0;
+
+    reset_index_vec(&mut scratch.val_uses, n_values, 0);
+    reset_index_vec(&mut scratch.deletable_def, n_values, DefLoc::NONE);
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
+    scratch.initial_dead.clear();
+
+    if has_cells {
+        reset_index_vec(&mut scratch.cell_used, n_cells, 0);
+        reset_index_vec(&mut scratch.cell_observed, n_cells, 0);
+        reset_index_vec(&mut scratch.cell_store_head, n_cells, u32::MAX);
+        reset_index_vec(&mut scratch.cell_alloc_head, n_cells, u32::MAX);
+        scratch.cell_store_nodes.clear();
+        scratch.cell_alloc_nodes.clear();
+    }
+
+    let val_uses = &mut scratch.val_uses;
+    let deletable_def = &mut scratch.deletable_def;
+    let def_seen = &mut scratch.val_flags;
+    let cell_used = &mut scratch.cell_used;
+    let cell_observed = &mut scratch.cell_observed;
+    let cell_store_head = &mut scratch.cell_store_head;
+    let cell_alloc_head = &mut scratch.cell_alloc_head;
+    let cell_store_nodes = &mut scratch.cell_store_nodes;
+    let cell_alloc_nodes = &mut scratch.cell_alloc_nodes;
+    let initial_dead = &mut scratch.initial_dead;
+
+    let mut seen_defs = 0usize;
+    let mut total_plain_ops = 0usize;
 
     for (block_id, block) in func.blocks.iter_enumerated() {
+        for &param in &block.params {
+            if let Some(slot) = def_seen.get_mut(param) {
+                if *slot == 0 {
+                    *slot = 1;
+                    seen_defs += 1;
+                }
+            }
+        }
         // The embedded Invoke op and its terminator form one exception boundary, even when a
         // purity oracle says the call has no ordinary effects and its result is otherwise dead.
         if let Some(invoke_op) = block.invoke_op() {
             if let Some(result) = invoke_op.result {
+                if let Some(slot) = def_seen.get_mut(result) {
+                    if *slot == 0 {
+                        *slot = 1;
+                        seen_defs += 1;
+                    }
+                }
                 if let Some(slot) = val_uses.get_mut(result) {
                     *slot += 1;
                 }
             }
-            record_cell_counts(&invoke_op.kind, &mut cell_used, &mut cell_observed);
+            if has_cells {
+                record_cell_counts(&invoke_op.kind, cell_used, cell_observed);
+            }
             invoke_op.kind.for_each_use(|v| {
                 if let Some(slot) = val_uses.get_mut(v) {
                     *slot += 1;
@@ -189,8 +218,11 @@ pub(super) fn remove_dead_ops(
                 *slot += 1;
             }
         });
+        total_plain_ops += block.plain_ops.len();
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
-            record_cell_counts(&op.kind, &mut cell_used, &mut cell_observed);
+            if has_cells {
+                record_cell_counts(&op.kind, cell_used, cell_observed);
+            }
             op.kind.for_each_use(|v| {
                 if let Some(slot) = val_uses.get_mut(v) {
                     *slot += 1;
@@ -198,111 +230,219 @@ pub(super) fn remove_dead_ops(
             });
             match op.result {
                 Some(result) => {
+                    if let Some(slot) = def_seen.get_mut(result) {
+                        if *slot == 0 {
+                            *slot = 1;
+                            seen_defs += 1;
+                        }
+                    }
                     if is_deletable_value_op(&op.kind, pure_call) {
-                        if let Some(slot) = deletable_def.get_mut(result) {
-                            *slot = Some((block_id, op_idx));
+                        if let (Some(slot), Some(loc)) = (
+                            deletable_def.get_mut(result),
+                            DefLoc::from_pair(block_id, op_idx),
+                        ) {
+                            *slot = loc;
                         }
                     }
                 }
                 None => match &op.kind {
-                    OpKind::CellAlloc(cell) => {
-                        if let Some(list) = cell_allocs.get_mut(*cell) {
-                            list.push((block_id, op_idx));
+                    OpKind::CellAlloc(cell) if has_cells => {
+                        if let (Some(head), Ok(oi)) =
+                            (cell_alloc_head.get_mut(*cell), u32::try_from(op_idx))
+                        {
+                            let node_idx = cell_alloc_nodes.len() as u32;
+                            cell_alloc_nodes.push((block_id, oi, *head));
+                            *head = node_idx;
                         }
                     }
-                    OpKind::CellStore { cell, .. } => {
-                        if let Some(list) = cell_stores.get_mut(*cell) {
-                            list.push((block_id, op_idx));
+                    OpKind::CellStore { cell, .. } if has_cells => {
+                        if let (Some(head), Ok(oi)) =
+                            (cell_store_head.get_mut(*cell), u32::try_from(op_idx))
+                        {
+                            let node_idx = cell_store_nodes.len() as u32;
+                            cell_store_nodes.push((block_id, oi, *head));
+                            *head = node_idx;
                         }
                     }
-                    kind if is_dead_nop_call(kind) => work.push(block_id, op_idx),
+                    kind if is_dead_nop_call(kind) => initial_dead.push((block_id, op_idx)),
                     _ => {}
                 },
             }
         }
     }
 
-    for (v, def) in deletable_def.iter_enumerated() {
-        if let Some((b_id, op_idx)) = *def {
-            if val_uses[v] == 0 {
-                work.push(b_id, op_idx);
+    for (&uses, &def) in val_uses.as_slice().iter().zip(deletable_def.as_slice()) {
+        if uses == 0 {
+            if let Some((b_id, op_idx)) = def.get() {
+                initial_dead.push((b_id, op_idx));
             }
         }
     }
-    for (cell, stores) in cell_stores.iter_enumerated() {
-        if cell_observed[cell] == 0 {
-            for &(b_id, op_idx) in stores {
-                work.push(b_id, op_idx);
+    if has_cells {
+        for (cell, &head) in cell_store_head.iter_enumerated() {
+            if head != u32::MAX && cell_observed[cell] == 0 {
+                let mut cur = head;
+                while cur != u32::MAX {
+                    let (sb, soi, next) = cell_store_nodes[cur as usize];
+                    initial_dead.push((sb, soi as usize));
+                    cur = next;
+                }
             }
         }
-    }
-    for (cell, allocs) in cell_allocs.iter_enumerated() {
-        if cell_used[cell] == 0 {
-            for &(b_id, op_idx) in allocs {
-                work.push(b_id, op_idx);
+        for (cell, &head) in cell_alloc_head.iter_enumerated() {
+            if head != u32::MAX && cell_used[cell] == 0 {
+                let mut cur = head;
+                while cur != u32::MAX {
+                    let (ab, aoi, next) = cell_alloc_nodes[cur as usize];
+                    initial_dead.push((ab, aoi as usize));
+                    cur = next;
+                }
             }
         }
     }
 
-    if work.queue.is_empty() {
-        return false;
+    if initial_dead.is_empty() {
+        return DeadOpsOutcome {
+            changed: false,
+            all_values_alive: seen_defs == n_values,
+        };
     }
 
-    while let Some((b_id, op_idx)) = work.queue.pop() {
+    let n_blocks = func.blocks.len();
+    let block_offsets = &mut scratch.dead_block_offsets;
+    block_offsets.clear();
+    block_offsets.reserve(n_blocks);
+    let mut offset = 0usize;
+    for block in &func.blocks {
+        block_offsets.push(offset);
+        offset += block.plain_ops.len();
+    }
+    let dead_mask = &mut scratch.dead_mask;
+    dead_mask.clear();
+    dead_mask.resize(total_plain_ops, false);
+    let block_has_dead = &mut scratch.block_has_dead;
+    reset_index_vec(block_has_dead, n_blocks, false);
+    let queue = &mut scratch.dead_queue;
+    queue.clear();
+    for &(b_id, op_idx) in initial_dead.iter() {
+        push_dead(
+            b_id,
+            op_idx,
+            block_offsets,
+            dead_mask,
+            block_has_dead,
+            queue,
+        );
+    }
+
+    while let Some((b_id, op_idx)) = queue.pop() {
         let op = &func.blocks[b_id].plain_ops[op_idx];
         op.kind.for_each_use(|v| {
             if let Some(count) = val_uses.get_mut(v) {
                 *count -= 1;
                 if *count == 0 {
-                    if let Some((def_b, def_oi)) = deletable_def[v] {
-                        work.push(def_b, def_oi);
+                    if let Some((def_b, def_oi)) = deletable_def[v].get() {
+                        push_dead(
+                            def_b,
+                            def_oi,
+                            block_offsets,
+                            dead_mask,
+                            block_has_dead,
+                            queue,
+                        );
                     }
                 }
             }
         });
-        match &op.kind {
-            OpKind::CellLoad(cell)
-            | OpKind::BorrowView {
-                root: Root::Cell(cell),
-                ..
-            }
-            | OpKind::RawView {
-                root: Root::Cell(cell),
-                ..
-            } => {
-                if let Some(obs) = cell_observed.get_mut(*cell) {
-                    *obs -= 1;
-                    if *obs == 0 {
-                        for &(sb, soi) in &cell_stores[*cell] {
-                            work.push(sb, soi);
+        if has_cells {
+            match &op.kind {
+                OpKind::CellLoad(cell)
+                | OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    if let Some(obs) = cell_observed.get_mut(*cell) {
+                        *obs -= 1;
+                        if *obs == 0 {
+                            let mut cur = cell_store_head[*cell];
+                            while cur != u32::MAX {
+                                let (sb, soi, next) = cell_store_nodes[cur as usize];
+                                push_dead(
+                                    sb,
+                                    soi as usize,
+                                    block_offsets,
+                                    dead_mask,
+                                    block_has_dead,
+                                    queue,
+                                );
+                                cur = next;
+                            }
+                        }
+                    }
+                    if let Some(used) = cell_used.get_mut(*cell) {
+                        *used -= 1;
+                        if *used == 0 {
+                            let mut cur = cell_alloc_head[*cell];
+                            while cur != u32::MAX {
+                                let (ab, aoi, next) = cell_alloc_nodes[cur as usize];
+                                push_dead(
+                                    ab,
+                                    aoi as usize,
+                                    block_offsets,
+                                    dead_mask,
+                                    block_has_dead,
+                                    queue,
+                                );
+                                cur = next;
+                            }
                         }
                     }
                 }
-                if let Some(used) = cell_used.get_mut(*cell) {
-                    *used -= 1;
-                    if *used == 0 {
-                        for &(ab, aoi) in &cell_allocs[*cell] {
-                            work.push(ab, aoi);
+                OpKind::CellStore { cell, .. } => {
+                    if let Some(used) = cell_used.get_mut(*cell) {
+                        *used -= 1;
+                        if *used == 0 {
+                            let mut cur = cell_alloc_head[*cell];
+                            while cur != u32::MAX {
+                                let (ab, aoi, next) = cell_alloc_nodes[cur as usize];
+                                push_dead(
+                                    ab,
+                                    aoi as usize,
+                                    block_offsets,
+                                    dead_mask,
+                                    block_has_dead,
+                                    queue,
+                                );
+                                cur = next;
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            OpKind::CellStore { cell, .. } => {
-                if let Some(used) = cell_used.get_mut(*cell) {
-                    *used -= 1;
-                    if *used == 0 {
-                        for &(ab, aoi) in &cell_allocs[*cell] {
-                            work.push(ab, aoi);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
-    work.sweep_blocks(func);
-    true
+    for (b_id, block) in func.blocks.iter_enumerated_mut() {
+        if !block_has_dead[b_id] {
+            continue;
+        }
+        let base = block_offsets[b_id];
+        let mut idx = 0usize;
+        block.plain_ops.retain(|_| {
+            let keep = !dead_mask[base + idx];
+            idx += 1;
+            keep
+        });
+    }
+    DeadOpsOutcome {
+        changed: true,
+        all_values_alive: false,
+    }
 }
 
 /// What a trivial parameter is replaced by.
@@ -320,37 +460,87 @@ type TrivialParamCandidates = (
     Vec<(RBlockId, usize, ValueId, Replacement)>,
 );
 
+const FLAG_LEAF: u8 = 1 << 0;
+const FLAG_IS_VIEW: u8 = 1 << 1;
+const FLAG_MOVED: u8 = 1 << 2;
+const FLAG_MUTATED: u8 = 1 << 3;
+const FLAG_LIVE_PARAM: u8 = 1 << 4;
+
 /// Collects dead non-entry block parameters and trivial replacement candidates in one analysis pass.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass fused edge/use/mutation/constant scan and parameter-liveness analysis sharing scratch buffers"
+)]
 fn collect_trivial_param_candidates(
     func: &Func,
     table: &TypeTable,
     constant_merge: bool,
+    scratch: &mut DceScratch,
 ) -> TrivialParamCandidates {
     let n_values = func.values.len();
-    // Incoming edge arguments per block, in (predecessor, edge) order. Only the values matter.
-    let incoming: IndexVec<RBlockId, Vec<&[ValueId]>> = IndexVec::from(Cfg::incoming_args(func));
+    let n_blocks = func.blocks.len();
 
-    // How many places name each value, and whether a value is a parameter or a constant. Both
-    // decide whether the replacement below is worth making; see `stays_named`. `constants` is
-    // what lets two different `Const` ops count as one incoming value — restricted to direct,
-    // non-cloned (or ZST) constants so mutable indirect aggregates are never rematerialized.
-    let mut uses: IndexVec<ValueId, usize> = IndexVec::from_elem(0, n_values);
-    let mut leaf: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut is_view: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut mutated: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut constants: IndexVec<ValueId, Option<&ConstTree>> = IndexVec::from_elem(None, n_values);
-    for block in &func.blocks {
-        for &param in &block.params {
-            leaf[param] = true;
+    // Only collect incoming edge slices for non-entry blocks that actually have parameters, using
+    // a flat intrusive list in `scratch` instead of per-block `Vec`s.
+    reset_index_vec(&mut scratch.block_slots, n_blocks, u32::MAX);
+    scratch.param_blocks.clear();
+    reset_index_vec(&mut scratch.val_uses, n_values, 0);
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
+    reset_index_vec(&mut scratch.deletable_def, n_values, DefLoc::NONE);
+    scratch.work_vals.clear();
+    if constant_merge {
+        reset_index_vec(&mut scratch.const_def_loc, n_values, DefLoc::NONE);
+    }
+
+    let param_block_slot = &mut scratch.block_slots;
+    let param_blocks = &mut scratch.param_blocks;
+    let uses = &mut scratch.val_uses;
+    let flags = &mut scratch.val_flags;
+    let param_of = &mut scratch.deletable_def;
+    let work = &mut scratch.work_vals;
+    let const_def_loc = &mut scratch.const_def_loc;
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id.0 != 0 && !block.params.is_empty() {
+            let slot = param_blocks.len() as u32;
+            param_blocks.push(block_id);
+            param_block_slot[block_id] = slot;
         }
-        for op in block.all_ops() {
+        for (pos, &param) in block.params.iter().enumerate() {
+            flags[param] |= FLAG_LEAF;
+            if block_id.0 != 0 {
+                if let Some(loc) = DefLoc::from_pair(block_id, pos) {
+                    param_of[param] = loc;
+                }
+            }
+        }
+    }
+
+    let edge_head = &mut scratch.edge_head;
+    edge_head.clear();
+    edge_head.resize(param_blocks.len(), u32::MAX);
+    let edge_next = &mut scratch.edge_next;
+    edge_next.clear();
+    let mut edge_slices: Vec<&[ValueId]> = Vec::new();
+
+    let mark_live = |v: ValueId,
+                     param_of: &IndexVec<ValueId, DefLoc>,
+                     flags: &mut IndexVec<ValueId, u8>,
+                     work: &mut Vec<ValueId>| {
+        if param_of.get(v).is_some_and(|loc| loc.is_some()) && (flags[v] & FLAG_LIVE_PARAM) == 0 {
+            flags[v] |= FLAG_LIVE_PARAM;
+            work.push(v);
+        }
+    };
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
             if let Some(m) = op.kind.moved() {
-                moved[m] = true;
+                flags[m] |= FLAG_MOVED;
             }
             match &op.kind {
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    mutated[*base] = true;
+                    flags[*base] |= FLAG_MUTATED;
                 }
                 OpKind::BorrowView {
                     root: Root::Value(v),
@@ -362,99 +552,129 @@ fn collect_trivial_param_candidates(
                     path,
                     ..
                 } if !matches!(path.first(), Some(Proj::Deref)) => {
-                    mutated[*v] = true;
+                    flags[*v] |= FLAG_MUTATED;
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     glue,
                     ..
                 } if !matches!(glue, DropGlue::None) => {
-                    mutated[*v] = true;
+                    flags[*v] |= FLAG_MUTATED;
                 }
                 _ => {}
             }
             if let Some(result) = op.result {
                 match &op.kind {
-                    OpKind::Const(tree) => {
-                        leaf[result] = true;
-                        let ty = func.values[result].ty;
-                        if table.is_zst(ty) || (!table.is_indirect(ty) && !table.needs_clone(ty)) {
-                            constants[result] = Some(tree);
+                    OpKind::Const(_) => {
+                        flags[result] |= FLAG_LEAF;
+                        if constant_merge {
+                            if let Some(loc) = DefLoc::from_pair(block_id, op_idx) {
+                                const_def_loc[result] = loc;
+                            }
                         }
                     }
                     OpKind::BorrowView { .. } | OpKind::RawView { .. } => {
-                        is_view[result] = true;
+                        flags[result] |= FLAG_IS_VIEW;
                     }
                     _ => {}
                 }
             }
-            op.kind.for_each_use(|v| uses[v] += 1);
+            op.kind.for_each_use(|v| {
+                uses[v] = uses[v].saturating_add(1);
+                mark_live(v, param_of, flags, work);
+            });
         }
-        block.term.for_each_use(|v| uses[v] += 1);
-    }
-
-    // Backward liveness over non-entry block parameters: any parameter with no use in an op or
-    // non-edge terminator (Return/Throw/Switch.scrut) — including a mutually recursive cycle of
-    // dead loop parameters — needs no replacement at all. Dropping all dead parameters together
-    // frees the value chains that fed them for `remove_dead_ops`.
-    let mut param_of: IndexVec<ValueId, Option<(RBlockId, usize)>> =
-        IndexVec::from_elem(None, n_values);
-    for (block_id, block) in func.blocks.iter_enumerated().skip(1) {
-        for (pos, &param) in block.params.iter().enumerate() {
-            param_of[param] = Some((block_id, pos));
-        }
-    }
-    let mut live_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
-    let mut work: Vec<ValueId> = Vec::new();
-    let mark_live =
-        |v: ValueId, live_param: &mut IndexVec<ValueId, bool>, work: &mut Vec<ValueId>| {
-            if param_of.get(v).copied().flatten().is_some() && !live_param[v] {
-                live_param[v] = true;
-                work.push(v);
+        if let Some(invoke_op) = block.invoke_op() {
+            if let Some(m) = invoke_op.kind.moved() {
+                flags[m] |= FLAG_MOVED;
             }
-        };
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            op.kind
-                .for_each_use(|v| mark_live(v, &mut live_param, &mut work));
+            if let OpKind::Drop {
+                root: Root::Value(v),
+                glue,
+                ..
+            } = &invoke_op.kind
+            {
+                if !matches!(glue, DropGlue::None) {
+                    flags[*v] |= FLAG_MUTATED;
+                }
+            }
+            invoke_op.kind.for_each_use(|v| {
+                uses[v] = uses[v].saturating_add(1);
+                mark_live(v, param_of, flags, work);
+            });
+        }
+        for (target, args) in block.term.edges() {
+            if let Some(&slot) = param_block_slot.get(target) {
+                if slot != u32::MAX {
+                    let edge_idx = edge_slices.len() as u32;
+                    edge_slices.push(args);
+                    edge_next.push(edge_head[slot as usize]);
+                    edge_head[slot as usize] = edge_idx;
+                }
+            }
+            for &v in args {
+                uses[v] = uses[v].saturating_add(1);
+            }
         }
         match &block.term {
-            RTerm::Switch { scrut, .. } => mark_live(*scrut, &mut live_param, &mut work),
+            RTerm::Switch { scrut, .. } => {
+                uses[*scrut] = uses[*scrut].saturating_add(1);
+                mark_live(*scrut, param_of, flags, work);
+            }
             RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
-                mark_live(*v, &mut live_param, &mut work);
+                uses[*v] = uses[*v].saturating_add(1);
+                mark_live(*v, param_of, flags, work);
             }
             _ => {}
         }
     }
+
     while let Some(v) = work.pop() {
-        let Some((block_id, pos)) = param_of[v] else {
+        let Some((block_id, pos)) = param_of[v].get() else {
             continue;
         };
-        for args in &incoming[block_id] {
-            if let Some(&arg) = args.get(pos) {
-                mark_live(arg, &mut live_param, &mut work);
+        let slot = param_block_slot[block_id];
+        if slot == u32::MAX {
+            continue;
+        }
+        let mut cur = edge_head[slot as usize];
+        while cur != u32::MAX {
+            if let Some(&arg) = edge_slices[cur as usize].get(pos) {
+                mark_live(arg, param_of, flags, work);
             }
+            cur = edge_next[cur as usize];
         }
     }
     let mut dead_params: Vec<(RBlockId, usize)> = Vec::new();
 
     // Every parameter that could go, and what would replace it.
     let mut candidates: Vec<(RBlockId, usize, ValueId, Replacement)> = Vec::new();
-    for (block_id, block) in func.blocks.iter_enumerated().skip(1) {
+    let const_tree_of = |v: ValueId| -> Option<&ConstTree> {
+        let (b, oi) = const_def_loc.get(v)?.get()?;
+        match &func.blocks[b].plain_ops[oi].kind {
+            OpKind::Const(tree) => Some(tree),
+            _ => None,
+        }
+    };
+    for (slot_idx, &block_id) in param_blocks.iter().enumerate() {
+        let block = &func.blocks[block_id];
+        let head = edge_head[slot_idx];
         for (position, &param) in block.params.iter().enumerate() {
-            if !live_param[param] {
+            if (flags[param] & FLAG_LIVE_PARAM) == 0 {
                 dead_params.push((block_id, position));
                 continue;
             }
-            if incoming[block_id].is_empty() {
+            if head == u32::MAX {
                 continue;
             }
-            // The incoming values other than the parameter itself, one per edge.
-            let mut passed = Vec::with_capacity(incoming[block_id].len());
+            let mut first: Option<ValueId> = None;
+            let mut all_same = true;
+            let mut passed_len = 0usize;
             let mut complete = true;
             let mut has_self_edge = false;
-            for args in &incoming[block_id] {
-                match args.get(position) {
+            let mut cur = head;
+            while cur != u32::MAX {
+                match edge_slices[cur as usize].get(position) {
                     None => {
                         complete = false;
                         break;
@@ -462,49 +682,65 @@ fn collect_trivial_param_candidates(
                     Some(&arg) if arg == param => {
                         has_self_edge = true;
                     }
-                    Some(&arg) => passed.push(arg),
+                    Some(&arg) => {
+                        passed_len += 1;
+                        match first {
+                            None => first = Some(arg),
+                            Some(f) if f == arg => {}
+                            Some(_) => all_same = false,
+                        }
+                    }
                 }
+                cur = edge_next[cur as usize];
             }
-            let (true, Some(&first)) = (complete, passed.first()) else {
+            let (true, Some(first)) = (complete, first) else {
                 continue;
             };
-            if passed.iter().all(|&arg| arg == first) {
-                if !moved[first]
-                    && !moved[param]
-                    && (stays_named(&uses, &leaf, first, passed.len())
-                        || (passed.len() == 1 && uses[first] == 1 && is_view[first]))
+            if all_same {
+                if (flags[first] & FLAG_MOVED) == 0
+                    && (flags[param] & FLAG_MOVED) == 0
+                    && (stays_named(uses, flags, first, passed_len)
+                        || (passed_len == 1
+                            && uses[first] == 1
+                            && (flags[first] & FLAG_IS_VIEW) != 0))
                 {
                     candidates.push((block_id, position, param, Replacement::Value(first)));
                 }
-            } else if let (true, Some(tree)) =
-                (constant_merge, constants.get(first).copied().flatten())
-            {
-                let ty = func.values[first].ty;
-                let allocates_identity = matches!(
-                    tree,
-                    ConstTree::Reference(_) | ConstTree::Slice(_) | ConstTree::Dyn { .. }
-                );
-                let equal_constants = !mutated[param]
-                    && !(has_self_edge && allocates_identity)
-                    && passed.iter().all(|&arg| {
-                        func.values[arg].ty == ty
-                            && !mutated[arg]
-                            && constants
-                                .get(arg)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|other| other == tree)
-                    });
-                if equal_constants
-                    && func.values[param].ty == ty
-                    && func.values[param].carrier == Carrier::Baseline
-                {
-                    candidates.push((
-                        block_id,
-                        position,
-                        param,
-                        Replacement::Constant(tree.clone(), ty),
-                    ));
+            } else if constant_merge {
+                if let Some(tree) = const_tree_of(first) {
+                    let ty = func.values[first].ty;
+                    let allocates_identity = matches!(
+                        tree,
+                        ConstTree::Reference(_) | ConstTree::Slice(_) | ConstTree::Dyn { .. }
+                    );
+                    let mut equal_constants = (flags[param] & FLAG_MUTATED) == 0
+                        && !(has_self_edge && allocates_identity)
+                        && func.values[param].ty == ty
+                        && func.values[param].carrier == Carrier::Baseline
+                        && is_rematerializable_const_ty(table, ty);
+                    if equal_constants {
+                        let mut c = head;
+                        while c != u32::MAX {
+                            let arg = edge_slices[c as usize][position];
+                            if arg != param
+                                && (func.values[arg].ty != ty
+                                    || (flags[arg] & FLAG_MUTATED) != 0
+                                    || const_tree_of(arg) != Some(tree))
+                            {
+                                equal_constants = false;
+                                break;
+                            }
+                            c = edge_next[c as usize];
+                        }
+                    }
+                    if equal_constants {
+                        candidates.push((
+                            block_id,
+                            position,
+                            param,
+                            Replacement::Constant(tree.clone(), ty),
+                        ));
+                    }
                 }
             }
         }
@@ -523,12 +759,14 @@ pub(super) fn remove_trivial_params(
     func: &mut Func,
     table: &TypeTable,
     constant_merge: bool,
+    scratch: &mut DceScratch,
 ) -> bool {
     if func.blocks.iter().skip(1).all(|b| b.params.is_empty()) {
         return false;
     }
     let n_values = func.values.len();
-    let (dead_params, candidates) = collect_trivial_param_candidates(func, table, constant_merge);
+    let (dead_params, candidates) =
+        collect_trivial_param_candidates(func, table, constant_merge, scratch);
 
     if candidates.is_empty() && dead_params.is_empty() {
         return false;
@@ -538,9 +776,9 @@ pub(super) fn remove_trivial_params(
     // whatever THAT one stands for, which is how the guard above gets bypassed — and a cycle of
     // two such parameters would leave both undefined. Neither is worth chasing: the round loop
     // above runs this pass again, and the chain resolves one link per round.
-    let mut going: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
     for &(_, _, param, _) in &candidates {
-        going[param] = true;
+        scratch.val_flags[param] = 1;
     }
     let mut dropped: IndexVec<RBlockId, Vec<usize>> =
         IndexVec::from_elem(Vec::new(), func.blocks.len());
@@ -549,12 +787,12 @@ pub(super) fn remove_trivial_params(
     }
     let mut inserted: IndexVec<RBlockId, Vec<Op>> =
         IndexVec::from_elem(Vec::new(), func.blocks.len());
-    let mut substitution: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n_values);
+    reset_index_vec(&mut scratch.val_remap, n_values, None);
     let mut has_substitution = false;
     for (block_id, position, param, replacement) in candidates {
         let value = match replacement {
             Replacement::Value(value) => {
-                if going[value] {
+                if scratch.val_flags[value] != 0 {
                     continue;
                 }
                 value
@@ -571,7 +809,7 @@ pub(super) fn remove_trivial_params(
             }
         };
         dropped[block_id].push(position);
-        substitution[param] = Some(value);
+        scratch.val_remap[param] = Some(value);
         has_substitution = true;
     }
     if !has_substitution && dead_params.is_empty() {
@@ -601,7 +839,7 @@ pub(super) fn remove_trivial_params(
         });
     }
     if has_substitution {
-        substitute(func, &substitution);
+        substitute(func, &scratch.val_remap);
     }
     true
 }
@@ -618,12 +856,13 @@ pub(super) fn remove_trivial_params(
 /// constant (a name or a literal either way), or it has a use besides the edge arguments this
 /// removes, which leaves it with two and `fuse` names anything used twice.
 fn stays_named(
-    uses: &IndexVec<ValueId, usize>,
-    leaf: &IndexVec<ValueId, bool>,
+    uses: &IndexVec<ValueId, u32>,
+    flags: &IndexVec<ValueId, u8>,
     value: ValueId,
     edges: usize,
 ) -> bool {
-    leaf.get(value).copied().unwrap_or(false) || uses.get(value).copied().unwrap_or(0) > edges
+    flags.get(value).is_some_and(|f| (f & FLAG_LEAF) != 0)
+        || uses.get(value).copied().unwrap_or(0) as usize > edges
 }
 
 /// Drops the value-table entries of every definition the rounds above deleted.
@@ -633,14 +872,20 @@ fn stays_named(
 /// unreferenced by construction: a deleted op's result was unused, a removed parameter's uses were
 /// substituted first, and only unreachable blocks can name a value an unreachable block defined.
 pub(crate) fn compact_values(func: &mut Func) {
+    let mut scratch = DceScratch::default();
+    compact_values_with_scratch(func, &mut scratch);
+}
+
+pub(super) fn compact_values_with_scratch(func: &mut Func, scratch: &mut DceScratch) {
     let n_values = func.values.len();
-    let mut alive: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
+    let alive = &mut scratch.val_flags;
     let mut alive_count = 0usize;
     for block in &func.blocks {
         for &param in &block.params {
             if let Some(slot) = alive.get_mut(param) {
-                if !*slot {
-                    *slot = true;
+                if *slot == 0 {
+                    *slot = 1;
                     alive_count += 1;
                 }
             }
@@ -648,8 +893,8 @@ pub(crate) fn compact_values(func: &mut Func) {
         for op in block.all_ops() {
             if let Some(result) = op.result {
                 if let Some(slot) = alive.get_mut(result) {
-                    if !*slot {
-                        *slot = true;
+                    if *slot == 0 {
+                        *slot = 1;
                         alive_count += 1;
                     }
                 }
@@ -659,10 +904,12 @@ pub(crate) fn compact_values(func: &mut Func) {
     if alive_count == n_values {
         return;
     }
-    let mut remap: IndexVec<ValueId, Option<ValueId>> = IndexVec::with_capacity(n_values);
+    let remap = &mut scratch.val_remap;
+    remap.clear();
+    remap.reserve(n_values);
     let mut values = IndexVec::with_capacity(alive_count);
     for (v, def) in func.values.iter_enumerated() {
-        if alive[v] {
+        if alive[v] != 0 {
             remap.push(Some(values.push(*def)));
         } else {
             remap.push(None);

@@ -32,35 +32,35 @@ const FAT_CLONE_CRATE_ID: u64 = u64::MAX - 2;
 /// State owned by an active region-scoped `fat_str` partition (`fat_items` lowered with
 /// `fat_str = true`, remaining items lowered with `fat_str = false`).
 #[derive(Default)]
-pub(super) struct ActiveFatRegion {
-    pub(super) fat_items: BTreeSet<JsName>,
-    pub(super) added_items: BTreeSet<JsName>,
-    pub(super) added_item_ids: Vec<ItemId>,
-    pub(super) fat_call_retargets: crate::lower::CallRetargets,
-    pub(super) bstr_call_retargets: crate::lower::CallRetargets,
-    pub(super) fat_vtables: Option<VtableIndex>,
-    pub(super) abi_excluded_ids: BTreeSet<ItemId>,
+pub(crate) struct ActiveFatRegion {
+    pub(crate) fat_items: BTreeSet<JsName>,
+    pub(crate) added_items: BTreeSet<JsName>,
+    pub(crate) added_item_ids: Vec<ItemId>,
+    pub(crate) fat_call_retargets: crate::lower::CallRetargets,
+    pub(crate) bstr_call_retargets: crate::lower::CallRetargets,
+    pub(crate) fat_vtables: Option<VtableIndex>,
+    pub(crate) abi_excluded_ids: BTreeSet<ItemId>,
 }
 
 /// Installed region-scoped `fat_str` partition: either disabled (whole-program uniform `fat_str`)
 /// or active with its partitioned item sets, retarget maps, and remapped vtables.
 #[derive(Default)]
-pub(super) enum InstalledFatRegion {
+pub(crate) enum InstalledFatRegion {
     #[default]
     Disabled,
     Active(Box<ActiveFatRegion>),
 }
 
 impl InstalledFatRegion {
-    pub(super) fn is_enabled(&self) -> bool {
+    pub(crate) fn is_enabled(&self) -> bool {
         matches!(self, Self::Active(_))
     }
 
-    pub(super) fn has_added_items(&self) -> bool {
+    pub(crate) fn has_added_items(&self) -> bool {
         matches!(self, Self::Active(active) if !active.added_items.is_empty())
     }
 
-    pub(super) fn added_items(&self) -> impl Iterator<Item = &JsName> {
+    pub(crate) fn added_items(&self) -> impl Iterator<Item = &JsName> {
         let items = match self {
             Self::Disabled => None,
             Self::Active(active) => Some(&active.added_items),
@@ -68,14 +68,14 @@ impl InstalledFatRegion {
         items.into_iter().flat_map(|set| set.iter())
     }
 
-    pub(super) fn added_item_ids(&self) -> &[ItemId] {
+    pub(crate) fn added_item_ids(&self) -> &[ItemId] {
         match self {
             Self::Disabled => &[],
             Self::Active(active) => &active.added_item_ids,
         }
     }
 
-    pub(super) fn abi_excluded_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
+    pub(crate) fn abi_excluded_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
         let ids = match self {
             Self::Disabled => None,
             Self::Active(active) => Some(&active.abi_excluded_ids),
@@ -83,7 +83,7 @@ impl InstalledFatRegion {
         ids.into_iter().flat_map(|set| set.iter().copied())
     }
 
-    pub(super) fn is_fat(
+    pub(crate) fn is_fat(
         &self,
         name: &JsName,
         default_fat_str: bool,
@@ -99,7 +99,7 @@ impl InstalledFatRegion {
             .is_some_and(|src| active.fat_items.contains(src))
     }
 
-    pub(super) fn vtables_for<'a>(
+    pub(crate) fn vtables_for<'a>(
         &'a self,
         is_fat: bool,
         default_vtables: &'a VtableIndex,
@@ -112,7 +112,7 @@ impl InstalledFatRegion {
         default_vtables
     }
 
-    pub(super) fn merged_retargets(
+    pub(crate) fn merged_retargets(
         &self,
         is_fat: bool,
         plan_retargets: &crate::lower::CallRetargets,
@@ -137,17 +137,17 @@ impl InstalledFatRegion {
 }
 
 /// Mutable lane driver state threaded into [`install_fat_region_and_bodies`].
-pub(super) struct FatRegionEnv<'a> {
-    pub(super) table: &'a mut BTreeMap<JsName, LinkItem>,
-    pub(super) defined: &'a mut BTreeSet<JsName>,
-    pub(super) live: &'a mut BTreeSet<JsName>,
-    pub(super) names: &'a mut Vec<JsName>,
-    pub(super) items: &'a mut ItemIndex,
-    pub(super) vtables: &'a VtableIndex,
-    pub(super) byte_views: ByteViewPlan,
-    pub(super) heap: &'a mut HeapPlan,
-    pub(super) fat_str: bool,
-    pub(super) opts: &'a Opts,
+pub(crate) struct FatRegionEnv<'a> {
+    pub(crate) table: &'a mut BTreeMap<JsName, LinkItem>,
+    pub(crate) defined: &'a mut BTreeSet<JsName>,
+    pub(crate) live: &'a mut BTreeSet<JsName>,
+    pub(crate) names: &'a mut Vec<JsName>,
+    pub(crate) items: &'a mut ItemIndex,
+    pub(crate) vtables: &'a VtableIndex,
+    pub(crate) byte_views: ByteViewPlan,
+    pub(crate) heap: &'a mut HeapPlan,
+    pub(crate) fat_str: bool,
+    pub(crate) opts: &'a Opts,
 }
 
 /// Payload installed alongside a cloned [`LinkItem`].
@@ -431,6 +431,18 @@ fn remap_vtable_item(
     if changed {
         vt_item.jir.use_shared_interns(Arc::new(new_interns));
     }
+}
+
+/// Installs region-scoped `$fstr` clones, vtables, `$f2b`/`$b2f` boundary adapters, fast
+/// `Uint8Array` `core::str` `NativeBody`s, and `&str`-crossing `NativeString` bridges without
+/// recording a `TableUndoLog`.
+pub(crate) fn install_fat_region_and_bodies_no_undo<S>(
+    env: &mut FatRegionEnv<'_>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    repr_bodies: &mut BTreeMap<JsName, NativeBody>,
+    region_plan: &FatStrRegion,
+) -> (InstalledFatRegion, FatStrOptCtx) {
+    install_fat_region_and_bodies(env, funcs, repr_bodies, region_plan, None)
 }
 
 /// Installs region-scoped `$fstr` clones, vtables, `$f2b`/`$b2f` boundary adapters, fast
@@ -955,5 +967,47 @@ fn install_nstr_bridges<S>(
                 *semantic = CallSemantic::Ordinary;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::PreAbi;
+
+    #[test]
+    fn install_fat_region_and_bodies_no_undo_noop_when_disabled() {
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut names = Vec::new();
+        let mut items = ItemIndex::new();
+        let vtables = VtableIndex::new();
+        let mut heap = HeapPlan::default();
+        let opts = Opts::default();
+        let mut env = FatRegionEnv {
+            table: &mut table,
+            defined: &mut defined,
+            live: &mut live,
+            names: &mut names,
+            items: &mut items,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::default(),
+            heap: &mut heap,
+            fat_str: false,
+            opts: &opts,
+        };
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        let mut repr_bodies = BTreeMap::new();
+        let (installed, opt_ctx) = install_fat_region_and_bodies_no_undo(
+            &mut env,
+            &mut funcs,
+            &mut repr_bodies,
+            &FatStrRegion::Disabled,
+        );
+        assert!(!installed.is_enabled());
+        assert!(!installed.has_added_items());
+        assert!(installed.added_item_ids().is_empty());
+        assert!(!opt_ctx.fast_direct_bytes);
     }
 }

@@ -9,7 +9,7 @@
 //! -Cllvm-args=js-comments=on      on|off             per item header comments
 //! -Cllvm-args=js-source-map=off   on|off             emit a source map beside the program
 //! -Cllvm-args=js-minify=off       on|locals|off      rename and print for size (minify.rs)
-//! -Cllvm-args=js-ecma-target=latest 2018|latest      emitted JavaScript syntax ceiling
+//! -Cllvm-args=js-ecma-target=latest 2018|2020|latest emitted JavaScript syntax ceiling
 //! -Cllvm-args=js-modules=script   esm|script         ES module or plain script (link.rs)
 //! -Cllvm-args=js-runtime=external external|inline|none how the runtime shim is supplied (link.rs)
 //! -Cllvm-args=js-shim-module=...  a module specifier where `__rt` is imported from
@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use std::path::{Component, Path, PathBuf};
 
-pub use mires_config::{ChunkExt, DiscoverChunks, Modules, Profile, RuntimeMode};
+pub use mires_config::{ChunkExt, DiscoverChunks, EcmaTarget, Modules, Profile, RuntimeMode};
 
 /// Whether whole-program optimizer analyses and rewrites are enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,12 +77,13 @@ impl OptimizerMode {
 /// Partitioned ThinLTO linker mode (`js-thin-lto=<auto|on|off>`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ThinLtoMode {
-    /// Enable ThinLTO automatically for [`Profile::ReleaseFast`], and disable it otherwise.
+    /// Enable ThinLTO automatically for release profiles (`release-fast`, `release-speed`,
+    /// `release-size`), and disable it otherwise.
     #[default]
     Auto,
     /// Enable ThinLTO whenever the optimizer is active (`js-opt=on`).
     On,
-    /// Disable ThinLTO even under [`Profile::ReleaseFast`].
+    /// Disable ThinLTO even under release profiles.
     Off,
 }
 
@@ -242,26 +243,6 @@ impl OptimizerPassMask {
 impl Default for OptimizerPassMask {
     fn default() -> Self {
         Self::ALL
-    }
-}
-
-/// The JavaScript syntax ceiling used by the printer.
-///
-/// `Es2018` constrains syntax only. It may still emit calls to later runtime facilities such as
-/// `BigInt`, whose availability is a separate deployment requirement.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum EcmaTarget {
-    Es2018,
-    #[default]
-    Latest,
-}
-
-impl EcmaTarget {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Es2018 => "2018",
-            Self::Latest => "latest",
-        }
     }
 }
 
@@ -619,7 +600,10 @@ impl Opts {
         match self.link.thin_lto {
             ThinLtoMode::On => true,
             ThinLtoMode::Off => false,
-            ThinLtoMode::Auto => matches!(self.link.profile, Some(Profile::ReleaseFast)),
+            ThinLtoMode::Auto => matches!(
+                self.link.profile,
+                Some(Profile::ReleaseFast | Profile::ReleaseSpeed | Profile::ReleaseSize)
+            ),
         }
     }
 
@@ -828,31 +812,28 @@ impl RawOpts {
     /// Writes `profile`'s settings into `self`, before any explicit option is read.
     pub fn apply_profile(&mut self, profile: Profile) {
         self.profile = Some(profile);
+        self.ecma_target = EcmaTarget::default_for_profile(profile);
         match profile {
             Profile::Dev => {
                 self.optimizer = OptimizerMode::Off;
                 self.optimizer_passes = OptimizerPassMask::ALL;
                 self.minify = MinifyMode::Off;
-                self.ecma_target = EcmaTarget::Latest;
                 self.comments = true;
             }
             Profile::ReleaseFast => {
                 self.optimizer = OptimizerMode::On;
                 self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
                 self.minify = MinifyMode::Locals;
-                self.ecma_target = EcmaTarget::Es2018;
                 self.comments = false;
             }
             Profile::ReleaseSpeed => {
                 self.optimizer = OptimizerMode::On;
                 self.optimizer_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
-                self.ecma_target = EcmaTarget::Latest;
                 self.minify = MinifyMode::All;
             }
             Profile::ReleaseSize => {
                 self.optimizer = OptimizerMode::On;
                 self.optimizer_passes = OptimizerPassMask::ALL;
-                self.ecma_target = EcmaTarget::Es2018;
                 self.minify = MinifyMode::All;
             }
         }
@@ -1119,10 +1100,9 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
                 None => bad_value(dcx, key, other, "on`, `locals`, `off"),
             },
         },
-        "js-ecma-target" => match value {
-            Some("2018") => opts.ecma_target = EcmaTarget::Es2018,
-            Some("latest") => opts.ecma_target = EcmaTarget::Latest,
-            other => bad_value(dcx, key, other, "2018`, `latest"),
+        "js-ecma-target" => match value.and_then(EcmaTarget::parse) {
+            Some(target) => opts.ecma_target = target,
+            None => bad_value(dcx, key, value, "2018`, `2020`, `latest"),
         },
         "js-dts" => set_on_off(dcx, key, value, &mut opts.dts),
         "js-modules" => match value {
@@ -1444,14 +1424,14 @@ mod tests {
             (
                 "release",
                 Profile::ReleaseSpeed,
-                EcmaTarget::Latest,
+                EcmaTarget::Es2020,
                 speed_passes,
                 true,
             ),
             (
                 "release-speed",
                 Profile::ReleaseSpeed,
-                EcmaTarget::Latest,
+                EcmaTarget::Es2020,
                 speed_passes,
                 true,
             ),
@@ -1573,10 +1553,10 @@ mod tests {
         assert!(unprofiled_opt.applies(OptimizerPass::LinkDedup));
         assert!(!unprofiled_opt.esm_var_statics());
 
-        // `ReleaseSpeed` defaults to `Latest` and disables `LinkDedup` while keeping all other
+        // `ReleaseSpeed` defaults to `Es2020` and disables `LinkDedup` while keeping all other
         // optimizer passes enabled.
         let speed = opts_of("js-profile=release-speed");
-        assert_eq!(speed.link.ecma_target, EcmaTarget::Latest);
+        assert_eq!(speed.link.ecma_target, EcmaTarget::Es2020);
         assert!(!speed.applies(OptimizerPass::LinkDedup));
         for pass in [
             OptimizerPass::Sroa,
@@ -1596,14 +1576,46 @@ mod tests {
         }
         assert!(!size.esm_var_statics());
 
-        // Explicit `js-ecma-target=2018` beats `release-speed` on either side.
-        for line in [
-            "js-profile=release-speed js-ecma-target=2018",
-            "js-ecma-target=2018 js-profile=release-speed",
+        // Explicit `js-ecma-target` overrides beat profile defaults on either side.
+        for (line, expected_target, expect_dedup) in [
+            (
+                "js-profile=release-speed js-ecma-target=2018",
+                EcmaTarget::Es2018,
+                false,
+            ),
+            (
+                "js-ecma-target=2018 js-profile=release-speed",
+                EcmaTarget::Es2018,
+                false,
+            ),
+            (
+                "js-profile=release-speed js-ecma-target=latest",
+                EcmaTarget::Latest,
+                false,
+            ),
+            (
+                "js-ecma-target=latest js-profile=release-speed",
+                EcmaTarget::Latest,
+                false,
+            ),
+            (
+                "js-profile=release-size js-ecma-target=2020",
+                EcmaTarget::Es2020,
+                true,
+            ),
+            (
+                "js-ecma-target=2020 js-profile=release-size",
+                EcmaTarget::Es2020,
+                true,
+            ),
         ] {
             let opts = opts_of(line);
-            assert_eq!(opts.link.ecma_target, EcmaTarget::Es2018, "{line}");
-            assert!(!opts.applies(OptimizerPass::LinkDedup), "{line}");
+            assert_eq!(opts.link.ecma_target, expected_target, "{line}");
+            assert_eq!(
+                opts.applies(OptimizerPass::LinkDedup),
+                expect_dedup,
+                "{line}"
+            );
         }
 
         // Explicit `js-opt-passes=link-dedup` selects only `LinkDedup` on either side.
@@ -1666,13 +1678,34 @@ mod tests {
             EcmaTarget::Es2018
         );
         assert_eq!(
+            opts_of("js-ecma-target=es2018").link.ecma_target,
+            EcmaTarget::Es2018
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=2020").link.ecma_target,
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            opts_of("js-ecma-target=es2020").link.ecma_target,
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
             opts_of("js-ecma-target=latest").link.ecma_target,
             EcmaTarget::Latest
         );
-        for line in ["js-ecma-target=2021", "js-ecma-target"] {
+        for line in ["js-ecma-target=2021", "js-ecma-target=", "js-ecma-target"] {
             let (_, collected) = parse_line(line);
             assert_eq!(collected.errors.borrow().len(), 1, "{line}");
+            assert!(
+                collected.errors.borrow()[0].contains("`2018`, `2020`, `latest`"),
+                "{line}: {:?}",
+                collected.errors.borrow()
+            );
         }
+        assert_eq!(
+            crate::item::normalized_emit_args(&["js-ecma-target=2020".to_owned()]),
+            ""
+        );
     }
 
     #[test]
@@ -2026,7 +2059,7 @@ mod tests {
             assert_eq!(opts.link.minify, MinifyMode::Locals, "{name}");
             assert!(opts.link.minify.is_enabled(), "{name}");
             assert!(!opts.link.minify.renames_items(), "{name}");
-            assert_eq!(opts.link.ecma_target, EcmaTarget::Es2018, "{name}");
+            assert_eq!(opts.link.ecma_target, EcmaTarget::Es2020, "{name}");
             assert!(!opts.link.comments, "{name}");
             assert!(!opts.esm_var_statics(), "{name}");
             assert_eq!(opts.link.thin_lto, ThinLtoMode::Auto, "{name}");
@@ -2061,10 +2094,12 @@ mod tests {
         assert!(!opts_of("js-opt=on js-thin-lto=auto").use_thin_lto());
         assert!(!opts_of("js-opt=on js-thin-lto=off").use_thin_lto());
 
-        assert!(!opts_of("js-profile=release-speed").use_thin_lto());
+        assert!(opts_of("js-profile=release-speed").use_thin_lto());
         assert!(opts_of("js-profile=release-speed js-thin-lto=on").use_thin_lto());
-        assert!(!opts_of("js-profile=release-size").use_thin_lto());
+        assert!(!opts_of("js-profile=release-speed js-thin-lto=off").use_thin_lto());
+        assert!(opts_of("js-profile=release-size").use_thin_lto());
         assert!(opts_of("js-profile=release-size js-thin-lto=on").use_thin_lto());
+        assert!(!opts_of("js-profile=release-size js-thin-lto=off").use_thin_lto());
 
         for line in [
             "js-profile=release-fast js-thin-lto=off",

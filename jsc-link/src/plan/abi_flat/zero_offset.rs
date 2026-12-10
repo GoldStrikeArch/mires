@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{JsName, LinkItem, Linkage};
+use crate::item::{JsName, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{
     Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
@@ -17,12 +17,13 @@ use crate::jir::semantic::{
 };
 use crate::jir::types::{PointerForm, TypeKind, TypeTable};
 
-use super::plan::{refuses, type_table, PlannedAbi};
+use super::plan::{func_targets_entry, refuses, FuncEntry, PartitionIndex, PlannedAbi};
 use super::shapes::{FlatParamKind, LaneComponent, ProductNode};
+use super::{FastMap, FastSet};
 
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
 pub(super) struct ZeroOffsetContext<'a, F> {
-    pub table: &'a BTreeMap<JsName, LinkItem>,
+    pub index: &'a PartitionIndex<'a>,
     pub funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     pub excluded: &'a BTreeSet<ItemId>,
     pub non_call_named: &'a BTreeSet<ItemId>,
@@ -64,17 +65,26 @@ impl RetZeroState {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ValuePtrClass {
+    Other,
+    Slice,
+    NonSlicePtr,
+}
+
+const UNDEF_BLOCK: RBlockId = RBlockId(u32::MAX);
+
 struct OffZeroBody<'a> {
     item: ItemId,
     trust_own_params: bool,
     native_vec_enabled: bool,
     func: &'a Func,
     types: &'a TypeTable,
-    calls: Vec<(ItemId, Vec<ValueId>)>,
-    pure_cell_stores: BTreeMap<CellId, Vec<ValueId>>,
-    block_param_incomings: BTreeMap<ValueId, Vec<ValueId>>,
-    value_defs: Vec<Option<(RBlockId, usize)>>,
-    mutated_values: BTreeSet<ValueId>,
+    calls: Vec<(ItemId, &'a [ValueId])>,
+    pure_cell_stores: FastMap<CellId, Vec<ValueId>>,
+    block_param_incomings: FastMap<ValueId, Vec<ValueId>>,
+    value_defs: Vec<(RBlockId, u32)>,
+    mutated_bits: Vec<u64>,
     tracked_slices: Vec<ValueId>,
     tracked_ptrs: Vec<ValueId>,
     ret_zero: RetZeroState,
@@ -83,7 +93,13 @@ struct OffZeroBody<'a> {
 impl OffZeroBody<'_> {
     #[inline]
     fn value_def(&self, v: ValueId) -> Option<(RBlockId, usize)> {
-        self.value_defs.get(v.0 as usize).copied().flatten()
+        let &(bi, oi) = self.value_defs.get(v.0 as usize)?;
+        (bi != UNDEF_BLOCK).then_some((bi, oi as usize))
+    }
+
+    #[inline]
+    fn is_mutated(&self, v: ValueId) -> bool {
+        bitset_contains(&self.mutated_bits, v)
     }
 
     #[inline]
@@ -94,40 +110,70 @@ impl OffZeroBody<'_> {
 
 struct CollectedBodies<'a> {
     bodies: Vec<OffZeroBody<'a>>,
-    untrusted_callees: BTreeSet<ItemId>,
-    entry_targeted_items: BTreeSet<ItemId>,
-    callee_has_sites: BTreeSet<ItemId>,
+    untrusted_callees: FastSet<ItemId>,
+    entry_targeted_items: FastSet<ItemId>,
+    callee_has_sites: FastSet<ItemId>,
 }
 
-fn plan_has_zero_offset_candidates(plan: &PlannedAbi) -> bool {
-    if plan.has_slice_result() {
-        return true;
+#[inline]
+fn bitset_contains(words: &[u64], v: ValueId) -> bool {
+    let idx = v.0 as usize;
+    words
+        .get(idx / 64)
+        .is_some_and(|&w| (w & (1u64 << (idx % 64))) != 0)
+}
+
+#[inline]
+fn bitset_set(words: &mut [u64], v: ValueId) {
+    let idx = v.0 as usize;
+    if let Some(slot) = words.get_mut(idx / 64) {
+        *slot |= 1u64 << (idx % 64);
     }
-    plan.flat_map().values().any(|sig| {
-        sig.params.iter().flatten().any(|param| match &param.kind {
-            FlatParamKind::Slice {
-                zero_offset: false, ..
-            } => true,
-            FlatParamKind::Recursive(rec) => {
-                let ProductNode::Product { fields, .. } = &rec.root else {
-                    return false;
-                };
-                fields.iter().any(|node| {
-                    matches!(
-                        node,
-                        ProductNode::Leaf { components, .. }
-                            if components.as_slice()
-                                == [
-                                    LaneComponent::Buffer,
-                                    LaneComponent::Offset,
-                                    LaneComponent::Length,
-                                ]
-                    )
-                })
+}
+
+#[inline]
+fn bitset_clear(words: &mut [u64], v: ValueId) {
+    let idx = v.0 as usize;
+    if let Some(slot) = words.get_mut(idx / 64) {
+        *slot &= !(1u64 << (idx % 64));
+    }
+}
+
+fn collect_recursive_slice_callees(plan: &PlannedAbi) -> (bool, FastSet<ItemId>) {
+    let mut has_any = plan.has_slice_result();
+    let mut recursive_callees = FastSet::default();
+    for (&item, sig) in plan.flat_map() {
+        for param in sig.params.iter().flatten() {
+            match &param.kind {
+                FlatParamKind::Slice {
+                    zero_offset: false, ..
+                } => {
+                    has_any = true;
+                }
+                FlatParamKind::Recursive(rec) => {
+                    if let ProductNode::Product { fields, .. } = &rec.root {
+                        if fields.iter().any(|node| {
+                            matches!(
+                                node,
+                                ProductNode::Leaf { components, .. }
+                                    if components.as_slice()
+                                        == [
+                                            LaneComponent::Buffer,
+                                            LaneComponent::Offset,
+                                            LaneComponent::Length,
+                                        ]
+                            )
+                        }) {
+                            has_any = true;
+                            recursive_callees.insert(item);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => false,
-        })
-    })
+        }
+    }
+    (has_any, recursive_callees)
 }
 
 /// Whole-program greatest fixpoint proving which flattened slice parameters (and direct slice
@@ -136,12 +182,16 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     ctx: ZeroOffsetContext<'_, F>,
     plan: &mut PlannedAbi,
 ) {
-    if plan.is_empty() || !plan_has_zero_offset_candidates(plan) {
+    if plan.is_empty() {
+        return;
+    }
+    let (has_candidates, recursive_callees) = collect_recursive_slice_callees(plan);
+    if !has_candidates {
         return;
     }
 
     let reachable = compute_reachable_items(&ctx, plan);
-    let collected = collect_bodies(&ctx, plan, reachable.as_ref());
+    let collected = collect_bodies(&ctx, plan, reachable.as_ref(), &recursive_callees);
     let (mut param_zero, mut ret_zero) = seed_fixpoint_sets(&collected, plan);
     if param_zero.is_empty() && !(plan.has_slice_result() && !ret_zero.is_empty()) {
         return;
@@ -154,20 +204,20 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
 fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'_, F>,
     plan: &PlannedAbi,
-) -> Option<BTreeSet<ItemId>> {
+) -> Option<FastSet<ItemId>> {
     if ctx.chunked {
         return None;
     }
-    let entries: Vec<(&JsName, &Func)> = ctx
-        .funcs
+    let entries: Vec<(&FuncEntry<'_>, &Func)> = ctx
+        .index
+        .entries
         .iter()
-        .filter_map(|(name, entry)| Some((name, entry.as_ref().ok()?.borrow())))
+        .filter_map(|entry| Some((entry, entry.func.ok()?)))
         .collect();
-    let table = ctx.table;
     let non_call_named = ctx.non_call_named;
     let excluded = ctx.excluded;
-    let scan_one = |&(name, func): &(&JsName, &Func)| {
-        let link_item = table.get(name);
+    let scan_one = |&(entry, func): &(&FuncEntry<'_>, &Func)| {
+        let link_item = entry.item;
         let semantic = link_item
             .and_then(|it| it.jir.body())
             .and_then(|b| b.semantic());
@@ -198,24 +248,39 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
             || non_call_named.contains(&func.item)
             || excluded.contains(&func.item)
             || is_special_runtime;
-        let caller_sites = plan.caller_site_retargets(name);
+        let caller_sites = plan.caller_site_retargets(entry.name);
         let mut callees = Vec::new();
-        for (block_id, block) in func.blocks.iter_enumerated() {
-            for (oi, op) in block.all_ops().enumerate() {
-                if let OpKind::Call {
-                    callee: RCallee::Direct { item, .. },
-                    semantic,
-                    ..
-                } = &op.kind
-                {
-                    if semantic.is_host() {
-                        continue;
-                    }
-                    callees.push(*item);
-                    if let Some(&retarget) =
-                        caller_sites.and_then(|sites| sites.get(&(block_id, oi)))
+        if let Some(sites) = caller_sites {
+            for (block_id, block) in func.blocks.iter_enumerated() {
+                for (oi, op) in block.all_ops().enumerate() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
                     {
-                        callees.push(retarget);
+                        if semantic.is_host() {
+                            continue;
+                        }
+                        callees.push(*item);
+                        if let Some(&retarget) = sites.get(&(block_id, oi)) {
+                            callees.push(retarget);
+                        }
+                    }
+                }
+            }
+        } else {
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
+                    {
+                        if !semantic.is_host() {
+                            callees.push(*item);
+                        }
                     }
                 }
             }
@@ -230,21 +295,26 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
         entries.iter().map(scan_one).collect()
     };
 
-    let mut roots: BTreeSet<ItemId> = BTreeSet::new();
-    let mut edges: BTreeMap<ItemId, Vec<ItemId>> = BTreeMap::new();
+    let mut seen: FastSet<ItemId> =
+        FastSet::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut work: Vec<ItemId> = Vec::new();
+    let mut edges: FastMap<ItemId, Vec<ItemId>> =
+        FastMap::with_capacity_and_hasher(entries.len(), Default::default());
     for (item, is_root, callees) in scanned {
-        if is_root {
-            roots.insert(item);
+        if is_root && seen.insert(item) {
+            work.push(item);
         }
         if !callees.is_empty() {
             edges.entry(item).or_default().extend(callees);
         }
     }
     for (clone_name, source_name) in plan.clones() {
-        let Some(Ok(func)) = ctx.funcs.get(source_name) else {
+        let Some(&entry_idx) = ctx.index.name_to_entry.get(source_name.as_str()) else {
             continue;
         };
-        let func: &Func = func.borrow();
+        let Ok(func) = ctx.index.entries[entry_idx].func else {
+            continue;
+        };
         let clone_item = plan
             .synthetic_items
             .get(clone_name)
@@ -256,11 +326,9 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
             edges.entry(clone_item).or_default().extend(src_edges);
         }
     }
-    if roots.is_empty() {
+    if work.is_empty() {
         return None;
     }
-    let mut seen = roots.clone();
-    let mut work: Vec<ItemId> = roots.into_iter().collect();
     while let Some(cur) = work.pop() {
         if let Some(nexts) = edges.get(&cur) {
             for &next in nexts {
@@ -275,12 +343,12 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
 
 enum BodyWorkItem<'a, 'b> {
     Canonical {
-        name: &'a JsName,
+        entry_idx: usize,
         func: &'a Func,
     },
     Clone {
         clone_name: &'b JsName,
-        source_name: &'b JsName,
+        source_entry_idx: usize,
         func: &'a Func,
         types: &'a TypeTable,
         clone_item: ItemId,
@@ -301,18 +369,21 @@ enum BodyWorkResult<'a> {
 )]
 fn collect_one_body<'a>(
     work: &BodyWorkItem<'a, '_>,
-    table: &'a BTreeMap<JsName, LinkItem>,
+    index: &'a PartitionIndex<'a>,
     excluded: &BTreeSet<ItemId>,
     ineligible: &BTreeSet<ItemId>,
     pinned_by_tracked_caller: &BTreeSet<ItemId>,
     chunked: bool,
     native_vec_enabled: bool,
-    clone_sources: &BTreeSet<&JsName>,
+    clone_sources: &FastSet<&str>,
+    recursive_callees: &FastSet<ItemId>,
     plan: &PlannedAbi,
 ) -> BodyWorkResult<'a> {
     match *work {
-        BodyWorkItem::Canonical { name, func } => {
-            let Some(types) = type_table(table, name) else {
+        BodyWorkItem::Canonical { entry_idx, func } => {
+            let entry = &index.entries[entry_idx];
+            let name = entry.name;
+            let Some(types) = index.entry_types(entry) else {
                 let caller_sites = plan.caller_site_retargets(name);
                 let mut untrusted = Vec::new();
                 for (block_id, block) in func.blocks.iter_enumerated() {
@@ -336,13 +407,10 @@ fn collect_one_body<'a>(
                 }
                 return BodyWorkResult::Untrusted(untrusted);
             };
-            let entry_targeted = func
-                .blocks
-                .iter()
-                .any(|b| b.term.successors().contains(&RBlockId(0)));
+            let entry_targeted = func_targets_entry(func);
             let entry_targeted_item =
                 (entry_targeted && plan.target_name(func.item) == Some(name)).then_some(func.item);
-            let link_item = table.get(name);
+            let link_item = entry.item;
             let semantic = link_item
                 .and_then(|it| it.jir.body())
                 .and_then(|b| b.semantic());
@@ -359,7 +427,8 @@ fn collect_one_body<'a>(
                 )
                 .is_none();
             let trust_own_params = !entry_targeted && (in_place_flat || internal_non_flat);
-            let ret_mode = if excluded.contains(&func.item) || clone_sources.contains(name) {
+            let ret_mode = if excluded.contains(&func.item) || clone_sources.contains(name.as_str())
+            {
                 RetZeroMode::Disallowed
             } else if matches!(
                 semantic,
@@ -393,6 +462,7 @@ fn collect_one_body<'a>(
                 ret_mode,
                 func,
                 types,
+                recursive_callees,
                 plan,
             );
             BodyWorkResult::Body {
@@ -402,20 +472,17 @@ fn collect_one_body<'a>(
         }
         BodyWorkItem::Clone {
             clone_name,
-            source_name,
+            source_entry_idx,
             func,
             types,
             clone_item,
         } => {
-            let entry_targeted = func
-                .blocks
-                .iter()
-                .any(|b| b.term.successors().contains(&RBlockId(0)));
+            let entry_targeted = func_targets_entry(func);
             let entry_targeted_item = entry_targeted.then_some(clone_item);
             let trust_own_params =
                 !entry_targeted && plan.target_name(clone_item) == Some(clone_name);
-            let source_semantic = table
-                .get(source_name)
+            let source_semantic = index.entries[source_entry_idx]
+                .item
                 .and_then(|it| it.jir.body())
                 .and_then(|b| b.semantic());
             let clone_ret_mode = if excluded.contains(&clone_item)
@@ -459,6 +526,7 @@ fn collect_one_body<'a>(
                 clone_ret_mode,
                 func,
                 types,
+                recursive_callees,
                 plan,
             );
             BodyWorkResult::Body {
@@ -472,29 +540,32 @@ fn collect_one_body<'a>(
 fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'a, F>,
     plan: &PlannedAbi,
-    reachable: Option<&BTreeSet<ItemId>>,
+    reachable: Option<&FastSet<ItemId>>,
+    recursive_callees: &FastSet<ItemId>,
 ) -> CollectedBodies<'a> {
-    let clone_sources: BTreeSet<&JsName> = plan.clones().values().collect();
+    let clone_sources: FastSet<&str> = plan.clones().values().map(JsName::as_str).collect();
     let mut work: Vec<BodyWorkItem<'a, '_>> =
-        Vec::with_capacity(ctx.funcs.len() + plan.clones().len());
+        Vec::with_capacity(ctx.index.entries.len() + plan.clones().len());
 
     // Canonical / in-place bodies in deterministic `BTreeMap` order.
-    for (name, entry) in ctx.funcs {
-        let Ok(func) = entry else { continue };
-        let func: &'a Func = func.borrow();
+    for (entry_idx, entry) in ctx.index.entries.iter().enumerate() {
+        let Ok(func) = entry.func else { continue };
         if reachable.is_some_and(|reach| !reach.contains(&func.item)) {
             continue;
         }
-        work.push(BodyWorkItem::Canonical { name, func });
+        work.push(BodyWorkItem::Canonical { entry_idx, func });
     }
 
     // Private clone bodies in deterministic `BTreeMap` order.
     for (clone_name, source_name) in plan.clones() {
-        let Some(Ok(func)) = ctx.funcs.get(source_name) else {
+        let Some(&source_entry_idx) = ctx.index.name_to_entry.get(source_name.as_str()) else {
             continue;
         };
-        let func: &'a Func = func.borrow();
-        let Some(types) = type_table(ctx.table, source_name) else {
+        let source_entry = &ctx.index.entries[source_entry_idx];
+        let Ok(func) = source_entry.func else {
+            continue;
+        };
+        let Some(types) = ctx.index.entry_types(source_entry) else {
             continue;
         };
         let clone_item = plan
@@ -509,14 +580,14 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
         }
         work.push(BodyWorkItem::Clone {
             clone_name,
-            source_name,
+            source_entry_idx,
             func,
             types,
             clone_item,
         });
     }
 
-    let table = ctx.table;
+    let index = ctx.index;
     let excluded = ctx.excluded;
     let ineligible = ctx.ineligible;
     let pinned_by_tracked_caller = ctx.pinned_by_tracked_caller;
@@ -525,13 +596,14 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     let run_one = |item: &BodyWorkItem<'a, '_>| {
         collect_one_body(
             item,
-            table,
+            index,
             excluded,
             ineligible,
             pinned_by_tracked_caller,
             chunked,
             native_vec_enabled,
             &clone_sources,
+            recursive_callees,
             plan,
         )
     };
@@ -543,9 +615,9 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
 
     let mut collected = CollectedBodies {
         bodies: Vec::with_capacity(results.len()),
-        untrusted_callees: BTreeSet::new(),
-        entry_targeted_items: BTreeSet::new(),
-        callee_has_sites: BTreeSet::new(),
+        untrusted_callees: FastSet::default(),
+        entry_targeted_items: FastSet::default(),
+        callee_has_sites: FastSet::with_capacity_and_hasher(results.len(), Default::default()),
     };
     for result in results {
         match result {
@@ -572,8 +644,8 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
 fn seed_fixpoint_sets(
     collected: &CollectedBodies<'_>,
     plan: &PlannedAbi,
-) -> (BTreeSet<(ItemId, SliceSlot)>, BTreeSet<ItemId>) {
-    let mut param_zero: BTreeSet<(ItemId, SliceSlot)> = BTreeSet::new();
+) -> (FastMap<ItemId, Vec<SliceSlot>>, FastSet<ItemId>) {
+    let mut param_zero: FastMap<ItemId, Vec<SliceSlot>> = FastMap::default();
     for (&item, sig) in plan.flat_map() {
         if !collected.callee_has_sites.contains(&item)
             || collected.untrusted_callees.contains(&item)
@@ -587,7 +659,10 @@ fn seed_fixpoint_sets(
                 FlatParamKind::Slice {
                     zero_offset: false, ..
                 } => {
-                    param_zero.insert((item, SliceSlot::Top(pos)));
+                    param_zero
+                        .entry(item)
+                        .or_default()
+                        .push(SliceSlot::Top(pos));
                 }
                 FlatParamKind::Recursive(rec) => {
                     if let ProductNode::Product { fields, .. } = &rec.root {
@@ -602,7 +677,10 @@ fn seed_fixpoint_sets(
                                             LaneComponent::Length,
                                         ]
                             ) {
-                                param_zero.insert((item, SliceSlot::RecursiveField(pos, fi)));
+                                param_zero
+                                    .entry(item)
+                                    .or_default()
+                                    .push(SliceSlot::RecursiveField(pos, fi));
                             }
                         }
                     }
@@ -612,7 +690,7 @@ fn seed_fixpoint_sets(
         }
     }
     if param_zero.is_empty() && !plan.has_slice_result() {
-        return (param_zero, BTreeSet::new());
+        return (param_zero, FastSet::default());
     }
 
     // Also seed trusted internal non-flat forwarders so `entry -> forwarder -> flat_callee`
@@ -628,18 +706,32 @@ fn seed_fixpoint_sets(
         for (pos, &p) in body.func.params().iter().enumerate() {
             let def = body.func.values[p];
             if def.carrier == Carrier::Baseline && slice_element_ty(body.types, def.ty).is_some() {
-                param_zero.insert((body.item, SliceSlot::Top(pos)));
+                param_zero
+                    .entry(body.item)
+                    .or_default()
+                    .push(SliceSlot::Top(pos));
             }
         }
     }
 
-    let ret_zero: BTreeSet<ItemId> = collected
+    let ret_zero: FastSet<ItemId> = collected
         .bodies
         .iter()
         .filter(|b| b.ret_zero.is_candidate())
         .map(|b| b.item)
         .collect();
     (param_zero, ret_zero)
+}
+
+#[inline]
+fn param_zero_contains(
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    item: ItemId,
+    slot: SliceSlot,
+) -> bool {
+    param_zero
+        .get(&item)
+        .is_some_and(|slots| slots.contains(&slot))
 }
 
 struct DirtyBodyRemovals {
@@ -649,30 +741,62 @@ struct DirtyBodyRemovals {
 
 fn evaluate_dirty_body(
     body: &OffZeroBody<'_>,
-    param_zero: &BTreeSet<(ItemId, SliceSlot)>,
-    ret_zero: &BTreeSet<ItemId>,
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &FastSet<ItemId>,
 ) -> DirtyBodyRemovals {
-    let mut slice_zero: BTreeSet<ValueId> = body.tracked_slices.iter().copied().collect();
-    let mut ptr_zero: BTreeSet<ValueId> = body.tracked_ptrs.iter().copied().collect();
-    if !slice_zero.is_empty() || !ptr_zero.is_empty() {
+    let slice_bits = if !body.tracked_slices.is_empty() {
+        let words = body.func.values.len().div_ceil(64);
+        let mut slice_bits = vec![0u64; words];
+        let mut ptr_bits = vec![0u64; words];
+        for &v in &body.tracked_slices {
+            bitset_set(&mut slice_bits, v);
+        }
+        for &v in &body.tracked_ptrs {
+            bitset_set(&mut ptr_bits, v);
+        }
+        let mut live_slices = body.tracked_slices.clone();
+        let mut live_ptrs = body.tracked_ptrs.clone();
+        let mut cur_slice_bits = vec![0u64; words];
+        let mut cur_ptr_bits = vec![0u64; words];
         loop {
-            let before_s = slice_zero.len();
-            let before_p = ptr_zero.len();
-            let cur_s = slice_zero.clone();
-            let cur_p = ptr_zero.clone();
-            slice_zero.retain(|&v| {
-                value_is_zero_offset_slice(body, v, &cur_s, &cur_p, param_zero, ret_zero)
+            let before_s = live_slices.len();
+            let before_p = live_ptrs.len();
+            cur_slice_bits.copy_from_slice(&slice_bits);
+            cur_ptr_bits.copy_from_slice(&ptr_bits);
+            live_slices.retain(|&v| {
+                let keep = value_is_zero_offset_slice(
+                    body,
+                    v,
+                    &cur_slice_bits,
+                    &cur_ptr_bits,
+                    param_zero,
+                    ret_zero,
+                );
+                if !keep {
+                    bitset_clear(&mut slice_bits, v);
+                }
+                keep
             });
-            ptr_zero.retain(|&v| value_is_zero_offset_ptr(body, v, &slice_zero, &cur_p));
-            if slice_zero.len() == before_s && ptr_zero.len() == before_p {
+            live_ptrs.retain(|&v| {
+                let keep = value_is_zero_offset_ptr(body, v, &slice_bits, &cur_ptr_bits);
+                if !keep {
+                    bitset_clear(&mut ptr_bits, v);
+                }
+                keep
+            });
+            if live_slices.len() == before_s && live_ptrs.len() == before_p {
                 break;
             }
         }
-    }
+        slice_bits
+    } else {
+        Vec::new()
+    };
 
     let remove_ret = match &body.ret_zero {
         RetZeroState::CheckReturns(returns)
-            if ret_zero.contains(&body.item) && !returns.iter().all(|v| slice_zero.contains(v)) =>
+            if ret_zero.contains(&body.item)
+                && !returns.iter().all(|&v| bitset_contains(&slice_bits, v)) =>
         {
             Some(body.item)
         }
@@ -680,19 +804,21 @@ fn evaluate_dirty_body(
     };
 
     let mut remove_params = Vec::new();
-    for (callee, args) in &body.calls {
-        for &(_, slot) in param_zero
-            .range((*callee, SliceSlot::Top(0))..)
-            .take_while(|(id, _)| id == callee)
-        {
+    for &(callee, args) in &body.calls {
+        let Some(slots) = param_zero.get(&callee) else {
+            continue;
+        };
+        for &slot in slots {
             let ok = match slot {
-                SliceSlot::Top(pos) => args.get(pos).is_some_and(|arg| slice_zero.contains(arg)),
-                SliceSlot::RecursiveField(pos, field_idx) => args.get(pos).is_some_and(|arg| {
-                    arg_recursive_field_is_zero(body, *arg, field_idx, &slice_zero, param_zero)
+                SliceSlot::Top(pos) => args
+                    .get(pos)
+                    .is_some_and(|&arg| bitset_contains(&slice_bits, arg)),
+                SliceSlot::RecursiveField(pos, field_idx) => args.get(pos).is_some_and(|&arg| {
+                    arg_recursive_field_is_zero(body, arg, field_idx, &slice_bits, param_zero)
                 }),
             };
             if !ok {
-                remove_params.push((*callee, slot));
+                remove_params.push((callee, slot));
             }
         }
     }
@@ -705,10 +831,10 @@ fn evaluate_dirty_body(
 
 fn solve_zero_offset_fixpoint(
     bodies: &[OffZeroBody<'_>],
-    param_zero: &mut BTreeSet<(ItemId, SliceSlot)>,
-    ret_zero: &mut BTreeSet<ItemId>,
+    param_zero: &mut FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &mut FastSet<ItemId>,
 ) {
-    let mut item_dependents: BTreeMap<ItemId, Vec<usize>> = BTreeMap::new();
+    let mut item_dependents: FastMap<ItemId, Vec<usize>> = FastMap::default();
     let mut dirty: Vec<bool> = vec![false; bodies.len()];
     for (bi, body) in bodies.iter().enumerate() {
         if body.trust_own_params || body.ret_zero.is_candidate() {
@@ -716,12 +842,7 @@ fn solve_zero_offset_fixpoint(
             dirty[bi] = true;
         }
         for &(callee, _) in &body.calls {
-            if param_zero
-                .range((callee, SliceSlot::Top(0))..)
-                .next()
-                .is_some_and(|(id, _)| *id == callee)
-                || ret_zero.contains(&callee)
-            {
+            if param_zero.contains_key(&callee) || ret_zero.contains(&callee) {
                 item_dependents.entry(callee).or_default().push(bi);
                 dirty[bi] = true;
             }
@@ -767,7 +888,20 @@ fn solve_zero_offset_fixpoint(
                 }
             }
             for (callee, slot) in removals.remove_params {
-                if param_zero.remove(&(callee, slot)) {
+                let removed = if let Some(slots) = param_zero.get_mut(&callee) {
+                    if let Some(pos) = slots.iter().position(|&s| s == slot) {
+                        slots.swap_remove(pos);
+                        if slots.is_empty() {
+                            param_zero.remove(&callee);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if removed {
                     any_changed = true;
                     if let Some(deps) = item_dependents.get(&callee) {
                         for &dep_bi in deps {
@@ -787,13 +921,18 @@ fn solve_zero_offset_fixpoint(
 
 fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     collected: &CollectedBodies<'_>,
-    param_zero: &BTreeSet<(ItemId, SliceSlot)>,
-    ret_zero: &BTreeSet<ItemId>,
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &FastSet<ItemId>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     plan: &mut PlannedAbi,
 ) {
     let mut updated_items: BTreeSet<ItemId> = BTreeSet::new();
-    for &(item, slot) in param_zero {
+    let mut sorted_params: Vec<(ItemId, SliceSlot)> = param_zero
+        .iter()
+        .flat_map(|(&item, slots)| slots.iter().map(move |&slot| (item, slot)))
+        .collect();
+    sorted_params.sort_unstable();
+    for (item, slot) in sorted_params {
         let changed = match slot {
             SliceSlot::Top(pos) => plan.mark_zero_offset_slice(item, pos),
             SliceSlot::RecursiveField(pos, field_idx) => {
@@ -804,7 +943,9 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
             updated_items.insert(item);
         }
     }
-    for &item in ret_zero {
+    let mut sorted_rets: Vec<ItemId> = ret_zero.iter().copied().collect();
+    sorted_rets.sort_unstable();
+    for item in sorted_rets {
         if collected.untrusted_callees.contains(&item)
             || collected.entry_targeted_items.contains(&item)
         {
@@ -819,35 +960,98 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     }
 }
 
+#[inline]
+fn classify_ptr_or_slice(types: &TypeTable, ty: TypeId) -> ValuePtrClass {
+    let Some(desc) = types.get(ty) else {
+        return ValuePtrClass::Other;
+    };
+    let peeled_desc = if desc.js.peeled == ty {
+        desc
+    } else {
+        let Some(p) = types.get(desc.js.peeled) else {
+            return ValuePtrClass::Other;
+        };
+        p
+    };
+    let pointee = match peeled_desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => pointee,
+        _ => return ValuePtrClass::Other,
+    };
+    let Some(pointee_desc) = types.get(pointee) else {
+        return ValuePtrClass::NonSlicePtr;
+    };
+    let pointee_peeled = if pointee_desc.js.peeled == pointee {
+        pointee_desc
+    } else {
+        let Some(p) = types.get(pointee_desc.js.peeled) else {
+            return ValuePtrClass::NonSlicePtr;
+        };
+        p
+    };
+    if matches!(pointee_peeled.kind, TypeKind::Slice(_)) {
+        ValuePtrClass::Slice
+    } else {
+        ValuePtrClass::NonSlicePtr
+    }
+}
+
 fn slice_element_ty(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
-    let pointee = match types.get(types.peeled(ty)).map(|d| &d.kind) {
-        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-            *pointee
-        }
+    let desc = types.get(ty)?;
+    let peeled_desc = if desc.js.peeled == ty {
+        desc
+    } else {
+        types.get(desc.js.peeled)?
+    };
+    let pointee = match peeled_desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => pointee,
         _ => return None,
     };
-    match types.get(types.peeled(pointee)).map(|d| &d.kind) {
-        Some(TypeKind::Slice(element)) => Some(*element),
+    let p_desc = types.get(pointee)?;
+    let p_peeled = if p_desc.js.peeled == pointee {
+        p_desc
+    } else {
+        types.get(p_desc.js.peeled)?
+    };
+    match p_peeled.kind {
+        TypeKind::Slice(element) => Some(element),
         _ => None,
     }
 }
 
 fn array_ref_element_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
-    let (pointee, is_raw) = match types.get(types.peeled(ty)).map(|d| &d.kind) {
-        Some(TypeKind::Reference { pointee, .. }) => (*pointee, false),
-        Some(TypeKind::RawPointer { pointee, .. }) => (*pointee, true),
+    let desc = types.get(ty)?;
+    let peeled_desc = if desc.js.peeled == ty {
+        desc
+    } else {
+        types.get(desc.js.peeled)?
+    };
+    let (pointee, is_raw) = match peeled_desc.kind {
+        TypeKind::Reference { pointee, .. } => (pointee, false),
+        TypeKind::RawPointer { pointee, .. } => (pointee, true),
         _ => return None,
     };
-    match types.get(types.peeled(pointee)).map(|d| &d.kind) {
-        Some(TypeKind::Array { element, .. }) => Some((*element, is_raw)),
+    let p_desc = types.get(pointee)?;
+    let p_peeled = if p_desc.js.peeled == pointee {
+        p_desc
+    } else {
+        types.get(p_desc.js.peeled)?
+    };
+    match p_peeled.kind {
+        TypeKind::Array { element, .. } => Some((element, is_raw)),
         _ => None,
     }
 }
 
 fn ptr_pointee_ty(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
-    match types.get(types.peeled(ty)).map(|d| &d.kind) {
-        Some(TypeKind::Reference { pointee, .. }) => Some((*pointee, false)),
-        Some(TypeKind::RawPointer { pointee, .. }) => Some((*pointee, true)),
+    let desc = types.get(ty)?;
+    let peeled_desc = if desc.js.peeled == ty {
+        desc
+    } else {
+        types.get(desc.js.peeled)?
+    };
+    match peeled_desc.kind {
+        TypeKind::Reference { pointee, .. } => Some((pointee, false)),
+        TypeKind::RawPointer { pointee, .. } => Some((pointee, true)),
         _ => None,
     }
 }
@@ -891,84 +1095,63 @@ fn build_off_zero_body<'a>(
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
+    recursive_callees: &FastSet<ItemId>,
     plan: &PlannedAbi,
 ) -> OffZeroBody<'a> {
     let mut tracked_slices = Vec::new();
     let mut tracked_ptrs = Vec::new();
+    let mut ty_cache: [Option<(TypeId, ValuePtrClass)>; 64] = [None; 64];
     for (v, def) in func.values.iter_enumerated() {
         if def.carrier != Carrier::Baseline {
             continue;
         }
-        if slice_element_ty(types, def.ty).is_some() {
-            tracked_slices.push(v);
-        } else if ptr_pointee_ty(types, def.ty).is_some() {
-            tracked_ptrs.push(v);
+        let slot = (def.ty.0 as usize) & 63;
+        let class = match ty_cache[slot] {
+            Some((cached_ty, cls)) if cached_ty == def.ty => cls,
+            _ => {
+                let cls = classify_ptr_or_slice(types, def.ty);
+                ty_cache[slot] = Some((def.ty, cls));
+                cls
+            }
+        };
+        match class {
+            ValuePtrClass::Slice => tracked_slices.push(v),
+            ValuePtrClass::NonSlicePtr => tracked_ptrs.push(v),
+            ValuePtrClass::Other => {}
         }
     }
     let has_tracked_slices = !tracked_slices.is_empty();
-    let has_tracked = has_tracked_slices || !tracked_ptrs.is_empty();
+    // `ptr_zero` is only queried by `value_is_zero_offset_slice`, so functions with no slice
+    // values never need pointer tracking or pointer block-parameter edges.
+    if !has_tracked_slices {
+        tracked_ptrs.clear();
+    }
 
     let caller_sites = plan.caller_site_retargets(name);
-    let mut calls = Vec::new();
-    let mut value_defs = vec![None; func.values.len()];
-    let mut mutated_values = BTreeSet::new();
-    let mut cell_stores: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
-    let mut bad_cells: BTreeSet<CellId> = BTreeSet::new();
+    let mut calls: Vec<(ItemId, &'a [ValueId])> = Vec::new();
+    let mut calls_recursive_callee = false;
     let mut returns = Vec::new();
     let mut has_void_return = false;
 
     for (bi, block) in func.blocks.iter_enumerated() {
         for (oi, op) in block.all_ops().enumerate() {
-            if let Some(res) = op.result {
-                if let Some(slot) = value_defs.get_mut(res.0 as usize) {
-                    *slot = Some((bi, oi));
-                }
-            }
-            match &op.kind {
-                OpKind::Call {
-                    callee: RCallee::Direct { item: callee, .. },
-                    args,
-                    semantic,
-                    ..
-                } if !semantic.is_host() => {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item: callee, .. },
+                args,
+                semantic,
+                ..
+            } = &op.kind
+            {
+                if !semantic.is_host() {
                     let target = caller_sites
                         .and_then(|sites| sites.get(&(bi, oi)))
                         .copied()
                         .unwrap_or(*callee);
-                    calls.push((target, args.clone()));
+                    if !calls_recursive_callee && recursive_callees.contains(&target) {
+                        calls_recursive_callee = true;
+                    }
+                    calls.push((target, args.as_slice()));
                 }
-                OpKind::CellStore { cell, v } if has_tracked_slices => {
-                    cell_stores.entry(*cell).or_default().push(*v);
-                }
-                OpKind::BorrowView {
-                    root: Root::Cell(cell),
-                    path,
-                    mutable: true,
-                } if has_tracked_slices && path.is_empty() => {
-                    bad_cells.insert(*cell);
-                }
-                OpKind::RawView {
-                    root: Root::Cell(cell),
-                    path,
-                    ..
-                } if has_tracked_slices && path.is_empty() => {
-                    bad_cells.insert(*cell);
-                }
-                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    mutated_values.insert(*base);
-                }
-                OpKind::BorrowView {
-                    root: Root::Value(v),
-                    mutable: true,
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Value(v),
-                    ..
-                } => {
-                    mutated_values.insert(*v);
-                }
-                _ => {}
             }
         }
         match block.term {
@@ -978,32 +1161,93 @@ fn build_off_zero_body<'a>(
         }
     }
 
-    let pure_cell_stores: BTreeMap<CellId, Vec<ValueId>> = if has_tracked_slices {
-        cell_stores
-            .into_iter()
-            .filter(|(cell, stores)| !bad_cells.contains(cell) && !stores.is_empty())
-            .collect()
+    let needs_defs = has_tracked_slices || calls_recursive_callee;
+    let mut value_defs = if needs_defs {
+        vec![(UNDEF_BLOCK, 0u32); func.values.len()]
     } else {
-        BTreeMap::new()
+        Vec::new()
     };
+    let mut mutated_bits = if needs_defs {
+        vec![0u64; func.values.len().div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let mut pure_cell_stores: FastMap<CellId, Vec<ValueId>> = FastMap::default();
+    let mut block_param_incomings: FastMap<ValueId, Vec<ValueId>> = FastMap::default();
 
-    let mut block_param_incomings: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
-    if has_tracked {
-        let mut is_tracked = vec![false; func.values.len()];
-        for &v in &tracked_slices {
-            if let Some(slot) = is_tracked.get_mut(v.0 as usize) {
-                *slot = true;
+    if needs_defs {
+        let track_cells = has_tracked_slices && !func.cells.is_empty();
+        let mut bad_cells = if track_cells {
+            vec![false; func.cells.len()]
+        } else {
+            Vec::new()
+        };
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    if let Some(slot) = value_defs.get_mut(res.0 as usize) {
+                        *slot = (bi, oi as u32);
+                    }
+                }
+                match &op.kind {
+                    OpKind::CellStore { cell, v } if track_cells => {
+                        pure_cell_stores.entry(*cell).or_default().push(*v);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path,
+                        mutable: true,
+                    } if track_cells && path.is_empty() => {
+                        if let Some(slot) = bad_cells.get_mut(cell.0 as usize) {
+                            *slot = true;
+                        }
+                    }
+                    OpKind::RawView {
+                        root: Root::Cell(cell),
+                        path,
+                        ..
+                    } if track_cells && path.is_empty() => {
+                        if let Some(slot) = bad_cells.get_mut(cell.0 as usize) {
+                            *slot = true;
+                        }
+                    }
+                    OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                        bitset_set(&mut mutated_bits, *base);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        mutable: true,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } => {
+                        bitset_set(&mut mutated_bits, *v);
+                    }
+                    _ => {}
+                }
             }
         }
+        if track_cells {
+            pure_cell_stores.retain(|cell, stores| {
+                !bad_cells.get(cell.0 as usize).copied().unwrap_or(false) && !stores.is_empty()
+            });
+        }
+    }
+
+    if has_tracked_slices {
+        let mut is_tracked = vec![0u64; func.values.len().div_ceil(64)];
+        for &v in &tracked_slices {
+            bitset_set(&mut is_tracked, v);
+        }
         for &v in &tracked_ptrs {
-            if let Some(slot) = is_tracked.get_mut(v.0 as usize) {
-                *slot = true;
-            }
+            bitset_set(&mut is_tracked, v);
         }
         for (block_id, block) in func.blocks.iter_enumerated() {
             if block_id != RBlockId(0) {
                 for &param in &block.params {
-                    if is_tracked.get(param.0 as usize).copied().unwrap_or(false) {
+                    if bitset_contains(&is_tracked, param) {
                         block_param_incomings.entry(param).or_default();
                     }
                 }
@@ -1011,21 +1255,21 @@ fn build_off_zero_body<'a>(
         }
         if !block_param_incomings.is_empty() {
             for block in &func.blocks {
-                for (target, args) in block.term.edges() {
-                    if target == RBlockId(0) {
-                        continue;
+                block.term.for_each_target(|target| {
+                    if target.block == RBlockId(0) {
+                        return;
                     }
-                    let Some(target_block) = func.blocks.get(target) else {
-                        continue;
+                    let Some(target_block) = func.blocks.get(target.block) else {
+                        return;
                     };
                     for (pos, &param) in target_block.params.iter().enumerate() {
                         if let Some(incomings) = block_param_incomings.get_mut(&param) {
-                            if let Some(&arg) = args.get(pos) {
+                            if let Some(&arg) = target.args.get(pos) {
                                 incomings.push(arg);
                             }
                         }
                     }
-                }
+                });
             }
         }
     }
@@ -1052,7 +1296,7 @@ fn build_off_zero_body<'a>(
         pure_cell_stores,
         block_param_incomings,
         value_defs,
-        mutated_values,
+        mutated_bits,
         tracked_slices,
         tracked_ptrs,
         ret_zero,
@@ -1080,16 +1324,20 @@ fn arg_recursive_field_is_zero(
     body: &OffZeroBody<'_>,
     mut v: ValueId,
     field_idx: usize,
-    slice_zero: &BTreeSet<ValueId>,
-    param_zero: &BTreeSet<(ItemId, SliceSlot)>,
+    slice_bits: &[u64],
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
 ) -> bool {
     for _ in 0..16 {
-        if body.mutated_values.contains(&v) {
+        if body.is_mutated(v) {
             return false;
         }
         if let Some(p) = body.param_index(v) {
             return body.trust_own_params
-                && param_zero.contains(&(body.item, SliceSlot::RecursiveField(p, field_idx)));
+                && param_zero_contains(
+                    param_zero,
+                    body.item,
+                    SliceSlot::RecursiveField(p, field_idx),
+                );
         }
         let Some((bi, oi)) = body.value_def(v) else {
             return false;
@@ -1104,7 +1352,7 @@ fn arg_recursive_field_is_zero(
             } => {
                 return fields
                     .get(field_idx)
-                    .is_some_and(|f| slice_zero.contains(f));
+                    .is_some_and(|&f| bitset_contains(slice_bits, f));
             }
             _ => return false,
         }
@@ -1115,16 +1363,20 @@ fn arg_recursive_field_is_zero(
 fn value_is_zero_offset_slice(
     body: &OffZeroBody<'_>,
     v: ValueId,
-    slice_zero: &BTreeSet<ValueId>,
-    ptr_zero: &BTreeSet<ValueId>,
-    param_zero: &BTreeSet<(ItemId, SliceSlot)>,
-    ret_zero: &BTreeSet<ItemId>,
+    slice_bits: &[u64],
+    ptr_bits: &[u64],
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &FastSet<ItemId>,
 ) -> bool {
     if let Some(p) = body.param_index(v) {
-        return body.trust_own_params && param_zero.contains(&(body.item, SliceSlot::Top(p)));
+        return body.trust_own_params
+            && param_zero_contains(param_zero, body.item, SliceSlot::Top(p));
     }
     if let Some(incomings) = body.block_param_incomings.get(&v) {
-        return !incomings.is_empty() && incomings.iter().all(|inc| slice_zero.contains(inc));
+        return !incomings.is_empty()
+            && incomings
+                .iter()
+                .all(|&inc| bitset_contains(slice_bits, inc));
     }
     let Some((bi, oi)) = body.value_def(v) else {
         return false;
@@ -1136,7 +1388,7 @@ fn value_is_zero_offset_slice(
     let v_ty = body.func.values[v].ty;
 
     match &op.kind {
-        OpKind::Copy(src) | OpKind::Move(src) => slice_zero.contains(src),
+        OpKind::Copy(src) | OpKind::Move(src) => bitset_contains(slice_bits, *src),
         OpKind::Const(tree) => match tree {
             ConstTree::Slice(_) | ConstTree::SliceAddress { .. } => true,
             ConstTree::Reference(inner) => matches!(inner.as_ref(), ConstTree::Slice(_)),
@@ -1146,7 +1398,7 @@ fn value_is_zero_offset_slice(
         OpKind::CellLoad(cell) => body
             .pure_cell_stores
             .get(cell)
-            .is_some_and(|stores| stores.iter().all(|s| slice_zero.contains(s))),
+            .is_some_and(|stores| stores.iter().all(|&s| bitset_contains(slice_bits, s))),
         OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
             let whole_or_prefix0 = matches!(
                 path.as_slice(),
@@ -1160,17 +1412,16 @@ fn value_is_zero_offset_slice(
                     body.func
                         .ty(*src)
                         .is_some_and(|t| slice_element_ty(types, t).is_some())
-                        && slice_zero.contains(src)
+                        && bitset_contains(slice_bits, *src)
                 }
                 Root::Cell(cell) => {
                     body.func
                         .cells
                         .get(*cell)
                         .is_some_and(|c| slice_element_ty(types, c.ty).is_some())
-                        && body
-                            .pure_cell_stores
-                            .get(cell)
-                            .is_some_and(|stores| stores.iter().all(|s| slice_zero.contains(s)))
+                        && body.pure_cell_stores.get(cell).is_some_and(|stores| {
+                            stores.iter().all(|&s| bitset_contains(slice_bits, s))
+                        })
                 }
             }
         }
@@ -1181,7 +1432,7 @@ fn value_is_zero_offset_slice(
             to,
         } => match kind {
             CastKind::Subtype => {
-                slice_element_ty(types, *from).is_some() && slice_zero.contains(src)
+                slice_element_ty(types, *from).is_some() && bitset_contains(slice_bits, *src)
             }
             CastKind::PointerCoercion => {
                 if let (Some((arr_elem, is_raw)), Some(slice_elem)) = (
@@ -1189,13 +1440,16 @@ fn value_is_zero_offset_slice(
                     slice_element_ty(types, *to),
                 ) {
                     if types.peeled(arr_elem) == types.peeled(slice_elem) {
-                        return !is_raw || types.is_zst(arr_elem) || ptr_zero.contains(src);
+                        return !is_raw
+                            || types.is_zst(arr_elem)
+                            || bitset_contains(ptr_bits, *src);
                     }
                 }
                 if let (Some(fe), Some(te)) =
                     (slice_element_ty(types, *from), slice_element_ty(types, *to))
                 {
-                    return types.peeled(fe) == types.peeled(te) && slice_zero.contains(src);
+                    return types.peeled(fe) == types.peeled(te)
+                        && bitset_contains(slice_bits, *src);
                 }
                 false
             }
@@ -1203,7 +1457,8 @@ fn value_is_zero_offset_slice(
                 if let (Some(fe), Some(te)) =
                     (slice_element_ty(types, *from), slice_element_ty(types, *to))
                 {
-                    return types.peeled(fe) == types.peeled(te) && slice_zero.contains(src);
+                    return types.peeled(fe) == types.peeled(te)
+                        && bitset_contains(slice_bits, *src);
                 }
                 false
             }
@@ -1233,10 +1488,10 @@ fn value_is_zero_offset_slice(
             }
             let same_elem_ptr = ptr_pointee_ty(types, ptr_ty)
                 .is_some_and(|(tp, _)| types.peeled(tp) == types.peeled(slice_elem))
-                && ptr_zero.contains(ptr);
+                && bitset_contains(ptr_bits, *ptr);
             let same_elem_slice = slice_element_ty(types, ptr_ty)
                 .is_some_and(|se| types.peeled(se) == types.peeled(slice_elem))
-                && slice_zero.contains(ptr);
+                && bitset_contains(slice_bits, *ptr);
             same_elem_ptr || same_elem_slice
         }
         OpKind::Call {
@@ -1261,7 +1516,7 @@ fn value_is_zero_offset_slice(
             base,
             variant: None,
             field,
-        } => arg_recursive_field_is_zero(body, *base, *field as usize, slice_zero, param_zero),
+        } => arg_recursive_field_is_zero(body, *base, *field as usize, slice_bits, param_zero),
         _ => false,
     }
 }
@@ -1269,11 +1524,12 @@ fn value_is_zero_offset_slice(
 fn value_is_zero_offset_ptr(
     body: &OffZeroBody<'_>,
     v: ValueId,
-    slice_zero: &BTreeSet<ValueId>,
-    ptr_zero: &BTreeSet<ValueId>,
+    slice_bits: &[u64],
+    ptr_bits: &[u64],
 ) -> bool {
     if let Some(incomings) = body.block_param_incomings.get(&v) {
-        return !incomings.is_empty() && incomings.iter().all(|inc| ptr_zero.contains(inc));
+        return !incomings.is_empty()
+            && incomings.iter().all(|&inc| bitset_contains(ptr_bits, inc));
     }
     let Some((bi, oi)) = body.value_def(v) else {
         return false;
@@ -1284,7 +1540,7 @@ fn value_is_zero_offset_ptr(
     let types = body.types;
 
     match &op.kind {
-        OpKind::Copy(src) | OpKind::Move(src) => ptr_zero.contains(src),
+        OpKind::Copy(src) | OpKind::Move(src) => bitset_contains(ptr_bits, *src),
         OpKind::Const(ConstTree::Address(_)) => true,
         OpKind::Const(ConstTree::Global {
             target: GlobalReference::Static(_),
@@ -1304,13 +1560,13 @@ fn value_is_zero_offset_ptr(
             from,
             to,
         } => match kind {
-            CastKind::Subtype => ptr_zero.contains(src),
+            CastKind::Subtype => bitset_contains(ptr_bits, *src),
             CastKind::PtrToPtr | CastKind::PointerCoercion => {
                 if let (Some(se), Some((tp, _))) =
                     (slice_element_ty(types, *from), ptr_pointee_ty(types, *to))
                 {
                     if types.peeled(se) == types.peeled(tp) {
-                        return slice_zero.contains(src);
+                        return bitset_contains(slice_bits, *src);
                     }
                 }
                 if matches!(kind, CastKind::PointerCoercion) {
@@ -1334,7 +1590,7 @@ fn value_is_zero_offset_ptr(
                             Some(TypeKind::Str | TypeKind::Slice(_))
                         )
                     {
-                        return ptr_zero.contains(src);
+                        return bitset_contains(ptr_bits, *src);
                     }
                 }
                 false
@@ -1373,12 +1629,13 @@ fn value_is_zero_offset_ptr(
                 ) => body.func.ty(*src).is_some_and(|t| {
                     (types.pointer_form(t) == Some(PointerForm::Thin)
                         && array_ref_element_ty(types, t).is_some())
-                        || (slice_element_ty(types, t).is_some() && slice_zero.contains(src))
+                        || (slice_element_ty(types, t).is_some()
+                            && bitset_contains(slice_bits, *src))
                 }),
                 (Root::Value(src), [Proj::Deref]) => {
                     body.func.ty(*src).is_some_and(|t| {
                         ptr_pointee_ty(types, t).is_some() && slice_element_ty(types, t).is_none()
-                    }) && ptr_zero.contains(src)
+                    }) && bitset_contains(ptr_bits, *src)
                 }
                 _ => false,
             }
@@ -1388,7 +1645,7 @@ fn value_is_zero_offset_ptr(
             l,
             r,
             ..
-        } => is_const_zero_scalar(body, *r) && ptr_zero.contains(l),
+        } => is_const_zero_scalar(body, *r) && bitset_contains(ptr_bits, *l),
         _ => false,
     }
 }

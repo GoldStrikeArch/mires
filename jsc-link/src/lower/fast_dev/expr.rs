@@ -999,7 +999,14 @@ fn emit_const_tree(
     }
 
     match tree {
-        ConstTree::Unit => Some("undefined".to_owned()),
+        ConstTree::Unit => {
+            if !table.is_zst(ty) {
+                if let TypeKind::Array { length, .. } = desc.kind {
+                    return Some(format!("new Array({length})"));
+                }
+            }
+            Some("undefined".to_owned())
+        }
         ConstTree::Address(addr) => Some(addr.to_string()),
         ConstTree::Scalar { bits, .. } => emit_scalar_bits(em, *bits, ty, depth),
         ConstTree::Str(id) => {

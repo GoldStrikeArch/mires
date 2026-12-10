@@ -832,7 +832,11 @@ pub(super) fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &
     )
 }
 
-fn arr_global_vec_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<TypeId> {
+pub(super) fn arr_global_vec_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<TypeId> {
     let peeled = table.peeled(ty);
     let elem = global_vec_elem_ty(table, peeled)?;
     let elem_desc = table.get(elem)?;

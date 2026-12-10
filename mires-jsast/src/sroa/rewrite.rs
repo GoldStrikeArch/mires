@@ -1,17 +1,30 @@
 //! Applies scalar-replacement splits to JS AST declarations, expressions, and assignments.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use crate::jsast::{
-    self, walk_assign_target_mut, walk_expr_mut, walk_stmt_mut, AssignTarget, BinOp, Expr, Stmt,
-    VisitMut,
+    self, walk_assign_target_mut, walk_expr_mut, walk_stmt_mut, ArgOrElem, AssignTarget, BinOp,
+    Expr, Stmt, VisitMut,
 };
 
 use super::analyze::{
-    collect_stmts_with_try_opaque, const_array_index, declared_locals, identifiers,
-    pointer_eq_args, split_shapes, LocalUse, RawShape, TryCatchOpaqueCache,
+    collect_borrowed_identifiers, collect_stmts_with_try_opaque, const_array_index,
+    declared_local_names, pointer_eq_args, split_shapes, LocalIndex, LocalUse, OwnedStrMap,
+    RawShape, TryCatchOpaqueCache,
 };
-use super::SnapshotSink;
+use super::{is_split_literal_rhs, SnapshotSink};
+
+pub(super) struct SplitOutcome {
+    pub(super) changed: bool,
+    pub(super) may_split_again: bool,
+}
+
+impl SplitOutcome {
+    pub(super) const UNCHANGED: Self = Self {
+        changed: false,
+        may_split_again: false,
+    };
+}
 
 /// Splits a function's local aggregates into one local per field/element.
 ///
@@ -42,71 +55,94 @@ pub(super) fn split_locals_in_place(
     max_lanes: Option<usize>,
     try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
-) -> bool {
+) -> SplitOutcome {
     let Stmt::FunctionDecl { name, params, body } = decl else {
-        return false;
+        return SplitOutcome::UNCHANGED;
     };
-    let mut uses: BTreeMap<String, LocalUse> = declared_locals(body)
-        .into_iter()
-        .filter(|local| !params.contains(local))
-        .map(|local| (local, LocalUse::default()))
-        .collect();
-    if uses.is_empty() {
-        return false;
-    }
-    collect_stmts_with_try_opaque(body, &mut uses, try_cache.get(body));
+    let (split, had_unsplit_literal) = {
+        let mut local_names = declared_local_names(body);
+        if !params.is_empty() {
+            local_names.retain(|local| !params.iter().any(|p| p == local));
+        }
+        if local_names.is_empty() {
+            return SplitOutcome::UNCHANGED;
+        }
+        let index = LocalIndex::from_unsorted(local_names);
+        let mut uses: Vec<LocalUse<'_>> = (0..index.len()).map(|_| LocalUse::default()).collect();
+        collect_stmts_with_try_opaque(body, &index, &mut uses, try_cache.get(body));
 
-    let shapes = split_shapes(body, &uses, allow_extended);
-    let shape_allowed = |shape: &RawShape| {
-        !shape.is_empty() && max_lanes.is_none_or(|limit| shape.lane_count() <= limit)
+        let shapes = split_shapes(body, &index, &uses, allow_extended);
+        let shape_allowed = |shape: &RawShape<'_>| {
+            !shape.is_empty() && max_lanes.is_none_or(|limit| shape.lane_count() <= limit)
+        };
+        if !shapes
+            .iter()
+            .any(|opt| opt.as_ref().is_some_and(shape_allowed))
+        {
+            return SplitOutcome::UNCHANGED;
+        }
+        let existing_idents = collect_borrowed_identifiers(body, params);
+        let mut minted: BTreeSet<String> = BTreeSet::new();
+        let mut entries: Vec<(String, SplitShape)> = Vec::new();
+        let mut had_unsplit_literal = false;
+        for (id, shape_opt) in shapes.into_iter().enumerate() {
+            let Some(shape) = shape_opt.filter(shape_allowed) else {
+                if uses[id].has_literal_writes() {
+                    had_unsplit_literal = true;
+                }
+                continue;
+            };
+            let local = index.name(id as u32);
+            match shape {
+                RawShape::Object(fields) => {
+                    let names = fields
+                        .iter()
+                        .map(|&field| {
+                            let mut candidate = format!("{local}${field}");
+                            while existing_idents.contains(&candidate)
+                                || minted.contains(&candidate)
+                            {
+                                candidate.push('$');
+                            }
+                            minted.insert(candidate.clone());
+                            (field.to_owned(), candidate)
+                        })
+                        .collect();
+                    entries.push((local.to_owned(), SplitShape::Object(names)));
+                }
+                RawShape::Array(len) => {
+                    let names = (0..len)
+                        .map(|idx| {
+                            let mut candidate = format!("{local}${idx}");
+                            while existing_idents.contains(&candidate)
+                                || minted.contains(&candidate)
+                            {
+                                candidate.push('$');
+                            }
+                            minted.insert(candidate.clone());
+                            candidate
+                        })
+                        .collect();
+                    entries.push((local.to_owned(), SplitShape::Array(names)));
+                }
+            }
+        }
+        (OwnedStrMap::from_entries(entries), had_unsplit_literal)
     };
-    if !shapes.values().any(shape_allowed) {
-        return false;
-    }
-    let mut allocated = identifiers(body);
-    allocated.extend(params.iter().cloned());
-    let mut split: Split = BTreeMap::new();
-    for (local, shape) in shapes {
-        if !shape_allowed(&shape) {
-            continue;
-        }
-        match shape {
-            RawShape::Object(fields) => {
-                let names = fields
-                    .iter()
-                    .map(|field| {
-                        let mut candidate = format!("{local}${field}");
-                        while allocated.contains(&candidate) {
-                            candidate.push('$');
-                        }
-                        allocated.insert(candidate.clone());
-                        (field.clone(), candidate)
-                    })
-                    .collect();
-                split.insert(local, SplitShape::Object(names));
-            }
-            RawShape::Array(len) => {
-                let names = (0..len)
-                    .map(|idx| {
-                        let mut candidate = format!("{local}${idx}");
-                        while allocated.contains(&candidate) {
-                            candidate.push('$');
-                        }
-                        allocated.insert(candidate.clone());
-                        candidate
-                    })
-                    .collect();
-                split.insert(local, SplitShape::Array(names));
-            }
-        }
-    }
     if split.is_empty() {
-        return false;
+        return SplitOutcome::UNCHANGED;
     }
     snapshot.capture_fn(name, params, body);
 
-    SplitApplier(&split).visit_stmts_mut(body);
-    true
+    let mut applier = SplitApplier {
+        split: &split,
+        exposed_literal: false,
+    };
+    applier.visit_stmts_mut(body);
+    SplitOutcome {
+        changed: true,
+        may_split_again: had_unsplit_literal || applier.exposed_literal,
+    }
 }
 
 enum SplitShape {
@@ -129,34 +165,156 @@ impl SplitShape {
     }
 }
 
-type Split = BTreeMap<String, SplitShape>;
+type Split = OwnedStrMap<SplitShape>;
 
-struct SplitApplier<'a>(&'a Split);
+struct SplitApplier<'a> {
+    split: &'a Split,
+    exposed_literal: bool,
+}
+
+impl SplitApplier<'_> {
+    fn apply_expr_in_place(&mut self, expr: &mut Expr) {
+        self.visit_expr_mut(expr);
+    }
+
+    /// Rewrites `local = { ... }`, `local = [...]`, and `local = other` as lane assignments,
+    /// moving literal sub-expressions out of `value` without cloning.
+    fn split_assignment(&mut self, target: &AssignTarget, value: &mut Expr) -> Option<Expr> {
+        let AssignTarget::Ident(name) = target else {
+            return None;
+        };
+        let shape = self.split.get(name)?;
+        let matches_shape = matches!(
+            (shape, &*value),
+            (SplitShape::Object(_), Expr::Object(_) | Expr::Ident(_))
+                | (SplitShape::Array(_), Expr::Array(_) | Expr::Ident(_))
+        );
+        if !matches_shape {
+            return None;
+        }
+        let owned_value = std::mem::replace(value, Expr::Undefined);
+        let mut writes = Vec::new();
+        match (shape, owned_value) {
+            (SplitShape::Object(fields), Expr::Object(entries)) => {
+                writes.reserve(fields.len());
+                let mut written_mask: u64 = 0;
+                for (key, mut entry_val) in entries {
+                    let (idx, scalar) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (field, _))| *field == key)
+                        .map(|(i, (_, scalar))| (i, scalar))
+                        .expect("every written field was included in the split shape");
+                    if idx < 64 {
+                        written_mask |= 1u64 << idx;
+                    }
+                    self.apply_expr_in_place(&mut entry_val);
+                    if !self.exposed_literal && is_split_literal_rhs(&entry_val) {
+                        self.exposed_literal = true;
+                    }
+                    writes.push(jsast::assign(
+                        AssignTarget::ident(scalar.clone()),
+                        entry_val,
+                    ));
+                }
+                if fields.len() <= 64 {
+                    for (idx, (_, scalar)) in fields.iter().enumerate() {
+                        if (written_mask & (1u64 << idx)) == 0 {
+                            writes.push(jsast::assign(
+                                AssignTarget::ident(scalar.clone()),
+                                jsast::undefined(),
+                            ));
+                        }
+                    }
+                } else {
+                    for (_, scalar) in fields {
+                        let already = writes.iter().any(
+                            |w| matches!(w, Expr::Assign(AssignTarget::Ident(n), _) if n == scalar),
+                        );
+                        if !already {
+                            writes.push(jsast::assign(
+                                AssignTarget::ident(scalar.clone()),
+                                jsast::undefined(),
+                            ));
+                        }
+                    }
+                }
+            }
+            (SplitShape::Object(fields), Expr::Ident(source)) => {
+                writes.reserve(fields.len());
+                let source_is_split =
+                    matches!(self.split.get(&source), Some(SplitShape::Object(_)));
+                for (field, scalar) in fields {
+                    let rhs = if source_is_split {
+                        split_field_expr(&source, field, self.split)
+                    } else {
+                        jsast::member(jsast::id(source.clone()), field.clone())
+                    };
+                    writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), rhs));
+                }
+            }
+            (SplitShape::Array(scalars), Expr::Array(elems)) => {
+                debug_assert_eq!(scalars.len(), elems.len());
+                writes.reserve(scalars.len());
+                for (scalar, elem) in scalars.iter().zip(elems) {
+                    let (ArgOrElem::Value(mut elem_expr) | ArgOrElem::Spread(mut elem_expr)) = elem;
+                    self.apply_expr_in_place(&mut elem_expr);
+                    if !self.exposed_literal && is_split_literal_rhs(&elem_expr) {
+                        self.exposed_literal = true;
+                    }
+                    writes.push(jsast::assign(
+                        AssignTarget::ident(scalar.clone()),
+                        elem_expr,
+                    ));
+                }
+            }
+            (SplitShape::Array(scalars), Expr::Ident(source)) => {
+                writes.reserve(scalars.len());
+                let src_scalars = match self.split.get(&source) {
+                    Some(SplitShape::Array(s)) => Some(s),
+                    _ => None,
+                };
+                for (idx, scalar) in scalars.iter().enumerate() {
+                    let rhs = match src_scalars {
+                        Some(src) => jsast::id(src[idx].clone()),
+                        None => jsast::index(jsast::id(source.clone()), jsast::num(idx as f64)),
+                    };
+                    writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), rhs));
+                }
+            }
+            _ => unreachable!("matches_shape checked above"),
+        }
+        if writes.len() == 1 {
+            Some(writes.pop().expect("single lane write"))
+        } else {
+            Some(Expr::Seq(writes))
+        }
+    }
+}
 
 impl VisitMut for SplitApplier<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         match stmt {
             Stmt::Let(name, _) => {
-                if let Some(shape) = self.0.get(name) {
+                if let Some(shape) = self.split.get(name) {
                     *stmt = Stmt::Lets(shape.scalar_decls());
                 } else {
                     walk_stmt_mut(self, stmt);
                 }
             }
             Stmt::Lets(declarations) => {
-                let expanded = std::mem::take(declarations)
-                    .into_iter()
-                    .flat_map(|(name, init)| match self.0.get(&name) {
-                        Some(shape) => shape.scalar_decls(),
-                        None => {
-                            let init = init.map(|mut init| {
-                                self.visit_expr_mut(&mut init);
-                                init
-                            });
-                            vec![(name, init)]
-                        }
-                    })
-                    .collect();
+                let mut expanded = Vec::with_capacity(declarations.len());
+                for (name, init) in std::mem::take(declarations) {
+                    if let Some(shape) = self.split.get(&name) {
+                        expanded.extend(shape.scalar_decls());
+                    } else {
+                        let init = init.map(|mut init| {
+                            self.visit_expr_mut(&mut init);
+                            init
+                        });
+                        expanded.push((name, init));
+                    }
+                }
                 *declarations = expanded;
             }
             _ => walk_stmt_mut(self, stmt),
@@ -167,7 +325,7 @@ impl VisitMut for SplitApplier<'_> {
         match expr {
             Expr::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(SplitShape::Object(fields)) = self.0.get(name) {
+                    if let Some(SplitShape::Object(fields)) = self.split.get(name) {
                         let scalar = fields
                             .iter()
                             .find(|(field, _)| *field == *key)
@@ -181,7 +339,7 @@ impl VisitMut for SplitApplier<'_> {
             }
             Expr::Index(obj, idx) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(SplitShape::Array(scalars)) = self.0.get(name) {
+                    if let Some(SplitShape::Array(scalars)) = self.split.get(name) {
                         let k = const_array_index(idx)
                             .expect("every array index read was validated in split_shapes");
                         *expr = jsast::id(scalars[k].clone());
@@ -192,16 +350,16 @@ impl VisitMut for SplitApplier<'_> {
             }
             Expr::Call(callee, args) => {
                 if let Some((left, right)) = pointer_eq_args(callee, args) {
-                    if matches!(self.0.get(left), Some(SplitShape::Object(_)))
-                        && matches!(self.0.get(right), Some(SplitShape::Object(_)))
+                    if matches!(self.split.get(left), Some(SplitShape::Object(_)))
+                        && matches!(self.split.get(right), Some(SplitShape::Object(_)))
                     {
                         *expr = [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
                             .into_iter()
                             .map(|field| {
                                 jsast::binary(
                                     BinOp::StrictEq,
-                                    split_field_expr(left, field, self.0),
-                                    split_field_expr(right, field, self.0),
+                                    split_field_expr(left, field, self.split),
+                                    split_field_expr(right, field, self.split),
                                 )
                             })
                             .reduce(|left, right| jsast::binary(BinOp::And, left, right))
@@ -212,7 +370,7 @@ impl VisitMut for SplitApplier<'_> {
                 walk_expr_mut(self, expr);
             }
             Expr::Assign(target, value) => {
-                if let Some(writes) = split_assignment(target, value, self.0) {
+                if let Some(writes) = self.split_assignment(target, value) {
                     *expr = writes;
                     return;
                 }
@@ -226,7 +384,7 @@ impl VisitMut for SplitApplier<'_> {
         match target {
             AssignTarget::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(SplitShape::Object(fields)) = self.0.get(name) {
+                    if let Some(SplitShape::Object(fields)) = self.split.get(name) {
                         let scalar = fields
                             .iter()
                             .find(|(field, _)| *field == *key)
@@ -240,7 +398,7 @@ impl VisitMut for SplitApplier<'_> {
             }
             AssignTarget::Index(obj, idx) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(SplitShape::Array(scalars)) = self.0.get(name) {
+                    if let Some(SplitShape::Array(scalars)) = self.split.get(name) {
                         let k = const_array_index(idx)
                             .expect("every array index read was validated in split_shapes");
                         *target = AssignTarget::ident(scalars[k].clone());
@@ -254,11 +412,6 @@ impl VisitMut for SplitApplier<'_> {
     }
 }
 
-fn apply_expr(mut expr: Expr, split: &Split) -> Expr {
-    SplitApplier(split).visit_expr_mut(&mut expr);
-    expr
-}
-
 /// One field lane of a split object local.
 fn split_field_expr(name: &str, field: &str, split: &Split) -> Expr {
     match split.get(name) {
@@ -268,71 +421,5 @@ fn split_field_expr(name: &str, field: &str, split: &Split) -> Expr {
             .map(|(_, scalar)| jsast::id(scalar.clone()))
             .unwrap_or_else(jsast::undefined),
         _ => jsast::undefined(),
-    }
-}
-
-/// Rewrites `local = { ... }`, `local = [...]`, and `local = other` as lane assignments.
-fn split_assignment(target: &AssignTarget, value: &Expr, split: &Split) -> Option<Expr> {
-    let AssignTarget::Ident(name) = target else {
-        return None;
-    };
-    let shape = split.get(name)?;
-    let mut writes = Vec::new();
-    match (shape, value) {
-        (SplitShape::Object(fields), Expr::Object(entries)) => {
-            for (key, value) in entries {
-                let scalar = fields
-                    .iter()
-                    .find(|(field, _)| field == key)
-                    .map(|(_, scalar)| scalar)
-                    .expect("every written field was included in the split shape");
-                writes.push(jsast::assign(
-                    AssignTarget::ident(scalar.clone()),
-                    apply_expr(value.clone(), split),
-                ));
-            }
-            for (field, scalar) in fields {
-                if !entries.iter().any(|(key, _)| key == field) {
-                    writes.push(jsast::assign(
-                        AssignTarget::ident(scalar.clone()),
-                        jsast::undefined(),
-                    ));
-                }
-            }
-        }
-        (SplitShape::Object(fields), Expr::Ident(source)) => {
-            for (field, scalar) in fields {
-                let value = if matches!(split.get(source), Some(SplitShape::Object(_))) {
-                    split_field_expr(source, field, split)
-                } else {
-                    jsast::member(jsast::id(source.clone()), field.clone())
-                };
-                writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), value));
-            }
-        }
-        (SplitShape::Array(scalars), Expr::Array(elems)) => {
-            debug_assert_eq!(scalars.len(), elems.len());
-            for (scalar, elem) in scalars.iter().zip(elems) {
-                writes.push(jsast::assign(
-                    AssignTarget::ident(scalar.clone()),
-                    apply_expr(elem.expr().clone(), split),
-                ));
-            }
-        }
-        (SplitShape::Array(scalars), Expr::Ident(source)) => {
-            for (idx, scalar) in scalars.iter().enumerate() {
-                let value = match split.get(source) {
-                    Some(SplitShape::Array(src_scalars)) => jsast::id(src_scalars[idx].clone()),
-                    _ => jsast::index(jsast::id(source.clone()), jsast::num(idx as f64)),
-                };
-                writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), value));
-            }
-        }
-        _ => return None,
-    }
-    if writes.len() == 1 {
-        Some(writes.pop().expect("single lane write"))
-    } else {
-        Some(Expr::Seq(writes))
     }
 }

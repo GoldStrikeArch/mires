@@ -315,8 +315,8 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | --- | --- | --- | --- |
 | `dev` | `off` | `latest` | Fast builds (`fast_dev` lowering) and readable JS output |
 | `release-size` | `on` | `2018` | Smallest transfer size (item/local renaming, compact print, conservative inlining, `link-dedup`) |
-| `release-speed` (alias `release`) | `on` | `latest` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices) |
-| `release-fast` (alias `fast-release`) | `locals` | `2018` | Fast release builds via partitioned ThinLTO |
+| `release-speed` (alias `release`) | `on` | `2020` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices, partitioned ThinLTO) |
+| `release-fast` (alias `fast-release`) | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
 
 `js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
 

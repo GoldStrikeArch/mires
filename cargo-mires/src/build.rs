@@ -241,6 +241,7 @@ fn build_emit_args(config: &ResolvedConfig) -> Vec<String> {
 fn build_link_args(ctx: &PackageContext) -> Vec<String> {
     let config = &ctx.config;
     let mut args = vec![
+        config.ecma_target.backend_arg().to_owned(),
         format!("js-modules={}", config.format.as_str()),
         format!("js-runtime={}", config.runtime.mode().as_str()),
         format!("js-dts={}", if config.dts { "on" } else { "off" }),
@@ -1996,6 +1997,7 @@ export function add(a, b) { return a + b; }
             },
             config: ResolvedConfig {
                 profile: crate::cli::Profile::Dev,
+                ecma_target: crate::cli::EcmaTarget::Latest,
                 cargo_release: false,
                 debug_names: false,
                 format: OutputFormat::Esm,
@@ -2987,6 +2989,46 @@ export function add(a, b) { return a + b; }
 
         ctx.config.profile = Profile::ReleaseSize;
         assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
+    }
+
+    #[test]
+    fn build_link_args_emits_ecma_target_and_invalidates_only_link_fp() {
+        let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        ctx.config.profile = Profile::ReleaseSpeed;
+
+        let emit_args = build_emit_args(&ctx.config);
+        let build_fp_before = compute_build_fp(&toolchain, ctx.config.panic, &emit_args, &[], 1);
+
+        ctx.config.ecma_target = crate::cli::EcmaTarget::Es2020;
+        let args_2020 = build_link_args(&ctx);
+        assert!(args_2020.contains(&"js-ecma-target=2020".to_owned()));
+        let link_fp_2020 = compute_link_fp(&toolchain, &args_2020, &[]);
+
+        ctx.config.ecma_target = crate::cli::EcmaTarget::Es2018;
+        let args_2018 = build_link_args(&ctx);
+        assert!(args_2018.contains(&"js-ecma-target=2018".to_owned()));
+        let link_fp_2018 = compute_link_fp(&toolchain, &args_2018, &[]);
+
+        ctx.config.ecma_target = crate::cli::EcmaTarget::Latest;
+        let args_latest = build_link_args(&ctx);
+        assert!(args_latest.contains(&"js-ecma-target=latest".to_owned()));
+        let link_fp_latest = compute_link_fp(&toolchain, &args_latest, &[]);
+
+        let build_fp_after = compute_build_fp(
+            &toolchain,
+            ctx.config.panic,
+            &build_emit_args(&ctx.config),
+            &[],
+            1,
+        );
+        assert_eq!(
+            build_fp_before, build_fp_after,
+            "switching --ecma-target must NOT invalidate build_fp / dependency .rlibs"
+        );
+        assert_ne!(link_fp_2020, link_fp_2018);
+        assert_ne!(link_fp_2020, link_fp_latest);
+        assert_ne!(link_fp_2018, link_fp_latest);
     }
 
     #[test]

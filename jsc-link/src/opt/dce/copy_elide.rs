@@ -1,27 +1,144 @@
 //! Copy/clone elision, `PtrMetadata` CSE, single-store cell forwarding, and `ref -> raw -> ref`
 //! round-trip elimination.
 
-use std::collections::{BTreeMap, BTreeSet};
+use rcgjs_object::index_vec::IndexVec;
 
 use crate::jir::repr::{
-    Carrier, CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CastKind, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
-use super::super::cfg::{substitute_chained, Cfg};
+use super::super::cfg::Cfg;
 use super::super::copy_elide::elide_same_block_fresh_and_readonly_copies;
-use super::CfgCache;
+use super::{
+    is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, substitute, CfgCache,
+    DceScratch,
+};
 
-/// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
-/// is a provably fresh, uniquely-owned value, and forwards read-only / copy-only `Copy(src)` uses
-/// across barrier-free dominated CFG paths.
+#[cfg(test)]
 pub(super) fn elide_redundant_copies(
     func: &mut Func,
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
+    let mut scratch = DceScratch::default();
+    elide_redundant_copies_with(func, table, cfg, &mut scratch)
+}
+
+/// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
+/// is a provably fresh, uniquely-owned value, and forwards read-only / copy-only `Copy(src)` uses
+/// across barrier-free dominated CFG paths.
+///
+/// Runs a linear, allocation-free pre-filter over `DceScratch` before invoking the full
+/// dominator + def-use copy-elision pass so functions whose cloning `Copy` ops can neither turn
+/// into `Move` nor forward read-only uses return immediately without building `Cfg`.
+pub(super) fn elide_redundant_copies_with(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    scratch: &mut DceScratch,
+) -> bool {
+    const FLAG_MAY_FRESH: u8 = 1 << 0;
+    const FLAG_SEEN_MOVE: u8 = 1 << 1;
+    const FLAG_BAD_COPY_RES: u8 = 1 << 2;
+
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_uses, n_values, 0);
+    reset_index_vec(&mut scratch.val_flags, n_values, 0);
+
+    let uses = &mut scratch.val_uses;
+    let flags = &mut scratch.val_flags;
+    let mut clone_copies: Vec<(ValueId, ValueId)> = Vec::new();
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id.0 != 0 {
+            for &p in &block.params {
+                if func.values[p].carrier == Carrier::Baseline {
+                    flags[p] |= FLAG_MAY_FRESH;
+                }
+            }
+        }
+        for op in &block.plain_ops {
+            if let Some(res) = op.result {
+                let res_def = func.values[res];
+                if res_def.carrier == Carrier::Baseline {
+                    match &op.kind {
+                        OpKind::Copy(src) => {
+                            flags[res] |= FLAG_MAY_FRESH;
+                            let src_def = func.values[*src];
+                            if src_def.carrier == Carrier::Baseline
+                                && src_def.ty == res_def.ty
+                                && table.needs_clone(res_def.ty)
+                            {
+                                clone_copies.push((res, *src));
+                            }
+                        }
+                        OpKind::Move(_)
+                        | OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            ..
+                        }
+                        | OpKind::Field { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Aggregate {
+                            active_field: None, ..
+                        }
+                        | OpKind::Call { .. } => {
+                            flags[res] |= FLAG_MAY_FRESH;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match &op.kind {
+                OpKind::Discriminant(v) | OpKind::Field { base: v, .. } | OpKind::Copy(v) => {
+                    uses[*v] = uses[*v].saturating_add(1);
+                }
+                OpKind::Move(v) => {
+                    uses[*v] = uses[*v].saturating_add(1);
+                    if (flags[*v] & FLAG_SEEN_MOVE) != 0 {
+                        flags[*v] |= FLAG_BAD_COPY_RES;
+                    } else {
+                        flags[*v] |= FLAG_SEEN_MOVE;
+                    }
+                }
+                kind => {
+                    kind.for_each_use(|v| {
+                        uses[v] = uses[v].saturating_add(1);
+                        flags[v] |= FLAG_BAD_COPY_RES;
+                    });
+                }
+            }
+        }
+        if let Some(invoke_op) = block.invoke_op() {
+            if let Some(res) = invoke_op.result {
+                if func.values[res].carrier == Carrier::Baseline
+                    && matches!(invoke_op.kind, OpKind::Call { .. })
+                {
+                    flags[res] |= FLAG_MAY_FRESH;
+                }
+            }
+            invoke_op.kind.for_each_use(|v| {
+                uses[v] = uses[v].saturating_add(1);
+                flags[v] |= FLAG_BAD_COPY_RES;
+            });
+        }
+        block.term.for_each_use(|v| {
+            uses[v] = uses[v].saturating_add(1);
+            flags[v] |= FLAG_BAD_COPY_RES;
+        });
+    }
+
+    let any_candidate = clone_copies.iter().any(|&(res, src)| {
+        (uses[src] == 1 && (flags[src] & FLAG_MAY_FRESH) != 0)
+            || (uses[res] > 0 && (flags[res] & FLAG_BAD_COPY_RES) == 0)
+    });
+    if !any_candidate {
+        return false;
+    }
+
     elide_same_block_fresh_and_readonly_copies(func, table, cfg)
 }
 
@@ -30,32 +147,65 @@ pub(super) fn elide_redundant_copies(
 /// Fat-pointer metadata (slice length) is an immutable field of the SSA value itself, never
 /// mutable heap memory. Reusing a dominating `PtrMetadata(v)` eliminates redundant `.length` /
 /// `.len` reloads after inlining (e.g. `FullSlice` byte-string helpers).
-pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut CfgCache) -> bool {
+pub(super) fn cse_ptr_metadata(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    scratch: &mut DceScratch,
+) -> bool {
     let n = func.values.len();
-    let mut copy_of: Vec<Option<ValueId>> = vec![None; n];
-    let mut moved: Vec<bool> = vec![false; n];
-    for block in &func.blocks {
-        for op in block.all_ops() {
+    reset_index_vec(&mut scratch.val_remap, n, None);
+    reset_index_vec(&mut scratch.val_flags, n, 0);
+
+    let copy_of = &mut scratch.val_remap;
+    let moved = &mut scratch.val_flags;
+    let mut raw_meta: Vec<(ValueId, TypeId, RBlockId, usize, ValueId)> = Vec::new();
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
-                moved[m.0 as usize] = true;
+                moved[m] = 1;
             }
-            if let Some(res) = op.result {
-                if let OpKind::Copy(src) | OpKind::Move(src) = op.kind {
+            let Some(res) = op.result else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
                     let rdef = func.values[res];
-                    let sdef = func.values[src];
+                    let sdef = func.values[*src];
                     if rdef.carrier == Carrier::Baseline
                         && sdef.carrier == Carrier::Baseline
                         && rdef.ty == sdef.ty
                     {
-                        copy_of[res.0 as usize] = Some(src);
+                        copy_of[res] = Some(*src);
                     }
                 }
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } => {
+                    let rdef = func.values[res];
+                    if rdef.carrier == Carrier::Baseline
+                        && matches!(
+                            peeled_desc(table, rdef.ty).map(|d| &d.kind),
+                            Some(TypeKind::Integer { .. })
+                        )
+                    {
+                        raw_meta.push((*v, rdef.ty, block_id, op_idx, res));
+                    }
+                }
+                _ => {}
             }
         }
     }
+    if raw_meta.len() <= 1 {
+        return false;
+    }
+
     let peel = |mut v: ValueId| -> ValueId {
         for _ in 0..16 {
-            let Some(next) = copy_of.get(v.0 as usize).copied().flatten() else {
+            let Some(next) = copy_of.get(v).copied().flatten() else {
                 break;
             };
             if next == v {
@@ -66,59 +216,56 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
         v
     };
 
-    type PtrMetaDef = (RBlockId, usize, ValueId);
-    let mut defs: BTreeMap<(ValueId, TypeId), Vec<PtrMetaDef>> = BTreeMap::new();
-    for (block_id, block) in func.blocks.iter_enumerated() {
-        for (op_idx, op) in block.all_ops().enumerate() {
-            let Some(res) = op.result else {
-                continue;
-            };
-            let OpKind::Unary {
-                op: UnaryOp::PtrMetadata,
-                v,
-                ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            let rdef = func.values[res];
-            if rdef.carrier != Carrier::Baseline {
-                continue;
-            }
-            if !matches!(
-                table.get(table.peeled(rdef.ty)).map(|d| &d.kind),
-                Some(TypeKind::Integer { .. })
-            ) {
-                continue;
-            }
-            defs.entry((peel(*v), rdef.ty))
-                .or_default()
-                .push((block_id, op_idx, res));
+    for entry in &mut raw_meta {
+        entry.0 = peel(entry.0);
+    }
+    raw_meta.sort_unstable_by_key(|&(base, ty, block_id, op_idx, _)| (base, ty, block_id, op_idx));
+
+    let mut has_dup = false;
+    for pair in raw_meta.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 {
+            has_dup = true;
+            break;
         }
     }
-    if defs.values().all(|list| list.len() <= 1) {
+    if !has_dup {
         return false;
     }
 
-    let doms = cfg.doms(func);
-    let mut repl: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-    for list in defs.values() {
+    let single_block = func.blocks.len() == 1;
+    let doms = if single_block {
+        None
+    } else {
+        Some(cfg.doms(func))
+    };
+
+    let mut repl: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n);
+    let mut has_repl = false;
+    let mut group_start = 0usize;
+    while group_start < raw_meta.len() {
+        let key = (raw_meta[group_start].0, raw_meta[group_start].1);
+        let mut group_end = group_start + 1;
+        while group_end < raw_meta.len() && (raw_meta[group_end].0, raw_meta[group_end].1) == key {
+            group_end += 1;
+        }
+        let list = &raw_meta[group_start..group_end];
+        group_start = group_end;
         if list.len() <= 1 {
             continue;
         }
-        for &(b2, idx2, v2) in list {
-            if moved[v2.0 as usize] || !doms.dominates(RBlockId(0), b2) {
+        for &(_, _, b2, idx2, v2) in list {
+            if moved[v2] != 0 || doms.is_some_and(|d| !d.dominates(RBlockId(0), b2)) {
                 continue;
             }
             let mut best: Option<(RBlockId, usize, ValueId)> = None;
-            for &(b1, idx1, v1) in list {
-                if v1 == v2 || moved[v1.0 as usize] {
+            for &(_, _, b1, idx1, v1) in list {
+                if v1 == v2 || moved[v1] != 0 {
                     continue;
                 }
                 let dominates = if b1 == b2 {
                     idx1 < idx2
                 } else {
-                    doms.dominates(b1, b2)
+                    doms.is_some_and(|d| d.dominates(b1, b2))
                 };
                 if !dominates {
                     continue;
@@ -129,7 +276,7 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
                         if b1 == bb {
                             idx1 < bidx
                         } else {
-                            doms.dominates(b1, bb)
+                            doms.is_some_and(|d| d.dominates(b1, bb))
                         }
                     }
                 };
@@ -138,14 +285,27 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
                 }
             }
             if let Some((_, _, dom_v)) = best {
-                repl.insert(v2, dom_v);
+                repl[v2] = Some(dom_v);
+                has_repl = true;
             }
         }
     }
-    if repl.is_empty() {
+    if !has_repl {
         return false;
     }
-    substitute_chained(func, &repl);
+    // Flatten any transitive replacement chains so a single `substitute` pass settles every use.
+    for v in func.values.indices() {
+        if let Some(mut cur) = repl[v] {
+            for _ in 0..32 {
+                match repl.get(cur).copied().flatten() {
+                    Some(next) if next != cur => cur = next,
+                    _ => break,
+                }
+            }
+            repl[v] = Some(cur);
+        }
+    }
+    substitute(func, &repl);
     true
 }
 
@@ -163,19 +323,27 @@ pub(super) fn forward_single_store_cells(
     }
     let n_cells = func.cells.len();
     let mut disqualified = vec![false; n_cells];
+    let mut any_eligible = false;
     for (idx, cell) in func.cells.iter().enumerate() {
-        if table.is_indirect(cell.ty) || table.needs_clone(cell.ty) {
+        if !is_direct_non_cloned(table, cell.ty) {
             disqualified[idx] = true;
+        } else {
+            any_eligible = true;
         }
     }
+    if !any_eligible {
+        return false;
+    }
+
     let mut stores: Vec<Option<(RBlockId, usize, ValueId)>> = vec![None; n_cells];
-    let mut loads: Vec<Vec<(RBlockId, usize, Option<ValueId>)>> = vec![Vec::new(); n_cells];
-    let mut moved: BTreeSet<ValueId> = BTreeSet::new();
+    let mut load_head: Vec<u32> = vec![u32::MAX; n_cells];
+    let mut load_nodes: Vec<(RBlockId, usize, Option<ValueId>, u32)> = Vec::new();
+    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
-                moved.insert(m);
+                moved[m] = true;
             }
             match &op.kind {
                 OpKind::CellStore { cell, v } => {
@@ -191,7 +359,9 @@ pub(super) fn forward_single_store_cells(
                 OpKind::CellLoad(cell) => {
                     let c = cell.0 as usize;
                     if c < n_cells && !disqualified[c] {
-                        loads[c].push((block_id, op_idx, op.result));
+                        let node_idx = load_nodes.len() as u32;
+                        load_nodes.push((block_id, op_idx, op.result, load_head[c]));
+                        load_head[c] = node_idx;
                     }
                 }
                 OpKind::BorrowView {
@@ -222,7 +392,7 @@ pub(super) fn forward_single_store_cells(
 
     let mut candidate_cells = Vec::new();
     for c in 0..n_cells {
-        if disqualified[c] || loads[c].is_empty() {
+        if disqualified[c] || load_head[c] == u32::MAX {
             continue;
         }
         let Some((sb, si, v)) = stores[c] else {
@@ -230,7 +400,7 @@ pub(super) fn forward_single_store_cells(
         };
         let cell_ty = func.cells[CellId(c as u32)].ty;
         let v_def = func.values[v];
-        if v_def.carrier != Carrier::Baseline || v_def.ty != cell_ty || moved.contains(&v) {
+        if v_def.carrier != Carrier::Baseline || v_def.ty != cell_ty || moved[v] {
             continue;
         }
         candidate_cells.push((c, sb, si, v));
@@ -239,28 +409,43 @@ pub(super) fn forward_single_store_cells(
         return false;
     }
 
-    let doms = cfg.doms(func);
+    let single_block = func.blocks.len() == 1;
+    let doms = if single_block {
+        None
+    } else {
+        Some(cfg.doms(func))
+    };
     let mut rewrites: Vec<(RBlockId, usize, ValueId)> = Vec::new();
     for (c, sb, si, v) in candidate_cells {
-        if !doms.is_reachable(sb) {
+        if doms.is_some_and(|d| !d.is_reachable(sb)) {
             continue;
         }
         let cell_ty = func.cells[CellId(c as u32)].ty;
-        let all_valid = loads[c].iter().all(|&(lb, li, res)| {
+        let mut all_valid = true;
+        let mut cur = load_head[c];
+        while cur != u32::MAX {
+            let (lb, li, res, next) = load_nodes[cur as usize];
             let dom_ok = if lb == sb {
                 si < li
             } else {
-                doms.is_reachable(lb) && doms.dominates(sb, lb)
+                doms.is_some_and(|d| d.is_reachable(lb) && d.dominates(sb, lb))
             };
             let ty_ok = res.is_none_or(|r| {
                 let rdef = func.values[r];
                 rdef.carrier == Carrier::Baseline && rdef.ty == cell_ty
             });
-            dom_ok && ty_ok
-        });
+            if !dom_ok || !ty_ok {
+                all_valid = false;
+                break;
+            }
+            cur = next;
+        }
         if all_valid {
-            for &(lb, li, _) in &loads[c] {
+            let mut cur = load_head[c];
+            while cur != u32::MAX {
+                let (lb, li, _, next) = load_nodes[cur as usize];
                 rewrites.push((lb, li, v));
+                cur = next;
             }
         }
     }
@@ -328,29 +513,56 @@ impl RoundtripLat {
     }
 }
 
+enum RoundtripPropOp {
+    CopyMove {
+        res: ValueId,
+        src: ValueId,
+    },
+    RawCast {
+        res: ValueId,
+        src: ValueId,
+        to_peeled_pt: TypeId,
+    },
+    Wrap {
+        res: ValueId,
+        src: ValueId,
+    },
+    Unwrap {
+        res: ValueId,
+        src: ValueId,
+        res_peeled_pt: TypeId,
+    },
+}
+
 struct RoundtripSeed {
     state: Vec<RoundtripLat>,
     def_pos: Vec<Option<(RBlockId, Option<usize>)>>,
+    prop_ops: Vec<RoundtripPropOp>,
     seeded: bool,
 }
 
-fn is_thin_indirect_pointee(table: &TypeTable, pt: TypeId) -> bool {
-    let peeled = table.peeled(pt);
-    table.is_indirect(pt)
-        && table.unsized_tail(pt).is_none()
-        && !matches!(
-            table.get(peeled).map(|d| &d.kind),
-            Some(
-                TypeKind::Array { .. }
-                    | TypeKind::Slice(_)
-                    | TypeKind::Str
-                    | TypeKind::Dynamic { .. }
-            )
+pub(super) fn is_thin_indirect_pointee(table: &TypeTable, pt: TypeId) -> bool {
+    let Some(desc) = table.get(pt) else {
+        return false;
+    };
+    if !desc.js.is_indirect || desc.js.unsized_tail.is_some() {
+        return false;
+    }
+    let peeled_desc = if desc.js.peeled == pt {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    };
+    !matches!(
+        peeled_desc.map(|d| &d.kind),
+        Some(
+            TypeKind::Array { .. } | TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. }
         )
+    )
 }
 
 fn is_single_field_wrapper(table: &TypeTable, ty: TypeId) -> bool {
-    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+    match peeled_desc(table, ty).map(|d| &d.kind) {
         Some(TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
@@ -367,72 +579,78 @@ fn is_deref_zero_field_path(path: &[Proj]) -> bool {
             .all(|p| matches!(p, Proj::Field { field: 0, .. }))
 }
 
+pub(super) fn is_thin_indirect_ref_to_raw_op(func: &Func, table: &TypeTable, op: &Op) -> bool {
+    let Some(res) = op.result else {
+        return false;
+    };
+    let res_def = func.values[res];
+    if res_def.carrier != Carrier::Baseline {
+        return false;
+    }
+    match &op.kind {
+        OpKind::Cast {
+            kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
+            v: src,
+            from,
+            to,
+        } => {
+            let src_def = func.values[*src];
+            if src_def.carrier != Carrier::Baseline || src_def.ty != *from || res_def.ty != *to {
+                return false;
+            }
+            let (Some((from_pt, _, false)), Some((to_pt, _, true))) =
+                (ptr_info_fast(table, *from), ptr_info_fast(table, *to))
+            else {
+                return false;
+            };
+            table.peeled(from_pt) == table.peeled(to_pt) && is_thin_indirect_pointee(table, from_pt)
+        }
+        OpKind::RawView {
+            root: Root::Value(src),
+            path,
+            mutable,
+        } if is_deref_zero_field_path(path) => {
+            let src_def = func.values[*src];
+            if src_def.carrier != Carrier::Baseline {
+                return false;
+            }
+            let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) = (
+                ptr_info_fast(table, src_def.ty),
+                ptr_info_fast(table, res_def.ty),
+            ) else {
+                return false;
+            };
+            if (*mutable && !src_mut)
+                || table.peeled(from_pt) != table.peeled(to_pt)
+                || !is_thin_indirect_pointee(table, from_pt)
+            {
+                return false;
+            }
+            u8::try_from(path.len().saturating_sub(1)).is_ok_and(|d| d <= 8)
+        }
+        _ => false,
+    }
+}
+
 /// Fast O(Ops) check for whether `func` contains at least one thin-indirect `ref -> raw` seed
 /// (`Cast` or `RawView`) that [`seed_roundtrip_lattice`] can seed, avoiding [`Cfg::of`] on
 /// functions with unrelated casts or primitive raw views.
+#[cfg(test)]
 fn has_thin_indirect_ref_to_raw_seed(func: &Func, table: &TypeTable) -> bool {
     func.blocks.iter().any(|block| {
-        block.all_ops().any(|op| {
-            let Some(res) = op.result else {
-                return false;
-            };
-            let res_def = func.values[res];
-            if res_def.carrier != Carrier::Baseline {
-                return false;
-            }
-            match &op.kind {
-                OpKind::Cast {
-                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
-                    v: src,
-                    from,
-                    to,
-                } => {
-                    let src_def = func.values[*src];
-                    if src_def.carrier != Carrier::Baseline
-                        || src_def.ty != *from
-                        || res_def.ty != *to
-                    {
-                        return false;
-                    }
-                    let (Some((from_pt, _, false)), Some((to_pt, _, true))) =
-                        (table.ptr_info(*from), table.ptr_info(*to))
-                    else {
-                        return false;
-                    };
-                    table.peeled(from_pt) == table.peeled(to_pt)
-                        && is_thin_indirect_pointee(table, from_pt)
-                }
-                OpKind::RawView {
-                    root: Root::Value(src),
-                    path,
-                    mutable,
-                } if is_deref_zero_field_path(path) => {
-                    let src_def = func.values[*src];
-                    if src_def.carrier != Carrier::Baseline {
-                        return false;
-                    }
-                    let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) =
-                        (table.ptr_info(src_def.ty), table.ptr_info(res_def.ty))
-                    else {
-                        return false;
-                    };
-                    if (*mutable && !src_mut)
-                        || table.peeled(from_pt) != table.peeled(to_pt)
-                        || !is_thin_indirect_pointee(table, from_pt)
-                    {
-                        return false;
-                    }
-                    u8::try_from(path.len().saturating_sub(1)).is_ok_and(|d| d <= 8)
-                }
-                _ => false,
-            }
-        })
+        block
+            .all_ops()
+            .any(|op| is_thin_indirect_ref_to_raw_op(func, table, op))
     })
 }
 
-fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> RoundtripSeed {
+fn seed_roundtrip_lattice(
+    func: &Func,
+    table: &TypeTable,
+    doms: Option<&Dominators>,
+) -> RoundtripSeed {
     let n_values = func.values.len();
-    let mut moved: BTreeSet<ValueId> = BTreeSet::new();
+    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     let mut def_pos: Vec<Option<(RBlockId, Option<usize>)>> = vec![None; n_values];
     for (block_id, block) in func.blocks.iter_enumerated() {
         for &p in &block.params {
@@ -440,7 +658,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
         }
         for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
-                moved.insert(m);
+                moved[m] = true;
             }
             if let Some(res) = op.result {
                 def_pos[res.0 as usize] = Some((block_id, Some(op_idx)));
@@ -449,9 +667,10 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
     }
 
     let mut state: Vec<RoundtripLat> = vec![RoundtripLat::Bottom; n_values];
+    let mut prop_ops: Vec<RoundtripPropOp> = Vec::new();
     let mut seeded = false;
     for (block_id, block) in func.blocks.iter_enumerated() {
-        if !doms.is_reachable(block_id) {
+        if doms.is_some_and(|d| !d.is_reachable(block_id)) {
             continue;
         }
         if block_id.0 > 0 {
@@ -480,25 +699,34 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     if src_def.carrier != Carrier::Baseline
                         || src_def.ty != *from
                         || res_def.ty != *to
-                        || moved.contains(src)
                     {
                         continue;
                     }
                     let (Some((from_pt, _, from_raw)), Some((to_pt, _, to_raw))) =
-                        (table.ptr_info(*from), table.ptr_info(*to))
+                        (ptr_info_fast(table, *from), ptr_info_fast(table, *to))
                     else {
                         continue;
                     };
                     let peeled_pt = table.peeled(from_pt);
-                    if peeled_pt != table.peeled(to_pt) || !is_thin_indirect_pointee(table, from_pt)
-                    {
+                    if peeled_pt != table.peeled(to_pt) {
                         continue;
                     }
                     if from_raw && to_raw {
-                        state[res.0 as usize] = RoundtripLat::Top;
+                        if !moved[*src] && is_thin_indirect_pointee(table, from_pt) {
+                            state[res.0 as usize] = RoundtripLat::Top;
+                        }
+                        prop_ops.push(RoundtripPropOp::RawCast {
+                            res,
+                            src: *src,
+                            to_peeled_pt: peeled_pt,
+                        });
                         continue;
                     }
-                    if from_raw || !to_raw {
+                    if moved[*src]
+                        || from_raw
+                        || !to_raw
+                        || !is_thin_indirect_pointee(table, from_pt)
+                    {
                         continue;
                     }
                     state[res.0 as usize] = RoundtripLat::Known(PtrProv::RawOf {
@@ -516,12 +744,13 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     mutable,
                 } if is_deref_zero_field_path(path) => {
                     let src_def = func.values[*src];
-                    if src_def.carrier != Carrier::Baseline || moved.contains(src) {
+                    if src_def.carrier != Carrier::Baseline || moved[*src] {
                         continue;
                     }
-                    let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) =
-                        (table.ptr_info(src_def.ty), table.ptr_info(res_def.ty))
-                    else {
+                    let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) = (
+                        ptr_info_fast(table, src_def.ty),
+                        ptr_info_fast(table, res_def.ty),
+                    ) else {
                         continue;
                     };
                     if *mutable && !src_mut {
@@ -550,8 +779,9 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     });
                     seeded = true;
                 }
-                OpKind::Copy(_) | OpKind::Move(_) => {
+                OpKind::Copy(u) | OpKind::Move(u) => {
                     state[res.0 as usize] = RoundtripLat::Top;
+                    prop_ops.push(RoundtripPropOp::CopyMove { res, src: *u });
                 }
                 OpKind::Aggregate {
                     ty,
@@ -560,16 +790,24 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     fields,
                 } if fields.len() == 1 && is_single_field_wrapper(table, *ty) => {
                     state[res.0 as usize] = RoundtripLat::Top;
+                    prop_ops.push(RoundtripPropOp::Wrap {
+                        res,
+                        src: fields[0],
+                    });
                 }
                 OpKind::Field {
+                    base,
                     variant: None,
                     field: 0,
-                    ..
-                } if table
-                    .ptr_info(res_def.ty)
-                    .is_some_and(|(_, _, is_raw)| is_raw) =>
-                {
-                    state[res.0 as usize] = RoundtripLat::Top;
+                } => {
+                    if let Some((pt, _, true)) = ptr_info_fast(table, res_def.ty) {
+                        state[res.0 as usize] = RoundtripLat::Top;
+                        prop_ops.push(RoundtripPropOp::Unwrap {
+                            res,
+                            src: *base,
+                            res_peeled_pt: table.peeled(pt),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -579,6 +817,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
     RoundtripSeed {
         state,
         def_pos,
+        prop_ops,
         seeded,
     }
 }
@@ -587,19 +826,19 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
 /// and mutually-recursive block-parameter cycles (e.g. `while ... { fut.await }`).
 fn solve_roundtrip_fixpoint(
     func: &Func,
-    table: &TypeTable,
-    cfg: &Cfg,
+    cfg: Option<&Cfg>,
+    prop_ops: &[RoundtripPropOp],
     mut state: Vec<RoundtripLat>,
 ) -> Vec<Option<PtrProv>> {
-    let doms = &cfg.doms;
-    let incoming = cfg.reachable_incoming_args(func);
+    let incoming = cfg.map(|c| c.reachable_incoming_args(func));
     loop {
         let mut progress = false;
-        for (block_id, block) in func.blocks.iter_enumerated() {
-            if !doms.is_reachable(block_id) {
-                continue;
-            }
-            if block_id.0 > 0 {
+        if let (Some(cfg_ref), Some(incoming)) = (cfg, incoming.as_ref()) {
+            let doms = &cfg_ref.doms;
+            for (block_id, block) in func.blocks.iter_enumerated().skip(1) {
+                if !doms.is_reachable(block_id) || block.params.is_empty() {
+                    continue;
+                }
                 let edges = &incoming[block_id.0 as usize];
                 for (pos, &param) in block.params.iter().enumerate() {
                     if func.values[param].carrier != Carrier::Baseline {
@@ -624,100 +863,74 @@ fn solve_roundtrip_fixpoint(
                     }
                 }
             }
-            for op in block.all_ops() {
-                let Some(res) = op.result else {
-                    continue;
-                };
-                let cur = state[res.0 as usize];
-                if func.values[res].carrier != Carrier::Baseline {
-                    continue;
+        }
+        for prop in prop_ops {
+            let (res, next) = match *prop {
+                RoundtripPropOp::CopyMove { res, src } => (res, state[src.0 as usize]),
+                RoundtripPropOp::RawCast {
+                    res,
+                    src,
+                    to_peeled_pt,
+                } => {
+                    let next = match state[src.0 as usize] {
+                        RoundtripLat::Top => RoundtripLat::Top,
+                        RoundtripLat::Known(p @ PtrProv::RawOf { pointee, .. })
+                            if to_peeled_pt == pointee =>
+                        {
+                            RoundtripLat::Known(p)
+                        }
+                        _ => RoundtripLat::Bottom,
+                    };
+                    (res, next)
                 }
-                let next = match &op.kind {
-                    OpKind::Copy(u) | OpKind::Move(u) => state[u.0 as usize],
-                    OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
-                        v: u,
-                        from,
-                        to,
-                    } if matches!(
-                        (table.ptr_info(*from), table.ptr_info(*to)),
-                        (Some((fp, _, true)), Some((tp, _, true)))
-                            if table.peeled(fp) == table.peeled(tp)
-                    ) =>
-                    {
-                        match state[u.0 as usize] {
-                            RoundtripLat::Top => RoundtripLat::Top,
-                            RoundtripLat::Known(p @ PtrProv::RawOf { pointee, .. })
-                                if table.ptr_info(*to).is_some_and(|(tp, _, is_raw)| {
-                                    is_raw && table.peeled(tp) == pointee
-                                }) =>
-                            {
-                                RoundtripLat::Known(p)
-                            }
-                            _ => RoundtripLat::Bottom,
-                        }
-                    }
-                    OpKind::Aggregate {
-                        ty,
-                        variant: 0,
-                        active_field: None,
-                        fields,
-                    } if fields.len() == 1 && is_single_field_wrapper(table, *ty) => {
-                        match state[fields[0].0 as usize] {
-                            RoundtripLat::Top => RoundtripLat::Top,
-                            RoundtripLat::Known(PtrProv::RawOf {
-                                root_raw,
-                                src_ref,
-                                src_ty,
-                                pointee,
-                                peel_depth,
-                            }) => RoundtripLat::Known(PtrProv::Wrapped {
-                                root_raw,
-                                src_ref,
-                                src_ty,
-                                pointee,
-                                peel_depth,
-                            }),
-                            _ => RoundtripLat::Bottom,
-                        }
-                    }
-                    OpKind::Field {
-                        base,
-                        variant: None,
-                        field: 0,
-                    } if table
-                        .ptr_info(func.values[res].ty)
-                        .is_some_and(|(_, _, is_raw)| is_raw) =>
-                    {
-                        match state[base.0 as usize] {
-                            RoundtripLat::Top => RoundtripLat::Top,
-                            RoundtripLat::Known(PtrProv::Wrapped {
-                                root_raw,
-                                src_ref,
-                                src_ty,
-                                pointee,
-                                peel_depth,
-                            }) if table.ptr_info(func.values[res].ty).is_some_and(
-                                |(pt, _, is_raw)| is_raw && table.peeled(pt) == pointee,
-                            ) =>
-                            {
-                                RoundtripLat::Known(PtrProv::RawOf {
-                                    root_raw,
-                                    src_ref,
-                                    src_ty,
-                                    pointee,
-                                    peel_depth,
-                                })
-                            }
-                            _ => RoundtripLat::Bottom,
-                        }
-                    }
-                    _ => cur,
-                };
-                if next != cur {
-                    state[res.0 as usize] = next;
-                    progress = true;
+                RoundtripPropOp::Wrap { res, src } => {
+                    let next = match state[src.0 as usize] {
+                        RoundtripLat::Top => RoundtripLat::Top,
+                        RoundtripLat::Known(PtrProv::RawOf {
+                            root_raw,
+                            src_ref,
+                            src_ty,
+                            pointee,
+                            peel_depth,
+                        }) => RoundtripLat::Known(PtrProv::Wrapped {
+                            root_raw,
+                            src_ref,
+                            src_ty,
+                            pointee,
+                            peel_depth,
+                        }),
+                        _ => RoundtripLat::Bottom,
+                    };
+                    (res, next)
                 }
+                RoundtripPropOp::Unwrap {
+                    res,
+                    src,
+                    res_peeled_pt,
+                } => {
+                    let next = match state[src.0 as usize] {
+                        RoundtripLat::Top => RoundtripLat::Top,
+                        RoundtripLat::Known(PtrProv::Wrapped {
+                            root_raw,
+                            src_ref,
+                            src_ty,
+                            pointee,
+                            peel_depth,
+                        }) if res_peeled_pt == pointee => RoundtripLat::Known(PtrProv::RawOf {
+                            root_raw,
+                            src_ref,
+                            src_ty,
+                            pointee,
+                            peel_depth,
+                        }),
+                        _ => RoundtripLat::Bottom,
+                    };
+                    (res, next)
+                }
+            };
+            if next != state[res.0 as usize] {
+                state[res.0 as usize] = next;
+                progress = true;
             }
         }
         if !progress {
@@ -765,7 +978,7 @@ fn rewrite_raw_to_ref_consumer(
     peel_depth: u8,
     res_ty: TypeId,
 ) -> Option<OpKind> {
-    let (to_pt, to_mut, false) = table.ptr_info(res_ty)? else {
+    let (to_pt, to_mut, false) = ptr_info_fast(table, res_ty)? else {
         return None;
     };
     if table.peeled(to_pt) != pointee {
@@ -783,7 +996,7 @@ fn rewrite_raw_to_ref_consumer(
             }
         });
     }
-    let from_pt = table.pointee(src_ty)?;
+    let from_pt = ptr_info_fast(table, src_ty).map(|(pt, _, _)| pt)?;
     let path = transparent_peel_path_steps(table, from_pt, peel_depth)?;
     Some(OpKind::BorrowView {
         root: Root::Value(src_ref),
@@ -797,7 +1010,7 @@ fn rewrite_raw_to_ref_consumer(
 fn collect_untainted_consumers(
     func: &Func,
     table: &TypeTable,
-    doms: &Dominators,
+    doms: Option<&Dominators>,
     def_pos: &[Option<(RBlockId, Option<usize>)>],
     prov: &[Option<PtrProv>],
 ) -> Vec<(RBlockId, usize, OpKind)> {
@@ -808,11 +1021,11 @@ fn collect_untainted_consumers(
         if db == use_block {
             dop.is_none_or(|di| di < use_op_idx)
         } else {
-            doms.dominates(db, use_block)
+            doms.is_some_and(|d| d.dominates(db, use_block))
         }
     };
 
-    let mut tainted: BTreeSet<ValueId> = BTreeSet::new();
+    let mut tainted: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
     let mut consumers: Vec<(RBlockId, usize, ValueId, OpKind)> = Vec::new();
     for (b_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.all_ops().enumerate() {
@@ -917,7 +1130,8 @@ fn collect_untainted_consumers(
                             },
                             Some(res),
                         ) if func.values[res].carrier == Carrier::Baseline
-                            && table.pointee(src_ty) == Some(func.values[res].ty)
+                            && ptr_info_fast(table, src_ty).map(|(pt, _, _)| pt)
+                                == Some(func.values[res].ty)
                             && dominates_op(src_ref, b_id, op_idx) =>
                         {
                             consumers.push((b_id, op_idx, root, OpKind::Deref(src_ref)));
@@ -932,7 +1146,7 @@ fn collect_untainted_consumers(
                                 src_ty,
                                 peel_depth: 0,
                                 ..
-                            } if table.ptr_info(src_ty).is_some_and(|(pt, is_mut, is_raw)| {
+                            } if ptr_info_fast(table, src_ty).is_some_and(|(pt, is_mut, is_raw)| {
                                 !is_raw && is_mut && pt == func.values[*v].ty
                             }) && dominates_op(src_ref, b_id, op_idx) =>
                             {
@@ -953,7 +1167,7 @@ fn collect_untainted_consumers(
                     _ => false,
                 };
                 if !safe_use {
-                    tainted.insert(root);
+                    tainted[root] = true;
                 }
             });
         }
@@ -962,12 +1176,12 @@ fn collect_untainted_consumers(
         match &block.term {
             RTerm::Switch { scrut, .. } => {
                 if let Some(p) = prov[scrut.0 as usize] {
-                    tainted.insert(p.root_raw());
+                    tainted[p.root_raw()] = true;
                 }
             }
             RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
                 if let Some(p) = prov[v.0 as usize] {
-                    tainted.insert(p.root_raw());
+                    tainted[p.root_raw()] = true;
                 }
             }
             _ => {}
@@ -982,7 +1196,7 @@ fn collect_untainted_consumers(
                     .get(pos)
                     .is_some_and(|dst| prov[dst.0 as usize] == Some(arg_prov));
                 if !dst_matches {
-                    tainted.insert(arg_prov.root_raw());
+                    tainted[arg_prov.root_raw()] = true;
                 }
             }
         });
@@ -990,11 +1204,12 @@ fn collect_untainted_consumers(
 
     consumers
         .into_iter()
-        .filter(|(_, _, root, _)| !tainted.contains(root))
+        .filter(|(_, _, root, _)| !tainted[*root])
         .map(|(b_id, op_idx, _, new_kind)| (b_id, op_idx, new_kind))
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn elide_ref_raw_roundtrips(
     func: &mut Func,
     table: &TypeTable,
@@ -1003,13 +1218,30 @@ pub(super) fn elide_ref_raw_roundtrips(
     if func.blocks.is_empty() || !has_thin_indirect_ref_to_raw_seed(func, table) {
         return false;
     }
-    let cfg_ref = cfg.get(func);
-    let seed = seed_roundtrip_lattice(func, table, &cfg_ref.doms);
+    elide_ref_raw_roundtrips_seeded(func, table, cfg)
+}
+
+pub(super) fn elide_ref_raw_roundtrips_seeded(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let single_block = func.blocks.len() == 1;
+    let cfg_ref = if single_block {
+        None
+    } else {
+        Some(cfg.get(func))
+    };
+    let doms = cfg_ref.map(|c| &c.doms);
+    let seed = seed_roundtrip_lattice(func, table, doms);
     if !seed.seeded {
         return false;
     }
-    let prov = solve_roundtrip_fixpoint(func, table, cfg_ref, seed.state);
-    let consumers = collect_untainted_consumers(func, table, &cfg_ref.doms, &seed.def_pos, &prov);
+    let prov = solve_roundtrip_fixpoint(func, cfg_ref, &seed.prop_ops, seed.state);
+    let consumers = collect_untainted_consumers(func, table, doms, &seed.def_pos, &prov);
     let changed = !consumers.is_empty();
     for (b_id, op_idx, new_kind) in consumers {
         if let Some(op) = func.blocks[b_id].plain_ops.get_mut(op_idx) {

@@ -279,15 +279,13 @@ pub(in super::super) fn fuse_local_bytes_str_with(
     wrap_byte_slice_ref: bool,
 ) {
     struct Scan<'a> {
-        locals: &'a HashSet<String>,
         usage: HashMap<&'a str, (usize, usize, usize, bool)>,
         has_raw: bool,
     }
     impl Scan<'_> {
         #[inline]
         fn entry(&mut self, name: &str) -> Option<&mut (usize, usize, usize, bool)> {
-            let key = self.locals.get(name)?.as_str();
-            Some(self.usage.entry(key).or_default())
+            self.usage.get_mut(name)
         }
     }
     impl LocalUsePolicy for Scan<'_> {
@@ -338,9 +336,13 @@ pub(in super::super) fn fuse_local_bytes_str_with(
         }
     }
 
+    let mut usage: HashMap<&str, (usize, usize, usize, bool)> =
+        HashMap::with_capacity(locals.len());
+    for name in locals {
+        usage.insert(name.as_str(), (0, 0, 0, false));
+    }
     let mut scan = Scan {
-        locals,
-        usage: HashMap::new(),
+        usage,
         has_raw: false,
     };
     ast_util::scan_local_uses(body, locals, &mut scan);
@@ -507,7 +509,29 @@ fn is_strictly_pure_expr(expr: &Expr) -> bool {
     }
 }
 
-fn match_droppable_array_alloc(expr: &Expr, locals: &HashSet<String>) -> Option<bool> {
+pub(super) trait LocalSet {
+    fn contains_local(&self, name: &str) -> bool;
+}
+
+impl LocalSet for HashSet<String> {
+    #[inline]
+    fn contains_local(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+}
+
+impl<V> LocalSet for HashMap<&str, V> {
+    #[inline]
+    fn contains_local(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+}
+
+pub(super) fn is_droppable_ctor_name(name: &str) -> bool {
+    name == "Array" || TypedArrayKind::from_ctor_name(name).is_some()
+}
+
+fn match_droppable_array_alloc<L: LocalSet>(expr: &Expr, locals: &L) -> Option<bool> {
     match expr {
         Expr::Array(xs)
             if xs
@@ -523,7 +547,7 @@ fn match_droppable_array_alloc(expr: &Expr, locals: &HashSet<String>) -> Option<
             let Expr::Ident(name) = ctor.as_ref() else {
                 return None;
             };
-            if locals.contains(name)
+            if locals.contains_local(name)
                 || ast_util::exact_u32(arg).is_none_or(|n| n > MAX_DROPPABLE_ARRAY_LEN)
             {
                 return None;
@@ -555,7 +579,7 @@ fn match_droppable_array_alloc(expr: &Expr, locals: &HashSet<String>) -> Option<
     }
 }
 
-fn is_droppable_for_dce(expr: &Expr, locals: &HashSet<String>) -> bool {
+pub(super) fn is_droppable_for_dce<L: LocalSet>(expr: &Expr, locals: &L) -> bool {
     is_strictly_pure_expr(expr)
         || match_droppable_array_alloc(expr, locals).is_some()
         || match expr {
@@ -569,41 +593,43 @@ fn is_droppable_for_dce(expr: &Expr, locals: &HashSet<String>) -> bool {
         }
 }
 
-fn expr_has_droppable_item(expr: &Expr, locals: &HashSet<String>) -> bool {
-    match expr {
-        Expr::Seq(items) => {
-            items.len() <= 1
-                || items
-                    .iter()
-                    .any(|item| expr_has_droppable_item(item, locals))
-        }
-        other => is_droppable_for_dce(other, locals),
-    }
-}
-
 struct DeadWriteScan<'a> {
-    locals: &'a HashSet<String>,
-    /// Per-local `(total_mentions, simple_writes)` keyed by `&str` borrowed from `locals`.
-    counts: HashMap<&'a str, (usize, usize)>,
+    /// Pre-populated per-local `(total_mentions, simple_writes)` keyed by borrowed `&str`.
+    counts: HashMap<&'a str, (u32, u32)>,
     has_droppable: bool,
     count_writes: bool,
     can_remove: bool,
 }
 
 impl DeadWriteScan<'_> {
-    fn tally_simple_writes(&mut self, expr: &Expr) {
+    fn visit_expr_stmt(&mut self, expr: &Expr) {
         match expr {
-            Expr::Assign(AssignTarget::Ident(n), _) => {
-                if let Some(key) = self.locals.get(n.as_str()) {
-                    self.counts.entry(key.as_str()).or_default().1 += 1;
+            Expr::Assign(AssignTarget::Ident(n), rhs) => {
+                if let Some(c) = self.counts.get_mut(n.as_str()) {
+                    c.0 += 1;
+                    if self.count_writes {
+                        c.1 += 1;
+                    }
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Seq(items) => {
+                if self.can_remove && !self.has_droppable && items.len() <= 1 {
+                    self.has_droppable = true;
+                }
+                for item in items {
+                    self.visit_expr_stmt(item);
                 }
             }
-            Expr::Seq(xs) => {
-                for x in xs {
-                    self.tally_simple_writes(x);
+            other => {
+                if self.can_remove
+                    && !self.has_droppable
+                    && is_droppable_for_dce(other, &self.counts)
+                {
+                    self.has_droppable = true;
                 }
+                self.visit_expr(other);
             }
-            _ => {}
         }
     }
 
@@ -621,16 +647,7 @@ impl DeadWriteScan<'_> {
 impl Visit for DeadWriteScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::ExprStmt(e) => {
-                if self.count_writes {
-                    self.tally_simple_writes(e);
-                }
-                if self.can_remove && !self.has_droppable && expr_has_droppable_item(e, self.locals)
-                {
-                    self.has_droppable = true;
-                }
-                self.visit_expr(e);
-            }
+            Stmt::ExprStmt(e) => self.visit_expr_stmt(e),
             Stmt::If(test, a, b) => {
                 self.visit_expr(test);
                 let (cw, cr) = (self.count_writes, self.can_remove);
@@ -692,8 +709,8 @@ impl Visit for DeadWriteScan<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Ident(name) => {
-                if let Some(key) = self.locals.get(name.as_str()) {
-                    self.counts.entry(key.as_str()).or_default().0 += 1;
+                if let Some(c) = self.counts.get_mut(name.as_str()) {
+                    c.0 += 1;
                 }
             }
             Expr::Arrow(_, _) => {
@@ -711,8 +728,8 @@ impl Visit for DeadWriteScan<'_> {
 
     fn visit_assign_target(&mut self, target: &AssignTarget) {
         if let AssignTarget::Ident(name) = target {
-            if let Some(key) = self.locals.get(name.as_str()) {
-                self.counts.entry(key.as_str()).or_default().0 += 1;
+            if let Some(c) = self.counts.get_mut(name.as_str()) {
+                c.0 += 1;
             }
         } else {
             walk_assign_target(self, target);
@@ -720,106 +737,208 @@ impl Visit for DeadWriteScan<'_> {
     }
 }
 
-fn strip_unread_expr(
-    expr: Expr,
-    unread: &HashSet<&str>,
-    locals: &HashSet<String>,
+fn strip_unread_expr_mut<U: LocalSet, L: LocalSet>(
+    expr: &mut Expr,
+    unread: &U,
+    locals: &L,
     changed: &mut bool,
-) -> Option<Expr> {
+) -> bool {
     match expr {
-        Expr::Assign(AssignTarget::Ident(n), v) if unread.contains(n.as_str()) => {
+        Expr::Assign(AssignTarget::Ident(n), _) if unread.contains_local(n.as_str()) => {
             *changed = true;
-            (!(jsast::is_droppable(&v) || is_droppable_for_dce(&v, locals))).then_some(*v)
-        }
-        Expr::Seq(items) => {
-            let mut out: Vec<Expr> = items
-                .into_iter()
-                .filter_map(|it| strip_unread_expr(it, unread, locals, changed))
-                .collect();
-            match out.len() {
-                0 => None,
-                1 => out.pop(),
-                _ => Some(Expr::Seq(out)),
+            let Expr::Assign(_, v) = std::mem::replace(expr, Expr::Undefined) else {
+                unreachable!()
+            };
+            if jsast::is_droppable(&v) || is_droppable_for_dce(&v, locals) {
+                false
+            } else {
+                *expr = *v;
+                true
             }
         }
-        other if is_droppable_for_dce(&other, locals) => {
-            *changed = true;
-            None
+        Expr::Seq(items) => {
+            let mut write = 0usize;
+            for read in 0..items.len() {
+                if strip_unread_expr_mut(&mut items[read], unread, locals, changed) {
+                    if write != read {
+                        items.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            items.truncate(write);
+            match items.len() {
+                0 => false,
+                1 => {
+                    *expr = items.pop().expect("single item");
+                    true
+                }
+                _ => true,
+            }
         }
-        other => Some(other),
+        other if is_droppable_for_dce(other, locals) => {
+            *changed = true;
+            false
+        }
+        _ => true,
     }
 }
 
-fn remove_unread_writes(
+pub(super) fn remove_unread_writes<U: LocalSet, L: LocalSet>(
     body: &mut Vec<Stmt>,
-    unread: &HashSet<&str>,
-    locals: &HashSet<String>,
+    unread: &U,
+    locals: &L,
 ) -> bool {
     let mut changed = false;
-    let mut kept = Vec::with_capacity(body.len());
-    for mut stmt in std::mem::take(body) {
-        match &mut stmt {
+    let mut write = 0usize;
+    for read in 0..body.len() {
+        let keep = match &mut body[read] {
             Stmt::If(_, a, b) => {
                 changed |= remove_unread_writes(a, unread, locals);
                 if let Some(b) = b {
                     changed |= remove_unread_writes(b, unread, locals);
                 }
+                true
             }
             Stmt::Switch(_, cs) => {
                 for c in cs {
                     changed |= remove_unread_writes(c.body_mut(), unread, locals);
                 }
+                true
             }
-            Stmt::Labeled(_, i) => match i.as_mut() {
-                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
-                    changed |= remove_unread_writes(b, unread, locals);
+            Stmt::Labeled(_, i) => {
+                match i.as_mut() {
+                    Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
+                        changed |= remove_unread_writes(b, unread, locals);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                true
+            }
             Stmt::LoopForever(b) | Stmt::While(_, b) | Stmt::Block(b) => {
                 changed |= remove_unread_writes(b, unread, locals);
+                true
             }
             Stmt::TryCatch { body, handler, .. } => {
                 changed |= remove_unread_writes(body, unread, locals);
                 changed |= remove_unread_writes(handler, unread, locals);
+                true
             }
-            _ => {}
-        }
-        let repl = match stmt {
-            Stmt::ExprStmt(e) => {
-                strip_unread_expr(e, unread, locals, &mut changed).map(Stmt::ExprStmt)
-            }
-            other => Some(other),
+            Stmt::ExprStmt(e) => strip_unread_expr_mut(e, unread, locals, &mut changed),
+            _ => true,
         };
-        if let Some(s) = repl {
-            kept.push(s);
+        if keep {
+            if write != read {
+                body.swap(write, read);
+            }
+            write += 1;
         }
     }
-    *body = kept;
+    body.truncate(write);
     changed
+}
+
+impl LocalSet for HashSet<&str> {
+    #[inline]
+    fn contains_local(&self, name: &str) -> bool {
+        self.contains(name)
+    }
 }
 
 /// Removes assignments to unread compiler locals and strictly-pure / droppable bare expressions.
 pub(super) fn eliminate_dead_local_writes(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
+    let mut counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(locals.len());
+    for name in locals {
+        counts.insert(name.as_str(), (0, 0));
+    }
+    let mut first = true;
     loop {
+        if !first {
+            for c in counts.values_mut() {
+                *c = (0, 0);
+            }
+        }
+        first = false;
         let mut scan = DeadWriteScan {
-            locals,
-            counts: HashMap::new(),
+            counts,
             has_droppable: false,
             count_writes: true,
             can_remove: true,
         };
         scan.visit_stmts(body);
-        let unread: HashSet<&str> = scan
-            .counts
-            .into_iter()
-            .filter(|&(_, (mentions, writes))| writes > 0 && mentions == writes)
-            .map(|(n, _)| n)
-            .collect();
+        counts = scan.counts;
+        let mut unread: HashSet<&str> = HashSet::new();
+        for (&n, &(mentions, writes)) in &counts {
+            if writes > 0 && mentions == writes {
+                unread.insert(n);
+            }
+        }
         if unread.is_empty() && !scan.has_droppable {
             return;
         }
         if !remove_unread_writes(body, &unread, locals) {
+            return;
+        }
+    }
+}
+
+/// Collects leading top-level local names (borrowing from `params` and `body`) into `counts`.
+pub(super) fn collect_borrowed_top_locals<'a>(
+    params: &'a [String],
+    body: &'a [Stmt],
+    counts: &mut HashMap<&'a str, (u32, u32)>,
+) {
+    for p in params {
+        counts.insert(p.as_str(), (0, 0));
+    }
+    for stmt in body {
+        match stmt {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                counts.insert(n.as_str(), (0, 0));
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    counts.insert(n.as_str(), (0, 0));
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Zero-clone variant of [`eliminate_dead_local_writes`] for post-SROA bodies where leading
+/// declarations are already in `body`.
+pub(super) fn eliminate_dead_local_writes_in_body(params: &[String], body: &mut Vec<Stmt>) {
+    loop {
+        let (unread, shadowed_ctors, has_droppable) = {
+            let mut counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(params.len() + 8);
+            collect_borrowed_top_locals(params, body, &mut counts);
+            let mut scan = DeadWriteScan {
+                counts,
+                has_droppable: false,
+                count_writes: true,
+                can_remove: true,
+            };
+            scan.visit_stmts(body);
+            let mut unread: HashSet<String> = HashSet::new();
+            for (&n, &(mentions, writes)) in &scan.counts {
+                if writes > 0 && mentions == writes {
+                    unread.insert(n.to_owned());
+                }
+            }
+            if unread.is_empty() && !scan.has_droppable {
+                return;
+            }
+            let mut shadowed_ctors: HashSet<String> = HashSet::new();
+            for &n in scan.counts.keys() {
+                if is_droppable_ctor_name(n) {
+                    shadowed_ctors.insert(n.to_owned());
+                }
+            }
+            (unread, shadowed_ctors, scan.has_droppable)
+        };
+        let _ = has_droppable;
+        if !remove_unread_writes(body, &unread, &shadowed_ctors) {
             return;
         }
     }
@@ -833,11 +952,14 @@ fn tally_local_ident_mentions<'a>(
     stmts: &[Stmt],
     locals: &'a HashSet<String>,
 ) -> HashMap<&'a str, usize> {
-    let mut mentions = HashMap::new();
+    let mut mentions: HashMap<&str, usize> = HashMap::with_capacity(locals.len());
+    for name in locals {
+        mentions.insert(name.as_str(), 0);
+    }
     for stmt in stmts {
         jsast::visit_idents(stmt, &mut |name| {
-            if let Some(key) = locals.get(name) {
-                *mentions.entry(key.as_str()).or_default() += 1;
+            if let Some(slot) = mentions.get_mut(name) {
+                *slot += 1;
             }
         });
     }
@@ -847,6 +969,9 @@ fn tally_local_ident_mentions<'a>(
 /// Collapses ephemeral `(tmp = __rt.box(inner), tmp.$b[tmp.$o])` expressions into `inner`.
 pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSet<String>) {
     let mentions = tally_local_ident_mentions(body, locals);
+    if !mentions.values().any(|&c| c == 3) {
+        return;
+    }
     struct Collapser<'a>(&'a HashMap<&'a str, usize>);
     impl VisitMut for Collapser<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
@@ -931,125 +1056,160 @@ fn unwrap_single_slot_decl_init(init: &mut Option<Expr>) {
     }
 }
 
-fn unbox_eligible_single_slot_cells(
-    stmts: &mut [Stmt],
-    candidates: HashMap<String, bool>,
-) -> HashSet<String> {
-    if candidates.is_empty() {
-        return HashSet::new();
-    }
-    struct Scan<'a> {
-        cand_keys: &'a HashSet<String>,
-        disq: HashSet<&'a str>,
-        uses: HashSet<&'a str>,
+const UNBOX_EMPTY: u8 = 1 << 0;
+const UNBOX_USED: u8 = 1 << 1;
+const UNBOX_DISQ: u8 = 1 << 2;
+
+/// Single-pass conservative scanner for single-slot array unboxing: tracks borrowed candidate
+/// names in one flat `HashMap<&str, u8>` with zero `String` clones during scanning.
+fn scan_unbox_eligible(stmts: &[Stmt], mut states: HashMap<&str, u8>) -> HashSet<String> {
+    struct UnboxScan<'a> {
+        states: HashMap<&'a str, u8>,
+        in_closure: bool,
         has_raw: bool,
     }
-    impl Scan<'_> {
+    impl UnboxScan<'_> {
         #[inline]
         fn mark_disq(&mut self, name: &str) {
-            if let Some(key) = self.cand_keys.get(name) {
-                self.disq.insert(key.as_str());
+            if let Some(st) = self.states.get_mut(name) {
+                *st |= UNBOX_DISQ;
             }
         }
         #[inline]
         fn mark_use(&mut self, name: &str) -> bool {
-            if let Some(key) = self.cand_keys.get(name) {
-                self.uses.insert(key.as_str());
+            if let Some(st) = self.states.get_mut(name) {
+                *st |= UNBOX_USED;
                 true
             } else {
                 false
             }
         }
     }
-    impl LocalUsePolicy for Scan<'_> {
-        fn on_stmt_write(&mut self, name: &str, _rhs: &Expr) -> bool {
-            self.mark_disq(name);
-            true
-        }
-        fn on_decl_binding(&mut self, name: &str, _kind: LocalWrite<'_>, _in_closure: bool) {
-            self.mark_disq(name);
-        }
-        fn match_expr<'a>(
-            &mut self,
-            expr: &'a Expr,
-            locals: &HashSet<String>,
-        ) -> LocalUseMatch<'a> {
-            if let Expr::Call(callee, _) = expr {
-                if let Expr::Index(obj, idx) = callee.as_ref() {
-                    if let Expr::Ident(n) = obj.as_ref() {
-                        if locals.contains(n) && ast_util::is_zero_num(idx) {
-                            self.mark_disq(n);
-                            return LocalUseMatch::NoMatch;
+    impl Visit for UnboxScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(name, init) => {
+                    self.mark_disq(name);
+                    if let Some(rhs) = init {
+                        self.visit_expr(rhs);
+                    }
+                }
+                Stmt::Const(name, rhs) => {
+                    self.mark_disq(name);
+                    self.visit_expr(rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        self.mark_disq(name);
+                        if let Some(rhs) = init {
+                            self.visit_expr(rhs);
                         }
                     }
                 }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.mark_disq(binding);
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, body, .. } => {
+                    self.mark_disq(name);
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    self.visit_stmts(body);
+                    self.in_closure = prev;
+                }
+                _ => walk_stmt(self, stmt),
             }
-            if let Expr::Index(obj, idx) = expr {
-                if let Expr::Ident(n) = obj.as_ref() {
-                    if ast_util::is_zero_num(idx) && self.mark_use(n) {
-                        return LocalUseMatch::Consumed;
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.mark_disq(name);
+                return;
+            }
+            walk_assign_target(self, target);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Raw(_)) {
+                self.has_raw = true;
+                return;
+            }
+            if !self.in_closure {
+                match expr {
+                    Expr::Call(callee, _) => {
+                        if let Expr::Index(obj, idx) = callee.as_ref() {
+                            if let Expr::Ident(n) = obj.as_ref() {
+                                if ast_util::is_zero_num(idx) {
+                                    self.mark_disq(n);
+                                }
+                            }
+                        }
                     }
+                    Expr::Index(obj, idx) => {
+                        if let Expr::Ident(n) = obj.as_ref() {
+                            if ast_util::is_zero_num(idx) && self.mark_use(n) {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            LocalUseMatch::NoMatch
-        }
-        fn match_assign_lhs<'a>(
-            &mut self,
-            lhs: &'a AssignTarget,
-            _locals: &HashSet<String>,
-        ) -> LocalUseMatch<'a> {
-            if let AssignTarget::Index(obj, idx) = lhs {
-                if let Expr::Ident(n) = obj.as_ref() {
-                    if ast_util::is_zero_num(idx) && self.mark_use(n) {
-                        return LocalUseMatch::Consumed;
+            match expr {
+                Expr::Ident(name) => self.mark_disq(name),
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    let consumed_lhs = !self.in_closure
+                        && matches!(
+                            lhs,
+                            AssignTarget::Index(obj, idx)
+                                if matches!(obj.as_ref(), Expr::Ident(n)
+                                    if ast_util::is_zero_num(idx) && self.mark_use(n))
+                        );
+                    if !consumed_lhs {
+                        self.visit_assign_target(lhs);
                     }
+                    self.visit_expr(rhs);
                 }
+                Expr::Arrow(_, _) => {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    walk_expr(self, expr);
+                    self.in_closure = prev;
+                }
+                _ => walk_expr(self, expr),
             }
-            LocalUseMatch::NoMatch
-        }
-        fn on_other_use(&mut self, name: &str, _in_closure: bool) {
-            self.mark_disq(name);
-        }
-        fn on_raw(&mut self) {
-            self.has_raw = true;
         }
     }
 
-    let cand_keys: HashSet<String> = candidates.keys().cloned().collect();
-    let unbox: HashSet<String> = {
-        let mut scan = Scan {
-            cand_keys: &cand_keys,
-            disq: HashSet::new(),
-            uses: HashSet::new(),
-            has_raw: false,
-        };
-        ast_util::scan_local_uses(stmts, &cand_keys, &mut scan);
-        if scan.has_raw {
-            return HashSet::new();
-        }
-        ast_util::visit_local_writes_stmts(stmts, |name, kind, _| {
-            if matches!(
-                kind,
-                LocalWrite::LetUninit
-                    | LocalWrite::LetInit(_)
-                    | LocalWrite::ConstInit(_)
-                    | LocalWrite::FunctionDecl
-            ) {
-                scan.mark_disq(name);
-            }
-        });
-        candidates
-            .into_iter()
-            .filter(|(n, is_empty)| {
-                !scan.disq.contains(n.as_str()) && (scan.uses.contains(n.as_str()) || *is_empty)
-            })
-            .map(|(n, _)| n)
-            .collect()
+    if states.is_empty() {
+        return HashSet::new();
+    }
+    let mut scan = UnboxScan {
+        states,
+        in_closure: false,
+        has_raw: false,
     };
-    if unbox.is_empty() {
-        return unbox;
+    scan.visit_stmts(stmts);
+    if scan.has_raw {
+        return HashSet::new();
     }
+    states = scan.states;
+    states
+        .into_iter()
+        .filter(|&(_, st)| (st & UNBOX_DISQ) == 0 && (st & (UNBOX_USED | UNBOX_EMPTY)) != 0)
+        .map(|(n, _)| n.to_owned())
+        .collect()
+}
 
+fn rewrite_unboxed_single_slot_cells(stmts: &mut [Stmt], unbox: &HashSet<String>) {
+    if unbox.is_empty() {
+        return;
+    }
     struct Rewriter<'a>(&'a HashSet<String>);
     impl VisitMut for Rewriter<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
@@ -1082,8 +1242,7 @@ fn unbox_eligible_single_slot_cells(
             }
         }
     }
-    Rewriter(&unbox).visit_stmts_mut(stmts);
-    unbox
+    Rewriter(unbox).visit_stmts_mut(stmts);
 }
 
 /// Unboxes compiler-declared single-slot array cells (`let m = [];` / `let m = [v];`) into plain
@@ -1092,30 +1251,39 @@ pub(super) fn unbox_single_slot_array_locals(
     body: &mut [Stmt],
     declarations: &mut [(String, Option<Expr>)],
 ) {
-    let mut candidates: HashMap<String, bool> = declarations
-        .iter()
-        .filter(|(_, init)| init.as_ref().is_some_and(is_single_slot_array_init))
-        .map(|(n, init)| {
-            (
-                n.clone(),
-                matches!(init, Some(Expr::Array(xs)) if xs.is_empty()),
-            )
-        })
-        .collect();
-    if candidates.is_empty() {
-        return;
-    }
-    for (_, init) in declarations.iter() {
-        if let Some(expr) = init {
-            visit_expr_idents(expr, &mut |id| {
-                candidates.remove(id);
-            });
-            if candidates.is_empty() {
-                return;
+    let unbox = {
+        let mut states: HashMap<&str, u8> = HashMap::new();
+        for (n, init) in declarations.iter() {
+            if let Some(expr) = init {
+                if is_single_slot_array_init(expr) {
+                    let flags = if matches!(expr, Expr::Array(xs) if xs.is_empty()) {
+                        UNBOX_EMPTY
+                    } else {
+                        0
+                    };
+                    states.insert(n.as_str(), flags);
+                }
             }
         }
+        if states.is_empty() {
+            return;
+        }
+        for (_, init) in declarations.iter() {
+            if let Some(expr) = init {
+                visit_expr_idents(expr, &mut |id| {
+                    states.remove(id);
+                });
+                if states.is_empty() {
+                    return;
+                }
+            }
+        }
+        scan_unbox_eligible(body, states)
+    };
+    if unbox.is_empty() {
+        return;
     }
-    let unbox = unbox_eligible_single_slot_cells(body, candidates);
+    rewrite_unboxed_single_slot_cells(body, &unbox);
     for (n, init) in declarations.iter_mut() {
         if unbox.contains(n) {
             unwrap_single_slot_decl_init(init);
@@ -1142,20 +1310,21 @@ pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: 
     if !has_any {
         return;
     }
-    let candidates: HashMap<String, bool> = {
-        let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    let unbox = {
         let mut decl_counts: HashMap<&str, usize> = HashMap::new();
-        let mut raw_candidates: HashMap<&str, bool> = HashMap::new();
+        let mut states: HashMap<&str, u8> = HashMap::new();
         for stmt in &body[..decl_end] {
             match stmt {
                 Stmt::Let(n, init) => {
                     *decl_counts.entry(n.as_str()).or_default() += 1;
                     if let Some(expr) = init {
                         if is_single_slot_array_init(expr) {
-                            raw_candidates.insert(
-                                n.as_str(),
-                                matches!(expr, Expr::Array(xs) if xs.is_empty()),
-                            );
+                            let flags = if matches!(expr, Expr::Array(xs) if xs.is_empty()) {
+                                UNBOX_EMPTY
+                            } else {
+                                0
+                            };
+                            states.insert(n.as_str(), flags);
                         }
                     }
                 }
@@ -1164,10 +1333,12 @@ pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: 
                         *decl_counts.entry(n.as_str()).or_default() += 1;
                         if let Some(expr) = init {
                             if is_single_slot_array_init(expr) {
-                                raw_candidates.insert(
-                                    n.as_str(),
-                                    matches!(expr, Expr::Array(xs) if xs.is_empty()),
-                                );
+                                let flags = if matches!(expr, Expr::Array(xs) if xs.is_empty()) {
+                                    UNBOX_EMPTY
+                                } else {
+                                    0
+                                };
+                                states.insert(n.as_str(), flags);
                             }
                         }
                     }
@@ -1178,42 +1349,40 @@ pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: 
                 _ => {}
             }
         }
-        raw_candidates
-            .retain(|&n, _| !param_set.contains(n) && decl_counts.get(n).copied() == Some(1));
-        if raw_candidates.is_empty() {
+        states.retain(|&n, _| {
+            !params.iter().any(|p| p == n) && decl_counts.get(n).copied() == Some(1)
+        });
+        if states.is_empty() {
             return;
         }
         for stmt in &body[..decl_end] {
             match stmt {
                 Stmt::Let(_, Some(expr)) | Stmt::Const(_, expr) => {
                     visit_expr_idents(expr, &mut |id| {
-                        raw_candidates.remove(id);
+                        states.remove(id);
                     });
                 }
                 Stmt::Lets(ds) => {
                     for (_, init) in ds {
                         if let Some(expr) = init {
                             visit_expr_idents(expr, &mut |id| {
-                                raw_candidates.remove(id);
+                                states.remove(id);
                             });
                         }
                     }
                 }
                 _ => {}
             }
-            if raw_candidates.is_empty() {
+            if states.is_empty() {
                 return;
             }
         }
-        raw_candidates
-            .into_iter()
-            .map(|(n, is_empty)| (n.to_owned(), is_empty))
-            .collect()
+        scan_unbox_eligible(&body[decl_end..], states)
     };
-    let unbox = unbox_eligible_single_slot_cells(&mut body[decl_end..], candidates);
     if unbox.is_empty() {
         return;
     }
+    rewrite_unboxed_single_slot_cells(&mut body[decl_end..], &unbox);
     for stmt in &mut body[..decl_end] {
         match stmt {
             Stmt::Let(n, init) if unbox.contains(n) => unwrap_single_slot_decl_init(init),

@@ -31,11 +31,13 @@ pub(crate) mod jump_thread;
 #[cfg(test)]
 mod tests;
 
-use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::index_vec::{Idx, IndexVec};
 
-use crate::jir::repr::{Carrier, Dominators, Func, OpKind, RCallee, RTerm, Root, ValueId};
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, EnumTagLayout, TypeKind};
+use crate::jir::repr::{
+    Carrier, CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp};
+use crate::jir::types::{AdtKind, EnumTagLayout, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::Cfg;
@@ -158,37 +160,158 @@ impl CfgCache {
     }
 }
 
+#[inline]
+pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+    let desc = table.get(ty)?;
+    if desc.js.peeled == ty {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    }
+}
+
+#[inline]
+pub(super) fn ptr_info_fast(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool, bool)> {
+    match peeled_desc(table, ty)?.kind {
+        TypeKind::Reference { pointee, mutable } => Some((pointee, mutable, false)),
+        TypeKind::RawPointer { pointee, mutable } => Some((pointee, mutable, true)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn is_direct_non_cloned(table: &TypeTable, ty: TypeId) -> bool {
+    match table.get(ty) {
+        Some(desc) => !desc.js.is_indirect && !desc.js.needs_clone,
+        None => true,
+    }
+}
+
+#[inline]
+pub(super) fn is_rematerializable_const_ty(table: &TypeTable, ty: TypeId) -> bool {
+    match table.get(ty) {
+        Some(desc) => desc.layout.is_zst() || (!desc.js.is_indirect && !desc.js.needs_clone),
+        None => true,
+    }
+}
+
+#[inline]
+pub(super) fn reset_index_vec<I: Idx, T: Copy>(vec: &mut IndexVec<I, T>, len: usize, value: T) {
+    vec.clear();
+    vec.resize(len, value);
+}
+
+/// Reusable scratch buffers shared across all rounds and sub-passes of one [`run_with`] or
+/// [`prune_constant_cfg`] invocation to avoid repeated per-round heap allocations.
+#[derive(Default)]
+struct DceScratch {
+    val_uses: IndexVec<ValueId, u32>,
+    deletable_def: IndexVec<ValueId, cleanup::DefLoc>,
+    val_slots: IndexVec<ValueId, u32>,
+    const_pool: Vec<(u128, u8)>,
+    val_flags: IndexVec<ValueId, u8>,
+    val_remap: IndexVec<ValueId, Option<ValueId>>,
+    cell_used: IndexVec<CellId, u32>,
+    cell_observed: IndexVec<CellId, u32>,
+    cell_store_head: IndexVec<CellId, u32>,
+    cell_alloc_head: IndexVec<CellId, u32>,
+    cell_store_nodes: Vec<(RBlockId, u32, u32)>,
+    cell_alloc_nodes: Vec<(RBlockId, u32, u32)>,
+    dead_block_offsets: IndexVec<RBlockId, usize>,
+    dead_mask: Vec<bool>,
+    block_has_dead: IndexVec<RBlockId, bool>,
+    dead_queue: Vec<(RBlockId, usize)>,
+    initial_dead: Vec<(RBlockId, usize)>,
+    prop_ops: Vec<(RBlockId, usize)>,
+    deferred_bin: Vec<(RBlockId, usize)>,
+    switch_blocks: Vec<RBlockId>,
+    work_vals: Vec<ValueId>,
+    block_slots: IndexVec<RBlockId, u32>,
+    param_blocks: Vec<RBlockId>,
+    const_def_loc: IndexVec<ValueId, cleanup::DefLoc>,
+    edge_head: Vec<u32>,
+    edge_next: Vec<u32>,
+}
+
+/// Caller-owned reusable workspace for [`run_with_workspace`], retaining heap buffer capacities
+/// across repeated DCE runs (e.g. sequential or per-worker inliner candidate cleanups) without
+/// ambient thread-local state.
+pub(crate) struct DceWorkspace {
+    round: RoundCache,
+    scratch: DceScratch,
+}
+
+impl Default for DceWorkspace {
+    fn default() -> Self {
+        Self {
+            round: RoundCache::new(),
+            scratch: DceScratch::default(),
+        }
+    }
+}
+
+#[inline]
+fn small_ty_contains(buf: &[TypeId; 4], len: usize, ty: TypeId) -> bool {
+    let mut i = 0;
+    while i < len {
+        if buf[i] == ty {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn small_ty_insert(buf: &mut [TypeId; 4], len: &mut usize, ty: TypeId) {
+    if *len < 4 {
+        buf[*len] = ty;
+        *len += 1;
+    }
+}
+
 /// Compact single-pass bitflag summary of op and terminator kinds present in a [`Func`], used to
 /// skip inapplicable sub-passes in [`run_with`] and [`prune_constant_cfg`] without rescanning IR.
 #[derive(Clone, Copy, Default)]
-pub(super) struct OpPresence(u16);
+pub(super) struct OpPresence(u32);
 
 impl OpPresence {
-    const DEREF: u16 = 1 << 0;
-    const CONST_COMPOUND: u16 = 1 << 1;
-    const DISCR: u16 = 1 << 2;
-    const BITAND: u16 = 1 << 3;
-    const BINARY: u16 = 1 << 4;
-    const ADD_WITH_OVERFLOW: u16 = 1 << 5;
-    const ASSERT: u16 = 1 << 6;
-    const SWITCH: u16 = 1 << 7;
-    const NON_ENTRY_PARAMS: u16 = 1 << 8;
-    const COPY: u16 = 1 << 9;
-    const PTR_ROUNDTRIP: u16 = 1 << 10;
-    const AGGREGATE: u16 = 1 << 11;
-    const VARIANT_FIELD: u16 = 1 << 12;
-    const CELL_LOAD: u16 = 1 << 13;
-    const CELL_STORE: u16 = 1 << 14;
-    const MULTI_PTR_METADATA: u16 = 1 << 15;
+    const DEREF: u32 = 1 << 0;
+    const CONST_COMPOUND: u32 = 1 << 1;
+    const DISCR: u32 = 1 << 2;
+    const BITAND: u32 = 1 << 3;
+    const BINARY: u32 = 1 << 4;
+    const UNSIGNED_ADD_OVF: u32 = 1 << 5;
+    const SIGNED_ADD_OVF: u32 = 1 << 6;
+    const ASSERT: u32 = 1 << 7;
+    const SWITCH: u32 = 1 << 8;
+    const NON_ENTRY_PARAMS: u32 = 1 << 9;
+    const COPY: u32 = 1 << 10;
+    const PTR_ROUNDTRIP_SEED: u32 = 1 << 11;
+    const PTR_ROUNDTRIP_CONSUMER: u32 = 1 << 12;
+    const AGGREGATE: u32 = 1 << 13;
+    const VARIANT_FIELD: u32 = 1 << 14;
+    const CELL_LOAD: u32 = 1 << 15;
+    const CELL_STORE: u32 = 1 << 16;
+    const MULTI_PTR_METADATA: u32 = 1 << 17;
+    const ENUM_CTOR: u32 = 1 << 18;
+    const SCALAR_CONST: u32 = 1 << 19;
+    const TYPE_ID_CONST: u32 = 1 << 20;
+    const PLAIN_OPS: u32 = 1 << 21;
+    const EMPTY_PATH_VIEW: u32 = 1 << 22;
 
     #[inline]
-    pub(super) const fn has(self, flag: u16) -> bool {
+    pub(super) const fn has(self, flag: u32) -> bool {
         (self.0 & flag) != 0
     }
 
-    pub(super) fn of(func: &Func) -> Self {
-        let mut bits = 0u16;
+    pub(super) fn of(func: &Func, table: &TypeTable) -> Self {
+        let mut bits = 0u32;
         let mut ptr_meta_count = 0u8;
+        let mut non_clone_tys = [TypeId(0); 4];
+        let mut non_clone_len = 0usize;
+        let mut non_ptr_tys = [TypeId(0); 4];
+        let mut non_ptr_len = 0usize;
         for (block_id, block) in func.blocks.iter_enumerated() {
             if block_id.0 != 0 && !block.params.is_empty() {
                 bits |= Self::NON_ENTRY_PARAMS;
@@ -196,40 +319,154 @@ impl OpPresence {
             if matches!(block.term, RTerm::Switch { .. }) {
                 bits |= Self::SWITCH;
             }
+            if !block.plain_ops.is_empty() {
+                bits |= Self::PLAIN_OPS;
+            }
             for op in &block.plain_ops {
                 match &op.kind {
-                    OpKind::Deref(_) => bits |= Self::DEREF,
+                    OpKind::Deref(_) => {
+                        bits |= Self::DEREF;
+                        if op.result.is_some() {
+                            bits |= Self::PTR_ROUNDTRIP_CONSUMER;
+                        }
+                    }
+                    OpKind::StoreThrough { .. } => {
+                        bits |= Self::PTR_ROUNDTRIP_CONSUMER;
+                    }
+                    OpKind::Const(ConstTree::Scalar { .. }) => {
+                        if op.result.is_some() {
+                            bits |= Self::SCALAR_CONST;
+                        }
+                    }
                     OpKind::Const(
-                        ConstTree::Reference(_)
-                        | ConstTree::ConstSlot { .. }
-                        | ConstTree::Slice(_)
-                        | ConstTree::Aggregate(_)
-                        | ConstTree::Variant { .. },
+                        ConstTree::Reference(_) | ConstTree::ConstSlot { .. } | ConstTree::Slice(_),
                     ) => bits |= Self::CONST_COMPOUND,
+                    OpKind::Const(
+                        tree @ (ConstTree::Aggregate(fields) | ConstTree::Variant { fields, .. }),
+                    ) => {
+                        bits |= Self::CONST_COMPOUND | Self::ENUM_CTOR;
+                        if (bits & Self::TYPE_ID_CONST) == 0
+                            && op.result.is_some()
+                            && (fields.len() == 1 || fields.len() == 4)
+                            && crate::opt::type_id_fold::extract_const_type_id(tree).is_some()
+                        {
+                            bits |= Self::TYPE_ID_CONST;
+                        }
+                    }
+                    OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Type(_),
+                        ..
+                    }) => {
+                        if op.result.is_some() {
+                            bits |= Self::TYPE_ID_CONST;
+                        }
+                    }
                     OpKind::Discriminant(_) => bits |= Self::DISCR,
-                    OpKind::Binary { op: bin_op, .. } => {
+                    OpKind::Binary { op: bin_op, ty, .. } => {
                         bits |= Self::BINARY;
                         match bin_op {
                             BinaryOp::BitAnd => bits |= Self::BITAND,
-                            BinaryOp::AddWithOverflow => bits |= Self::ADD_WITH_OVERFLOW,
+                            BinaryOp::AddWithOverflow
+                                if (bits & (Self::UNSIGNED_ADD_OVF | Self::SIGNED_ADD_OVF))
+                                    != (Self::UNSIGNED_ADD_OVF | Self::SIGNED_ADD_OVF) =>
+                            {
+                                match table.int_info(*ty) {
+                                    Some((false, _)) => bits |= Self::UNSIGNED_ADD_OVF,
+                                    Some((true, width)) if width >= 2 => {
+                                        bits |= Self::SIGNED_ADD_OVF;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             _ => {}
                         }
                     }
                     OpKind::Assert { .. } => bits |= Self::ASSERT,
-                    OpKind::Copy(_) => bits |= Self::COPY,
+                    OpKind::Copy(src) if (bits & Self::COPY) == 0 => {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            let src_def = func.values[*src];
+                            if def.carrier == Carrier::Baseline
+                                && src_def.carrier == Carrier::Baseline
+                                && def.ty == src_def.ty
+                                && !small_ty_contains(&non_clone_tys, non_clone_len, def.ty)
+                            {
+                                if table.needs_clone(def.ty) {
+                                    bits |= Self::COPY;
+                                } else {
+                                    small_ty_insert(&mut non_clone_tys, &mut non_clone_len, def.ty);
+                                }
+                            }
+                        }
+                    }
                     OpKind::Cast {
                         kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(_),
-                        ..
+                        v: src,
+                        from,
+                        to,
                     } if op.result.is_some() => {
-                        bits |= Self::PTR_ROUNDTRIP;
+                        let need_seed = (bits & Self::PTR_ROUNDTRIP_SEED) == 0;
+                        let need_cons = (bits & Self::PTR_ROUNDTRIP_CONSUMER) == 0;
+                        if (need_seed || need_cons)
+                            && !small_ty_contains(&non_ptr_tys, non_ptr_len, *to)
+                        {
+                            if let Some((to_pt, _, to_raw)) = ptr_info_fast(table, *to) {
+                                if !to_raw {
+                                    bits |= Self::PTR_ROUNDTRIP_CONSUMER;
+                                } else if need_seed {
+                                    let res = op.result.expect("checked Some above");
+                                    let res_def = func.values[res];
+                                    let src_def = func.values[*src];
+                                    if res_def.carrier == Carrier::Baseline
+                                        && src_def.carrier == Carrier::Baseline
+                                        && src_def.ty == *from
+                                        && res_def.ty == *to
+                                    {
+                                        if let Some((from_pt, _, false)) =
+                                            ptr_info_fast(table, *from)
+                                        {
+                                            if table.peeled(from_pt) == table.peeled(to_pt)
+                                                && copy_elide::is_thin_indirect_pointee(
+                                                    table, from_pt,
+                                                )
+                                            {
+                                                bits |= Self::PTR_ROUNDTRIP_SEED;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                small_ty_insert(&mut non_ptr_tys, &mut non_ptr_len, *to);
+                            }
+                        }
                     }
-                    OpKind::Aggregate {
-                        active_field: None, ..
-                    } => bits |= Self::AGGREGATE,
+                    OpKind::RawView { root, path, .. } => {
+                        if path.is_empty() {
+                            bits |= Self::EMPTY_PATH_VIEW;
+                        } else if matches!(root, Root::Value(_))
+                            && op.result.is_some()
+                            && (bits & Self::PTR_ROUNDTRIP_SEED) == 0
+                            && copy_elide::is_thin_indirect_ref_to_raw_op(func, table, op)
+                        {
+                            bits |= Self::PTR_ROUNDTRIP_SEED;
+                        }
+                    }
+                    OpKind::BorrowView { root, path, .. } => {
+                        if path.is_empty() {
+                            bits |= Self::EMPTY_PATH_VIEW;
+                        } else if matches!(root, Root::Value(_))
+                            && op.result.is_some()
+                            && matches!(path.as_slice(), [Proj::Deref])
+                        {
+                            bits |= Self::PTR_ROUNDTRIP_CONSUMER;
+                        }
+                    }
+                    OpKind::Aggregate { active_field, .. } => {
+                        bits |= Self::ENUM_CTOR;
+                        if active_field.is_none() {
+                            bits |= Self::AGGREGATE;
+                        }
+                    }
                     OpKind::Field {
                         variant: Some(_), ..
                     } => bits |= Self::VARIANT_FIELD,
@@ -248,79 +485,149 @@ impl OpPresence {
                 }
             }
         }
+        // Only check whether scalar constants construct enum values when the function actually
+        // reads a discriminant and has no `Aggregate`/`Const(Aggregate|Variant)` enum constructors,
+        // avoiding `TypeTable` lookups on integer/bool constants in the 99% case.
+        if (bits & Self::DISCR) != 0
+            && (bits & Self::ENUM_CTOR) == 0
+            && (bits & Self::SCALAR_CONST) != 0
+        {
+            let mut non_enum_tys = [TypeId(0); 4];
+            let mut non_enum_len = 0usize;
+            'enum_scan: for block in &func.blocks {
+                for op in &block.plain_ops {
+                    if matches!(op.kind, OpKind::Const(ConstTree::Scalar { .. })) {
+                        if let Some(res) = op.result {
+                            let def = func.values[res];
+                            if def.carrier == Carrier::Baseline
+                                && !small_ty_contains(&non_enum_tys, non_enum_len, def.ty)
+                            {
+                                if matches!(
+                                    peeled_desc(table, def.ty).map(|d| &d.kind),
+                                    Some(TypeKind::Adt {
+                                        kind: AdtKind::Enum { .. },
+                                        ..
+                                    })
+                                ) {
+                                    bits |= Self::ENUM_CTOR;
+                                    break 'enum_scan;
+                                }
+                                small_ty_insert(&mut non_enum_tys, &mut non_enum_len, def.ty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Self(bits)
-    }
-
-    #[inline]
-    pub(super) const fn has_discr(self) -> bool {
-        self.has(Self::DISCR)
     }
 }
 
-/// Dense map of unpinned values built as a statically known enum variant `(TypeId, variant)`.
+/// Compact dense map of unpinned values built as a statically known enum variant `(TypeId, variant)`.
 pub(super) struct BuiltUnpinned {
-    by_val: IndexVec<ValueId, Option<(TypeId, u32)>>,
-    any: bool,
+    by_val: IndexVec<ValueId, u32>,
+    entries: Vec<(TypeId, u32)>,
 }
 
 impl BuiltUnpinned {
+    fn new() -> Self {
+        Self {
+            by_val: IndexVec::new(),
+            entries: Vec::new(),
+        }
+    }
+
     #[inline]
-    pub(super) const fn is_empty(&self) -> bool {
-        !self.any
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     #[inline]
     pub(super) fn get(&self, v: ValueId) -> Option<(TypeId, u32)> {
-        self.by_val.get(v).copied().flatten()
+        let idx = *self.by_val.get(v)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            Some(self.entries[idx as usize])
+        }
     }
 
     #[inline]
     pub(super) fn contains(&self, v: ValueId) -> bool {
-        self.get(v).is_some()
+        self.by_val.get(v).is_some_and(|&idx| idx != u32::MAX)
     }
 }
 
 /// Lazily computed per-round facts (`OpPresence`, `pinned_values`, `built_unpinned`) shared across
-/// DCE sub-passes and invalidated only when a sub-pass mutates `func`.
+/// DCE sub-passes, retaining backing buffers across invalidations and keeping `OpPresence`
+/// monotonically warm within a round.
 pub(super) struct RoundCache {
     presence: Option<OpPresence>,
-    pinned: Option<IndexVec<ValueId, bool>>,
-    built: Option<BuiltUnpinned>,
+    pinned_valid: bool,
+    pinned: IndexVec<ValueId, bool>,
+    built_valid: bool,
+    built: BuiltUnpinned,
 }
 
 impl RoundCache {
     pub(super) fn new() -> Self {
         Self {
             presence: None,
-            pinned: None,
-            built: None,
+            pinned_valid: false,
+            pinned: IndexVec::new(),
+            built_valid: false,
+            built: BuiltUnpinned::new(),
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
+    #[inline]
+    fn reset(&mut self) {
         self.presence = None;
-        self.pinned = None;
-        self.built = None;
+        self.pinned_valid = false;
+        self.built_valid = false;
     }
 
+    /// Records a sub-pass mutation while keeping [`OpPresence`] warm as a sound upper bound by
+    /// ORing in `added_bits` (every op/term kind the sub-pass may introduce).
     #[inline]
-    pub(super) fn record(&mut self, changed: bool) -> bool {
+    pub(super) fn record_ops(&mut self, changed: bool, added_bits: u32) -> bool {
         if changed {
-            self.invalidate();
+            if let Some(p) = &mut self.presence {
+                p.0 |= added_bits;
+            }
+            self.pinned_valid = false;
+            self.built_valid = false;
         }
         changed
     }
 
     #[inline]
-    pub(super) fn presence(&mut self, func: &Func) -> OpPresence {
-        *self.presence.get_or_insert_with(|| OpPresence::of(func))
+    pub(super) fn invalidate_presence(&mut self) {
+        self.presence = None;
+    }
+
+    #[inline]
+    pub(super) fn presence(&mut self, func: &Func, table: &TypeTable) -> OpPresence {
+        *self
+            .presence
+            .get_or_insert_with(|| OpPresence::of(func, table))
     }
 
     pub(super) fn pinned(&mut self, func: &Func) -> &IndexVec<ValueId, bool> {
-        self.pinned.get_or_insert_with(|| pinned_values(func))
+        if !self.pinned_valid {
+            fill_pinned_values(func, &mut self.pinned);
+            self.pinned_valid = true;
+        }
+        &self.pinned
     }
 
     pub(super) fn built(&mut self, func: &Func, table: &TypeTable) -> &BuiltUnpinned {
+        if !self.built_valid && !self.presence(func, table).has(OpPresence::ENUM_CTOR) {
+            self.built.entries.clear();
+            self.built.by_val.clear();
+            self.built_valid = true;
+            return &self.built;
+        }
         let (_, built) = self.pinned_and_built(func, table);
         built
     }
@@ -330,11 +637,21 @@ impl RoundCache {
         func: &Func,
         table: &TypeTable,
     ) -> (&IndexVec<ValueId, bool>, &BuiltUnpinned) {
-        let pinned = self.pinned.get_or_insert_with(|| pinned_values(func));
-        let built = self
-            .built
-            .get_or_insert_with(|| build_unpinned_from(func, table, pinned));
-        (pinned, built)
+        if !self.pinned_valid && !self.built_valid {
+            compute_pinned_and_built(func, table, &mut self.pinned, &mut self.built);
+            self.pinned_valid = true;
+            self.built_valid = true;
+        } else {
+            if !self.pinned_valid {
+                fill_pinned_values(func, &mut self.pinned);
+                self.pinned_valid = true;
+            }
+            if !self.built_valid {
+                fill_built_unpinned_from(func, table, &self.pinned, &mut self.built);
+                self.built_valid = true;
+            }
+        }
+        (&self.pinned, &self.built)
     }
 }
 
@@ -345,31 +662,66 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
     let mut changed = false;
     let mut cfg = CfgCache::new();
     let mut cache = RoundCache::new();
+    let mut scratch = DceScratch::default();
     let mut witnesses = Vec::new();
-    for _ in 0..ROUNDS {
+    let mut check_unreachable = func.blocks.len() > 1;
+    for round_idx in 0..ROUNDS {
         let mut round = false;
-        if cache.presence(func).has(OpPresence::BINARY) {
-            round |= cache.record(const_fold::fold_constant_comparisons(
+        let mut cfg_mutated = false;
+        let p = cache.presence(func, table);
+        if p.has(OpPresence::BINARY) && p.has(OpPresence::SCALAR_CONST | OpPresence::TYPE_ID_CONST)
+        {
+            round |= cache.record_ops(
+                const_fold::fold_constant_comparisons_with(
+                    func,
+                    table,
+                    &mut witnesses,
+                    p.has(OpPresence::TYPE_ID_CONST),
+                    &mut scratch,
+                ),
+                OpPresence::SCALAR_CONST,
+            );
+        }
+        if cache.presence(func, table).has(OpPresence::SWITCH) {
+            let folded = const_fold::fold_constant_switches(
                 func,
                 table,
                 &mut witnesses,
-            ));
+                &mut cache,
+                &mut scratch,
+            );
+            if matches!(folded, CfgMutation::CfgChanged) {
+                cfg_mutated = true;
+            }
+            round |= cache.record_ops(cfg.record(folded), 0);
         }
-        if cache.presence(func).has(OpPresence::SWITCH) {
-            let folded =
-                const_fold::fold_constant_switches(func, table, &mut witnesses, &mut cache);
-            round |= cache.record(cfg.record(folded));
+        if check_unreachable || cfg_mutated {
+            let pruned = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
+            round |= cache.record_ops(pruned, 0);
+            check_unreachable = false;
         }
-        round |= cache.record(cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg)));
-        if cache.presence(func).has(OpPresence::NON_ENTRY_PARAMS) {
-            round |= cache.record(cleanup::remove_trivial_params(func, table, true));
+        if cache
+            .presence(func, table)
+            .has(OpPresence::NON_ENTRY_PARAMS)
+        {
+            round |= cache.record_ops(
+                cleanup::remove_trivial_params(func, table, true, &mut scratch),
+                OpPresence::SCALAR_CONST
+                    | OpPresence::CONST_COMPOUND
+                    | OpPresence::ENUM_CTOR
+                    | OpPresence::TYPE_ID_CONST
+                    | OpPresence::PLAIN_OPS,
+            );
         }
         changed |= round;
         if !round {
             break;
         }
+        if round_idx + 1 < ROUNDS {
+            cache.invalidate_presence();
+        }
     }
-    cleanup::compact_values(func);
+    cleanup::compact_values_with_scratch(func, &mut scratch);
     changed
 }
 
@@ -386,104 +738,243 @@ pub fn run_with(
     options: &Options<'_>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
+    let mut workspace = DceWorkspace::default();
+    run_with_workspace(func, table, options, witnesses, &mut workspace)
+}
+
+/// Runs `ast-dce` reusing heap buffers from `workspace` across invocations.
+pub(crate) fn run_with_workspace(
+    func: &mut Func,
+    table: &TypeTable,
+    options: &Options<'_>,
+    witnesses: &mut Vec<Witness>,
+    workspace: &mut DceWorkspace,
+) -> bool {
     let policy = options.policy();
-    let mut cache = RoundCache::new();
-    let mut changed =
-        if policy.allow_deletions && cache.presence(func).has(OpPresence::ADD_WITH_OVERFLOW) {
-            cache.record(checked_arith::split_unsigned_checked_adds(func, table))
-        } else {
-            false
-        };
+    let DceWorkspace {
+        round: cache,
+        scratch,
+    } = workspace;
+    cache.reset();
+    let mut changed = if policy.allow_deletions
+        && cache
+            .presence(func, table)
+            .has(OpPresence::UNSIGNED_ADD_OVF)
+    {
+        cache.record_ops(
+            checked_arith::split_unsigned_checked_adds(func, table),
+            OpPresence::BINARY,
+        )
+    } else {
+        false
+    };
     let mut cfg = CfgCache::new();
-    for _ in 0..ROUNDS {
+    let mut check_unreachable = func.blocks.len() > 1;
+    let mut prev_only_dead_ops = false;
+    let mut all_values_alive = false;
+    for round_idx in 0..ROUNDS {
         let mut round = false;
+        let mut cfg_mutated = false;
+        let mut deleted_any = false;
         if policy.allow_deletions {
-            let p = cache.presence(func);
+            let p = cache.presence(func, table);
             if p.has(OpPresence::DEREF) && p.has(OpPresence::CONST_COMPOUND) {
-                round |= cache.record(const_fold::fold_const_ref_derefs(func, table));
+                round |= cache.record_ops(
+                    const_fold::fold_const_ref_derefs(func, table),
+                    OpPresence::SCALAR_CONST
+                        | OpPresence::CONST_COMPOUND
+                        | OpPresence::ENUM_CTOR
+                        | OpPresence::TYPE_ID_CONST,
+                );
             }
-            if cache.presence(func).has(OpPresence::DISCR) {
-                let step = const_fold::fold_constant_discriminants(func, table, &mut cache);
-                round |= cache.record(step);
+            if cache.presence(func, table).has(OpPresence::DISCR) {
+                let step = const_fold::fold_constant_discriminants(func, table, cache);
+                round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
             }
             if !func.cells.is_empty() {
-                let p = cache.presence(func);
+                let p = cache.presence(func, table);
                 if p.has(OpPresence::CELL_LOAD) && p.has(OpPresence::CELL_STORE) {
-                    round |= cache.record(copy_elide::forward_single_store_cells(
-                        func, table, &mut cfg,
-                    ));
+                    round |= cache.record_ops(
+                        copy_elide::forward_single_store_cells(func, table, &mut cfg),
+                        0,
+                    );
                 }
             }
-            if cache.presence(func).has(OpPresence::PTR_ROUNDTRIP) {
-                round |= cache.record(copy_elide::elide_ref_raw_roundtrips(func, table, &mut cfg));
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::PTR_ROUNDTRIP_SEED) && p.has(OpPresence::PTR_ROUNDTRIP_CONSUMER) {
+                round |= cache.record_ops(
+                    copy_elide::elide_ref_raw_roundtrips_seeded(func, table, &mut cfg),
+                    OpPresence::DEREF | OpPresence::PTR_ROUNDTRIP_CONSUMER,
+                );
             }
-            if cache.presence(func).has(OpPresence::BITAND) {
-                let step = const_fold::fold_bitand_and_aligned_ptrs(func, table, &mut cache);
-                round |= cache.record(step);
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::BITAND) && p.has(OpPresence::SCALAR_CONST) {
+                let step = const_fold::fold_bitand_and_aligned_ptrs(
+                    func,
+                    table,
+                    cache,
+                    p.has(OpPresence::EMPTY_PATH_VIEW),
+                    scratch,
+                );
+                round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
             }
         }
-        if cache.presence(func).has(OpPresence::BINARY) {
-            round |= cache.record(const_fold::fold_constant_comparisons(
-                func, table, witnesses,
-            ));
+        if !prev_only_dead_ops || round {
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::BINARY)
+                && p.has(OpPresence::SCALAR_CONST | OpPresence::TYPE_ID_CONST)
+            {
+                round |= cache.record_ops(
+                    const_fold::fold_constant_comparisons_with(
+                        func,
+                        table,
+                        witnesses,
+                        p.has(OpPresence::TYPE_ID_CONST),
+                        scratch,
+                    ),
+                    OpPresence::SCALAR_CONST,
+                );
+            }
         }
         if policy.allow_deletions {
-            if cache.presence(func).has(OpPresence::ADD_WITH_OVERFLOW) {
-                round |= cache.record(checked_arith::fold_signed_lt_step_overflow(
-                    func, table, &mut cfg,
-                ));
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::SIGNED_ADD_OVF)
+                && p.has(OpPresence::SWITCH)
+                && func.blocks.len() > 1
+            {
+                round |= cache.record_ops(
+                    checked_arith::fold_signed_lt_step_overflow(func, table, &mut cfg),
+                    OpPresence::SCALAR_CONST,
+                );
             }
-            if cache.presence(func).has(OpPresence::COPY) {
-                round |= cache.record(copy_elide::elide_redundant_copies(func, table, &mut cfg));
+            if p.has(OpPresence::COPY) {
+                round |= cache.record_ops(
+                    copy_elide::elide_redundant_copies_with(func, table, &mut cfg, scratch),
+                    0,
+                );
             }
-            if cache.presence(func).has(OpPresence::MULTI_PTR_METADATA) {
-                round |= cache.record(copy_elide::cse_ptr_metadata(func, table, &mut cfg));
+            if p.has(OpPresence::MULTI_PTR_METADATA) {
+                round |= cache.record_ops(
+                    copy_elide::cse_ptr_metadata(func, table, &mut cfg, scratch),
+                    0,
+                );
             }
         }
-        if cache.presence(func).has(OpPresence::ASSERT) {
-            round |= cache.record(const_fold::remove_settled_asserts(func));
+        if !prev_only_dead_ops || round {
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::ASSERT) && p.has(OpPresence::SCALAR_CONST) {
+                let removed = const_fold::remove_settled_asserts(func, scratch);
+                deleted_any |= removed;
+                round |= cache.record_ops(removed, 0);
+            }
         }
-        if cache.presence(func).has(OpPresence::SWITCH) {
-            let folded = const_fold::fold_constant_switches(func, table, witnesses, &mut cache);
-            round |= cache.record(cfg.record(folded));
+        {
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::SWITCH)
+                && (!prev_only_dead_ops
+                    || round
+                    || (p.has(OpPresence::DISCR) && p.has(OpPresence::ENUM_CTOR)))
+            {
+                let folded =
+                    const_fold::fold_constant_switches(func, table, witnesses, cache, scratch);
+                if matches!(folded, CfgMutation::CfgChanged) {
+                    cfg_mutated = true;
+                }
+                round |= cache.record_ops(cfg.record(folded), 0);
+            }
         }
         if policy.allow_deletions {
-            let p = cache.presence(func);
+            let p = cache.presence(func, table);
             if p.has(OpPresence::SWITCH)
                 && p.has(OpPresence::NON_ENTRY_PARAMS)
                 && p.has(OpPresence::DISCR)
+                && p.has(OpPresence::ENUM_CTOR)
             {
-                let step = jump_thread::thread_variant_switches(
-                    func, table, witnesses, &mut cfg, &mut cache,
-                );
-                round |= cache.record(step);
+                let step =
+                    jump_thread::thread_variant_switches(func, table, witnesses, &mut cfg, cache);
+                if step {
+                    cfg_mutated = true;
+                }
+                round |= cache.record_ops(step, OpPresence::NON_ENTRY_PARAMS);
             }
-            let p = cache.presence(func);
+            let p = cache.presence(func, table);
             if p.has(OpPresence::NON_ENTRY_PARAMS)
                 && p.has(OpPresence::AGGREGATE)
                 && p.has(OpPresence::VARIANT_FIELD)
             {
-                let step = jump_thread::split_payload_merges(func, table, &mut cfg, &mut cache);
-                round |= cache.record(step);
+                let step = jump_thread::split_payload_merges(func, table, &mut cfg, cache);
+                if step {
+                    cfg_mutated = true;
+                }
+                round |= cache.record_ops(
+                    step,
+                    OpPresence::NON_ENTRY_PARAMS
+                        | OpPresence::VARIANT_FIELD
+                        | OpPresence::PLAIN_OPS,
+                );
             }
         }
-        round |= cache.record(cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg)));
+        if check_unreachable || cfg_mutated {
+            let pruned = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
+            deleted_any |= pruned;
+            round |= cache.record_ops(pruned, 0);
+            check_unreachable = false;
+        }
+        let changed_before_dead_ops = round;
+        // If the prior round only ran `remove_dead_ops` (which already swept to a full fixpoint)
+        // and nothing before `remove_dead_ops` fired in this round, neither `remove_dead_ops` nor
+        // `remove_trivial_params` can make progress.
+        if prev_only_dead_ops && !changed_before_dead_ops {
+            break;
+        }
+        let mut dead_ops_changed = false;
+        let mut trivial_params_changed = false;
+        all_values_alive = false;
         if policy.allow_deletions {
-            round |= cache.record(cleanup::remove_dead_ops(func, policy.pure_call));
-            if cache.presence(func).has(OpPresence::NON_ENTRY_PARAMS) {
-                round |= cache.record(cleanup::remove_trivial_params(
-                    func,
-                    table,
-                    policy.fold_constant_params,
-                ));
+            if cache.presence(func, table).has(OpPresence::PLAIN_OPS) {
+                let outcome = cleanup::remove_dead_ops(func, policy.pure_call, scratch);
+                dead_ops_changed = cache.record_ops(outcome.changed, 0);
+                deleted_any |= dead_ops_changed;
+                all_values_alive = outcome.all_values_alive;
+                round |= dead_ops_changed;
+            }
+            if cache
+                .presence(func, table)
+                .has(OpPresence::NON_ENTRY_PARAMS)
+            {
+                trivial_params_changed = cache.record_ops(
+                    cleanup::remove_trivial_params(
+                        func,
+                        table,
+                        policy.fold_constant_params,
+                        scratch,
+                    ),
+                    OpPresence::SCALAR_CONST
+                        | OpPresence::CONST_COMPOUND
+                        | OpPresence::ENUM_CTOR
+                        | OpPresence::TYPE_ID_CONST
+                        | OpPresence::PLAIN_OPS,
+                );
+                if trivial_params_changed {
+                    all_values_alive = false;
+                    deleted_any = true;
+                }
+                round |= trivial_params_changed;
             }
         }
+        prev_only_dead_ops =
+            !changed_before_dead_ops && dead_ops_changed && !trivial_params_changed;
         changed |= round;
         if !round {
             break;
         }
+        if round_idx + 1 < ROUNDS && (deleted_any || cfg_mutated) {
+            cache.invalidate_presence();
+        }
     }
-    cleanup::compact_values(func);
+    if !all_values_alive {
+        cleanup::compact_values_with_scratch(func, scratch);
+    }
     changed
 }
 
@@ -496,16 +987,10 @@ pub(super) fn signed_value(bits: u128, width: u32) -> i128 {
     ((bits << shift) as i128) >> shift
 }
 
-/// The values built as one statically known enum variant whose variant nothing can change behind
-/// the ssa name: defined by an enum `Aggregate` or a variant/aggregate `Const` tree, on the
-/// baseline carrier, and never used outside `Discriminant`/`Field`/`Copy`/edge arguments (a
-/// borrow, a store, a call or a drop lets the storage be rewritten, so such a use pins the
-/// value). A fieldless variant (`None`) is built as a `Const` tree rather than an `Aggregate`,
-/// and the escape analysis's parameter rule already reads both forms.
-///
-/// Both the jump-threading and the constant-switch fold read a value's discriminant off this map.
-pub(super) fn pinned_values(func: &Func) -> IndexVec<ValueId, bool> {
-    let mut pinned: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+/// Populates `pinned` with values that are non-baseline or used outside
+/// `Discriminant`/`Field`/`Copy`/edge arguments.
+fn fill_pinned_values(func: &Func, pinned: &mut IndexVec<ValueId, bool>) {
+    reset_index_vec(pinned, func.values.len(), false);
     for (id, def) in func.values.iter_enumerated() {
         if def.carrier != Carrier::Baseline {
             pinned[id] = true;
@@ -524,17 +1009,137 @@ pub(super) fn pinned_values(func: &Func) -> IndexVec<ValueId, bool> {
             });
         }
     }
-    pinned
 }
 
-fn build_unpinned_from(
+enum CtorCandidate {
+    Direct {
+        result: ValueId,
+        ty: TypeId,
+        variant: u32,
+        check_transparent: bool,
+    },
+    Scalar {
+        result: ValueId,
+        ty: TypeId,
+        bits: u128,
+    },
+}
+
+/// Computes `pinned` and `built` together in a single scan over `func.blocks`, avoiding a second
+/// full-IR walk and skipping `scalar_variant` / `transparent_field` lookups on pinned values.
+fn compute_pinned_and_built(
+    func: &Func,
+    table: &TypeTable,
+    pinned: &mut IndexVec<ValueId, bool>,
+    built: &mut BuiltUnpinned,
+) {
+    let n_values = func.values.len();
+    reset_index_vec(pinned, n_values, false);
+    for (id, def) in func.values.iter_enumerated() {
+        if def.carrier != Carrier::Baseline {
+            pinned[id] = true;
+        }
+    }
+    let mut cands: Vec<CtorCandidate> = Vec::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if !matches!(
+                op.kind,
+                OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
+            ) {
+                op.kind.for_each_use(|v| {
+                    pinned[v] = true;
+                });
+            }
+            let Some(result) = op.result else {
+                continue;
+            };
+            if pinned[result] {
+                continue;
+            }
+            let ty = func.values[result].ty;
+            match &op.kind {
+                OpKind::Aggregate { variant, .. } => cands.push(CtorCandidate::Direct {
+                    result,
+                    ty,
+                    variant: *variant,
+                    check_transparent: false,
+                }),
+                OpKind::Const(ConstTree::Variant { variant, .. }) => {
+                    cands.push(CtorCandidate::Direct {
+                        result,
+                        ty,
+                        variant: *variant,
+                        check_transparent: true,
+                    });
+                }
+                OpKind::Const(ConstTree::Aggregate(_)) => cands.push(CtorCandidate::Direct {
+                    result,
+                    ty,
+                    variant: 0,
+                    check_transparent: false,
+                }),
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    cands.push(CtorCandidate::Scalar {
+                        result,
+                        ty,
+                        bits: *bits,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    built.entries.clear();
+    if cands.is_empty() {
+        built.by_val.clear();
+        return;
+    }
+    reset_index_vec(&mut built.by_val, n_values, u32::MAX);
+    for cand in cands {
+        match cand {
+            CtorCandidate::Direct {
+                result,
+                ty,
+                variant,
+                check_transparent,
+            } => {
+                if pinned[result] || (check_transparent && table.transparent_field(ty).is_some()) {
+                    continue;
+                }
+                let idx = built.entries.len() as u32;
+                built.entries.push((ty, variant));
+                built.by_val[result] = idx;
+            }
+            CtorCandidate::Scalar { result, ty, bits } => {
+                if pinned[result] {
+                    continue;
+                }
+                let Some(desc) = table.get(ty) else {
+                    continue;
+                };
+                if desc.js.transparent.is_some() {
+                    continue;
+                }
+                if let Some(variant) = scalar_variant_from_desc(table, desc, bits) {
+                    let idx = built.entries.len() as u32;
+                    built.entries.push((ty, variant));
+                    built.by_val[result] = idx;
+                }
+            }
+        }
+    }
+}
+
+fn fill_built_unpinned_from(
     func: &Func,
     table: &TypeTable,
     pinned: &IndexVec<ValueId, bool>,
-) -> BuiltUnpinned {
-    let mut by_val: IndexVec<ValueId, Option<(TypeId, u32)>> =
-        IndexVec::from_elem(None, func.values.len());
-    let mut any = false;
+    built: &mut BuiltUnpinned,
+) {
+    let n_values = func.values.len();
+    built.entries.clear();
+    reset_index_vec(&mut built.by_val, n_values, u32::MAX);
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(result) = op.result else {
@@ -552,38 +1157,44 @@ fn build_unpinned_from(
                     *variant
                 }
                 OpKind::Const(ConstTree::Aggregate(_)) => 0,
-                // A niche-encoded fieldless constant — `None` of `Option<&T>` — is a scalar
-                // whose bit pattern names the variant, the same decode the printer spells.
-                OpKind::Const(ConstTree::Scalar { bits, .. })
-                    if table.transparent_field(ty).is_none() =>
-                {
-                    match scalar_variant(table, ty, *bits) {
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    let Some(desc) = table.get(ty) else {
+                        continue;
+                    };
+                    if desc.js.transparent.is_some() {
+                        continue;
+                    }
+                    match scalar_variant_from_desc(table, desc, *bits) {
                         Some(variant) => variant,
                         None => continue,
                     }
                 }
                 _ => continue,
             };
-            by_val[result] = Some((ty, variant));
-            any = true;
+            let idx = built.entries.len() as u32;
+            built.entries.push((ty, variant));
+            built.by_val[result] = idx;
         }
     }
-    BuiltUnpinned { by_val, any }
 }
 
 /// The variant a scalar constant at enum type names: the variant whose direct tag is the bit
 /// pattern, or the niche decode — the same rules `lower/js/constant.rs::scalar_expr` prints by.
 /// `None` for a non-enum type or a bit pattern no variant owns.
-fn scalar_variant(table: &TypeTable, ty: TypeId, bits: u128) -> Option<u32> {
-    let peeled = table.peeled(ty);
-    let Some(TypeKind::Adt {
+fn scalar_variant_from_desc(table: &TypeTable, desc: &TypeDescriptor, bits: u128) -> Option<u32> {
+    let peeled_desc = if desc.js.peeled == desc.id {
+        desc
+    } else {
+        table.get(desc.js.peeled)?
+    };
+    let TypeKind::Adt {
         kind: AdtKind::Enum {
             variants,
             tag_layout,
             ..
         },
         ..
-    }) = table.get(peeled).map(|descriptor| &descriptor.kind)
+    } = &peeled_desc.kind
     else {
         return None;
     };

@@ -49,12 +49,12 @@ js-line-comments             // <file>:<line> comments before statement runs
 js-source-map=on|off         write a v3 .map beside the output (default off)
 js-emit-skip=PREFIX          display-only prefix filter for emit goldens
 js-minify=on|locals|off      short names and compact printing (default off)
-js-ecma-target=2018|latest   emitted JS syntax ceiling (default latest)
+js-ecma-target=2018|2020|latest emitted JS syntax ceiling (default latest)
 js-hoist-consts=on|off       share repeated constants (default on)
 js-modules=esm|script        ES module or plain script (default script)
 js-shim-module=SPEC          module specifier for __rt in ESM mode (default ./shim.js)
 js-opt=off|on                JIR optimizer mode (default off)
-js-thin-lto=auto|on|off      partitioned ThinLTO linking (link-only; default auto: on for release-fast)
+js-thin-lto=auto|on|off      partitioned ThinLTO linking (link-only; default auto: on for release profiles)
 js-fast-dev=on|off           fast dev lowering path (link-only; default on when unoptimized)
 js-dev-modules=on|off        unbundled per-partition ESM dev output (link-only; default off)
 js-opt-report=PATH           write the v6 JSON optimization report
@@ -62,7 +62,7 @@ js-lane-sidecar=on|off       write the per-item `<out>.lane.json` telemetry side
 js-profile=NAME              dev, release, release-fast (alias fast-release), release-speed, or release-size
 ```
 
-- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. All profiles emit `ByteStr` strings. Release profiles enable `js-opt=on`: `release-size` sets `js-ecma-target=2018`, `js-minify=on`, and all passes; `release-speed` (alias `release`) sets `js-ecma-target=latest`, `js-minify=on`, and skips `link-dedup`; `release-fast` (alias `fast-release`) sets `js-ecma-target=2018`, `js-minify=locals`, `js-comments=off`, skips `link-dedup`, and activates partitioned ThinLTO (`js-thin-lto=auto`). `dev` disables optimization and minification (`js-ecma-target=latest`).
+- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. All profiles emit `ByteStr` strings. Release profiles enable `js-opt=on` and activate partitioned ThinLTO (`js-thin-lto=auto`): `release-size` sets `js-ecma-target=2018`, `js-minify=on`, and all passes; `release-speed` (alias `release`) sets `js-ecma-target=2020`, `js-minify=on`, and skips `link-dedup`; `release-fast` (alias `fast-release`) sets `js-ecma-target=2020`, `js-minify=locals`, `js-comments=off`, and skips `link-dedup`. `dev` disables optimization and minification (`js-ecma-target=latest`).
 - **Link-only invariance:** Because `backend/` encodes representation-independent binary JIR-S, all valid `-Cllvm-args` options are link-only and never require a sysroot rebuild. Sysroots are keyed by backend producer digest, panic mode/target, Rust opt-level, and stdlib patches (`scripts/sysroot-cache.sh`).
 - **ES2018 syntax ceiling:** `js-ecma-target=2018` prints BigInt constants via `BigInt("...")` (hoisted/deduped), avoids post-ES2018 syntax, and leaves host API capability requirements (`BigInt`, `globalThis`, `queueMicrotask`, `TextEncoder`, etc.) to the artifact manifest (`mires-jsast/src/artifact.rs`). Verified by pinned Acorn parse checks.
 

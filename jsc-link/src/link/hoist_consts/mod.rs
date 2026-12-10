@@ -22,6 +22,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jsc_runtime::rt_helper::ShimHelper;
+use rcgjs_object::jir::hash::{Hash128, Hasher128};
 
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
@@ -31,7 +32,7 @@ use crate::jsast::{
 use crate::lower::js::ast_util;
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
-use crate::opts::{EcmaTarget, Opts};
+use crate::opts::Opts;
 use crate::sourcemap::item_map;
 
 pub(super) use bstr_const::{
@@ -1482,17 +1483,15 @@ fn rename_hoisted_locals(body: &mut [Stmt], replacements: &[(String, JsName)]) {
     }
 }
 
-/// Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
-/// small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops),
-/// nested constant tables (`len >= 8`, up to depth 3 including immutable `ItemKind::Const`
-/// references), and constant slices (`len >= 4`), wrapping flat numeric tables in TypedArrays.
-fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_>) -> bool {
-    const TABLE_MIN_LEN: usize = 2;
+const LOCAL_TABLE_MIN_LEN: usize = 2;
 
-    let const_items = state.const_items;
-    let allow_bigint = state.allow_bigint;
+fn discover_fn_tables(
+    lowered: &[LoweredRow],
+    const_items: &BTreeSet<String>,
+    allow_bigint: bool,
+) -> Vec<Vec<DiscoveredFnTables>> {
     let chunks = par_chunks_with(lowered.len(), 16);
-    let discovered_chunks: Vec<Vec<DiscoveredFnTables>> = crate::par::map(&chunks, |range| {
+    crate::par::map(&chunks, |range| {
         let mut out = Vec::new();
         for idx in range.clone() {
             let Some(lowered_item) = LoweredEntry::from_row(&lowered[idx]).item() else {
@@ -1529,7 +1528,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                     local,
                     allow_bigint,
                     ReadOnlyKind::ScalarTable {
-                        min_len: TABLE_MIN_LEN,
+                        min_len: LOCAL_TABLE_MIN_LEN,
                     },
                     &const_env,
                 ) {
@@ -1554,7 +1553,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                 };
                 if let Some((raw_expr, is_read_only_table)) = matched {
                     let arr_expr = if is_read_only_table {
-                        wrap_typed_num_array(raw_expr.clone(), TABLE_MIN_LEN)
+                        wrap_typed_num_array(raw_expr.clone(), LOCAL_TABLE_MIN_LEN)
                     } else {
                         raw_expr.clone()
                     };
@@ -1573,7 +1572,35 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
             }
         }
         out
+    })
+}
+
+fn apply_local_table_rewrites(
+    lowered: &mut [LoweredRow],
+    rewrites: Vec<(usize, FnTableRewrite)>,
+    const_items: &BTreeSet<String>,
+) {
+    par_for_each_indexed_mut(lowered, rewrites, |item_name, lowered_item, rewrite| {
+        let Stmt::FunctionDecl { body, .. } = &mut lowered_item.decl else {
+            return;
+        };
+        let const_env = ConstEnv {
+            const_items,
+            shadowed: &rewrite.shadowed,
+        };
+        strip_hoisted_table_stmts(body, &rewrite.hoisted_set, LOCAL_TABLE_MIN_LEN, &const_env);
+        rename_hoisted_locals(body, &rewrite.replacements);
+        lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
     });
+}
+
+/// Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
+/// small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops),
+/// nested constant tables (`len >= 8`, up to depth 3 including immutable `ItemKind::Const`
+/// references), and constant slices (`len >= 4`), wrapping flat numeric tables in TypedArrays.
+fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_>) -> bool {
+    let const_items = state.const_items;
+    let discovered_chunks = discover_fn_tables(lowered, const_items, state.allow_bigint);
 
     let mut added_any = false;
     let mut pending_synth: Vec<PendingSynthConst> = Vec::new();
@@ -1631,18 +1658,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
     *state.used_rt_helper |= synth_used_rt;
     state.synthesized.extend(built_items);
 
-    par_for_each_indexed_mut(lowered, rewrites, |item_name, lowered_item, rewrite| {
-        let Stmt::FunctionDecl { body, .. } = &mut lowered_item.decl else {
-            return;
-        };
-        let const_env = ConstEnv {
-            const_items,
-            shadowed: &rewrite.shadowed,
-        };
-        strip_hoisted_table_stmts(body, &rewrite.hoisted_set, TABLE_MIN_LEN, &const_env);
-        rename_hoisted_locals(body, &rewrite.replacements);
-        lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
-    });
+    apply_local_table_rewrites(lowered, rewrites, const_items);
     added_any
 }
 
@@ -1896,7 +1912,7 @@ pub(crate) fn run(
     let mut synthesized: Vec<LinkItem> = Vec::new();
     let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
     let mut used_rt_helper = false;
-    let allow_bigint = opts.link.ecma_target != EcmaTarget::Es2018;
+    let allow_bigint = opts.link.ecma_target.supports_bigint_literals();
     let bstr_strings = !fat_str;
     let mut const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
     let mutated_idents = collect_mutated_idents(lowered);
@@ -1991,21 +2007,7 @@ pub(crate) fn run(
     }
 
     for (key, (expr, usage)) in &counts {
-        let qualify = match key {
-            HoistKey::U8Lut(_)
-            | HoistKey::Loc(_)
-            | HoistKey::PureFactory(_)
-            | HoistKey::PodDag(_) => true,
-            HoistKey::Bstr(_) => usage.in_loop || usage.count >= 2,
-            HoistKey::ScalarArr(_) => {
-                let len = match expr {
-                    Expr::Array(elems) => elems.len(),
-                    _ => 0,
-                };
-                usage.in_loop || usage.count >= 2 || len >= 4
-            }
-        };
-        if !qualify {
+        if !pass2_key_qualifies(key, expr, *usage) {
             continue;
         }
         if matches!(key, HoistKey::Loc(_)) {
@@ -2095,18 +2097,7 @@ pub(crate) fn run(
         let ur_name = fresh_item_name("$ur", &mut counter, table, defined);
         defined.insert(ur_name.clone());
         live.insert(ur_name.clone());
-        let abort_expr = jsast::rt_call(
-            "abort_error",
-            vec![jsast::new(
-                jsast::id("Error"),
-                vec![jsast::string("rustc_codegen_js: entered unreachable code")],
-            )],
-        );
-        let decl = jsast::function(
-            ur_name.as_str(),
-            Vec::new(),
-            vec![Stmt::Return(Some(abort_expr))],
-        );
+        let decl = unreachable_abort_helper_decl(ur_name.as_str());
         let item = build_synthesized_link_item_for(
             ur_name.clone(),
             ItemKind::Fn,
@@ -2169,6 +2160,463 @@ pub(crate) fn run(
     }
 
     added_any
+}
+
+fn pass2_key_qualifies(key: &HoistKey, expr: &Expr, usage: ConstUsage) -> bool {
+    match key {
+        HoistKey::U8Lut(_) | HoistKey::Loc(_) | HoistKey::PureFactory(_) | HoistKey::PodDag(_) => {
+            true
+        }
+        HoistKey::Bstr(_) => usage.in_loop || usage.count >= 2,
+        HoistKey::ScalarArr(_) => {
+            let len = match expr {
+                Expr::Array(elems) => elems.len(),
+                _ => 0,
+            };
+            usage.in_loop || usage.count >= 2 || len >= 4
+        }
+    }
+}
+
+fn unreachable_abort_helper_decl(name: &str) -> Stmt {
+    let abort_expr = jsast::rt_call(
+        "abort_error",
+        vec![jsast::new(
+            jsast::id("Error"),
+            vec![jsast::string("rustc_codegen_js: entered unreachable code")],
+        )],
+    );
+    jsast::function(name, Vec::new(), vec![Stmt::Return(Some(abort_expr))])
+}
+
+fn render_canonical_body(decl: &Stmt, kind: ItemKind, debug_path: &str, opts: &Opts) -> String {
+    let mut preview = decl.clone();
+    let mut names = Vec::new();
+    crate::minify::shorten_locals_decl(&mut preview, &mut names, opts.link.minify);
+    let (js, _) = jsast::render_item_mapped(
+        &preview,
+        kind,
+        debug_path,
+        None,
+        &names,
+        opts.link.comments,
+        opts,
+    );
+    js
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum PartitionSynthKind {
+    Const,
+    Fn,
+}
+
+impl PartitionSynthKind {
+    const fn item_kind(self) -> ItemKind {
+        match self {
+            Self::Const => ItemKind::Const,
+            Self::Fn => ItemKind::Fn,
+        }
+    }
+
+    const fn hash_tag(self) -> u8 {
+        match self {
+            Self::Const => 1,
+            Self::Fn => 2,
+        }
+    }
+}
+
+fn content_hash_body(prefix: &str, kind: PartitionSynthKind, canonical_js: &str) -> Hash128 {
+    let mut hasher = Hasher128::new();
+    hasher.write(b"mires.hoist_consts.partition.v1\0");
+    hasher.write(prefix.as_bytes());
+    hasher.write(b"\0");
+    hasher.write(&[kind.hash_tag()]);
+    hasher.write(b"\0");
+    hasher.write(canonical_js.as_bytes());
+    hasher.finish()
+}
+
+fn set_decl_name(decl: &mut Stmt, name: &JsName) {
+    match decl {
+        Stmt::Const(binding, _) => *binding = name.as_str().to_owned(),
+        Stmt::FunctionDecl { name: fn_name, .. } => *fn_name = name.as_str().to_owned(),
+        _ => unreachable!("invariant: partition hoist synthesizes only const or function decls"),
+    }
+}
+
+enum PreparedPartitionItem {
+    Existing(JsName),
+    Fresh {
+        name: JsName,
+        prefix: &'static str,
+        kind: PartitionSynthKind,
+        canonical_js: String,
+        decl: Stmt,
+        debug_path: &'static str,
+    },
+}
+
+impl PreparedPartitionItem {
+    fn name(&self) -> &JsName {
+        match self {
+            Self::Existing(name) | Self::Fresh { name, .. } => name,
+        }
+    }
+}
+
+/// Content-addressed synthesizer for partition-scoped hoisted constants and helpers.
+///
+/// Hashing the finalized printed JS body guarantees identical constants hoisted independently by
+/// separate partitions receive the exact same `JsName` and byte-identical JS for zero-collision
+/// deduplication in Stage 3.
+struct PartitionSynthPool<'a> {
+    reserved_names: &'a BTreeSet<JsName>,
+    lowered_names: BTreeSet<JsName>,
+    by_body: BTreeMap<(&'static str, PartitionSynthKind, String), JsName>,
+    by_name: BTreeMap<JsName, (&'static str, PartitionSynthKind, String)>,
+    items: BTreeMap<JsName, LinkItem>,
+}
+
+impl<'a> PartitionSynthPool<'a> {
+    fn new(reserved_names: &'a BTreeSet<JsName>, lowered: &[LoweredRow]) -> Self {
+        let lowered_names = lowered.iter().map(|row| row.0.clone()).collect();
+        Self {
+            reserved_names,
+            lowered_names,
+            by_body: BTreeMap::new(),
+            by_name: BTreeMap::new(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    fn is_taken(&self, name: &JsName) -> bool {
+        self.reserved_names.contains(name)
+            || self.lowered_names.contains(name)
+            || self.by_name.contains_key(name)
+    }
+
+    fn alloc_hashed_name(&self, prefix: &str, digest: Hash128) -> JsName {
+        let folded = digest.fold();
+        let first = JsName::new(format!("{prefix}_h{folded:016x}"));
+        if !self.is_taken(&first) {
+            return first;
+        }
+        let mut attempt = 1u32;
+        loop {
+            let cand = JsName::new(format!("{prefix}_h{folded:016x}_{attempt}"));
+            if !self.is_taken(&cand) {
+                return cand;
+            }
+            attempt += 1;
+        }
+    }
+
+    fn prepare_const(
+        &self,
+        prefix: &'static str,
+        init_expr: Expr,
+        needs_bstr_rewrite: bool,
+        allow_hex_u8: bool,
+        debug_path: &'static str,
+        opts: &Opts,
+    ) -> PreparedPartitionItem {
+        let mut decl = jsast::const_("_", init_expr);
+        if needs_bstr_rewrite {
+            crate::lower::bstr::rewrite(&mut decl, opts);
+        }
+        let _ = compact_const_stmt(&mut decl, opts.link.ecma_target, allow_hex_u8);
+        let canonical_js = render_canonical_body(&decl, ItemKind::Const, debug_path, opts);
+        if let Some(existing) =
+            self.by_body
+                .get(&(prefix, PartitionSynthKind::Const, canonical_js.clone()))
+        {
+            return PreparedPartitionItem::Existing(existing.clone());
+        }
+        let digest = content_hash_body(prefix, PartitionSynthKind::Const, &canonical_js);
+        let name = self.alloc_hashed_name(prefix, digest);
+        PreparedPartitionItem::Fresh {
+            name,
+            prefix,
+            kind: PartitionSynthKind::Const,
+            canonical_js,
+            decl,
+            debug_path,
+        }
+    }
+
+    fn commit(&mut self, prepared: PreparedPartitionItem, opts: &Opts) -> JsName {
+        match prepared {
+            PreparedPartitionItem::Existing(name) => name,
+            PreparedPartitionItem::Fresh {
+                name,
+                prefix,
+                kind,
+                canonical_js,
+                mut decl,
+                debug_path,
+            } => {
+                set_decl_name(&mut decl, &name);
+                let item = build_synthesized_link_item_for(
+                    name.clone(),
+                    kind.item_kind(),
+                    decl,
+                    debug_path,
+                    opts,
+                );
+                self.by_body
+                    .insert((prefix, kind, canonical_js.clone()), name.clone());
+                self.by_name
+                    .insert(name.clone(), (prefix, kind, canonical_js));
+                self.items.insert(name.clone(), item);
+                name
+            }
+        }
+    }
+
+    fn synth_const(
+        &mut self,
+        prefix: &'static str,
+        init_expr: Expr,
+        needs_bstr_rewrite: bool,
+        allow_hex_u8: bool,
+        debug_path: &'static str,
+        opts: &Opts,
+    ) -> JsName {
+        let prepared = self.prepare_const(
+            prefix,
+            init_expr,
+            needs_bstr_rewrite,
+            allow_hex_u8,
+            debug_path,
+            opts,
+        );
+        self.commit(prepared, opts)
+    }
+
+    fn synth_unreachable_fn(&mut self, opts: &Opts) -> JsName {
+        let prefix = "$hu";
+        let debug_path = "shared unreachable error helper";
+        let decl = unreachable_abort_helper_decl("_");
+        let canonical_js = render_canonical_body(&decl, ItemKind::Fn, debug_path, opts);
+        if let Some(existing) =
+            self.by_body
+                .get(&(prefix, PartitionSynthKind::Fn, canonical_js.clone()))
+        {
+            return existing.clone();
+        }
+        let digest = content_hash_body(prefix, PartitionSynthKind::Fn, &canonical_js);
+        let name = self.alloc_hashed_name(prefix, digest);
+        self.commit(
+            PreparedPartitionItem::Fresh {
+                name,
+                prefix,
+                kind: PartitionSynthKind::Fn,
+                canonical_js,
+                decl,
+                debug_path,
+            },
+            opts,
+        )
+    }
+
+    fn into_items(self) -> Vec<LinkItem> {
+        self.items.into_values().collect()
+    }
+}
+
+/// Runs partition-isolated constant hoisting and unreachable-throw outlining on one ThinLTO
+/// partition's `lowered` items, returning content-addressed synthesized [`LinkItem`]s.
+///
+/// Unlike whole-program [`run`], this never reads or mutates `table`, never performs whole-program
+/// `split_bigint_props` or `encode_internal_tags`, and names every synthesized constant/helper
+/// deterministically from the [`Hash128`] of its finalized JS body so independent partitions
+/// hoisting identical constants emit identical `JsName`s and byte-identical JS for Stage 3 dedup.
+pub(crate) fn run_partition_scoped(
+    lowered: &mut [LoweredRow],
+    opts: &Opts,
+    fat_str: bool,
+    reserved_names: &BTreeSet<JsName>,
+) -> Vec<LinkItem> {
+    if !opts.is_optimized() || lowered.is_empty() {
+        return Vec::new();
+    }
+
+    let allow_bigint = opts.link.ecma_target.supports_bigint_literals();
+    let bstr_strings = !fat_str;
+    let empty_const_items: BTreeSet<String> = BTreeSet::new();
+    let mut pool = PartitionSynthPool::new(reserved_names, lowered);
+    let allow_hex_u8 =
+        !reserved_names.contains("Uint8Array") && !pool.lowered_names.contains("Uint8Array");
+    let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
+
+    // Pass 1: Read-only local scalar array tables (`const $ht_h<hash> = ...`).
+    let discovered_chunks = discover_fn_tables(lowered, &empty_const_items, allow_bigint);
+    let mut table_rewrites: Vec<(usize, FnTableRewrite)> = Vec::new();
+    for chunk in discovered_chunks {
+        for fn_tables in chunk {
+            let mut hoisted_set: BTreeSet<String> = BTreeSet::new();
+            let mut replacements: Vec<(String, JsName)> = Vec::new();
+            for (local, key, raw_key, arr_expr) in fn_tables.candidates {
+                let existing = table_dedup
+                    .get(&key)
+                    .or_else(|| raw_key.as_ref().and_then(|rk| table_dedup.get(rk)))
+                    .filter(|name| !fn_tables.shadowed.contains(name.as_str()));
+                let hc_name = if let Some(existing) = existing {
+                    existing.clone()
+                } else {
+                    let prepared = pool.prepare_const(
+                        "$ht",
+                        arr_expr,
+                        false,
+                        allow_hex_u8,
+                        "hoisted constant table",
+                        opts,
+                    );
+                    if fn_tables.shadowed.contains(prepared.name().as_str()) {
+                        continue;
+                    }
+                    let new_name = pool.commit(prepared, opts);
+                    table_dedup.entry(key).or_insert_with(|| new_name.clone());
+                    new_name
+                };
+                hoisted_set.insert(local.clone());
+                replacements.push((local, hc_name));
+            }
+            if !replacements.is_empty() {
+                table_rewrites.push((
+                    fn_tables.idx,
+                    FnTableRewrite {
+                        shadowed: fn_tables.shadowed,
+                        hoisted_set,
+                        replacements,
+                    },
+                ));
+            }
+        }
+    }
+    apply_local_table_rewrites(lowered, table_rewrites, &empty_const_items);
+
+    // Pass 2: Expression constants (`Location`, shared `Location.filename`, inline LUTs/arrays,
+    // pure factories, POD DAGs, hoistable byte strings) and repeated unreachable-abort outlining.
+    let pass2 = collect_pass2_counts(lowered, allow_bigint, bstr_strings);
+    let counts = pass2.counts;
+    let unreachable_throws = pass2.unreachable_throws;
+
+    let mut norm_loc_files: HashMap<(Option<&str>, &str), (Expr, String)> = HashMap::new();
+    let loc_file_counts = count_shareable_location_filenames(
+        &counts,
+        &table_dedup,
+        bstr_strings,
+        opts,
+        &mut norm_loc_files,
+    );
+    let mut loc_file_consts: BTreeMap<String, JsName> = BTreeMap::new();
+    for (norm_key, (norm_expr, count)) in loc_file_counts {
+        if count < 2 {
+            continue;
+        }
+        let fn_name = pool.synth_const(
+            "$fn",
+            norm_expr,
+            false,
+            allow_hex_u8,
+            "hoisted constant",
+            opts,
+        );
+        loc_file_consts.insert(norm_key, fn_name);
+    }
+
+    let mut const_map: BTreeMap<HoistKey, JsName> = BTreeMap::new();
+    for (key, (expr, usage)) in &counts {
+        if !pass2_key_qualifies(key, expr, *usage) {
+            continue;
+        }
+        if matches!(key, HoistKey::Loc(_)) {
+            let mut loc_expr = expr.clone();
+            if let (Expr::Object(orig_entries), Expr::Object(entries)) = (expr, &mut loc_expr) {
+                if let (Some((_, orig_file_expr)), Some((_, file_expr))) =
+                    (orig_entries.first(), entries.first_mut())
+                {
+                    let (norm, norm_key) = normalize_location_filename_cached(
+                        orig_file_expr,
+                        bstr_strings,
+                        opts,
+                        &mut norm_loc_files,
+                    );
+                    *file_expr = if let Some(fn_name) = loc_file_consts.get(&norm_key) {
+                        Expr::Ident(fn_name.as_str().to_owned())
+                    } else {
+                        norm
+                    };
+                }
+            }
+            let dedup_key = HoistKey::Loc(loc_expr.to_string());
+            let hc_name = if let Some(existing) = table_dedup.get(&dedup_key) {
+                existing.clone()
+            } else {
+                let new_name = pool.synth_const(
+                    "$hc",
+                    loc_expr,
+                    false,
+                    allow_hex_u8,
+                    "hoisted constant",
+                    opts,
+                );
+                table_dedup.insert(dedup_key, new_name.clone());
+                new_name
+            };
+            const_map.insert(key.clone(), hc_name);
+            continue;
+        }
+        let init_expr = match key {
+            HoistKey::ScalarArr(_) => wrap_typed_num_array(expr.clone(), 2),
+            _ => expr.clone(),
+        };
+        let dedup_key = match key {
+            HoistKey::ScalarArr(_) | HoistKey::U8Lut(_) => {
+                HoistKey::ScalarArr(init_expr.to_string())
+            }
+            other => other.clone(),
+        };
+        let raw_dedup_key = matches!(key, HoistKey::ScalarArr(_))
+            .then(|| (init_expr != *expr).then(|| HoistKey::ScalarArr(expr.to_string())))
+            .flatten();
+        let existing = table_dedup
+            .get(&dedup_key)
+            .or_else(|| raw_dedup_key.as_ref().and_then(|rk| table_dedup.get(rk)));
+        let hc_name = if let Some(existing) = existing {
+            existing.clone()
+        } else {
+            let new_name = pool.synth_const(
+                "$hc",
+                init_expr,
+                bstr_strings && !matches!(key, HoistKey::PodDag(_)),
+                allow_hex_u8,
+                "hoisted constant",
+                opts,
+            );
+            table_dedup.insert(dedup_key, new_name.clone());
+            new_name
+        };
+        const_map.insert(key.clone(), hc_name);
+    }
+
+    let unreachable_fn = (unreachable_throws >= 2).then(|| pool.synth_unreachable_fn(opts));
+
+    rewrite_pass2_items(
+        lowered,
+        pass2.item_hits,
+        &Pass2RewriteCfg {
+            allow_bigint,
+            bstr_strings,
+            const_map: &const_map,
+            unreachable_fn: unreachable_fn.as_ref(),
+        },
+    );
+
+    pool.into_items()
 }
 
 #[cfg(test)]
@@ -2442,5 +2890,413 @@ mod par_tests {
             "f3 should rewrite hoisted bstr inside unhoisted 2-elem scalar array"
         );
         assert!(f3.decl.to_string().contains(hc_name.as_str()));
+    }
+
+    fn mk_unreachable_abort() -> Stmt {
+        Stmt::Throw(jsast::rt_call(
+            "abort_error",
+            vec![jsast::new(
+                jsast::id("Error"),
+                vec![jsast::string("rustc_codegen_js: entered unreachable code")],
+            )],
+        ))
+    }
+
+    fn mk_u8_lut_expr() -> Expr {
+        jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::array(
+                (0..8).map(|n| Expr::Num(f64::from(n))).collect(),
+            )],
+        )
+    }
+
+    fn mk_shared_partition_rows(prefix: &str) -> Vec<LoweredRow> {
+        let loc1 = Expr::Object(vec![
+            ("filename".to_owned(), Expr::Str("src/shared.rs".to_owned())),
+            ("line".to_owned(), Expr::Num(10.0)),
+            ("col".to_owned(), Expr::Num(2.0)),
+        ]);
+        let loc2 = Expr::Object(vec![
+            ("filename".to_owned(), Expr::Str("src/shared.rs".to_owned())),
+            ("line".to_owned(), Expr::Num(25.0)),
+            ("col".to_owned(), Expr::Num(4.0)),
+        ]);
+        vec![
+            mk_lowered(
+                &format!("{prefix}_table"),
+                jsast::function(
+                    format!("{prefix}_table"),
+                    vec!["k".to_owned()],
+                    vec![
+                        Stmt::Let(
+                            format!("{prefix}_tbl"),
+                            Some(jsast::array(vec![
+                                Expr::Num(10.0),
+                                Expr::Num(20.0),
+                                Expr::Num(30.0),
+                                Expr::Num(40.0),
+                            ])),
+                        ),
+                        Stmt::Return(Some(Expr::Index(
+                            Box::new(Expr::Ident(format!("{prefix}_tbl"))),
+                            Box::new(Expr::Ident("k".to_owned())),
+                        ))),
+                    ],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_loc1"),
+                jsast::function(
+                    format!("{prefix}_loc1"),
+                    Vec::new(),
+                    vec![Stmt::Return(Some(loc1))],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_loc2"),
+                jsast::function(
+                    format!("{prefix}_loc2"),
+                    Vec::new(),
+                    vec![Stmt::Return(Some(loc2))],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_luts"),
+                jsast::function(
+                    format!("{prefix}_luts"),
+                    vec!["i".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Binary(
+                        jsast::BinOp::Add,
+                        Box::new(Expr::Index(
+                            Box::new(jsast::array(vec![
+                                Expr::Num(1.0),
+                                Expr::Num(2.0),
+                                Expr::Num(3.0),
+                                Expr::Num(4.0),
+                            ])),
+                            Box::new(Expr::Ident("i".to_owned())),
+                        )),
+                        Box::new(Expr::Index(
+                            Box::new(mk_u8_lut_expr()),
+                            Box::new(Expr::Ident("i".to_owned())),
+                        )),
+                    )))],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_factory"),
+                jsast::function(
+                    format!("{prefix}_factory"),
+                    Vec::new(),
+                    vec![Stmt::Return(Some(Expr::Arrow(
+                        Vec::new(),
+                        ArrowBody::Expr(Box::new(jsast::array(vec![
+                            Expr::Num(7.0),
+                            Expr::Num(8.0),
+                        ]))),
+                    )))],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_ur1"),
+                jsast::function(
+                    format!("{prefix}_ur1"),
+                    Vec::new(),
+                    vec![mk_unreachable_abort()],
+                ),
+            ),
+            mk_lowered(
+                &format!("{prefix}_ur2"),
+                jsast::function(
+                    format!("{prefix}_ur2"),
+                    Vec::new(),
+                    vec![mk_unreachable_abort()],
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn partition_scoped_hoists_tables_locations_luts_factories_and_unreachable_deterministically() {
+        let off_opts = Opts::default();
+        let mut off_rows = mk_shared_partition_rows("off");
+        assert!(run_partition_scoped(&mut off_rows, &off_opts, false, &BTreeSet::new()).is_empty());
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+        let mut rows = mk_shared_partition_rows("p");
+        let synth = run_partition_scoped(&mut rows, &opts, false, &BTreeSet::new());
+
+        let by_name: BTreeMap<&str, &LinkItem> =
+            synth.iter().map(|it| (it.name.as_str(), it)).collect();
+
+        // Pass 1 local read-only table hoisted with `$ht_h*` and wrapped in `Uint8Array`.
+        let ht = synth
+            .iter()
+            .find(|it| it.name.as_str().starts_with("$ht_h"))
+            .expect("hoisted local table");
+        assert!(ht.js.contains("new Uint8Array([10, 20, 30, 40])"));
+        let table_item = rows[0].1.as_ref().unwrap();
+        assert!(table_item.refs.contains(&ht.name));
+        assert!(!table_item.decl.to_string().contains("p_tbl"));
+
+        // Shared Location filename hoisted with `$fn_h*` and referenced by both hoisted Locations.
+        let fn_item = synth
+            .iter()
+            .find(|it| it.name.as_str().starts_with("$fn_h"))
+            .expect("shared filename const");
+        assert!(fn_item.js.contains("\"src/shared.rs\""));
+        for idx in [1usize, 2] {
+            let loc_fn = rows[idx].1.as_ref().unwrap();
+            let loc_ref = loc_fn
+                .refs
+                .iter()
+                .find(|r| r.as_str().starts_with("$hc_h"))
+                .expect("hoisted location ref");
+            let loc_synth = by_name
+                .get(loc_ref.as_str())
+                .expect("synthesized location item");
+            assert!(loc_synth.refs.contains(&fn_item.name));
+        }
+
+        // Inline `[1,2,3,4][i]` and `new Uint8Array([0..8])[i]` LUTs hoisted and referenced.
+        let luts_item = rows[3].1.as_ref().unwrap();
+        let lut_refs: Vec<&JsName> = luts_item
+            .refs
+            .iter()
+            .filter(|r| r.as_str().starts_with("$hc_h"))
+            .collect();
+        assert_eq!(lut_refs.len(), 2);
+
+        // Capture-free pure factory hoisted and referenced.
+        let factory_item = rows[4].1.as_ref().unwrap();
+        assert!(factory_item
+            .refs
+            .iter()
+            .any(|r| r.as_str().starts_with("$hc_h")));
+
+        // Repeated unreachable throws outlined to `$hu_h*` and referenced by both functions.
+        let hu = synth
+            .iter()
+            .find(|it| it.name.as_str().starts_with("$hu_h"))
+            .expect("outlined unreachable helper");
+        assert_eq!(hu.kind, ItemKind::Fn);
+        assert!(hu.js.contains("entered unreachable code"));
+        assert!(rows[5].1.as_ref().unwrap().refs.contains(&hu.name));
+        assert!(rows[6].1.as_ref().unwrap().refs.contains(&hu.name));
+    }
+
+    #[test]
+    fn partition_scoped_independent_partitions_produce_identical_names_and_js() {
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+
+        let mut part_a = mk_shared_partition_rows("a");
+        part_a.push(mk_lowered(
+            "only_in_a",
+            jsast::function(
+                "only_in_a",
+                vec!["x".to_owned()],
+                vec![Stmt::Return(Some(Expr::Index(
+                    Box::new(jsast::array(vec![
+                        Expr::Num(91.0),
+                        Expr::Num(92.0),
+                        Expr::Num(93.0),
+                        Expr::Num(94.0),
+                    ])),
+                    Box::new(Expr::Ident("x".to_owned())),
+                )))],
+            ),
+        ));
+
+        let mut part_b = vec![mk_lowered(
+            "only_in_b",
+            jsast::function(
+                "only_in_b",
+                vec!["y".to_owned()],
+                vec![Stmt::Return(Some(Expr::Ident("y".to_owned())))],
+            ),
+        )];
+        part_b.extend(mk_shared_partition_rows("b"));
+
+        let reserved = BTreeSet::new();
+        let synth_a = run_partition_scoped(&mut part_a, &opts, false, &reserved);
+        let synth_b = run_partition_scoped(&mut part_b, &opts, false, &reserved);
+
+        let map_a: BTreeMap<JsName, (ItemKind, String, BTreeSet<JsName>)> = synth_a
+            .into_iter()
+            .map(|it| (it.name, (it.kind, it.js, it.refs)))
+            .collect();
+        let map_b: BTreeMap<JsName, (ItemKind, String, BTreeSet<JsName>)> = synth_b
+            .into_iter()
+            .map(|it| (it.name, (it.kind, it.js, it.refs)))
+            .collect();
+
+        // Every synthesized item in Partition B exists in Partition A with identical name, kind,
+        // byte-identical JS, and identical refs (collision-free Stage 3 deduplication).
+        assert!(!map_b.is_empty());
+        assert_eq!(map_a.len(), map_b.len() + 1);
+        for (name, b_val) in &map_b {
+            let a_val = map_a.get(name).unwrap_or_else(|| {
+                panic!("shared const `{}` missing from Partition A", name.as_str())
+            });
+            assert_eq!(a_val, b_val, "mismatched JS for `{}`", name.as_str());
+        }
+
+        // Reserving a generated name shifts BOTH partitions identically to the `_1` suffix.
+        let colliding = map_b
+            .keys()
+            .find(|k| k.as_str().starts_with("$ht_h"))
+            .expect("table name")
+            .clone();
+        let reserved_with_collision = BTreeSet::from([colliding.clone()]);
+        let mut part_a2 = mk_shared_partition_rows("a");
+        let mut part_b2 = mk_shared_partition_rows("b");
+        let synth_a2 = run_partition_scoped(&mut part_a2, &opts, false, &reserved_with_collision);
+        let synth_b2 = run_partition_scoped(&mut part_b2, &opts, false, &reserved_with_collision);
+        let expected_suffixed = JsName::new(format!("{}_1", colliding.as_str()));
+        let item_a2 = synth_a2
+            .iter()
+            .find(|it| it.name == expected_suffixed)
+            .expect("Partition A avoided reserved name");
+        let item_b2 = synth_b2
+            .iter()
+            .find(|it| it.name == expected_suffixed)
+            .expect("Partition B avoided reserved name");
+        assert!(!synth_a2.iter().any(|it| it.name == colliding));
+        assert_eq!(item_a2.js, item_b2.js);
+    }
+
+    #[test]
+    fn partition_scoped_respects_ecma_target_and_fat_str() {
+        let mk_bigint_rows = || {
+            vec![
+                mk_lowered(
+                    "bi_table",
+                    jsast::function(
+                        "bi_table",
+                        vec!["i".to_owned()],
+                        vec![
+                            Stmt::Let(
+                                "t".to_owned(),
+                                Some(jsast::array(vec![
+                                    Expr::BigInt("1".to_owned()),
+                                    Expr::BigInt("2".to_owned()),
+                                    Expr::BigInt("3".to_owned()),
+                                    Expr::BigInt("4".to_owned()),
+                                ])),
+                            ),
+                            Stmt::Return(Some(Expr::Index(
+                                Box::new(Expr::Ident("t".to_owned())),
+                                Box::new(Expr::Ident("i".to_owned())),
+                            ))),
+                        ],
+                    ),
+                ),
+                mk_lowered(
+                    "bi_factory",
+                    jsast::function(
+                        "bi_factory",
+                        Vec::new(),
+                        vec![Stmt::Return(Some(Expr::Arrow(
+                            Vec::new(),
+                            ArrowBody::Expr(Box::new(Expr::BigInt("42".to_owned()))),
+                        )))],
+                    ),
+                ),
+            ]
+        };
+
+        let es2018_opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ecma_target: crate::opts::EcmaTarget::Es2018,
+            ..crate::opts::LinkOpts::default()
+        });
+        let es2020_opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ecma_target: crate::opts::EcmaTarget::Es2020,
+            ..crate::opts::LinkOpts::default()
+        });
+        let latest_opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ecma_target: crate::opts::EcmaTarget::Latest,
+            ..crate::opts::LinkOpts::default()
+        });
+
+        let mut rows_2018 = mk_bigint_rows();
+        assert!(
+            run_partition_scoped(&mut rows_2018, &es2018_opts, false, &BTreeSet::new()).is_empty(),
+            "ES2018 must not hoist raw BigInt literals"
+        );
+
+        let mut rows_2020 = mk_bigint_rows();
+        let synth_2020 =
+            run_partition_scoped(&mut rows_2020, &es2020_opts, false, &BTreeSet::new());
+        let mut rows_latest = mk_bigint_rows();
+        let synth_latest =
+            run_partition_scoped(&mut rows_latest, &latest_opts, false, &BTreeSet::new());
+        assert_eq!(synth_2020.len(), 2);
+        assert_eq!(synth_latest.len(), 2);
+        for (a, b) in synth_2020.iter().zip(&synth_latest) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.js, b.js);
+        }
+
+        // `fat_str = false` hoists repeated long non-ASCII byte strings and normalizes
+        // `__rt.bstr_bytes` -> `__rt.bstr_bytes_const`; `fat_str = true` does neither.
+        let long_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
+        let mk_str_rows = || {
+            let loc = Expr::Object(vec![
+                (
+                    "filename".to_owned(),
+                    jsast::rt_call("bstr_bytes", vec![Expr::Str("src/mod.rs".to_owned())]),
+                ),
+                ("line".to_owned(), Expr::Num(5.0)),
+                ("col".to_owned(), Expr::Num(1.0)),
+            ]);
+            vec![
+                mk_lowered(
+                    "s1",
+                    jsast::function(
+                        "s1",
+                        Vec::new(),
+                        vec![Stmt::Return(Some(Expr::Str(long_bstr.clone())))],
+                    ),
+                ),
+                mk_lowered(
+                    "s2",
+                    jsast::function(
+                        "s2",
+                        Vec::new(),
+                        vec![Stmt::Return(Some(Expr::Str(long_bstr.clone())))],
+                    ),
+                ),
+                mk_lowered(
+                    "loc_fn",
+                    jsast::function("loc_fn", Vec::new(), vec![Stmt::Return(Some(loc))]),
+                ),
+            ]
+        };
+
+        let mut bstr_rows = mk_str_rows();
+        let synth_bstr =
+            run_partition_scoped(&mut bstr_rows, &latest_opts, false, &BTreeSet::new());
+        assert_eq!(synth_bstr.len(), 2, "expected hoisted bstr + Location");
+        assert!(synth_bstr
+            .iter()
+            .any(|it| it.js.contains("bstr_bytes_const")));
+        assert!(!bstr_rows[0].1.as_ref().unwrap().refs.is_empty());
+
+        let mut fat_rows = mk_str_rows();
+        let synth_fat = run_partition_scoped(&mut fat_rows, &latest_opts, true, &BTreeSet::new());
+        assert_eq!(synth_fat.len(), 1, "fat_str must not hoist bstr strings");
+        assert!(!synth_fat[0].js.contains("bstr_bytes_const"));
+        assert!(synth_fat[0].js.contains("bstr_bytes"));
+        assert!(fat_rows[0].1.as_ref().unwrap().refs.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 //! Per-caller site preparation, splicing, cost acceptance, and verification worker.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -17,8 +17,8 @@ use super::cost::{
     SPEED_NON_LOOP_TINY_DELTA,
 };
 use super::driver::{
-    AcceptedUpdate, CallSiteAbi, CallerState, CallerWorkResult, ImportBackend, InlinedBatch,
-    SiteLookup,
+    AcceptedUpdate, CallSiteAbi, CallerState, CallerWorkResult, CurrentFunc, ImportBackend,
+    InlinedBatch, SiteLookup,
 };
 use super::eligibility::{
     bind_caller_location_param, bounded_iterator_step, callee_always_diverges,
@@ -27,9 +27,18 @@ use super::eligibility::{
     strip_unused_last_param, trivial_pure_leaf, try_import_assert_panic_dep,
     unused_caller_location, virtualizable, Criterion, SENTINEL_ASSERT_ORIGIN,
 };
-use super::remap::{InternsDelta, MetaRef, UniverseKey, WorkMeta};
+use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, UniverseKey, WorkMeta};
 use super::sites::SiteCollector;
-use super::splice::splice;
+use super::splice::{splice, splice_boundary_compatible, splice_owned};
+
+/// Full pre-clean verification runs in debug and witness-checked builds; in release builds,
+/// `splice_boundary_compatible` validates the call/return boundary up front and `clean_candidate`
+/// always performs full `into_verified_carriers::<PreAbi>` verification before any candidate can
+/// be measured or committed.
+#[inline]
+fn run_pre_clean_splice_verify() -> bool {
+    cfg!(debug_assertions) || crate::opt::witness::enabled()
+}
 use super::{
     debug_func_filter, is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig,
     InlineDecline, InlineStats, Measurement, SameCalleeBatchCx, Site, SiteCapQuery,
@@ -261,6 +270,13 @@ pub(super) struct CallerWorker<'a, 'w, 'p> {
     pub(super) backend: ImportBackend<'a, 'w, 'p>,
     pub(super) stats: InlineStats,
     pub(super) mutual_inlined: Vec<JsName>,
+    /// Pre-imported callee templates cached across multiple call sites and bisection retries of
+    /// this caller (`!callee.sig.abi.caller_location` only; lookup is immutable for one caller).
+    pub(super) prepared_cache: HashMap<JsName, PreparedCalleeTemplate>,
+    /// Callees occurring `>= 2` times in the caller's collected sites (worth caching on first use).
+    pub(super) multi_site_callees: HashSet<JsName>,
+    /// Reusable DCE scratch workspace persisted across probes and callers on this worker.
+    pub(super) dce_workspace: &'p mut crate::opt::dce::DceWorkspace,
 }
 
 impl CallerWorker<'_, '_, '_> {
@@ -342,11 +358,12 @@ impl CallerWorker<'_, '_, '_> {
         //   Tier 2: remaining cold blocks.
         // Every tier key is strictly per-block so within any block sites stay in descending `op`
         // order.
-        let mut block_has_repr_sole: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut block_has_repr_sole: Vec<bool> = Vec::new();
         if self.cost.is_speed() {
+            block_has_repr_sole.resize(state.looping.len(), false);
             for (idx, site) in sites.iter().enumerate() {
                 if !processed[idx] && self.site_is_repr_sole_exempt(state, site, lookup) {
-                    block_has_repr_sole.insert(site.block);
+                    block_has_repr_sole[site.block.0 as usize] = true;
                 }
             }
         }
@@ -355,7 +372,7 @@ impl CallerWorker<'_, '_, '_> {
             site_order.sort_by_key(|&idx| {
                 let s = &sites[idx];
                 let in_loop = state.is_looping(s.block);
-                let has_repr = block_has_repr_sole.contains(&s.block);
+                let has_repr = block_has_repr_sole[s.block.0 as usize];
                 let tier = if in_loop {
                     0u8
                 } else if has_repr {
@@ -383,7 +400,7 @@ impl CallerWorker<'_, '_, '_> {
             first_cold
                 + site_order[first_cold..]
                     .iter()
-                    .position(|&idx| !block_has_repr_sole.contains(&sites[idx].block))
+                    .position(|&idx| !block_has_repr_sole[sites[idx].block.0 as usize])
                     .unwrap_or(site_order.len() - first_cold)
         } else {
             0
@@ -391,8 +408,12 @@ impl CallerWorker<'_, '_, '_> {
         (site_order, first_cold, cold_regular_start)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates caller pre-analysis, size/speed batching tiers, per-site fallback, and sole-caller batching"
+    )]
     pub(super) fn process_caller<'m>(
-        mut self,
+        &mut self,
         caller: &JsName,
         func: &VerifiedFunc<PreAbi>,
         current_metadata: WorkMeta<'m>,
@@ -400,6 +421,14 @@ impl CallerWorker<'_, '_, '_> {
         lookup: SiteLookup<'_, 'm>,
     ) -> CallerWorkResult<'m> {
         let start_growth = self.cost.growth;
+        if sites.len() >= 2 {
+            let mut seen_once: HashSet<&str> = HashSet::with_capacity(sites.len());
+            for site in sites {
+                if !seen_once.insert(site.callee.as_str()) {
+                    self.multi_site_callees.insert(site.callee.clone());
+                }
+            }
+        }
         let looping: IndexVec<RBlockId, bool> = IndexVec::from(Cfg::of(func).looping_blocks());
         let cold_diverging: IndexVec<RBlockId, bool> = cold_diverging_blocks(func, &looping);
         let criteria: Vec<Option<Criterion>> = sites
@@ -423,8 +452,8 @@ impl CallerWorker<'_, '_, '_> {
                 net_growth_charged: 0,
                 peak_budget_checked_delta: None,
                 max_rejected_budget_delta: 0,
-                stats: self.stats,
-                mutual_inlined: self.mutual_inlined,
+                stats: std::mem::take(&mut self.stats),
+                mutual_inlined: std::mem::take(&mut self.mutual_inlined),
             };
         }
         let entry_bytes = match self.size_of(lookup, caller) {
@@ -433,7 +462,8 @@ impl CallerWorker<'_, '_, '_> {
                 // Ensure the baseline probe candidate is post-`clean_candidate` before calling
                 // `measure`, matching all post-splice calls (`measure_inline_item_precleaned`).
                 let table = &self.backend.caller_interns(&current_metadata).types;
-                let cleaned = clean_candidate(func.as_func().clone(), table, None).ok();
+                let cleaned =
+                    clean_candidate(func.as_func().clone(), table, None, self.dce_workspace).ok();
                 let probe_func = cleaned.as_ref().unwrap_or(func);
                 match self.measure_with_pool(caller, probe_func, &current_metadata) {
                     Some((bytes, _)) => bytes,
@@ -444,18 +474,18 @@ impl CallerWorker<'_, '_, '_> {
                             net_growth_charged: 0,
                             peak_budget_checked_delta: None,
                             max_rejected_budget_delta: 0,
-                            stats: self.stats,
-                            mutual_inlined: self.mutual_inlined,
+                            stats: std::mem::take(&mut self.stats),
+                            mutual_inlined: std::mem::take(&mut self.mutual_inlined),
                         };
                     }
                 }
             }
         };
-        let current = func.as_func().clone();
-        let analysis = CallerAnalysis::of(&current);
+        let analysis = CallerAnalysis::of(func.as_func());
         let mut state = CallerState {
             caller,
-            current,
+            current_source: CurrentFunc::Borrowed(func.as_func()),
+            current_blocks: func.blocks.len(),
             initial_metadata: current_metadata,
             entry_bytes,
             limit: self.cost.caller_limit(entry_bytes),
@@ -472,7 +502,7 @@ impl CallerWorker<'_, '_, '_> {
             self.order_sites_for_caller(&state, sites, &processed, lookup);
         let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
         let mut sole_full_batch_tried: BTreeSet<JsName> = BTreeSet::new();
-        let empty_blocked = BTreeSet::new();
+        let empty_blocked: &[bool] = &[];
         // In SizeFirst mode (pre-repr Phase O and ReleaseSize), batch distinct single-occurrence
         // trivial pure leaves and small sole-caller helpers into one net-non-growing probe so
         // callers with many tiny helpers avoid N serial `clean_candidate` runs.
@@ -524,7 +554,7 @@ impl CallerWorker<'_, '_, '_> {
                     processed: &mut processed,
                     failed_callees: &mut batch_failed_callees,
                     sole_full_batch_tried: &mut sole_full_batch_tried,
-                    pre_blocked_blocks: &empty_blocked,
+                    pre_blocked_blocks: empty_blocked,
                 },
                 lookup,
             ) {
@@ -532,7 +562,15 @@ impl CallerWorker<'_, '_, '_> {
             }
             processed[site_idx] = true;
             let criterion = criteria[site_idx].expect("unprocessed site qualified");
-            if self.try_inline_site(&mut state, &analysis, &sites[site_idx], criterion, lookup) {
+            let need_uncleaned_current = processed.iter().any(|&done| !done);
+            if self.try_inline_site(
+                &mut state,
+                &analysis,
+                &sites[site_idx],
+                criterion,
+                lookup,
+                need_uncleaned_current,
+            ) {
                 sole_full_batch_tried.remove(&sites[site_idx].callee);
             }
         }
@@ -545,7 +583,15 @@ impl CallerWorker<'_, '_, '_> {
             }
             processed[site_idx] = true;
             let criterion = criteria[site_idx].expect("unprocessed site qualified");
-            if self.try_inline_site(&mut state, &analysis, &sites[site_idx], criterion, lookup) {
+            let need_uncleaned_current = processed.iter().any(|&done| !done);
+            if self.try_inline_site(
+                &mut state,
+                &analysis,
+                &sites[site_idx],
+                criterion,
+                lookup,
+                need_uncleaned_current,
+            ) {
                 sole_full_batch_tried.remove(&sites[site_idx].callee);
             }
         }
@@ -562,14 +608,14 @@ impl CallerWorker<'_, '_, '_> {
                         *cold_counts.entry(&sites[idx].callee).or_default() += 1;
                     }
                 }
-                let mut pre_blocked: BTreeSet<RBlockId> = BTreeSet::new();
+                let mut pre_blocked = vec![false; state.looping.len()];
                 for pos in 0..cold_slice.len() {
                     let site_idx = cold_slice[pos];
                     if processed[site_idx] {
                         continue;
                     }
                     let site = &sites[site_idx];
-                    if !pre_blocked.contains(&site.block)
+                    if !pre_blocked[site.block.0 as usize]
                         && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
                         && self.try_same_callee_batch_at(
                             &mut state,
@@ -589,7 +635,7 @@ impl CallerWorker<'_, '_, '_> {
                         continue;
                     }
                     if !processed[site_idx] {
-                        pre_blocked.insert(site.block);
+                        pre_blocked[site.block.0 as usize] = true;
                     }
                 }
             }
@@ -617,7 +663,7 @@ impl CallerWorker<'_, '_, '_> {
                     processed: &mut processed,
                     failed_callees: &mut batch_failed_callees,
                     sole_full_batch_tried: &mut sole_full_batch_tried,
-                    pre_blocked_blocks: &empty_blocked,
+                    pre_blocked_blocks: empty_blocked,
                 },
                 lookup,
             ) {
@@ -625,7 +671,15 @@ impl CallerWorker<'_, '_, '_> {
             }
             processed[site_idx] = true;
             let criterion = criteria[site_idx].expect("unprocessed site qualified");
-            if self.try_inline_site(&mut state, &analysis, &sites[site_idx], criterion, lookup) {
+            let need_uncleaned_current = processed.iter().any(|&done| !done);
+            if self.try_inline_site(
+                &mut state,
+                &analysis,
+                &sites[site_idx],
+                criterion,
+                lookup,
+                need_uncleaned_current,
+            ) {
                 sole_full_batch_tried.remove(&sites[site_idx].callee);
             }
         }
@@ -638,8 +692,8 @@ impl CallerWorker<'_, '_, '_> {
             net_growth_charged: self.cost.growth - start_growth,
             peak_budget_checked_delta: state.peak_budget_checked_delta,
             max_rejected_budget_delta: state.max_rejected_budget_delta,
-            stats: self.stats,
-            mutual_inlined: self.mutual_inlined,
+            stats: std::mem::take(&mut self.stats),
+            mutual_inlined: std::mem::take(&mut self.mutual_inlined),
         }
     }
 
@@ -673,11 +727,9 @@ impl CallerWorker<'_, '_, '_> {
         {
             return;
         }
-        if let Some(acc) = state.accepted.as_ref() {
-            state.current = acc.func.as_func().clone();
-        }
+        state.switch_to_accepted();
         let mut cached_sites =
-            self.collect_sites_silent(state.caller, &state.current, state.metadata(), lookup);
+            self.collect_sites_silent(state.caller, state.current(), state.metadata(), lookup);
         for (idx, callee) in batch_callees.iter().enumerate() {
             if state.bytes() > sole_batch_limit || state.probe_budget_exhausted() {
                 self.stats.declined_budget += 1;
@@ -698,7 +750,7 @@ impl CallerWorker<'_, '_, '_> {
             if remaining.len() <= 1
                 || remaining.iter().any(|site| site.host_boundary)
                 || count_item_refs(
-                    &state.current,
+                    state.current(),
                     self.backend.caller_interns(state.metadata()),
                     callee.as_str(),
                 ) != remaining.len()
@@ -734,9 +786,10 @@ impl CallerWorker<'_, '_, '_> {
             }) {
                 Ok(batch) => {
                     self.stats.cross_object_applied += batch.cross_object;
-                    let current = batch.candidate.as_func().clone();
+                    let current_blocks = batch.candidate.blocks.len();
                     state.record_accepted(AcceptedUpdate {
-                        current,
+                        current: None,
+                        current_blocks,
                         func: batch.candidate,
                         metadata: batch.metadata,
                         bytes: batch.after_bytes,
@@ -749,7 +802,7 @@ impl CallerWorker<'_, '_, '_> {
                     if idx + 1 < batch_callees.len() {
                         cached_sites = self.collect_sites_silent(
                             state.caller,
-                            &state.current,
+                            state.current(),
                             state.metadata(),
                             lookup,
                         );
@@ -788,7 +841,7 @@ impl CallerWorker<'_, '_, '_> {
             }
         }
         let mut batch: Vec<usize> = Vec::new();
-        let mut blocked_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut blocked_blocks = vec![false; state.looping.len()];
         let mut est_bytes = 0u64;
         let headroom = state.limit.saturating_sub(state.bytes());
         for &idx in site_order {
@@ -798,15 +851,15 @@ impl CallerWorker<'_, '_, '_> {
             let site = &sites[idx];
             if site.host_boundary
                 || self.recursive.contains(&site.callee)
-                || blocked_blocks.contains(&site.block)
+                || blocked_blocks[site.block.0 as usize]
                 || callee_counts.get(&site.callee).copied().unwrap_or(0) != 1
                 || batch.len() >= 64
             {
-                blocked_blocks.insert(site.block);
+                blocked_blocks[site.block.0 as usize] = true;
                 continue;
             }
             let Some(callee_func) = lookup.func(&site.callee) else {
-                blocked_blocks.insert(site.block);
+                blocked_blocks[site.block.0 as usize] = true;
                 continue;
             };
             let cb = self.size_of(lookup, &site.callee).unwrap_or(u64::MAX);
@@ -816,7 +869,7 @@ impl CallerWorker<'_, '_, '_> {
                 est_bytes = est_bytes.saturating_add(cb);
                 batch.push(idx);
             } else {
-                blocked_blocks.insert(site.block);
+                blocked_blocks[site.block.0 as usize] = true;
             }
         }
         if batch.len() < 2 {
@@ -825,7 +878,7 @@ impl CallerWorker<'_, '_, '_> {
         let caller_uk = state.metadata().universe_key();
         let caller_universe = state.metadata().universe;
         let current_bytes = state.bytes();
-        let mut trial_spliced = state.current.clone();
+        let mut trial_spliced = state.current().clone();
         let mut trial_meta = state.metadata().clone();
         let mut sentinel_origin: Option<OriginId> = None;
         let mut batch_used_pool = state.used_pool_interns();
@@ -866,15 +919,18 @@ impl CallerWorker<'_, '_, '_> {
                 caller_caller_location: trial_spliced.sig.abi.caller_location,
                 track_caller: site_track_caller,
             };
+            let cache_callee = self.multi_site_callees.contains(&site.callee);
             let Ok((prepared, site_sentinel, site_cross)) =
                 crate::profile::time("inline.prepare_callee", || {
                     self.prepare_callee_for_site(
                         &mut trial_meta,
+                        &site.callee,
                         provider,
                         lookup.delta(&site.callee),
                         callee_func,
                         origin,
                         site_abi,
+                        cache_callee,
                     )
                 })
             else {
@@ -901,35 +957,55 @@ impl CallerWorker<'_, '_, '_> {
             {
                 continue;
             }
+            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
+                return;
+            }
             all_in_place = false;
-            splice(&mut trial_spliced, site.block, site.op, &prepared);
+            splice_owned(&mut trial_spliced, site.block, site.op, prepared);
         }
 
         let table = &self.backend.caller_interns(&trial_meta).types;
-        let candidate = if all_in_place && sentinel_origin.is_none() {
+        let current_blocks = trial_spliced.blocks.len();
+        let (candidate, accepted_current) = if all_in_place && sentinel_origin.is_none() {
             let carriers = observed_carriers(&trial_spliced);
             let Ok(verified) = crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .clone()
-                    .into_verified_carriers::<PreAbi>(table, carriers)
+                trial_spliced.into_verified_carriers::<PreAbi>(table, carriers)
             }) else {
                 return;
             };
-            verified
+            (verified, None)
         } else {
-            if crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .verify_carriers(table, observed_carriers(&trial_spliced))
-                    .is_err()
-            }) {
+            if run_pre_clean_splice_verify()
+                && crate::profile::time("inline.splice_verify", || {
+                    trial_spliced
+                        .verify_carriers(table, observed_carriers(&trial_spliced))
+                        .is_err()
+                })
+            {
                 return;
             }
-            let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
-                clean_candidate(trial_spliced.clone(), table, sentinel_origin)
-            }) else {
-                return;
-            };
-            candidate
+            let need_uncleaned_current =
+                processed.iter().filter(|&&done| !done).count() > batch.len();
+            if need_uncleaned_current {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(
+                        trial_spliced.clone(),
+                        table,
+                        sentinel_origin,
+                        self.dce_workspace,
+                    )
+                }) else {
+                    return;
+                };
+                (candidate, Some(trial_spliced))
+            } else {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(trial_spliced, table, sentinel_origin, self.dce_workspace)
+                }) else {
+                    return;
+                };
+                (candidate, None)
+            }
         };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
@@ -955,7 +1031,8 @@ impl CallerWorker<'_, '_, '_> {
                 self.commit_ticket(state, ticket);
                 self.stats.cross_object_applied += cross_count;
                 state.record_accepted(AcceptedUpdate {
-                    current: trial_spliced,
+                    current: accepted_current,
+                    current_blocks,
                     func: candidate,
                     metadata: trial_meta,
                     bytes: after,
@@ -980,8 +1057,8 @@ impl CallerWorker<'_, '_, '_> {
         slice_order: &[usize],
         processed: &mut [bool],
         lookup: SiteLookup<'_, 'm>,
-    ) -> BTreeSet<RBlockId> {
-        let mut deferred_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+    ) -> Vec<bool> {
+        let mut deferred_blocks = vec![false; state.looping.len()];
         if state.probe_budget_exhausted() {
             return deferred_blocks;
         }
@@ -991,7 +1068,7 @@ impl CallerWorker<'_, '_, '_> {
             return deferred_blocks;
         }
         let mut exempt: Vec<usize> = Vec::new();
-        let mut blocked_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut blocked_blocks = vec![false; state.looping.len()];
         let mut est_bytes = 0u64;
         let mut batch_all_non_loop_tiny = true;
         for &idx in slice_order {
@@ -1012,7 +1089,7 @@ impl CallerWorker<'_, '_, '_> {
                 && (self.config.sole_referrer)(&site.callee, state.caller);
             let ok_exempt = !site.host_boundary
                 && !self.recursive.contains(&site.callee)
-                && !blocked_blocks.contains(&site.block)
+                && !blocked_blocks[site.block.0 as usize]
                 && non_loop_budget_ok
                 && lookup.func(&site.callee).is_some_and(|cf| {
                     let cold_div_blocked = state.bytes().saturating_add(est_bytes)
@@ -1028,7 +1105,7 @@ impl CallerWorker<'_, '_, '_> {
                 est_bytes = est_bytes.saturating_add(cb);
                 exempt.push(idx);
             } else {
-                blocked_blocks.insert(site.block);
+                blocked_blocks[site.block.0 as usize] = true;
             }
         }
         if exempt.len() >= 2 {
@@ -1060,7 +1137,7 @@ impl CallerWorker<'_, '_, '_> {
         sites: &[Site],
         hot_order: &[usize],
         processed: &mut [bool],
-        deferred_blocks: &mut BTreeSet<RBlockId>,
+        deferred_blocks: &mut [bool],
         lookup: SiteLookup<'_, 'm>,
     ) {
         if state.probe_budget_exhausted() {
@@ -1072,7 +1149,7 @@ impl CallerWorker<'_, '_, '_> {
         }
         let mut hot_leaves: Vec<usize> = Vec::new();
         {
-            let mut blocked_blocks = deferred_blocks.clone();
+            let mut blocked_blocks = deferred_blocks.to_vec();
             for &idx in hot_order {
                 if processed[idx] {
                     continue;
@@ -1081,7 +1158,7 @@ impl CallerWorker<'_, '_, '_> {
                 let cb = self.size_of(lookup, &site.callee).unwrap_or(u64::MAX);
                 let ok_hot_leaf = !site.host_boundary
                     && !self.recursive.contains(&site.callee)
-                    && !blocked_blocks.contains(&site.block)
+                    && !blocked_blocks[site.block.0 as usize]
                     && cb <= SPEED_LOOP_CALLEE_FOOTPRINT
                     && lookup
                         .func(&site.callee)
@@ -1090,7 +1167,7 @@ impl CallerWorker<'_, '_, '_> {
                 if ok_hot_leaf {
                     hot_leaves.push(idx);
                 } else {
-                    blocked_blocks.insert(site.block);
+                    blocked_blocks[site.block.0 as usize] = true;
                 }
             }
         }
@@ -1106,7 +1183,7 @@ impl CallerWorker<'_, '_, '_> {
             if headroom == 0 {
                 break;
             }
-            if deferred_blocks.contains(&sites[hot_leaves[cursor]].block) {
+            if deferred_blocks[sites[hot_leaves[cursor]].block.0 as usize] {
                 cursor += 1;
                 continue;
             }
@@ -1114,7 +1191,7 @@ impl CallerWorker<'_, '_, '_> {
             let mut est = 0u64;
             while end < hot_leaves.len() && end - cursor < 64 {
                 let s = &sites[hot_leaves[end]];
-                if deferred_blocks.contains(&s.block) {
+                if deferred_blocks[s.block.0 as usize] {
                     break;
                 }
                 let cb = self.size_of(lookup, &s.callee).unwrap_or(u64::MAX);
@@ -1140,7 +1217,7 @@ impl CallerWorker<'_, '_, '_> {
                 );
             } else {
                 for &idx in slice {
-                    deferred_blocks.insert(sites[idx].block);
+                    deferred_blocks[sites[idx].block.0 as usize] = true;
                 }
             }
             cursor = end.max(cursor + 1);
@@ -1158,17 +1235,17 @@ impl CallerWorker<'_, '_, '_> {
         sites: &[Site],
         slice: &[usize],
         processed: &mut [bool],
-        deferred_blocks: &mut BTreeSet<RBlockId>,
+        deferred_blocks: &mut [bool],
         lookup: SiteLookup<'_, 'm>,
     ) {
         if slice.len() < 2
             || state.probe_budget_exhausted()
             || slice
                 .iter()
-                .any(|&idx| deferred_blocks.contains(&sites[idx].block))
+                .any(|&idx| deferred_blocks[sites[idx].block.0 as usize])
         {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1180,7 +1257,7 @@ impl CallerWorker<'_, '_, '_> {
         }
         if slice.len() < 4 || state.probe_budget_exhausted() {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1234,16 +1311,16 @@ impl CallerWorker<'_, '_, '_> {
                 }
                 let site = &sites[idx];
                 let Some(callee_func) = lookup.func(&site.callee) else {
-                    blocked_blocks.insert(site.block);
+                    blocked_blocks[site.block.0 as usize] = true;
                     continue;
                 };
                 if site.host_boundary
                     || self.recursive.contains(&site.callee)
-                    || blocked_blocks.contains(&site.block)
+                    || blocked_blocks[site.block.0 as usize]
                     || (state.bytes() > SPEED_COLD_DIVERGING_CALLER_CAP
                         && Self::site_is_cold_diverging(state, site, callee_func))
                 {
-                    blocked_blocks.insert(site.block);
+                    blocked_blocks[site.block.0 as usize] = true;
                     continue;
                 }
                 cold_capped.push(idx);
@@ -1281,12 +1358,12 @@ impl CallerWorker<'_, '_, '_> {
                     self.stats.declined_budget += 1;
                     self.stats.decline(InlineDecline::CostRejected);
                 } else {
-                    deferred_blocks.insert(sites[idx].block);
+                    deferred_blocks[sites[idx].block.0 as usize] = true;
                 }
                 cursor += 1;
                 continue;
             }
-            if deferred_blocks.contains(&sites[cold_capped[cursor]].block) {
+            if deferred_blocks[sites[cold_capped[cursor]].block.0 as usize] {
                 cursor += 1;
                 continue;
             }
@@ -1302,7 +1379,7 @@ impl CallerWorker<'_, '_, '_> {
                         && cb <= 512
                         && (self.config.sole_referrer)(&s.callee, state.caller);
                     let is_repr_sole = self.site_is_repr_sole_exempt(state, s, lookup);
-                    if deferred_blocks.contains(&s.block)
+                    if deferred_blocks[s.block.0 as usize]
                         || is_small_sole
                         || is_repr_sole
                         || cb <= headroom.saturating_add(128)
@@ -1327,13 +1404,13 @@ impl CallerWorker<'_, '_, '_> {
                         }
                         SpeedBatchOutcome::Failed => {
                             for &idx in slice {
-                                deferred_blocks.insert(sites[idx].block);
+                                deferred_blocks[sites[idx].block.0 as usize] = true;
                             }
                         }
                     }
                 } else {
                     for &idx in slice {
-                        deferred_blocks.insert(sites[idx].block);
+                        deferred_blocks[sites[idx].block.0 as usize] = true;
                     }
                 }
                 cursor = end.max(cursor + 1);
@@ -1359,7 +1436,7 @@ impl CallerWorker<'_, '_, '_> {
             let mut est = 0u64;
             while end < cold_capped.len() && end - cursor < 64 {
                 let s = &sites[cold_capped[end]];
-                if deferred_blocks.contains(&s.block) {
+                if deferred_blocks[s.block.0 as usize] {
                     break;
                 }
                 let cb = self.size_of(lookup, &s.callee).unwrap_or(u64::MAX);
@@ -1390,7 +1467,7 @@ impl CallerWorker<'_, '_, '_> {
                 );
             } else {
                 for &idx in slice {
-                    deferred_blocks.insert(sites[idx].block);
+                    deferred_blocks[sites[idx].block.0 as usize] = true;
                 }
             }
             cursor = end.max(cursor + 1);
@@ -1408,17 +1485,17 @@ impl CallerWorker<'_, '_, '_> {
         sites: &[Site],
         slice: &[usize],
         processed: &mut [bool],
-        deferred_blocks: &mut BTreeSet<RBlockId>,
+        deferred_blocks: &mut [bool],
         lookup: SiteLookup<'_, 'm>,
     ) {
         if slice.len() < 2
             || state.probe_budget_exhausted()
             || slice
                 .iter()
-                .any(|&idx| deferred_blocks.contains(&sites[idx].block))
+                .any(|&idx| deferred_blocks[sites[idx].block.0 as usize])
         {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1430,7 +1507,7 @@ impl CallerWorker<'_, '_, '_> {
         }
         if slice.len() < 4 || state.probe_budget_exhausted() {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1466,7 +1543,7 @@ impl CallerWorker<'_, '_, '_> {
         sites: &[Site],
         slice: &[usize],
         processed: &mut [bool],
-        deferred_blocks: &mut BTreeSet<RBlockId>,
+        deferred_blocks: &mut [bool],
         cap_saturated: &mut bool,
         max_cold_limit: u64,
         lookup: SiteLookup<'_, 'm>,
@@ -1475,10 +1552,10 @@ impl CallerWorker<'_, '_, '_> {
             || state.probe_budget_exhausted()
             || slice
                 .iter()
-                .any(|&idx| deferred_blocks.contains(&sites[idx].block))
+                .any(|&idx| deferred_blocks[sites[idx].block.0 as usize])
         {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1507,7 +1584,7 @@ impl CallerWorker<'_, '_, '_> {
         }
         if slice.len() < 4 || state.probe_budget_exhausted() {
             for &idx in slice {
-                deferred_blocks.insert(sites[idx].block);
+                deferred_blocks[sites[idx].block.0 as usize] = true;
             }
             return;
         }
@@ -1553,7 +1630,7 @@ impl CallerWorker<'_, '_, '_> {
         let caller_uk = state.metadata().universe_key();
         let caller_universe = state.metadata().universe;
         let current_bytes = state.bytes();
-        let mut trial_spliced = state.current.clone();
+        let mut trial_spliced = state.current().clone();
         let mut trial_meta = state.metadata().clone();
         let mut sentinel_origin: Option<OriginId> = None;
         let mut batch_used_pool = state.used_pool_interns();
@@ -1628,15 +1705,18 @@ impl CallerWorker<'_, '_, '_> {
                 caller_caller_location: trial_spliced.sig.abi.caller_location,
                 track_caller: site_track_caller,
             };
+            let cache_callee = slice.len() >= 2 || self.multi_site_callees.contains(&site.callee);
             let Ok((prepared, site_sentinel, site_cross)) =
                 crate::profile::time("inline.prepare_callee", || {
                     self.prepare_callee_for_site(
                         &mut trial_meta,
+                        &site.callee,
                         provider,
                         lookup.delta(&site.callee),
                         callee_func,
                         origin,
                         site_abi,
+                        cache_callee,
                     )
                 })
             else {
@@ -1663,8 +1743,11 @@ impl CallerWorker<'_, '_, '_> {
             {
                 continue;
             }
+            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
+                return SpeedBatchOutcome::Failed;
+            }
             all_in_place = false;
-            splice(&mut trial_spliced, site.block, site.op, &prepared);
+            splice_owned(&mut trial_spliced, site.block, site.op, prepared);
         }
 
         let max_growth_bound = current_bytes.saturating_add(sum_effective);
@@ -1683,30 +1766,47 @@ impl CallerWorker<'_, '_, '_> {
         };
 
         let table = &self.backend.caller_interns(&trial_meta).types;
-        let candidate = if all_in_place && sentinel_origin.is_none() {
+        let current_blocks = trial_spliced.blocks.len();
+        let (candidate, accepted_current) = if all_in_place && sentinel_origin.is_none() {
             let carriers = observed_carriers(&trial_spliced);
             let Ok(verified) = crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .clone()
-                    .into_verified_carriers::<PreAbi>(table, carriers)
+                trial_spliced.into_verified_carriers::<PreAbi>(table, carriers)
             }) else {
                 return SpeedBatchOutcome::Failed;
             };
-            verified
+            (verified, None)
         } else {
-            if crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .verify_carriers(table, observed_carriers(&trial_spliced))
-                    .is_err()
-            }) {
+            if run_pre_clean_splice_verify()
+                && crate::profile::time("inline.splice_verify", || {
+                    trial_spliced
+                        .verify_carriers(table, observed_carriers(&trial_spliced))
+                        .is_err()
+                })
+            {
                 return SpeedBatchOutcome::Failed;
             }
-            let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
-                clean_candidate(trial_spliced.clone(), table, sentinel_origin)
-            }) else {
-                return SpeedBatchOutcome::Failed;
-            };
-            candidate
+            let need_uncleaned_current =
+                processed.iter().filter(|&&done| !done).count() > slice.len();
+            if need_uncleaned_current {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(
+                        trial_spliced.clone(),
+                        table,
+                        sentinel_origin,
+                        self.dce_workspace,
+                    )
+                }) else {
+                    return SpeedBatchOutcome::Failed;
+                };
+                (candidate, Some(trial_spliced))
+            } else {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(trial_spliced, table, sentinel_origin, self.dce_workspace)
+                }) else {
+                    return SpeedBatchOutcome::Failed;
+                };
+                (candidate, None)
+            }
         };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
@@ -1752,7 +1852,8 @@ impl CallerWorker<'_, '_, '_> {
                 self.commit_ticket(state, ticket);
                 self.stats.cross_object_applied += cross_count;
                 state.record_accepted(AcceptedUpdate {
-                    current: trial_spliced,
+                    current: accepted_current,
+                    current_blocks,
                     func: candidate,
                     metadata: trial_meta,
                     bytes: after,
@@ -1805,14 +1906,20 @@ impl CallerWorker<'_, '_, '_> {
         if first.host_boundary
             || self.recursive.contains(&first.callee)
             || batch_failed_callees.contains(&first.callee)
-            || pre_blocked_blocks.contains(&first.block)
+            || pre_blocked_blocks
+                .get(first.block.0 as usize)
+                .copied()
+                .unwrap_or(false)
         {
             return false;
         }
         let callee = &first.callee;
         let is_sole = (self.config.sole_referrer)(callee, state.caller);
         let first_in_loop = state.is_looping(first.block);
-        let mut blocked_blocks: BTreeSet<RBlockId> = pre_blocked_blocks.clone();
+        let mut blocked_blocks = vec![false; state.looping.len()];
+        if !pre_blocked_blocks.is_empty() {
+            blocked_blocks[..pre_blocked_blocks.len()].copy_from_slice(pre_blocked_blocks);
+        }
         let mut batch_indices: Vec<usize> = Vec::new();
         for &idx in remaining_order {
             if processed[idx] {
@@ -1821,10 +1928,10 @@ impl CallerWorker<'_, '_, '_> {
             let s = &sites[idx];
             let s_in_loop = state.is_looping(s.block);
             if s.callee != *callee || s.host_boundary || s_in_loop != first_in_loop {
-                blocked_blocks.insert(s.block);
+                blocked_blocks[s.block.0 as usize] = true;
                 continue;
             }
-            if blocked_blocks.contains(&s.block) {
+            if blocked_blocks[s.block.0 as usize] {
                 continue;
             }
             batch_indices.push(idx);
@@ -1884,7 +1991,7 @@ impl CallerWorker<'_, '_, '_> {
             && callee_bytes > 384
             && !callee_func.sig.abi.caller_location
             && callee_func.cells.is_empty()
-            && state.current.cells.is_empty()
+            && state.current().cells.is_empty()
             && !self
                 .backend
                 .caller_interns(state.metadata())
@@ -1892,7 +1999,7 @@ impl CallerWorker<'_, '_, '_> {
                 .is_indirect(callee_func.sig.result)
             && batch_indices.iter().all(|&idx| {
                 let s = &sites[idx];
-                state.current.blocks[s.block].op(s.op).is_some_and(|op| {
+                state.current().blocks[s.block].op(s.op).is_some_and(|op| {
                     op.result.is_some_and(|r| analysis.is_used(r))
                         && matches!(
                             &op.kind,
@@ -1920,7 +2027,7 @@ impl CallerWorker<'_, '_, '_> {
         let caller_uk = state.metadata().universe_key();
         let caller_universe = state.metadata().universe;
         let current_bytes = state.bytes();
-        let mut trial_spliced = state.current.clone();
+        let mut trial_spliced = state.current().clone();
         let mut trial_meta = state.metadata().clone();
         let mut sentinel_origin: Option<OriginId> = None;
         let mut batch_used_pool = state.used_pool_interns();
@@ -1951,11 +2058,13 @@ impl CallerWorker<'_, '_, '_> {
                 crate::profile::time("inline.prepare_callee", || {
                     self.prepare_callee_for_site(
                         &mut trial_meta,
+                        callee,
                         provider,
                         lookup.delta(callee),
                         callee_func,
                         origin,
                         site_abi,
+                        true,
                     )
                 })
             else {
@@ -1977,38 +2086,59 @@ impl CallerWorker<'_, '_, '_> {
             {
                 continue;
             }
-            all_in_place = false;
-            splice(&mut trial_spliced, site.block, site.op, &prepared);
-        }
-        let table = &self.backend.caller_interns(&trial_meta).types;
-        let candidate = if all_in_place && sentinel_origin.is_none() {
-            let carriers = observed_carriers(&trial_spliced);
-            let Ok(verified) = crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .clone()
-                    .into_verified_carriers::<PreAbi>(table, carriers)
-            }) else {
-                batch_failed_callees.insert(callee.clone());
-                return false;
-            };
-            verified
-        } else {
-            let splice_ok = crate::profile::time("inline.splice_verify", || {
-                trial_spliced
-                    .verify_carriers(table, observed_carriers(&trial_spliced))
-                    .is_ok()
-            });
-            if !splice_ok {
+            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
                 batch_failed_callees.insert(callee.clone());
                 return false;
             }
-            let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
-                clean_candidate(trial_spliced.clone(), table, sentinel_origin)
+            all_in_place = false;
+            splice_owned(&mut trial_spliced, site.block, site.op, prepared);
+        }
+        let table = &self.backend.caller_interns(&trial_meta).types;
+        let current_blocks = trial_spliced.blocks.len();
+        let (candidate, accepted_current) = if all_in_place && sentinel_origin.is_none() {
+            let carriers = observed_carriers(&trial_spliced);
+            let Ok(verified) = crate::profile::time("inline.splice_verify", || {
+                trial_spliced.into_verified_carriers::<PreAbi>(table, carriers)
             }) else {
                 batch_failed_callees.insert(callee.clone());
                 return false;
             };
-            candidate
+            (verified, None)
+        } else {
+            if run_pre_clean_splice_verify()
+                && crate::profile::time("inline.splice_verify", || {
+                    trial_spliced
+                        .verify_carriers(table, observed_carriers(&trial_spliced))
+                        .is_err()
+                })
+            {
+                batch_failed_callees.insert(callee.clone());
+                return false;
+            }
+            let need_uncleaned_current =
+                processed.iter().filter(|&&done| !done).count() > batch_indices.len();
+            if need_uncleaned_current {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(
+                        trial_spliced.clone(),
+                        table,
+                        sentinel_origin,
+                        self.dce_workspace,
+                    )
+                }) else {
+                    batch_failed_callees.insert(callee.clone());
+                    return false;
+                };
+                (candidate, Some(trial_spliced))
+            } else {
+                let Ok(candidate) = crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(trial_spliced, table, sentinel_origin, self.dce_workspace)
+                }) else {
+                    batch_failed_callees.insert(callee.clone());
+                    return false;
+                };
+                (candidate, None)
+            }
         };
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
@@ -2110,7 +2240,8 @@ impl CallerWorker<'_, '_, '_> {
             self.commit_ticket(state, ticket);
             self.stats.cross_object_applied += cross;
             state.record_accepted(AcceptedUpdate {
-                current: trial_spliced,
+                current: accepted_current,
+                current_blocks,
                 func: candidate,
                 metadata: trial_meta,
                 bytes: after,
@@ -2136,7 +2267,7 @@ impl CallerWorker<'_, '_, '_> {
                     && delta > SPEED_NON_LOOP_TINY_DELTA
                     && after > SPEED_NON_LOOP_GROWTH_CAP))
             && count_item_refs(
-                &state.current,
+                state.current(),
                 self.backend.caller_interns(state.metadata()),
                 callee.as_str(),
             ) == batch_indices.len()
@@ -2152,7 +2283,7 @@ impl CallerWorker<'_, '_, '_> {
             !first_in_loop
                 && !is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf)
                 && batch_indices.len() >= 4
-                && state.current.blocks.len() >= 32
+                && state.current_blocks >= 32
                 && delta > 0
         } else {
             !is_sole
@@ -2160,14 +2291,22 @@ impl CallerWorker<'_, '_, '_> {
                 && !trivial_leaf
                 && callee_bytes > 36
                 && batch_indices.len() >= 4
-                && state.current.blocks.len() >= 64
+                && state.current_blocks >= 64
                 && delta > 0
         };
         if allow_fast_decline {
             let before_applied = state.applied_here();
             processed[first_idx] = true;
             let criterion = criteria[first_idx].expect("batch head site qualified");
-            if self.try_inline_site(state, analysis, first, criterion, lookup) {
+            let need_uncleaned_current = processed.iter().any(|&done| !done);
+            if self.try_inline_site(
+                state,
+                analysis,
+                first,
+                criterion,
+                lookup,
+                need_uncleaned_current,
+            ) {
                 sole_full_batch_tried.remove(callee);
             }
             if state.applied_here() == before_applied {
@@ -2216,7 +2355,7 @@ impl CallerWorker<'_, '_, '_> {
                 .callee_view(provider, lookup.delta(&site.callee))
                 .base_types(),
         ) && count_item_refs(
-            &state.current,
+            state.current(),
             self.backend.caller_interns(state.metadata()),
             site.callee.as_str(),
         ) == 1
@@ -2300,11 +2439,12 @@ impl CallerWorker<'_, '_, '_> {
         site: &Site,
         criterion: Criterion,
         lookup: SiteLookup<'_, 'm>,
+        need_uncleaned_current: bool,
     ) -> bool {
         let is_sole = (self.config.sole_referrer)(&site.callee, state.caller);
         if site.host_boundary
             && count_item_refs(
-                &state.current,
+                state.current(),
                 self.backend.caller_interns(state.metadata()),
                 site.callee.as_str(),
             ) != 1
@@ -2379,7 +2519,7 @@ impl CallerWorker<'_, '_, '_> {
         let Some(provider) = lookup.metadata(&site.callee) else {
             return false;
         };
-        let Some(call_op) = state.current.blocks[site.block].op(site.op) else {
+        let Some(call_op) = state.current().blocks[site.block].op(site.op) else {
             return false;
         };
         let origin = call_op.origin;
@@ -2400,7 +2540,7 @@ impl CallerWorker<'_, '_, '_> {
         let cannot_fold_substantially = callee_bytes != u64::MAX
             && !callee_func.sig.abi.caller_location
             && callee_func.cells.is_empty()
-            && state.current.cells.is_empty()
+            && state.current().cells.is_empty()
             && call_result.is_some_and(|r| analysis.is_used(r))
             && !args_foldable
             && !self
@@ -2428,19 +2568,22 @@ impl CallerWorker<'_, '_, '_> {
         }
         let site_abi = CallSiteAbi {
             args_len: site_args_len,
-            caller_caller_location: state.current.sig.abi.caller_location,
+            caller_caller_location: state.current().sig.abi.caller_location,
             track_caller: site_track_caller,
         };
         let mut imported = state.metadata().clone();
-        let (callee_func, sentinel_assert_origin, cross_universe) =
+        let cache_callee = self.multi_site_callees.contains(&site.callee);
+        let (prepared_callee, sentinel_assert_origin, cross_universe) =
             match crate::profile::time("inline.prepare_callee", || {
                 self.prepare_callee_for_site(
                     &mut imported,
+                    &site.callee,
                     provider,
                     lookup.delta(&site.callee),
                     callee_func,
                     origin,
                     site_abi,
+                    cache_callee,
                 )
             }) {
                 Ok(value) => value,
@@ -2450,46 +2593,82 @@ impl CallerWorker<'_, '_, '_> {
                 }
             };
         let table = &self.backend.caller_interns(&imported).types;
-        let mut spliced = state.current.clone();
+        if !splice_boundary_compatible(state.current(), site.block, site.op, &prepared_callee) {
+            self.stats.decline(InlineDecline::SpliceInvalid);
+            return false;
+        }
+        let mut spliced = state.current().clone();
+        let keep_prepared = callee_func.sig.abi.caller_location;
+        let mut kept_prepared: Option<Func> = None;
         let used_in_place = !state.has_uncleaned_non_trivial_splice
             && sentinel_assert_origin.is_none()
-            && try_inline_leaf_in_place(&mut spliced, site.block, site.op, &callee_func, analysis);
-        let candidate = if used_in_place {
+            && try_inline_leaf_in_place(
+                &mut spliced,
+                site.block,
+                site.op,
+                &prepared_callee,
+                analysis,
+            );
+        let (candidate, accepted_current, current_blocks) = if used_in_place {
+            if keep_prepared {
+                kept_prepared = Some(prepared_callee);
+            }
+            let current_blocks = spliced.blocks.len();
             let carriers = observed_carriers(&spliced);
             match crate::profile::time("inline.splice_verify", || {
-                spliced
-                    .clone()
-                    .into_verified_carriers::<PreAbi>(table, carriers)
+                spliced.into_verified_carriers::<PreAbi>(table, carriers)
             }) {
-                Ok(candidate) => candidate,
+                Ok(candidate) => (candidate, None, current_blocks),
                 Err(_) => {
                     self.stats.decline(InlineDecline::SpliceInvalid);
                     return false;
                 }
             }
         } else {
-            let splice_ok = crate::profile::time("inline.splice_verify", || {
-                splice(&mut spliced, site.block, site.op, &callee_func);
-                spliced
-                    .verify_carriers(table, observed_carriers(&spliced))
-                    .is_ok()
-            });
-            if !splice_ok {
+            if keep_prepared {
+                splice(&mut spliced, site.block, site.op, &prepared_callee);
+                kept_prepared = Some(prepared_callee);
+            } else {
+                splice_owned(&mut spliced, site.block, site.op, prepared_callee);
+            }
+            if run_pre_clean_splice_verify()
+                && crate::profile::time("inline.splice_verify", || {
+                    spliced
+                        .verify_carriers(table, observed_carriers(&spliced))
+                        .is_err()
+                })
+            {
                 self.stats.decline(InlineDecline::SpliceInvalid);
                 return false;
             }
-            // Clean a clone so the remaining collected sites keep their block/op positions.
-            // Price and retain the same verified shape, including merges, cell unboxing, and DCE cleanup.
-            match crate::profile::time("inline.clean_candidate", || {
-                clean_candidate(spliced.clone(), table, sentinel_assert_origin)
-            }) {
-                Ok(candidate) => candidate,
+            let current_blocks = spliced.blocks.len();
+            // Clean a clone only when remaining unprocessed sites still reference original
+            // `(block, op)` indices; on the final site move `spliced` straight into cleanup.
+            let clean_res = if need_uncleaned_current {
+                crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(
+                        spliced.clone(),
+                        table,
+                        sentinel_assert_origin,
+                        self.dce_workspace,
+                    )
+                })
+                .map(|candidate| (candidate, Some(spliced), current_blocks))
+            } else {
+                crate::profile::time("inline.clean_candidate", || {
+                    clean_candidate(spliced, table, sentinel_assert_origin, self.dce_workspace)
+                })
+                .map(|candidate| (candidate, None, current_blocks))
+            };
+            match clean_res {
+                Ok(tuple) => tuple,
                 Err(reason) => {
                     self.stats.decline(reason);
                     return false;
                 }
             }
         };
+        let eval_callee = kept_prepared.as_ref().unwrap_or(callee_func);
         state.probes = state.probes.saturating_add(1);
         let Some((after, refs)) = crate::profile::time("inline.measure", || {
             self.measure_with_pool(state.caller, &candidate, &imported)
@@ -2526,7 +2705,7 @@ impl CallerWorker<'_, '_, '_> {
             iterator_step,
             repr_sole_exempt: repr_sole_exempt && !refs.contains(&site.callee),
             cold_diverging,
-            callee_func: &callee_func,
+            callee_func: eval_callee,
         }) {
             Ok(ticket) => ticket,
             Err(reason) => {
@@ -2556,14 +2735,15 @@ impl CallerWorker<'_, '_, '_> {
         let caller_uk = state.metadata().universe_key();
         let used_pool = cross_universe || self.committed_universes.contains(&caller_uk);
         state.record_accepted(AcceptedUpdate {
-            current: spliced,
+            current: accepted_current,
+            current_blocks,
             func: candidate,
             metadata: imported,
             bytes: after,
             refs,
             sites_applied: 1,
             used_pool_interns: used_pool,
-            inlined_non_leaf: !callee_is_inline_leaf(&callee_func),
+            inlined_non_leaf: !callee_is_inline_leaf(eval_callee),
             trivial_leaf_only: used_in_place,
         });
         true
@@ -2583,7 +2763,7 @@ impl CallerWorker<'_, '_, '_> {
         let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
         let current_bytes = state.bytes();
         let caller_universe = state.metadata().universe;
-        let mut trial_func = state.current.clone();
+        let mut trial_func = state.current().clone();
         let mut trial_meta = state.metadata().clone();
         let mut sentinel_origin: Option<OriginId> = None;
         let caller_uk = state.metadata().universe_key();
@@ -2607,24 +2787,30 @@ impl CallerWorker<'_, '_, '_> {
             };
             let (prepared, site_sentinel, site_cross) = self.prepare_callee_for_site(
                 &mut trial_meta,
+                callee,
                 provider,
                 lookup.delta(callee),
                 callee_func,
                 origin,
                 site_abi,
+                remaining.len() >= 2,
             )?;
             batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);
             if sentinel_origin.is_none() {
                 sentinel_origin = site_sentinel;
             }
-            splice(&mut trial_func, site.block, site.op, &prepared);
+            if !splice_boundary_compatible(&trial_func, site.block, site.op, &prepared) {
+                return Err(InlineDecline::SpliceInvalid);
+            }
+            splice_owned(&mut trial_func, site.block, site.op, prepared);
         }
-        if trial_func
-            .verify_carriers(
-                &self.backend.caller_interns(&trial_meta).types,
-                observed_carriers(&trial_func),
-            )
-            .is_err()
+        if run_pre_clean_splice_verify()
+            && trial_func
+                .verify_carriers(
+                    &self.backend.caller_interns(&trial_meta).types,
+                    observed_carriers(&trial_func),
+                )
+                .is_err()
         {
             return Err(InlineDecline::SpliceInvalid);
         }
@@ -2633,6 +2819,7 @@ impl CallerWorker<'_, '_, '_> {
             trial_func,
             &self.backend.caller_interns(&trial_meta).types,
             sentinel_origin,
+            self.dce_workspace,
         )?;
         state.probes = state.probes.saturating_add(1);
         let (after, refs) = self
@@ -2687,15 +2874,60 @@ impl CallerWorker<'_, '_, '_> {
     /// location substitution, importing panic lang-item dependencies for non-optional `Assert` ops
     /// into the caller's summary when unambiguous, and tagging any still-unresolved callee `Assert`
     /// ops with a sentinel origin so any assert surviving DCE rejects inlining.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes caller metadata, callee key/provider/delta/body, call-site ABI, and cache policy without temporary wrapper allocation"
+    )]
     pub(super) fn prepare_callee_for_site(
         &mut self,
         imported: &mut WorkMeta<'_>,
+        callee: &JsName,
         provider: MetaRef<'_>,
         provider_delta: Option<&InternsDelta>,
         callee_func: &Func,
         origin: OriginId,
         site_abi: CallSiteAbi,
+        cache_callee: bool,
     ) -> Result<(Func, Option<OriginId>, bool), InlineDecline> {
+        if !callee_func.sig.abi.caller_location {
+            if let Some(tpl) = self.prepared_cache.get(callee) {
+                let (body, cross_universe) = tpl.instantiate(imported, origin)?;
+                for msg in &tpl.assert_msgs {
+                    let _ = try_import_assert_panic_dep(imported, provider, msg);
+                }
+                return Ok((body, None, cross_universe));
+            }
+            if cache_callee {
+                let mut tpl = self.backend.import_template(
+                    imported,
+                    provider,
+                    provider_delta,
+                    callee_func,
+                )?;
+                for block in &mut tpl.body.blocks {
+                    for mut op in block.all_ops_mut() {
+                        if let OpKind::Assert { msg, .. } = &op.kind {
+                            if !is_optional_assert(&op.kind) {
+                                tpl.assert_msgs.push(msg.clone());
+                            }
+                        }
+                        if let Some(mires_jir_ssa::repr::ThrowingOpMut::Call {
+                            track_caller: tc @ crate::jir::origin::CallerLocation::None,
+                            ..
+                        }) = op.as_throwing_mut()
+                        {
+                            *tc = crate::jir::origin::CallerLocation::NotTracked;
+                        }
+                    }
+                }
+                let (body, cross_universe) = tpl.instantiate(imported, origin)?;
+                for msg in &tpl.assert_msgs {
+                    let _ = try_import_assert_panic_dep(imported, provider, msg);
+                }
+                self.prepared_cache.insert(callee.clone(), tpl);
+                return Ok((body, None, cross_universe));
+            }
+        }
         let (mut callee_func, cross_universe) = self.backend.import_in_place(
             imported,
             provider,

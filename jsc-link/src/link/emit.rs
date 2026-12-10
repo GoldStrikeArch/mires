@@ -2,7 +2,7 @@
 //! injection, artifact manifests, source maps, `.d.ts` sidecars, export clauses, and stubs.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,11 +251,7 @@ pub(super) fn build_deployment_manifest(
         object_format: FORMAT_VERSION,
         jir_schema: crate::jir::JIR_SCHEMA,
         semantic_policy: "faithful".to_owned(),
-        syntax_ceiling: match opts.link.ecma_target {
-            crate::opts::EcmaTarget::Es2018 => "2018",
-            crate::opts::EcmaTarget::Latest => "latest",
-        }
-        .to_owned(),
+        syntax_ceiling: opts.link.ecma_target.as_str().to_owned(),
         entries: BTreeMap::new(),
         artifacts: printed
             .first_mut()
@@ -359,16 +355,7 @@ pub(super) fn print_units_with_box_sym_mode(
                 .collect();
             warn_short_fixed_names(dcx, &items);
             let prologues: Vec<String> = units.iter().map(|unit| prologue(&unit.label)).collect();
-            let corpus_len: usize = prologues.iter().map(String::len).sum::<usize>()
-                + items.iter().map(|item| item.js.len()).sum::<usize>();
-            let mut corpus = String::with_capacity(corpus_len);
-            for (unit, unit_prologue) in units.iter().zip(&prologues) {
-                corpus.push_str(unit_prologue);
-                for item in &unit.items {
-                    corpus.push_str(&item.js);
-                }
-            }
-            crate::minify::item_renames(&corpus, &items)
+            compute_item_renames(&prologues, &items)
         }
     };
 
@@ -490,6 +477,79 @@ pub(super) fn print_units_with_box_sym_mode(
     printed
 }
 
+/// Computes whole-program item renames in a single parallel lexer pass over `prologues` and
+/// `items` without allocating a concatenated corpus string, producing bit-identical output to
+/// [`crate::minify::item_renames`].
+fn compute_item_renames(prologues: &[String], items: &[&LinkItem]) -> BTreeMap<String, String> {
+    let mut renamable: BTreeSet<&str> = BTreeSet::new();
+    let mut kept: BTreeSet<&str> = BTreeSet::new();
+    let mut renamable_lookup: HashSet<&str> = HashSet::with_capacity(items.len());
+    for item in items {
+        let name = item.name.as_str();
+        if item.linkage.fixed_name().is_some() {
+            kept.insert(name);
+        } else {
+            renamable.insert(name);
+            renamable_lookup.insert(name);
+        }
+    }
+    if renamable.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let is_renamable = |ident: &str| renamable_lookup.contains(ident);
+    let workers = crate::par::num_threads();
+    let scans = if workers <= 1 || items.len() <= 64 {
+        let mut scan = crate::minify::ItemRenameScan::new();
+        for unit_prologue in prologues {
+            scan.scan_into(unit_prologue, is_renamable);
+        }
+        for item in items {
+            scan.scan_into(&item.js, is_renamable);
+        }
+        vec![scan]
+    } else {
+        let chunks = byte_balanced_item_chunks(items, workers);
+        let mut partials = crate::par::map(&chunks, |chunk| {
+            let mut local = crate::minify::ItemRenameScan::new();
+            for &item in *chunk {
+                local.scan_into(&item.js, is_renamable);
+            }
+            local
+        });
+        for unit_prologue in prologues {
+            partials.push(crate::minify::scan_js_for_renames(
+                unit_prologue,
+                is_renamable,
+            ));
+        }
+        if partials.len() > workers {
+            let group_size = partials.len().div_ceil(workers);
+            let mut groups: Vec<Vec<crate::minify::ItemRenameScan<'_>>> =
+                Vec::with_capacity(workers);
+            let mut iter = partials.into_iter();
+            loop {
+                let group: Vec<_> = iter.by_ref().take(group_size).collect();
+                if group.is_empty() {
+                    break;
+                }
+                groups.push(group);
+            }
+            partials = crate::par::map_owned(groups, |group| {
+                let mut it = group.into_iter();
+                let mut acc = it.next().expect("invariant: scan group is non-empty");
+                for scan in it {
+                    acc.merge(scan);
+                }
+                acc
+            });
+        }
+        partials
+    };
+
+    crate::minify::finalize_item_renames(renamable, kept, scans)
+}
+
 /// Builds slim emit-only copies of every item in a unit, applying whole-program item renames in
 /// parallel while preserving exact item order and source-map positions. Drops `jir` (`Body` +
 /// `OriginTable` + `ItemSummary`) and non-emit metadata so multi-threaded emission never
@@ -499,9 +559,15 @@ fn rename_unit_items(
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> Vec<LinkItem> {
+    let lookup: HashMap<&str, &str> = renames
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let rename_one = |orig: &LinkItem| {
-        let (js, map) = if !renames.is_empty() {
-            crate::minify::apply_renames_mapped(&orig.js, &orig.map, renames)
+        let (js, map) = if !lookup.is_empty() {
+            crate::minify::apply_renames_mapped_with(&orig.js, &orig.map, |id| {
+                lookup.get(id).copied()
+            })
         } else {
             (orig.js.clone(), orig.map.clone())
         };
@@ -509,26 +575,25 @@ fn rename_unit_items(
         rewrite_esm_static_let_to_var(&mut item, opts);
         item
     };
-    if renames.is_empty() || items.len() <= 1 {
+    let workers = crate::par::num_threads();
+    if lookup.is_empty() || items.len() <= 64 || workers <= 1 {
         return items.iter().map(|item| rename_one(item)).collect();
     }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| {
-        items[b]
-            .js
-            .len()
-            .cmp(&items[a].js.len())
-            .then_with(|| a.cmp(&b))
+    let chunks = byte_balanced_indexed_item_chunks(items, workers);
+    let chunk_count = chunks.len();
+    let renamed = crate::par::map(&chunks, |&(pos, chunk)| {
+        let out: Vec<LinkItem> = chunk.iter().map(|&orig| rename_one(orig)).collect();
+        (pos, out)
     });
-    let renamed = crate::par::map(&order, |&idx| (idx, rename_one(items[idx])));
-    let mut ordered: Vec<Option<LinkItem>> = (0..items.len()).map(|_| None).collect();
-    for (idx, item) in renamed {
-        ordered[idx] = Some(item);
+    let mut ordered: Vec<Option<Vec<LinkItem>>> = (0..chunk_count).map(|_| None).collect();
+    for (pos, chunk_items) in renamed {
+        ordered[pos] = Some(chunk_items);
     }
-    ordered
-        .into_iter()
-        .map(|slot| slot.expect("every unit item was renamed"))
-        .collect()
+    let mut flat = Vec::with_capacity(items.len());
+    for slot in ordered {
+        flat.extend(slot.expect("invariant: every unit item chunk was renamed"));
+    }
+    flat
 }
 
 /// In ESM `ReleaseSpeed` builds, rewrites a leading `let ` on `ItemKind::Static` bindings to
@@ -782,30 +847,32 @@ fn prepare_inline_runtime(
             tails.chunk_reg_js,
             tails.test_main_js.unwrap_or(""),
         ];
-        let has_bare = {
+        let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
+        let program_idents = {
             let refs = prepared.as_refs();
-            items_have_bare_rt_ref(&refs, &direct)
+            let has_bare = items_have_bare_rt_ref(&refs, &direct_lookup)
                 || extra_tails
                     .iter()
-                    .any(|tail| has_bare_rt_ref(tail, &direct))
+                    .any(|tail| has_bare_rt_ref(tail, &direct_lookup));
+            (!has_bare).then(|| collect_program_idents(&refs, &extra_tails))
         };
-        if !has_bare {
-            let program_idents = {
-                let refs = prepared.as_refs();
-                collect_program_idents(&refs, &extra_tails)
-            };
+        if let Some(program_idents) = program_idents {
             return match crate::runtime_emit::emit_inline_direct_prelude_with_box_sym(
                 &direct,
                 &program_idents,
                 box_sym_mode,
             ) {
                 Ok(prelude) if !prelude.source.is_empty() => {
-                    let member_idents = &prelude.member_idents;
-                    rewrite_rt_member_calls_prepared(prepared, member_idents);
+                    let member_idents: HashMap<&str, &str> = prelude
+                        .member_idents
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    rewrite_rt_member_calls_prepared(prepared, &member_idents);
                     *tails.wide_bv_js =
-                        rewrite_rt_member_calls_str(tails.wide_bv_js, member_idents);
+                        rewrite_rt_member_calls_str(tails.wide_bv_js, &member_idents);
                     *tails.classes_js =
-                        rewrite_rt_member_calls_str(tails.classes_js, member_idents);
+                        rewrite_rt_member_calls_str(tails.classes_js, &member_idents);
                     Some(prelude.source)
                 }
                 Ok(_) => None,
@@ -834,7 +901,7 @@ fn prepare_inline_runtime(
     }
 }
 
-fn items_have_bare_rt_ref(items: &[&LinkItem], direct: &BTreeSet<String>) -> bool {
+fn items_have_bare_rt_ref(items: &[&LinkItem], direct: &HashSet<&str>) -> bool {
     let workers = crate::par::num_threads();
     if workers <= 1 || items.len() <= 64 {
         return items.iter().any(|item| has_bare_rt_ref(&item.js, direct));
@@ -876,15 +943,22 @@ fn collect_program_idents(items: &[&LinkItem], extra_slices: &[&str]) -> BTreeSe
         borrowed
     } else {
         let chunks = byte_balanced_item_chunks(items, workers);
-        let partials: Vec<HashSet<&str>> = crate::par::map(&chunks, |chunk| {
+        let mut partials: Vec<HashSet<&str>> = crate::par::map(&chunks, |chunk| {
             let mut local = HashSet::new();
             for &item in *chunk {
                 collect_idents_borrowed(&item.js, &mut local);
             }
             local
         });
-        let cap: usize = partials.iter().map(HashSet::len).max().unwrap_or(0);
-        let mut merged: HashSet<&str> = HashSet::with_capacity(cap);
+        let largest_idx = partials
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, set)| set.len())
+            .map(|(idx, _)| idx);
+        let mut merged = match largest_idx {
+            Some(idx) => partials.swap_remove(idx),
+            None => HashSet::new(),
+        };
         for partial in partials {
             merged.extend(partial);
         }
@@ -902,24 +976,39 @@ fn byte_balanced_item_chunks<'a>(
     items: &'a [&'a LinkItem],
     workers: usize,
 ) -> Vec<&'a [&'a LinkItem]> {
+    byte_balanced_indexed_item_chunks(items, workers)
+        .into_iter()
+        .map(|(_, chunk)| chunk)
+        .collect()
+}
+
+fn byte_balanced_indexed_item_chunks<'a>(
+    items: &'a [&'a LinkItem],
+    workers: usize,
+) -> Vec<(usize, &'a [&'a LinkItem])> {
     let total_bytes: usize = items.iter().map(|item| item.js.len()).sum();
     let target = (total_bytes / (workers * 8)).max(16 * 1024);
-    let mut weighted: Vec<(usize, &'a [&'a LinkItem])> = Vec::with_capacity(workers * 8 + 1);
+    let mut weighted: Vec<(usize, usize, &'a [&'a LinkItem])> = Vec::with_capacity(workers * 8 + 1);
     let mut start = 0usize;
     let mut acc = 0usize;
+    let mut pos = 0usize;
     for (idx, item) in items.iter().enumerate() {
         acc += item.js.len();
         if acc >= target {
-            weighted.push((acc, &items[start..=idx]));
+            weighted.push((acc, pos, &items[start..=idx]));
+            pos += 1;
             start = idx + 1;
             acc = 0;
         }
     }
     if start < items.len() {
-        weighted.push((acc, &items[start..]));
+        weighted.push((acc, pos, &items[start..]));
     }
-    weighted.sort_by_key(|item| std::cmp::Reverse(item.0));
-    weighted.into_iter().map(|(_, chunk)| chunk).collect()
+    weighted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    weighted
+        .into_iter()
+        .map(|(_, pos, chunk)| (pos, chunk))
+        .collect()
 }
 
 fn is_mutation_punct(punct: &str) -> bool {
@@ -960,7 +1049,7 @@ fn is_prop_or_key_window(
 /// Returns `true` if `source` contains any lexical `__rt` identifier that cannot be safely
 /// rewritten as a direct `__rt.<known_direct_member>` read (for example, bare `__rt`, `__rt[k]`,
 /// `__rt?.foo`, `__rt.unknown`, `__rt.foo = ...`, `delete __rt.foo`, or multi-line `__rt\n.foo`).
-fn has_bare_rt_ref(source: &str, direct: &BTreeSet<String>) -> bool {
+fn has_bare_rt_ref(source: &str, direct: &HashSet<&str>) -> bool {
     if !source.contains("__rt") {
         return false;
     }
@@ -1036,7 +1125,7 @@ struct ColReplacement {
 
 fn collect_rt_member_spans<'a>(
     source: &str,
-    member_idents: &'a BTreeMap<String, String>,
+    member_idents: &HashMap<&str, &'a str>,
 ) -> Vec<(usize, usize, &'a str)> {
     if !source.contains("__rt") || member_idents.is_empty() {
         return Vec::new();
@@ -1058,8 +1147,8 @@ fn collect_rt_member_spans<'a>(
                     && member.kind == TokenKind::Ident
                     && !crate::jslex::contains_line_terminator(&source[tok.start..member.end])
                 {
-                    if let Some(mangled) = member_idents.get(member.text(source)) {
-                        spans.push((tok.start, member.end, mangled.as_str()));
+                    if let Some(&mangled) = member_idents.get(member.text(source)) {
+                        spans.push((tok.start, member.end, mangled));
                         prev1 = Some(member);
                         curr = iter.next();
                         next1 = iter.next();
@@ -1079,7 +1168,7 @@ fn collect_rt_member_spans<'a>(
 
 fn rewrite_rt_member_calls_prepared<'a>(
     prepared: &mut PreparedItems<'a>,
-    member_idents: &BTreeMap<String, String>,
+    member_idents: &HashMap<&str, &str>,
 ) {
     match prepared {
         PreparedItems::Borrowed(items) => {
@@ -1147,7 +1236,7 @@ fn rewrite_rt_member_calls_prepared<'a>(
 
 fn rewrite_rt_member_calls_from_ref(
     orig: &LinkItem,
-    member_idents: &BTreeMap<String, String>,
+    member_idents: &HashMap<&str, &str>,
 ) -> Option<(String, ItemMap)> {
     let spans = collect_rt_member_spans(&orig.js, member_idents);
     if spans.is_empty() {
@@ -1194,7 +1283,7 @@ fn rewrite_rt_member_calls_from_ref(
     Some((out, map))
 }
 
-fn rewrite_rt_member_calls_str(source: &str, member_idents: &BTreeMap<String, String>) -> String {
+fn rewrite_rt_member_calls_str(source: &str, member_idents: &HashMap<&str, &str>) -> String {
     let spans = collect_rt_member_spans(source, member_idents);
     if spans.is_empty() {
         return source.to_owned();
@@ -1210,7 +1299,7 @@ fn rewrite_rt_member_calls_str(source: &str, member_idents: &BTreeMap<String, St
     out
 }
 
-fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &BTreeMap<String, String>) {
+fn rewrite_rt_member_calls_in_item(item: &mut LinkItem, member_idents: &HashMap<&str, &str>) {
     if let Some((js, map)) = rewrite_rt_member_calls_from_ref(item, member_idents) {
         item.js = js;
         item.map = map;
@@ -2123,10 +2212,105 @@ pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts
 /// The call is unreachable, so any body would do; a body that throws is the one that keeps the
 /// property worth having, namely that a *reachable* call to a function the collector never produced
 /// says so, loudly, at the point of the mistake instead of as a bare `ReferenceError`.
+fn scan_items_for_missing_stubs<'a>(
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &[&'a LinkItem],
+    live_in_table: &HashSet<&str>,
+    check_wbg: bool,
+) -> (Vec<&'a str>, Vec<&'a JsName>) {
+    let mut checked: HashSet<&'a str> = HashSet::new();
+    let mut wbg_found: Vec<&'a str> = Vec::new();
+    let mut missing_found: Vec<&'a JsName> = Vec::new();
+    for &item in items {
+        for referenced in &item.refs {
+            let name_str = referenced.as_str();
+            if live_in_table.contains(name_str) || !checked.insert(name_str) {
+                continue;
+            }
+            let is_wbg = check_wbg && is_wasm_bindgen_symbol(name_str);
+            // The namer's 16-hex `$h` suffix is what makes an identifier certainly an item's
+            // name rather than a local, a property or a JavaScript builtin. See `naming.rs`.
+            let is_namer = !is_wbg && is_namer_name(name_str);
+            if !is_wbg && !is_namer {
+                continue;
+            }
+            if table.contains_key(referenced) {
+                continue;
+            }
+            if is_wbg {
+                wbg_found.push(name_str);
+            } else {
+                missing_found.push(referenced);
+            }
+        }
+    }
+    (wbg_found, missing_found)
+}
+
+fn collect_missing_stubs_from_live(
+    table: &BTreeMap<JsName, LinkItem>,
+    live_items: &[&LinkItem],
+    live_in_table: &HashSet<&str>,
+    mut wbg_missing: Option<&mut BTreeSet<String>>,
+) -> Vec<LinkItem> {
+    let check_wbg = wbg_missing.is_some();
+    let workers = crate::par::num_threads();
+    let mut missing_names: BTreeSet<&JsName> = BTreeSet::new();
+    if live_items.len() > 256 && workers > 1 {
+        let n_chunks = (workers * 4).clamp(1, live_items.len());
+        let chunk_size = live_items.len().div_ceil(n_chunks).max(1);
+        let chunks: Vec<&[&LinkItem]> = live_items.chunks(chunk_size).collect();
+        let partials = crate::par::map(&chunks, |chunk| {
+            scan_items_for_missing_stubs(table, chunk, live_in_table, check_wbg)
+        });
+        for (wbg_found, missing_found) in partials {
+            if let Some(wbg) = wbg_missing.as_deref_mut() {
+                wbg.extend(wbg_found.into_iter().map(str::to_owned));
+            }
+            missing_names.extend(missing_found);
+        }
+    } else {
+        let (wbg_found, missing_found) =
+            scan_items_for_missing_stubs(table, live_items, live_in_table, check_wbg);
+        if let Some(wbg) = wbg_missing {
+            wbg.extend(wbg_found.into_iter().map(str::to_owned));
+        }
+        missing_names.extend(missing_found);
+    }
+
+    missing_names
+        .into_iter()
+        .map(|referenced| {
+            let name_str = referenced.as_str();
+            let js = format!(
+                "\nfunction {name_str}() {{\n  throw new Error(\"rustc_codegen_js: `{name_str}` was \
+                 never codegenned; the monomorphization collector proved every call to it \
+                 unreachable\");\n}}\n",
+            );
+            LinkItem {
+                name: referenced.clone(),
+                kind: ItemKind::Fn,
+                js,
+                refs: Default::default(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: format!("stub for `{name_str}`"),
+                crate_name: "generated".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            }
+        })
+        .collect()
+}
+
 fn collect_missing_stubs(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
-    mut wbg_missing: Option<&mut BTreeSet<String>>,
+    wbg_missing: Option<&mut BTreeSet<String>>,
 ) -> Vec<LinkItem> {
     let mut live_items: Vec<&LinkItem> = Vec::with_capacity(reachable.len());
     let mut live_in_table: HashSet<&str> = HashSet::with_capacity(reachable.len());
@@ -2136,61 +2320,7 @@ fn collect_missing_stubs(
             live_in_table.insert(item.name.as_str());
         }
     }
-    let mut checked_present: HashSet<&str> = HashSet::new();
-    let mut missing: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-    for item in live_items {
-        for referenced in &item.refs {
-            let name_str = referenced.as_str();
-            if live_in_table.contains(name_str) || checked_present.contains(name_str) {
-                continue;
-            }
-            let is_wbg = wbg_missing.is_some() && is_wasm_bindgen_symbol(name_str);
-            // The namer's 16-hex `$h` suffix is what makes an identifier certainly an item's
-            // name rather than a local, a property or a JavaScript builtin. See `naming.rs`.
-            let is_namer = !is_wbg && is_namer_name(name_str);
-            if !is_wbg && !is_namer {
-                continue;
-            }
-            if !is_wbg && missing.contains_key(referenced) {
-                continue;
-            }
-            if table.contains_key(referenced) {
-                checked_present.insert(name_str);
-                continue;
-            }
-            if is_wbg {
-                if let Some(wbg) = wbg_missing.as_deref_mut() {
-                    wbg.insert(name_str.to_owned());
-                }
-                continue;
-            }
-            let js = format!(
-                "\nfunction {name_str}() {{\n  throw new Error(\"rustc_codegen_js: `{name_str}` was \
-                 never codegenned; the monomorphization collector proved every call to it \
-                 unreachable\");\n}}\n",
-            );
-            missing.insert(
-                referenced.clone(),
-                LinkItem {
-                    name: referenced.clone(),
-                    kind: ItemKind::Fn,
-                    js,
-                    refs: Default::default(),
-                    zombies: Vec::new(),
-                    linkage: Linkage::internal(),
-                    debug_path: format!("stub for `{name_str}`"),
-                    crate_name: "generated".to_owned(),
-                    synthesized: None,
-                    map: ItemMap::default(),
-                    dts: None,
-                    optimization: Default::default(),
-                    allocator_provider: Default::default(),
-                    jir: Default::default(),
-                },
-            );
-        }
-    }
-    missing.into_values().collect()
+    collect_missing_stubs_from_live(table, &live_items, &live_in_table, wbg_missing)
 }
 
 pub(crate) fn stub_missing(
@@ -2209,6 +2339,20 @@ pub(crate) fn stub_missing_checked(
 ) -> Vec<LinkItem> {
     let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
     let stubs = collect_missing_stubs(table, reachable, Some(&mut wbg_missing));
+    emit_wasm_bindgen_error(dcx, &wbg_missing);
+    stubs
+}
+
+/// Like [`stub_missing_checked`], reusing pre-resolved live items and membership set.
+pub(super) fn stub_missing_checked_with_live(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    live_items: &[&LinkItem],
+    live_in_table: &HashSet<&str>,
+) -> Vec<LinkItem> {
+    let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
+    let stubs =
+        collect_missing_stubs_from_live(table, live_items, live_in_table, Some(&mut wbg_missing));
     emit_wasm_bindgen_error(dcx, &wbg_missing);
     stubs
 }
@@ -3266,7 +3410,7 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_size[0].js, "let $r1;\n");
         assert!(has_bare_rt_ref(
             "function f(s) { return globalThis.__rt.bstr_in(s); }",
-            &BTreeSet::from(["bstr_in".to_owned()])
+            &HashSet::from(["bstr_in"])
         ));
     }
 
@@ -3721,5 +3865,161 @@ assert.strictEqual(bare('ok'), 'ok');
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_item_renames_and_rename_unit_items_are_bit_identical_to_sequential() {
+        let mk_internal = |name: String, js: String, map: ItemMap| LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js,
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            synthesized: None,
+            map,
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        // > 300 items exercises the parallel byte-balanced chunk paths in `compute_item_renames`,
+        // `rename_unit_items`, `collect_program_idents`, `items_have_bare_rt_ref`, and
+        // `stub_missing_checked_with_live`.
+        let mut owned: Vec<LinkItem> = Vec::with_capacity(320);
+        owned.push(mk_internal(
+            "exp".to_owned(),
+            "function exp(x){return x+1;}\n".to_owned(),
+            ItemMap::default(),
+        ));
+        owned.push(mk_internal(
+            "$a".to_owned(),
+            "function $a(x){return x*2;}\n".to_owned(),
+            ItemMap::default(),
+        ));
+        owned.push(make_exported_fn(
+            "public_entry".to_owned(),
+            "function public_entry(d){let $b=d.$a;return exp($b)+fn_000$h0123456789abcdef(d);}\n"
+                .to_owned(),
+        ));
+        for idx in 0..310usize {
+            let name = format!("fn_{idx:03}$h{idx:016x}");
+            let callee = format!("fn_{:03}$h{:016x}", (idx + 1) % 310, (idx + 1) % 310);
+            let js = if idx % 17 == 0 {
+                format!(
+                    "function {name}(d){{\n  const msg=\"😀\";\n  return {callee}(d)+{{exp:d.exp}}.exp+__rt.bstr_in(msg);\n}}\n"
+                )
+            } else {
+                format!("function {name}(x){{return {callee}(x)+$a(x)+1;}}\n")
+            };
+            let map = if idx % 17 == 0 {
+                let line2 = js.lines().nth(2).unwrap();
+                let col_callee = line2.find(&callee).unwrap() as u32;
+                ItemMap {
+                    sources: vec!["src/mod.rs".to_owned()],
+                    names: vec![name.clone()],
+                    segments: vec![
+                        crate::item::MapSegment {
+                            line: 0,
+                            col: 9,
+                            source: 0,
+                            src_line: 1,
+                            src_col: 0,
+                            name: Some(0),
+                        },
+                        crate::item::MapSegment {
+                            line: 2,
+                            col: col_callee,
+                            source: 0,
+                            src_line: 3,
+                            src_col: 2,
+                            name: None,
+                        },
+                    ],
+                }
+            } else {
+                ItemMap::default()
+            };
+            owned.push(mk_internal(name, js, map));
+        }
+
+        let refs: Vec<&LinkItem> = owned.iter().collect();
+        let prologues = vec![prologue("unit0"), prologue("unit1")];
+        let mut corpus = String::new();
+        for p in &prologues {
+            corpus.push_str(p);
+        }
+        for item in &refs {
+            corpus.push_str(&item.js);
+        }
+
+        let expected_renames = crate::minify::item_renames(&corpus, &refs);
+        let parallel_renames = compute_item_renames(&prologues, &refs);
+        assert_eq!(parallel_renames, expected_renames);
+        assert!(!parallel_renames.contains_key("exp"));
+        assert!(!parallel_renames.contains_key("$a"));
+        assert!(parallel_renames.values().all(|v| v != "$a" && v != "$b"));
+
+        let opts = Opts::from_link(LinkOpts {
+            minify: crate::opts::MinifyMode::All,
+            ..LinkOpts::default()
+        });
+        let parallel_renamed = rename_unit_items(&refs, &opts, &parallel_renames);
+        assert_eq!(parallel_renamed.len(), refs.len());
+        for (orig, got) in refs.iter().zip(&parallel_renamed) {
+            let (exp_js, exp_map) =
+                crate::minify::apply_renames_mapped(&orig.js, &orig.map, &expected_renames);
+            assert_eq!(got.js, exp_js);
+            assert_eq!(got.map, exp_map);
+        }
+
+        // Verify `collect_program_idents` & `items_have_bare_rt_ref` parallel parity.
+        let extra = ["const tail_sym = __rt.bstr_in(x);\n"];
+        let got_idents = collect_program_idents(&refs, &extra);
+        let mut seq_idents: HashSet<&str> = HashSet::new();
+        for item in &refs {
+            collect_idents_borrowed(&item.js, &mut seq_idents);
+        }
+        for s in extra {
+            collect_idents_borrowed(s, &mut seq_idents);
+        }
+        let expected_idents: BTreeSet<String> = seq_idents.into_iter().map(str::to_owned).collect();
+        assert_eq!(got_idents, expected_idents);
+        assert!(!items_have_bare_rt_ref(&refs, &HashSet::from(["bstr_in"])));
+        assert!(items_have_bare_rt_ref(&refs, &HashSet::from(["other"])));
+
+        // Verify parallel `stub_missing_checked_with_live` matches `stub_missing_checked`.
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut reachable: Vec<JsName> = Vec::with_capacity(owned.len());
+        for (idx, mut it) in owned.into_iter().enumerate() {
+            it.refs.insert(JsName::new("__rt".to_owned()));
+            it.refs.insert(JsName::new("Object".to_owned()));
+            if idx % 50 == 0 {
+                it.refs
+                    .insert(JsName::new(format!("missing_{idx:03}$h0123456789abcdef")));
+            }
+            reachable.push(it.name.clone());
+            table.insert(it.name.clone(), it);
+        }
+        let dcx_a = Sink::new();
+        let dcx_b = Sink::new();
+        let live_set: HashSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let sorted_live: Vec<&LinkItem> = table
+            .iter()
+            .filter(|(k, _)| live_set.contains(k.as_str()))
+            .map(|(_, v)| v)
+            .collect();
+        let stubs_a = stub_missing_checked(&dcx_a, &table, &reachable);
+        let stubs_b = stub_missing_checked_with_live(&dcx_b, &table, &sorted_live, &live_set);
+        assert_eq!(dcx_a.errors(), 0);
+        assert_eq!(dcx_b.errors(), 0);
+        assert_eq!(stubs_a.len(), stubs_b.len());
+        for (a, b) in stubs_a.iter().zip(&stubs_b) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.js, b.js);
+        }
     }
 }

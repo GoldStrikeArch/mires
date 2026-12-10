@@ -5,7 +5,7 @@
 //! allocations, qualify under speed-preserving ABI shapes, shrink code without regressing
 //! allocations, or reshape call-graph edges, subject to a per-group size-growth cap.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::item::JsName;
 use crate::jir::semantic::ItemId;
@@ -24,6 +24,11 @@ enum GroupVerdict {
     Drop(AbiReason),
 }
 
+enum GroupEval {
+    Verdict(usize, GroupVerdict),
+    DeferredLarge(usize, Box<AbiPlan>),
+}
+
 /// Fast uncompressed local delta computed over only the functions touched by one economic group.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct LocalDelta {
@@ -36,7 +41,7 @@ pub(crate) struct LocalDelta {
 }
 
 fn estimated_trial_funcs_len(plan: &AbiPlan) -> usize {
-    let mut names: BTreeSet<&JsName> = BTreeSet::new();
+    let mut names: HashSet<&JsName> = HashSet::with_capacity(plan.touched_names().len());
     names.extend(plan.touched_names().iter());
     names.extend(plan.retargeted_callers());
     names.extend(plan.site_retargeted_callers());
@@ -62,34 +67,41 @@ pub(crate) fn evaluate_groups_local(
     screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
     let groups = candidate.economic_groups();
-    let mut large: Vec<(usize, AbiPlan)> = Vec::new();
-    let mut small: Vec<(usize, AbiPlan, usize)> = Vec::new();
-    for (idx, group) in groups.iter().enumerate() {
-        let plan = candidate.subset(group);
-        let est_trials = estimated_trial_funcs_len(&plan);
-        if est_trials >= LARGE_GROUP_TRIAL_THRESHOLD {
-            large.push((idx, plan));
-        } else {
-            small.push((idx, plan, est_trials));
-        }
-    }
-    small.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| groups[b.0].len().cmp(&groups[a.0].len()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
     let mut verdicts: Vec<Option<GroupVerdict>> = (0..groups.len()).map(|_| None).collect();
-    // Large groups invoke inner `par::map` inside `screen_local`; evaluate them sequentially at
-    // the outer level to avoid nested `N × N` thread oversubscription.
-    for (idx, plan) in large {
-        verdicts[idx] = Some(eval_one_group(&plan, &screen));
-    }
-    let small_results = crate::par::map(&small, |(idx, plan, _)| {
-        (*idx, eval_one_group(plan, &screen))
-    });
-    for (idx, verdict) in small_results {
-        verdicts[idx] = Some(verdict);
+    if groups.len() <= 1 {
+        for (idx, group) in groups.iter().enumerate() {
+            let plan = candidate.subset(group);
+            verdicts[idx] = Some(eval_one_group(&plan, &screen));
+        }
+    } else {
+        // Schedule larger groups first (LPT by item count) and build + screen small group subsets
+        // inside `par::map` so `candidate.subset` runs in parallel and each small subset is dropped
+        // immediately after screening instead of holding all `G` subsets in RAM simultaneously.
+        let mut ordered: Vec<(usize, &BTreeSet<ItemId>)> = groups.iter().enumerate().collect();
+        ordered.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+        let outcomes = crate::par::map(&ordered, |&(idx, group)| {
+            let plan = candidate.subset(group);
+            if estimated_trial_funcs_len(&plan) >= LARGE_GROUP_TRIAL_THRESHOLD {
+                GroupEval::DeferredLarge(idx, Box::new(plan))
+            } else {
+                GroupEval::Verdict(idx, eval_one_group(&plan, &screen))
+            }
+        });
+
+        let mut deferred_large: Vec<(usize, AbiPlan)> = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                GroupEval::Verdict(idx, verdict) => verdicts[idx] = Some(verdict),
+                GroupEval::DeferredLarge(idx, plan) => deferred_large.push((idx, *plan)),
+            }
+        }
+        // Large groups invoke inner `par::map` inside `screen_local`; evaluate them sequentially at
+        // the outer level in deterministic index order to avoid nested `N × N` oversubscription.
+        deferred_large.sort_by_key(|(idx, _)| *idx);
+        for (idx, plan) in deferred_large {
+            verdicts[idx] = Some(eval_one_group(&plan, &screen));
+        }
     }
 
     let mut selected: BTreeSet<ItemId> = BTreeSet::new();

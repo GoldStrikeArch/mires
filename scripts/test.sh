@@ -105,19 +105,25 @@ run_program() {
 }
 
 # The ECMAScript target the programs are printed for, which decides whether NN.no_bigint applies:
-# release-size selects 2018, and an explicit `js-ecma-target=` overrides a profile wherever it
-# is written (the backend expands a profile in front of the explicit options).
+# release-size selects 2018, release-speed/release-fast select 2020, dev selects latest, and an
+# explicit `js-ecma-target=` overrides a profile wherever it is written (the backend expands a
+# profile in front of the explicit options).
 ecma_target=latest
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in
 	js-profile=release-size) ecma_target=2018 ;;
-	js-profile=dev | js-profile=release | js-profile=release-speed | js-profile=fast-release)
+	js-profile=release | js-profile=release-speed | js-profile=release-fast | js-profile=fast-release)
+		ecma_target=2020
+		;;
+	js-profile=dev)
 		ecma_target=latest
 		;;
 	esac
 done
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in
+	js-ecma-target=es2018) ecma_target=2018 ;;
+	js-ecma-target=es2020) ecma_target=2020 ;;
 	js-ecma-target=*) ecma_target=${arg#*=} ;;
 	esac
 done

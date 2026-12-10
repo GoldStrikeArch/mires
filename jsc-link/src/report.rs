@@ -114,9 +114,15 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str(", \"syntax_only\": true, \"strict_runtime_compatibility_claimed\": false, ");
     out.push_str("\"raw_javascript_policy\": \"validated-by-pinned-final-artifact-parser\", ");
     out.push_str("\"selected_post_es2018_capabilities\": [");
-    if opts.link.ecma_target == crate::opts::EcmaTarget::Latest {
+    let mut first_cap = true;
+    if opts.link.ecma_target.supports_bigint_literals() {
         json_string(&mut out, "bigint-literal");
-        out.push_str(", ");
+        first_cap = false;
+    }
+    if opts.link.ecma_target.supports_logical_assignment() {
+        if !first_cap {
+            out.push_str(", ");
+        }
         json_string(&mut out, "logical-assignment");
     }
     out.push_str("]}");
@@ -401,5 +407,61 @@ mod tests {
         let parents = HashMap::from([(middle.clone(), root), (leaf.clone(), middle)]);
 
         assert_eq!(root_chain(&leaf, &parents), ["root", "middle", "leaf"]);
+    }
+
+    #[test]
+    fn report_javascript_target_lists_exact_post_es2018_capabilities() {
+        let dir = std::env::temp_dir().join(format!("jsc_link_report_ecma_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dcx = Sink::new();
+        let table = BTreeMap::new();
+        let item_bytes = BTreeMap::new();
+        let parents = HashMap::new();
+        let dedup = crate::link_dedup::DedupSummary::default();
+
+        for (target, expected_ceiling, expected_caps) in [
+            (crate::opts::EcmaTarget::Es2018, "\"2018\"", "[]"),
+            (
+                crate::opts::EcmaTarget::Es2020,
+                "\"2020\"",
+                "[\"bigint-literal\"]",
+            ),
+            (
+                crate::opts::EcmaTarget::Latest,
+                "\"latest\"",
+                "[\"bigint-literal\", \"logical-assignment\"]",
+            ),
+        ] {
+            let mut opts = crate::opts::Opts::default();
+            opts.link.ecma_target = target;
+            let report_path = dir.join(format!("report_{}.json", target.as_str()));
+            write(&ReportInput {
+                dcx: &dcx,
+                opts: &opts,
+                path: &report_path,
+                label: "unit",
+                program_bytes: 0,
+                item_bytes: &item_bytes,
+                synthesized_bytes: 0,
+                table: &table,
+                reachable: &[],
+                parents: &parents,
+                dedup: &dedup,
+                lane: None,
+            });
+            let json = fs::read_to_string(&report_path).unwrap();
+            assert!(
+                json.contains(&format!("\"syntax_ceiling\": {expected_ceiling}")),
+                "{target:?}: {json}"
+            );
+            assert!(
+                json.contains(&format!(
+                    "\"selected_post_es2018_capabilities\": {expected_caps}"
+                )),
+                "{target:?}: {json}"
+            );
+        }
+        assert_eq!(dcx.errors(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

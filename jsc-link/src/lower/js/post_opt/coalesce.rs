@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit};
 
 use super::super::ast_util::{
-    math_member, rename_idents_local_stmts, visit_local_writes_stmts_with, FunctionSafetyScan,
-    LocalWrite, WriteScanMode,
+    math_member, rename_idents_local_stmts, visit_local_writes_stmts_with, LocalWrite,
+    WriteScanMode,
 };
 
 // =============================================================================================
@@ -90,58 +90,192 @@ struct CandidateSet {
     unused_decls: HashSet<String>,
 }
 
+/// Zero-`String`-allocation safety & usage scan restricted to candidate local names.
+struct CandSafetyScan<'a> {
+    cand_map: &'a HashMap<&'a str, usize>,
+    flags: Vec<u8>,
+    in_nested: bool,
+    has_raw: bool,
+}
+
+const FLAG_USED: u8 = 1;
+const FLAG_DISQ: u8 = 2;
+
+impl<'a> CandSafetyScan<'a> {
+    #[inline]
+    fn mark_disq(&mut self, name: &str) {
+        if let Some(&idx) = self.cand_map.get(name) {
+            self.flags[idx] |= FLAG_DISQ;
+        }
+    }
+
+    #[inline]
+    fn mark_ident(&mut self, name: &str) {
+        if let Some(&idx) = self.cand_map.get(name) {
+            self.flags[idx] |= if self.in_nested { FLAG_DISQ } else { FLAG_USED };
+        }
+    }
+}
+
+impl Visit for CandSafetyScan<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.has_raw {
+            return;
+        }
+        match stmt {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                self.mark_disq(n);
+                jsast::walk_stmt(self, stmt);
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    self.mark_disq(n);
+                }
+                jsast::walk_stmt(self, stmt);
+            }
+            Stmt::TryCatch { binding, .. } => {
+                self.mark_disq(binding);
+                jsast::walk_stmt(self, stmt);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                self.mark_disq(name);
+                for p in params {
+                    self.mark_disq(p);
+                }
+                let prev = self.in_nested;
+                self.in_nested = true;
+                self.visit_stmts(body);
+                self.in_nested = prev;
+            }
+            _ => jsast::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.has_raw {
+            return;
+        }
+        if let AssignTarget::Ident(n) = target {
+            self.mark_ident(n);
+        }
+        jsast::walk_assign_target(self, target);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if self.has_raw {
+            return;
+        }
+        match expr {
+            Expr::Raw(_) => self.has_raw = true,
+            Expr::Ident(n) => self.mark_ident(n),
+            Expr::Arrow(params, _) => {
+                for p in params {
+                    self.mark_disq(p);
+                }
+                let prev = self.in_nested;
+                self.in_nested = true;
+                jsast::walk_expr(self, expr);
+                self.in_nested = prev;
+            }
+            _ => jsast::walk_expr(self, expr),
+        }
+    }
+}
+
 fn collect_candidates(
     params: &[String],
     body: &[Stmt],
     min_prefix_uninit: usize,
     min_coalesce: usize,
 ) -> Option<CandidateSet> {
-    // 1. Collect leading top-level uninitialized `let` declarations.
-    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    // 1. Scan leading top-level `let`/`lets`/`const` declarations without cloning strings.
     let mut prefix_end = 0usize;
-    let mut decl_counts: HashMap<String, usize> = HashMap::new();
-    let mut init_decls: HashSet<String> = HashSet::new();
-    let mut candidate_order: Vec<String> = Vec::new();
+    let mut uninit_count = 0usize;
     while prefix_end < body.len() {
         match &body[prefix_end] {
-            Stmt::Let(n, init) => {
-                *decl_counts.entry(n.clone()).or_default() += 1;
-                if init.is_some() {
-                    init_decls.insert(n.clone());
-                } else {
-                    candidate_order.push(n.clone());
-                }
+            Stmt::Let(_, None) => {
+                uninit_count += 1;
+                prefix_end += 1;
+            }
+            Stmt::Let(_, Some(_)) | Stmt::Const(_, _) => {
                 prefix_end += 1;
             }
             Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    *decl_counts.entry(n.clone()).or_default() += 1;
-                    if init.is_some() {
-                        init_decls.insert(n.clone());
-                    } else {
-                        candidate_order.push(n.clone());
+                for (_, init) in decls {
+                    if init.is_none() {
+                        uninit_count += 1;
                     }
                 }
-                prefix_end += 1;
-            }
-            Stmt::Const(n, _) => {
-                *decl_counts.entry(n.clone()).or_default() += 1;
-                init_decls.insert(n.clone());
                 prefix_end += 1;
             }
             _ => break,
         }
     }
-    if candidate_order.len() < min_prefix_uninit {
+    if uninit_count < min_prefix_uninit {
+        return None;
+    }
+
+    // State per leading-declared name: `1` = single uninitialized `let`, `2` = excluded (param,
+    // initialized, or declared more than once).
+    let mut decl_state: HashMap<&str, u8> = HashMap::with_capacity(uninit_count + params.len());
+    for p in params {
+        decl_state.insert(p.as_str(), 2);
+    }
+    let mut raw_order: Vec<&str> = Vec::with_capacity(uninit_count);
+    for stmt in &body[..prefix_end] {
+        match stmt {
+            Stmt::Let(n, init) => {
+                let s = n.as_str();
+                if init.is_some() {
+                    decl_state.insert(s, 2);
+                } else if let Some(slot) = decl_state.get_mut(s) {
+                    *slot = 2;
+                } else {
+                    decl_state.insert(s, 1);
+                    raw_order.push(s);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    let s = n.as_str();
+                    if init.is_some() {
+                        decl_state.insert(s, 2);
+                    } else if let Some(slot) = decl_state.get_mut(s) {
+                        *slot = 2;
+                    } else {
+                        decl_state.insert(s, 1);
+                        raw_order.push(s);
+                    }
+                }
+            }
+            Stmt::Const(n, _) => {
+                decl_state.insert(n.as_str(), 2);
+            }
+            _ => {}
+        }
+    }
+
+    let mut pre_cands: Vec<&str> = Vec::with_capacity(raw_order.len());
+    let mut pre_map: HashMap<&str, usize> = HashMap::with_capacity(raw_order.len());
+    for name in raw_order {
+        if decl_state.get(name) == Some(&1) {
+            let idx = pre_cands.len();
+            pre_map.insert(name, idx);
+            pre_cands.push(name);
+        }
+    }
+    if pre_cands.is_empty() {
         return None;
     }
 
     // 2. Scan the entire body for disqualifiers: `Raw` JS, inner re-declarations/catch-var
     //    shadowing, or captures inside nested `Arrow` / `FunctionDecl`. Also record any mentions
     //    in the leading initializers (which execute before the main body).
-    let mut scan = FunctionSafetyScan {
+    let mut scan = CandSafetyScan {
+        cand_map: &pre_map,
+        flags: vec![0; pre_cands.len()],
         in_nested: true,
-        ..Default::default()
+        has_raw: false,
     };
     for stmt in &body[..prefix_end] {
         match stmt {
@@ -162,28 +296,43 @@ fn collect_candidates(
         return None;
     }
 
-    let mut candidates: Vec<String> = Vec::new();
-    let mut cand_idx: HashMap<String, usize> = HashMap::new();
-    let mut unused_decls: HashSet<String> = HashSet::new();
-    for name in candidate_order {
-        if param_set.contains(name.as_str())
-            || init_decls.contains(&name)
-            || decl_counts.get(&name).copied().unwrap_or(0) != 1
-            || scan.disqualified.contains(&name)
-            || scan.declared.contains(&name)
-        {
+    let mut live_count = 0usize;
+    let mut unused_count = 0usize;
+    for &f in &scan.flags {
+        if (f & FLAG_DISQ) != 0 {
             continue;
         }
-        if !scan.used_outside_nested.contains(&name) {
-            unused_decls.insert(name);
-            continue;
+        if (f & FLAG_USED) == 0 {
+            unused_count += 1;
+        } else {
+            live_count += 1;
         }
-        let idx = candidates.len();
-        cand_idx.insert(name.clone(), idx);
-        candidates.push(name);
     }
-    if unused_decls.is_empty() && (candidates.len() < min_coalesce || candidates.len() > 8192) {
+    if unused_count == 0 && (live_count < min_coalesce || live_count > 8192) {
         return None;
+    }
+
+    let need_coalesce = live_count >= min_coalesce && live_count <= 8192;
+    let mut candidates: Vec<String> =
+        Vec::with_capacity(if need_coalesce { live_count } else { 0 });
+    let mut cand_idx: HashMap<String, usize> =
+        HashMap::with_capacity(if need_coalesce { live_count } else { 0 });
+    let mut unused_decls: HashSet<String> = HashSet::with_capacity(unused_count);
+    for (i, &name) in pre_cands.iter().enumerate() {
+        let f = scan.flags[i];
+        if (f & FLAG_DISQ) != 0 {
+            continue;
+        }
+        if (f & FLAG_USED) == 0 {
+            unused_decls.insert(name.to_owned());
+            continue;
+        }
+        if need_coalesce {
+            let idx = candidates.len();
+            let owned = name.to_owned();
+            cand_idx.insert(owned.clone(), idx);
+            candidates.push(owned);
+        }
     }
     Some(CandidateSet {
         prefix_end,
@@ -205,20 +354,21 @@ impl InterferenceGraph {
     }
 
     fn add_def(&mut self, v: usize, live: &LocalBitSet, handler_live: &[LocalBitSet]) {
+        self.edges[v].union_with(live);
         for u in live.iter_ones() {
             if u != v {
-                self.edges[v].set(u);
                 self.edges[u].set(v);
             }
         }
         for h in handler_live {
+            self.edges[v].union_with(h);
             for u in h.iter_ones() {
                 if u != v {
-                    self.edges[v].set(u);
                     self.edges[u].set(v);
                 }
             }
         }
+        self.edges[v].clear(v);
     }
 
     fn degree(&self, v: usize) -> u32 {
@@ -737,21 +887,23 @@ impl Coalescer<'_> {
         let mut color_of: Vec<Option<usize>> = vec![None; n];
         let mut color_name: Vec<String> = Vec::new();
         let mut color_bucket: Vec<ValueBucket> = Vec::new();
-        let mut used_colors: Vec<usize> = Vec::new();
+        let mut used_stamp: Vec<u32> = Vec::new();
+        let mut stamp: u32 = 0;
         for v in order {
             let vb = self.buckets.map(|b| b[v]);
-            used_colors.clear();
+            stamp += 1;
             for u in self.graph.neighbors(v) {
                 if let Some(c) = color_of[u] {
-                    used_colors.push(c);
+                    used_stamp[c] = stamp;
                 }
             }
             let chosen = (0..color_name.len())
-                .find(|&c| vb.is_none_or(|b| color_bucket[c] == b) && !used_colors.contains(&c))
+                .find(|&c| vb.is_none_or(|b| color_bucket[c] == b) && used_stamp[c] != stamp)
                 .unwrap_or_else(|| {
                     let c = color_name.len();
                     color_name.push(self.candidates[v].clone());
                     color_bucket.push(vb.unwrap_or(ValueBucket::Other));
+                    used_stamp.push(0);
                     c
                 });
             color_of[v] = Some(chosen);

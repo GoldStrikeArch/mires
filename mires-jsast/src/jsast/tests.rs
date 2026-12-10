@@ -1849,7 +1849,14 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions::from_opts(&parse("js-profile=release-speed")),
         PrintOptions {
             style: Style::Compact,
-            target: EcmaTarget::Latest,
+            target: EcmaTarget::Es2020,
+        }
+    );
+    assert_eq!(
+        PrintOptions::from_opts(&parse("js-profile=release-fast")),
+        PrintOptions {
+            style: Style::Compact,
+            target: EcmaTarget::Es2020,
         }
     );
     assert_eq!(

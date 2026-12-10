@@ -6,8 +6,8 @@ use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    Func, Op, OpKind, PassResult, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
-    ThrowingOpMut, ValueId, VerifiedFunc,
+    Func, Op, OpKind, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm, ThrowingOpMut,
+    ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
@@ -216,14 +216,13 @@ pub(super) fn try_import_assert_panic_dep(
     let (Some(provider_dep), None) = (provider_matches.next(), provider_matches.next()) else {
         return false;
     };
-    let caller_matches: Vec<&JsName> = caller_summary
+    let mut caller_matches = caller_summary
         .deps
         .iter()
-        .filter(|dep| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn))
-        .collect();
-    match caller_matches.as_slice() {
-        [existing] => *existing == provider_dep,
-        [] => {
+        .filter(|dep| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn));
+    match (caller_matches.next(), caller_matches.next()) {
+        (Some(existing), None) => existing == provider_dep,
+        (None, None) => {
             let dep = provider_dep.clone();
             let deps = &mut imported
                 .summary
@@ -245,16 +244,8 @@ pub(super) fn clean_candidate(
     mut candidate: Func,
     table: &TypeTable,
     sentinel_assert_origin: Option<OriginId>,
+    dce_workspace: &mut crate::opt::dce::DceWorkspace,
 ) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
-    let has_sentinel_assert = |func: &Func| {
-        sentinel_assert_origin.is_some_and(|sentinel| {
-            func.blocks.iter().any(|block| {
-                block
-                    .all_ops()
-                    .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
-            })
-        })
-    };
     crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.promote_cell", || {
@@ -262,42 +253,22 @@ pub(super) fn clean_candidate(
         });
     }
     let dce_opts = crate::opt::dce::Options::with_policy(true, true, None);
-    let mut candidate_dce = candidate.clone();
-    let verified_dce = if crate::profile::time("clean.dce", || {
-        crate::opt::dce::run_with(&mut candidate_dce, table, &dce_opts, &mut Vec::new())
-    }) {
-        let carriers = observed_carriers(&candidate_dce);
-        crate::profile::time("clean.verify", || {
-            candidate_dce.into_verified_carriers::<PreAbi>(table, carriers)
-        })
-        .ok()
-    } else {
-        None
-    };
-    if let Some(verified) = verified_dce {
-        if has_sentinel_assert(&verified) {
-            return Err(InlineDecline::TrackCallerUnavailable);
-        }
-        if verified.cells.is_empty() {
-            return Ok(verified);
-        }
-        let (verified, ()) = verified.try_pass(
+    let _ = crate::profile::time("clean.dce", || {
+        crate::opt::dce::run_with_workspace(
+            &mut candidate,
             table,
-            observed_carriers,
-            |raw| {
-                let unboxed =
-                    crate::profile::time("clean.unbox", || partial_escape::unbox_cells(raw, table));
-                if unboxed {
-                    PassResult::Changed(())
-                } else {
-                    PassResult::Unchanged(())
-                }
-            },
-            |_| InlineDecline::CleanupInvalid,
-        )?;
-        return Ok(verified);
-    }
-    if has_sentinel_assert(&candidate) {
+            &dce_opts,
+            &mut Vec::new(),
+            dce_workspace,
+        )
+    });
+    if sentinel_assert_origin.is_some_and(|sentinel| {
+        candidate.blocks.iter().any(|block| {
+            block
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
+        })
+    }) {
         return Err(InlineDecline::TrackCallerUnavailable);
     }
     if !candidate.cells.is_empty() {

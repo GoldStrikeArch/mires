@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use mires_config::{
-    is_valid_cfg_ident, CfgSpec, DiscoverChunks, Edition, EntryRole, MinifyMode,
+    is_valid_cfg_ident, CfgSpec, DiscoverChunks, EcmaTarget, Edition, EntryRole, MinifyMode,
     Modules as OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, Sha256Hex,
 };
 
@@ -373,6 +373,7 @@ pub struct BuildCliOptions {
     pub package: Option<String>,
     pub manifest_path: Option<PathBuf>,
     pub profile: Option<ProfileSelection>,
+    pub ecma_target: Option<EcmaTarget>,
     pub debug_names: bool,
     pub format: Option<OutputFormat>,
     pub dev_esm: Option<bool>,
@@ -416,6 +417,7 @@ pub struct TestCliOptions {
     pub scope: PackageScope,
     pub manifest_path: Option<PathBuf>,
     pub profile: Option<ProfileSelection>,
+    pub ecma_target: Option<EcmaTarget>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
@@ -436,6 +438,7 @@ pub struct TestCliOptions {
 pub struct SysrootCliOptions {
     pub clean: bool,
     pub profile: Option<ProfileSelection>,
+    pub ecma_target: Option<EcmaTarget>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
@@ -494,6 +497,7 @@ pub struct CompileCliOptions {
     pub input: PathBuf,
     pub out: Option<PathBuf>,
     pub profile: Option<ProfileSelection>,
+    pub ecma_target: Option<EcmaTarget>,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
     pub shim_module: Option<String>,
@@ -524,6 +528,7 @@ pub struct LinkCliOptions {
     pub runtime: Option<RuntimeMode>,
     pub shim_module: Option<String>,
     pub profile: Option<ProfileSelection>,
+    pub ecma_target: Option<EcmaTarget>,
     pub opt: Option<bool>,
     pub minify: Option<MinifyMode>,
     pub dts: Option<bool>,
@@ -701,6 +706,7 @@ struct CommonBuildFlags<'a> {
     package: Option<&'a mut Option<String>>,
     manifest_path: Option<&'a mut Option<PathBuf>>,
     profile: Option<&'a mut Option<ProfileSelection>>,
+    ecma_target: Option<&'a mut Option<EcmaTarget>>,
     debug_names: Option<&'a mut bool>,
     format: Option<&'a mut Option<OutputFormat>>,
     runtime: Option<&'a mut Option<RuntimeMode>>,
@@ -758,6 +764,17 @@ impl CommonBuildFlags<'_> {
                     "`dev`, `release`, `release-fast`, `release-speed`, or `release-size`",
                 )?;
                 ProfileSelection::merge_profile(slot, parsed);
+            }
+            "--ecma-target" => {
+                let Some(slot) = self.ecma_target else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
+                    flag,
+                    inline_value,
+                    EcmaTarget::parse,
+                    "`2018`, `2020`, or `latest`",
+                )?);
             }
             "--debug-names" => {
                 let Some(slot) = self.debug_names else {
@@ -928,6 +945,7 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             package: Some(&mut opts.package),
             manifest_path: Some(&mut opts.manifest_path),
             profile: Some(&mut opts.profile),
+            ecma_target: Some(&mut opts.ecma_target),
             debug_names: Some(&mut opts.debug_names),
             format: Some(&mut opts.format),
             runtime: Some(&mut opts.runtime),
@@ -1036,6 +1054,7 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
         let (flag, inline_value) = split_flag(arg);
         if (CommonBuildFlags {
             profile: Some(&mut opts.profile),
+            ecma_target: Some(&mut opts.ecma_target),
             debug_names: Some(&mut opts.debug_names),
             format: Some(&mut opts.format),
             runtime: Some(&mut opts.runtime),
@@ -1123,6 +1142,7 @@ fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
             runtime: Some(&mut opts.runtime),
             shim_module: Some(&mut opts.shim_module),
             profile: Some(&mut opts.profile),
+            ecma_target: Some(&mut opts.ecma_target),
             dts: Some(&mut opts.dts),
             source_map: Some(&mut opts.source_map),
             mires_root: Some(&mut opts.mires_root),
@@ -1206,6 +1226,7 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
             package: Some(&mut package),
             manifest_path: Some(&mut opts.manifest_path),
             profile: Some(&mut opts.profile),
+            ecma_target: Some(&mut opts.ecma_target),
             panic: Some(&mut opts.panic),
             panic_fmt: Some(&mut opts.panic_fmt),
             mires_root: Some(&mut opts.mires_root),
@@ -1745,6 +1766,7 @@ Options:
       --bin <NAME>            Test only the named binary target (repeatable)
       --release               Compile tests with release optimizations (release-speed)
       --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
+      --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default by profile)
       --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
@@ -1776,6 +1798,7 @@ Options:
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
       --release               Enable release defaults (release-speed: `--opt on --minify on`)
       --profile <PROFILE>     Profile defaults: dev|release|release-fast|release-speed|release-size
+      --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (overrides profile default)
       --opt <on|off>          Whole-program optimizer mode (overrides profile default)
       --minify <on|locals|off>
                               JavaScript minification level (overrides profile default)
@@ -1798,6 +1821,7 @@ Options:
   -o, --out <PATH>            Output JS path (default: <stem>.mjs for esm, <stem>.js for script)
       --release               Build with release optimizations (default profile: release-speed)
       --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
+      --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default by profile)
       --format <FORMAT>       Output module format: esm|script (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
@@ -1829,6 +1853,7 @@ Options:
       --manifest-path <PATH>  Path to Cargo.toml
       --release               Build with release optimizations (default profile: release-speed)
       --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
+      --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default: 2020 in release-speed/fast, 2018 in release-size, latest in dev)
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --format <FORMAT>       Output module format: esm|script (default: esm)
       --dev-esm / --no-dev-esm
@@ -2759,5 +2784,76 @@ mod tests {
 
         assert!(parse_args(["cargo-mires", "build", "--dev-esm=true"]).is_err());
         assert!(parse_args(["cargo-mires", "watch", "--no-dev-esm=false"]).is_err());
+    }
+
+    #[test]
+    fn parses_ecma_target_flag_across_subcommands() {
+        let Command::Build(b) =
+            parse_args(["cargo-mires", "build", "--ecma-target", "2020"]).unwrap()
+        else {
+            panic!("expected Build");
+        };
+        assert_eq!(b.ecma_target, Some(EcmaTarget::Es2020));
+
+        let Command::Watch(w) = parse_args(["cargo-mires", "watch", "--ecma-target=2018"]).unwrap()
+        else {
+            panic!("expected Watch");
+        };
+        assert_eq!(w.ecma_target, Some(EcmaTarget::Es2018));
+
+        let Command::Compile(c) =
+            parse_args(["cargo-mires", "compile", "a.rs", "--ecma-target=latest"]).unwrap()
+        else {
+            panic!("expected Compile");
+        };
+        assert_eq!(c.ecma_target, Some(EcmaTarget::Latest));
+
+        let Command::Link(l) = parse_args([
+            "cargo-mires",
+            "link",
+            "-o",
+            "out.mjs",
+            "--ecma-target",
+            "es2020",
+        ])
+        .unwrap() else {
+            panic!("expected Link");
+        };
+        assert_eq!(l.ecma_target, Some(EcmaTarget::Es2020));
+
+        let Command::Test(t) = parse_args(["cargo-mires", "test", "--ecma-target=2018"]).unwrap()
+        else {
+            panic!("expected Test");
+        };
+        assert_eq!(t.ecma_target, Some(EcmaTarget::Es2018));
+
+        assert!(parse_args(["cargo-mires", "build", "--ecma-target", "2021"]).is_err());
+        assert!(parse_args(["cargo-mires", "compile", "a.rs", "--ecma-target=2021"]).is_err());
+        assert!(
+            parse_args(["cargo-mires", "link", "-o", "a.mjs", "--ecma-target", "bad"]).is_err()
+        );
+        assert!(parse_args(["cargo-mires", "test", "--ecma-target", ""]).is_err());
+        assert!(parse_args(["cargo-mires", "sysroot", "--ecma-target", "2020"]).is_err());
+
+        assert_eq!(
+            serde_json::to_string(&EcmaTarget::Es2018).unwrap(),
+            "\"2018\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EcmaTarget::Es2020).unwrap(),
+            "\"2020\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EcmaTarget::Latest).unwrap(),
+            "\"latest\""
+        );
+        assert_eq!(
+            serde_json::from_str::<EcmaTarget>("\"2020\"").unwrap(),
+            EcmaTarget::Es2020
+        );
+        assert_eq!(
+            serde_json::from_str::<EcmaTarget>("\"es2020\"").unwrap(),
+            EcmaTarget::Es2020
+        );
     }
 }

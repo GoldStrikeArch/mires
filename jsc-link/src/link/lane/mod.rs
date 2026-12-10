@@ -38,12 +38,13 @@
 //! flat direct-call plan), `repr`, and `plan_retries`.
 
 mod driver;
-mod fat_region;
+pub(crate) mod fat_region;
 mod o_group;
 mod report;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use driver::fold_unused_custom_panic_hook_in_funcs_for;
 pub(crate) use driver::refs_of;
 #[cfg(test)]
 pub(crate) use driver::run;

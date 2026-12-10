@@ -23,7 +23,7 @@ use crate::plan::pod_flat::PodFlatPlan;
 
 use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, RawAllocReach, ZstKey};
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct BoxedSet {
     pub(super) boxed_defs: BTreeSet<DefinitionId>,
     pub(super) boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
@@ -39,9 +39,21 @@ impl BoxedSet {
             || !self.boxed_non_adt_keys.is_empty()
     }
 
-    fn merge(&mut self, other: BoxedSet) {
+    pub(super) fn is_empty(&self) -> bool {
+        !self.any_boxed()
+    }
+
+    pub(super) fn merge(&mut self, other: BoxedSet) {
         self.boxed_defs.extend(other.boxed_defs);
         self.boxed_non_adt_keys.extend(other.boxed_non_adt_keys);
+        self.all_non_adt_boxed |= other.all_non_adt_boxed;
+        self.all_adts_boxed |= other.all_adts_boxed;
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &BoxedSet) {
+        self.boxed_defs.extend(other.boxed_defs.iter().copied());
+        self.boxed_non_adt_keys
+            .extend(other.boxed_non_adt_keys.iter().cloned());
         self.all_non_adt_boxed |= other.all_non_adt_boxed;
         self.all_adts_boxed |= other.all_adts_boxed;
     }
@@ -629,7 +641,7 @@ pub(super) fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
 /// pointer to `F` (`__rt.addr`, `ptr_eq`, `offset_from`, etc.), `_addr_resolve` resolves `c` via
 /// `__rt._boxes`, so `C` must retain `_boxes` tracking (`nv_box_track_slot` / `_put`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FieldSlotKey {
+pub(super) enum FieldSlotKey {
     Int(IntWidth, bool),
     Float(FloatWidth),
     Bool,
@@ -965,6 +977,48 @@ pub(super) struct SafeFieldRefParams {
     no_raw_may_ret: BTreeMap<JsName, u64>,
 }
 
+impl SafeFieldRefParams {
+    pub(super) fn dep_satisfied(&self, dep: &FieldRefCallDep) -> bool {
+        if dep.arg_idx >= 64 {
+            return false;
+        }
+        let bit = 1u64 << dep.arg_idx;
+        let map = if dep.needs_no_ret {
+            &self.no_raw_no_ret
+        } else {
+            &self.no_raw_may_ret
+        };
+        (map.get(dep.callee.as_str()).copied().unwrap_or(0) & bit) != 0
+    }
+}
+
+/// One cross-function direct-call requirement for proving a direct field-slot reference never
+/// reaches a raw cast or escape.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct FieldRefCallDep {
+    pub(super) callee: JsName,
+    pub(super) arg_idx: u8,
+    pub(super) needs_no_ret: bool,
+}
+
+/// Partition-serializable summary for one `&F` / `&mut F` parameter (`param_idx < 64`) that passed
+/// all local non-call safety checks and depends only on direct `Ordinary` callees.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FieldRefParamSummary {
+    pub(super) param_idx: u8,
+    pub(super) deps_may_ret: Vec<FieldRefCallDep>,
+    pub(super) deps_no_ret: Option<Vec<FieldRefCallDep>>,
+}
+
+/// Deferred `OpKind::BorrowView` container entry that stayed locally safe and depends only on
+/// global [`SafeFieldRefParams`] convergence across partitions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingFieldSlotBorrow {
+    pub(super) key: FieldSlotKey,
+    pub(super) containers: BoxedSet,
+    pub(super) deps: Vec<FieldRefCallDep>,
+}
+
 #[derive(Clone, Copy)]
 enum FieldRefUse<'a> {
     Op(&'a Op),
@@ -1156,17 +1210,21 @@ fn raw_field_ptr_only_in_place_swap(
     swap_uses > 0
 }
 
-/// Returns `true` iff `seed` (a reference to a direct non-ZST field slot `{ $b: c, $o: "f" }`) is
-/// proven NEVER to reach a ref-to-raw cast, pointer-identity/ordering check, escape into an
-/// aggregate/heap/address-taken cell, or an unsafe/unknown/indirect/virtual/foreign/host callee.
-///
-/// Fails closed on every unrecognized operation, non-`Ordinary` call semantic, or unanalyzed callee.
-fn field_ref_stays_safe(
+enum FieldRefMode<'a> {
+    Check(Option<&'a SafeFieldRefParams>),
+    Collect(&'a mut BTreeSet<FieldRefCallDep>),
+}
+
+/// Shared intra-function worklist verifying that `seed` (a reference to a direct non-ZST field
+/// slot `{ $b: c, $o: "f" }`) never reaches a ref-to-raw cast, pointer-identity/ordering check,
+/// or unsafe escape, either checking direct `Ordinary` calls against `safe_params` or collecting
+/// cross-function call dependencies.
+fn check_or_collect_field_ref_safety(
     uses: &FnRefUses<'_>,
     table: &TypeTable,
     interns: &Interns,
     seed: ValueId,
-    safe_params: Option<&SafeFieldRefParams>,
+    mut mode: FieldRefMode<'_>,
     allow_return: bool,
 ) -> bool {
     let mut seen_vals: HashSet<ValueId> = HashSet::new();
@@ -1283,36 +1341,65 @@ fn field_ref_stays_safe(
                         args,
                         ..
                     } => {
-                        let Some(params) = safe_params else {
-                            return false;
-                        };
                         let Some(callee_str) = interns.str(*link_name) else {
                             return false;
                         };
-                        let no_ret_mask =
-                            params.no_raw_no_ret.get(callee_str).copied().unwrap_or(0);
-                        let may_ret_mask =
-                            params.no_raw_may_ret.get(callee_str).copied().unwrap_or(0);
-                        let mut flows_to_ret = false;
-                        for (arg_idx, arg) in args.iter().enumerate() {
-                            if *arg != v {
-                                continue;
+                        match &mut mode {
+                            FieldRefMode::Check(safe_params) => {
+                                let Some(params) = *safe_params else {
+                                    return false;
+                                };
+                                let no_ret_mask =
+                                    params.no_raw_no_ret.get(callee_str).copied().unwrap_or(0);
+                                let may_ret_mask =
+                                    params.no_raw_may_ret.get(callee_str).copied().unwrap_or(0);
+                                let mut flows_to_ret = false;
+                                for (arg_idx, arg) in args.iter().enumerate() {
+                                    if *arg != v {
+                                        continue;
+                                    }
+                                    if arg_idx >= 64 {
+                                        return false;
+                                    }
+                                    let bit = 1u64 << arg_idx;
+                                    if (no_ret_mask & bit) != 0 {
+                                        // Callee neither casts to raw nor escapes nor returns the param.
+                                    } else if (may_ret_mask & bit) != 0 {
+                                        flows_to_ret = true;
+                                    } else {
+                                        return false;
+                                    }
+                                }
+                                if flows_to_ret {
+                                    if let Some(r) = op.result {
+                                        queue.push(r);
+                                    }
+                                }
                             }
-                            if arg_idx >= 64 {
-                                return false;
-                            }
-                            let bit = 1u64 << arg_idx;
-                            if (no_ret_mask & bit) != 0 {
-                                // Callee neither casts to raw nor escapes nor returns the param.
-                            } else if (may_ret_mask & bit) != 0 {
-                                flows_to_ret = true;
-                            } else {
-                                return false;
-                            }
-                        }
-                        if flows_to_ret {
-                            if let Some(r) = op.result {
-                                queue.push(r);
+                            FieldRefMode::Collect(deps) => {
+                                let result_locally_safe = op.result.is_none_or(|r| {
+                                    field_ref_stays_safe(
+                                        uses,
+                                        table,
+                                        interns,
+                                        r,
+                                        None,
+                                        allow_return,
+                                    )
+                                });
+                                for (arg_idx, arg) in args.iter().enumerate() {
+                                    if *arg != v {
+                                        continue;
+                                    }
+                                    if arg_idx >= 64 {
+                                        return false;
+                                    }
+                                    deps.insert(FieldRefCallDep {
+                                        callee: JsName::new(callee_str.to_owned()),
+                                        arg_idx: arg_idx as u8,
+                                        needs_no_ret: !result_locally_safe,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1322,6 +1409,214 @@ fn field_ref_stays_safe(
         }
     }
     true
+}
+
+/// Returns `true` iff `seed` (a reference to a direct non-ZST field slot `{ $b: c, $o: "f" }`) is
+/// proven NEVER to reach a ref-to-raw cast, pointer-identity/ordering check, escape into an
+/// aggregate/heap/address-taken cell, or an unsafe/unknown/indirect/virtual/foreign/host callee.
+///
+/// Fails closed on every unrecognized operation, non-`Ordinary` call semantic, or unanalyzed callee.
+fn field_ref_stays_safe(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    safe_params: Option<&SafeFieldRefParams>,
+    allow_return: bool,
+) -> bool {
+    check_or_collect_field_ref_safety(
+        uses,
+        table,
+        interns,
+        seed,
+        FieldRefMode::Check(safe_params),
+        allow_return,
+    )
+}
+
+fn canonicalize_field_ref_deps(deps: BTreeSet<FieldRefCallDep>) -> Vec<FieldRefCallDep> {
+    let mut out: Vec<FieldRefCallDep> = Vec::with_capacity(deps.len());
+    for dep in deps {
+        if !dep.needs_no_ret
+            && out.last().is_some_and(|prev| {
+                prev.callee == dep.callee && prev.arg_idx == dep.arg_idx && prev.needs_no_ret
+            })
+        {
+            continue;
+        }
+        if dep.needs_no_ret {
+            if let Some(prev) = out.last_mut() {
+                if prev.callee == dep.callee && prev.arg_idx == dep.arg_idx {
+                    prev.needs_no_ret = true;
+                    continue;
+                }
+            }
+        }
+        out.push(dep);
+    }
+    out
+}
+
+fn extract_field_ref_deps(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    allow_return: bool,
+) -> Option<Vec<FieldRefCallDep>> {
+    let mut deps = BTreeSet::new();
+    check_or_collect_field_ref_safety(
+        uses,
+        table,
+        interns,
+        seed,
+        FieldRefMode::Collect(&mut deps),
+        allow_return,
+    )
+    .then(|| canonicalize_field_ref_deps(deps))
+}
+
+/// Extracts partition-serializable [`FieldRefParamSummary`] entries for a single JIR function,
+/// matching [`compute_safe_field_ref_params`] eligibility and parameter rules.
+pub(super) fn extract_func_field_ref_param_summaries(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+) -> Vec<FieldRefParamSummary> {
+    if item.kind != ItemKind::Fn {
+        return Vec::new();
+    }
+    if matches!(
+        item.jir.body().and_then(|b| b.semantic()),
+        Some(BodySemantic::Standard(_))
+    ) {
+        return Vec::new();
+    }
+    let table = &interns.types;
+    let mut candidate_params: Vec<usize> = Vec::new();
+    for (i, &param) in func.params().iter().take(64).enumerate() {
+        if func
+            .ty(param)
+            .is_some_and(|ty| is_direct_field_ref_ty(table, ty))
+        {
+            candidate_params.push(i);
+        }
+    }
+    if candidate_params.is_empty() {
+        return Vec::new();
+    }
+    let uses = FnRefUses::build(func);
+    let mut out = Vec::new();
+    for i in candidate_params {
+        let param = func.params()[i];
+        let Some(deps_may_ret) = extract_field_ref_deps(&uses, table, interns, param, true) else {
+            continue;
+        };
+        let deps_no_ret = extract_field_ref_deps(&uses, table, interns, param, false);
+        out.push(FieldRefParamSummary {
+            param_idx: i as u8,
+            deps_may_ret,
+            deps_no_ret,
+        });
+    }
+    out
+}
+
+/// Runs the monotone greatest fixpoint over partition-collected [`FieldRefParamSummary`] tables,
+/// producing the whole-program [`SafeFieldRefParams`] map.
+pub(super) fn solve_safe_field_ref_params_from_summaries<'a>(
+    items: impl IntoIterator<Item = (&'a JsName, &'a [FieldRefParamSummary])>,
+) -> SafeFieldRefParams {
+    let mut fns: Vec<(&'a JsName, &'a [FieldRefParamSummary])> = Vec::new();
+    let mut summary = SafeFieldRefParams::default();
+    for (name, params) in items {
+        if params.is_empty() {
+            continue;
+        }
+        let mut init_may_ret = 0u64;
+        let mut init_no_ret = 0u64;
+        for p in params {
+            if p.param_idx >= 64 {
+                continue;
+            }
+            let bit = 1u64 << p.param_idx;
+            init_may_ret |= bit;
+            if p.deps_no_ret.is_some() {
+                init_no_ret |= bit;
+            }
+        }
+        if init_may_ret != 0 {
+            summary.no_raw_may_ret.insert(name.clone(), init_may_ret);
+        }
+        if init_no_ret != 0 {
+            summary.no_raw_no_ret.insert(name.clone(), init_no_ret);
+        }
+        fns.push((name, params));
+    }
+    if fns.is_empty() {
+        return summary;
+    }
+
+    loop {
+        let mut changed = false;
+        for &(name, params) in &fns {
+            let cur_may = summary.no_raw_may_ret.get(name).copied().unwrap_or(0);
+            let cur_no = summary.no_raw_no_ret.get(name).copied().unwrap_or(0);
+            if cur_may == 0 && cur_no == 0 {
+                continue;
+            }
+            let mut next_may = cur_may;
+            let mut next_no = cur_no;
+            for p in params {
+                if p.param_idx >= 64 {
+                    continue;
+                }
+                let bit = 1u64 << p.param_idx;
+                if (cur_may & bit) != 0 && !p.deps_may_ret.iter().all(|d| summary.dep_satisfied(d))
+                {
+                    next_may &= !bit;
+                    next_no &= !bit;
+                } else if (cur_no & bit) != 0
+                    && !p
+                        .deps_no_ret
+                        .as_ref()
+                        .is_some_and(|deps| deps.iter().all(|d| summary.dep_satisfied(d)))
+                {
+                    next_no &= !bit;
+                }
+            }
+            if next_may != cur_may || next_no != cur_no {
+                summary.no_raw_may_ret.insert(name.clone(), next_may);
+                summary.no_raw_no_ret.insert(name.clone(), next_no);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    summary.no_raw_no_ret.retain(|_, mask| *mask != 0);
+    summary.no_raw_may_ret.retain(|_, mask| *mask != 0);
+    summary
+}
+
+/// Applies deferred [`PendingFieldSlotBorrow`] entries against the converged whole-program
+/// [`SafeFieldRefParams`], recording containers into `acc.field_slot_containers` whenever any
+/// callee dependency fails.
+pub(super) fn apply_pending_field_slot_borrows(
+    pending: &[PendingFieldSlotBorrow],
+    safe_params: &SafeFieldRefParams,
+    acc: &mut BoxScanAcc,
+) {
+    for borrow in pending {
+        if !borrow.deps.iter().all(|d| safe_params.dep_satisfied(d)) {
+            acc.field_slot_containers
+                .entry(borrow.key)
+                .or_default()
+                .merge_ref(&borrow.containers);
+        }
+    }
 }
 
 /// Computes the whole-program inter-procedural [`SafeFieldRefParams`] summary across all reachable
@@ -1448,25 +1743,25 @@ pub(super) fn compute_safe_field_ref_params(
     summary
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct BoxScanAcc {
     pub(super) boxed: BoxedSet,
-    copy_one_boxed: BoxedSet,
-    tail_adts: BoxedSet,
-    dyn_unsized: BoxedSet,
-    dyn_unsized_zsts: TrackedSet<ZstKey>,
-    any_dyn_unref: bool,
-    zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
-    zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
-    observed_zst_ptrs: BTreeSet<ZstKey>,
-    zst_field_containers: BTreeMap<ZstKey, BoxedSet>,
-    ref_to_raw_zst_ptrs: BTreeSet<ZstKey>,
-    field_slot_containers: BTreeMap<FieldSlotKey, BoxedSet>,
-    slot_ptr_edges: BTreeSet<(FieldSlotKey, FieldSlotKey)>,
-    slot_to_zst_edges: BTreeSet<(FieldSlotKey, ZstKey)>,
-    observed_slot_ptrs: BTreeSet<FieldSlotKey>,
-    ref_to_raw_slot_ptrs: BTreeSet<FieldSlotKey>,
-    needs_weakmap_box: BTreeSet<DefinitionId>,
+    pub(super) copy_one_boxed: BoxedSet,
+    pub(super) tail_adts: BoxedSet,
+    pub(super) dyn_unsized: BoxedSet,
+    pub(super) dyn_unsized_zsts: TrackedSet<ZstKey>,
+    pub(super) any_dyn_unref: bool,
+    pub(super) zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
+    pub(super) zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
+    pub(super) observed_zst_ptrs: BTreeSet<ZstKey>,
+    pub(super) zst_field_containers: BTreeMap<ZstKey, BoxedSet>,
+    pub(super) ref_to_raw_zst_ptrs: BTreeSet<ZstKey>,
+    pub(super) field_slot_containers: BTreeMap<FieldSlotKey, BoxedSet>,
+    pub(super) slot_ptr_edges: BTreeSet<(FieldSlotKey, FieldSlotKey)>,
+    pub(super) slot_to_zst_edges: BTreeSet<(FieldSlotKey, ZstKey)>,
+    pub(super) observed_slot_ptrs: BTreeSet<FieldSlotKey>,
+    pub(super) ref_to_raw_slot_ptrs: BTreeSet<FieldSlotKey>,
+    pub(super) needs_weakmap_box: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected: BoxedSet,
 }
 
@@ -1478,9 +1773,72 @@ pub(super) struct BoxFinalizeCtx {
 }
 
 impl BoxScanAcc {
+    pub(super) fn is_empty(&self) -> bool {
+        self.boxed.is_empty()
+            && self.copy_one_boxed.is_empty()
+            && self.tail_adts.is_empty()
+            && self.dyn_unsized.is_empty()
+            && matches!(&self.dyn_unsized_zsts, TrackedSet::Specific(s) if s.is_empty())
+            && !self.any_dyn_unref
+            && self.zst_erased_refs.is_empty()
+            && self.zst_ptr_edges.is_empty()
+            && self.observed_zst_ptrs.is_empty()
+            && self.zst_field_containers.is_empty()
+            && self.ref_to_raw_zst_ptrs.is_empty()
+            && self.field_slot_containers.is_empty()
+            && self.slot_ptr_edges.is_empty()
+            && self.slot_to_zst_edges.is_empty()
+            && self.observed_slot_ptrs.is_empty()
+            && self.ref_to_raw_slot_ptrs.is_empty()
+            && self.needs_weakmap_box.is_empty()
+            && self.raw_field_projected.is_empty()
+    }
+
     pub(super) fn mark_all_boxed(&mut self) {
         self.boxed.all_adts_boxed = true;
         self.boxed.all_non_adt_boxed = true;
+    }
+
+    pub(super) fn merge_ref(&mut self, other: &BoxScanAcc) {
+        self.boxed.merge_ref(&other.boxed);
+        self.copy_one_boxed.merge_ref(&other.copy_one_boxed);
+        self.tail_adts.merge_ref(&other.tail_adts);
+        self.dyn_unsized.merge_ref(&other.dyn_unsized);
+        self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts.clone());
+        self.any_dyn_unref |= other.any_dyn_unref;
+        for (key, set) in &other.zst_erased_refs {
+            self.zst_erased_refs.entry(*key).or_default().merge_ref(set);
+        }
+        self.zst_ptr_edges
+            .extend(other.zst_ptr_edges.iter().copied());
+        self.observed_zst_ptrs
+            .extend(other.observed_zst_ptrs.iter().copied());
+        for (key, set) in &other.zst_field_containers {
+            self.zst_field_containers
+                .entry(*key)
+                .or_default()
+                .merge_ref(set);
+        }
+        self.ref_to_raw_zst_ptrs
+            .extend(other.ref_to_raw_zst_ptrs.iter().copied());
+        for (key, set) in &other.field_slot_containers {
+            self.field_slot_containers
+                .entry(*key)
+                .or_default()
+                .merge_ref(set);
+        }
+        self.slot_ptr_edges
+            .extend(other.slot_ptr_edges.iter().copied());
+        self.slot_to_zst_edges
+            .extend(other.slot_to_zst_edges.iter().copied());
+        self.observed_slot_ptrs
+            .extend(other.observed_slot_ptrs.iter().copied());
+        self.ref_to_raw_slot_ptrs
+            .extend(other.ref_to_raw_slot_ptrs.iter().copied());
+        self.needs_weakmap_box
+            .extend(other.needs_weakmap_box.iter().copied());
+        self.raw_field_projected
+            .merge_ref(&other.raw_field_projected);
     }
 
     pub(super) fn merge(&mut self, other: BoxScanAcc) {
@@ -1966,8 +2324,12 @@ pub(super) fn scan_func_for_boxes(
     scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, None, None, acc);
 }
 
+enum FieldRefSafetyMode<'a> {
+    Resolved(Option<&'a SafeFieldRefParams>),
+    CollectPending(&'a mut Vec<PendingFieldSlotBorrow>),
+}
+
 #[expect(
-    clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "single-pass scan tracking boxed sets, ZST erasures, WeakMap observers, and PodFlat exclusions"
 )]
@@ -1978,6 +2340,59 @@ pub(super) fn scan_func_for_boxes_with_tails(
     is_drop_glue: bool,
     tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
     safe_field_ref_params: Option<&SafeFieldRefParams>,
+    pod_flat: Option<&PodFlatPlan>,
+    acc: &mut BoxScanAcc,
+) {
+    scan_func_for_boxes_inner(
+        func,
+        table,
+        interns,
+        is_drop_glue,
+        tail_ptrs,
+        FieldRefSafetyMode::Resolved(safe_field_ref_params),
+        pod_flat,
+        acc,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "partition box scan collects per-function BoxScanAcc plus deferred cross-partition BorrowView deps"
+)]
+pub(super) fn scan_func_for_boxes_partition(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    is_drop_glue: bool,
+    tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
+    pod_flat: Option<&PodFlatPlan>,
+    acc: &mut BoxScanAcc,
+    pending_borrows: &mut Vec<PendingFieldSlotBorrow>,
+) {
+    scan_func_for_boxes_inner(
+        func,
+        table,
+        interns,
+        is_drop_glue,
+        tail_ptrs,
+        FieldRefSafetyMode::CollectPending(pending_borrows),
+        pod_flat,
+        acc,
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "single-pass scan tracking boxed sets, ZST erasures, WeakMap observers, and PodFlat exclusions"
+)]
+fn scan_func_for_boxes_inner(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    is_drop_glue: bool,
+    tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
+    mut field_ref_mode: FieldRefSafetyMode<'_>,
     pod_flat: Option<&PodFlatPlan>,
     acc: &mut BoxScanAcc,
 ) {
@@ -2405,21 +2820,54 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 field_slot_containers_of(func, table, root, path)
                             {
                                 let uses = ref_uses.get_or_insert_with(|| FnRefUses::build(func));
-                                if !field_ref_stays_safe(
-                                    uses,
-                                    table,
-                                    interns,
-                                    res,
-                                    safe_field_ref_params,
-                                    false,
-                                ) {
-                                    insert_field_slot_containers(
-                                        table,
-                                        pod_flat,
-                                        fkey,
-                                        containers,
-                                        &mut acc.field_slot_containers,
-                                    );
+                                match &mut field_ref_mode {
+                                    FieldRefSafetyMode::Resolved(safe_field_ref_params) => {
+                                        if !field_ref_stays_safe(
+                                            uses,
+                                            table,
+                                            interns,
+                                            res,
+                                            *safe_field_ref_params,
+                                            false,
+                                        ) {
+                                            insert_field_slot_containers(
+                                                table,
+                                                pod_flat,
+                                                fkey,
+                                                containers,
+                                                &mut acc.field_slot_containers,
+                                            );
+                                        }
+                                    }
+                                    FieldRefSafetyMode::CollectPending(pending) => {
+                                        match extract_field_ref_deps(
+                                            uses, table, interns, res, false,
+                                        ) {
+                                            None => {
+                                                insert_field_slot_containers(
+                                                    table,
+                                                    pod_flat,
+                                                    fkey,
+                                                    containers,
+                                                    &mut acc.field_slot_containers,
+                                                );
+                                            }
+                                            Some(deps) if deps.is_empty() => {}
+                                            Some(deps) => {
+                                                let mut boxed_containers = BoxedSet::default();
+                                                for c in containers {
+                                                    boxed_containers.record(table, pod_flat, c);
+                                                }
+                                                if !boxed_containers.is_empty() {
+                                                    pending.push(PendingFieldSlotBorrow {
+                                                        key: fkey,
+                                                        containers: boxed_containers,
+                                                        deps,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

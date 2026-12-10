@@ -6,21 +6,21 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use rcgjs_object::index_vec::Idx;
-use rcgjs_object::jir::interns::FullInternsCheckpoint;
+use rcgjs_object::jir::interns::{FullInternsCheckpoint, InternsCheckpoint};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
 use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
 use crate::jir::repr::{
-    Func, OpKind, OpMut, PreAbi, Proj, RCallee, RTerm, ThrowingOpMut, VerifiedFunc,
+    Func, OpKind, OpMut, PreAbi, Proj, RAssertMessage, RCallee, RTerm, ThrowingOpMut, VerifiedFunc,
 };
 use crate::jir::semantic::{
     ConstTree, DirectItemRef, DropGlue, GlobalReference, HostPayload, StaticStep,
 };
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{
-    AdtKind, ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldKey,
-    SigAbi, SigDescriptor, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable,
-    VariantDescriptor,
+    AdtKind, CoroutineDesc, ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldDescriptor,
+    FieldKey, JsFacts, SigAbi, SigDescriptor, SpecializedEnumRepr, TypeDescriptor, TypeId,
+    TypeKind, TypeTable, VariantDescriptor,
 };
 use rcgjs_object::object::Header;
 
@@ -583,6 +583,74 @@ pub(crate) struct PreImportedCallee {
     pub origins: Option<OriginTable>,
 }
 
+const ORIGIN_TEMPLATE_OOB: OriginId = OriginId(u32::MAX - 1);
+const ORIGIN_TEMPLATE_MAX: OriginId = OriginId(u32::MAX);
+
+/// Pre-imported, origin-compacted callee body cached across multiple call sites of the same
+/// caller so repeated splices (and speed-mode bisection retries) instantiate in
+/// `O(|body| + |live_origins|)` without repeating `Interns` remapping or type verification.
+pub(super) struct PreparedCalleeTemplate {
+    pub(super) body: Func,
+    live_origins: Option<Vec<Origin>>,
+    pub(super) assert_msgs: Vec<RAssertMessage>,
+    pub(super) cross_universe: bool,
+}
+
+impl PreparedCalleeTemplate {
+    pub(super) fn instantiate(
+        &self,
+        caller: &mut WorkMeta<'_>,
+        call: OriginId,
+    ) -> Res<(Func, bool)> {
+        let mut body = self.body.clone();
+        match (caller.origins.as_mut(), self.live_origins.as_deref()) {
+            (Some(caller_ref), Some(tpl_origins)) => {
+                let caller_orig_len = caller_ref.origins.len();
+                let live_count = tpl_origins.len();
+                if caller_orig_len.saturating_add(live_count) > 65536 {
+                    return Err(InlineDecline::OriginBudget);
+                }
+                if live_count == 0 {
+                    remap_template_body_origins(&mut body, 0, caller_orig_len, call)?;
+                } else {
+                    let merged = caller_ref.make_mut();
+                    merged.origins.reserve(live_count);
+                    let res: Res<()> = (|| {
+                        for origin in tpl_origins {
+                            let mut cloned = origin.clone();
+                            for id in &mut cloned.inline_stack {
+                                *id = resolve_template_origin(
+                                    *id,
+                                    live_count,
+                                    caller_orig_len,
+                                    call,
+                                )?;
+                            }
+                            if (call.0 as usize) < caller_orig_len {
+                                cloned.inline_stack.push(call);
+                            }
+                            merged.origins.push(cloned);
+                        }
+                        remap_template_body_origins(&mut body, live_count, caller_orig_len, call)
+                    })();
+                    if res.is_err() {
+                        merged.origins.truncate(caller_orig_len);
+                    }
+                    res?;
+                }
+            }
+            (None, None) => {
+                set_body_origin_id(&mut body, call);
+            }
+            _ => return Err(InlineDecline::OriginUnavailable),
+        }
+        if self.cross_universe {
+            caller.interns = Cow::Borrowed(caller.universe);
+        }
+        Ok((body, self.cross_universe))
+    }
+}
+
 /// Reusable per-worker traversal buffers for [`SameUnivGraph::Dense`].
 #[derive(Default)]
 pub(super) struct DenseScratch {
@@ -848,9 +916,9 @@ impl SameUnivGraphCache {
 /// Per-caller import backend used by parallel DAG and wave workers.
 ///
 /// Checks out a scratch copy of `caller_base` from [`UniverseScratchPool`] lazily only on the
-/// first cross-universe or non-empty-delta import, uses O(delta) same-base fast paths when a
-/// caller reads a modified same-universe callee via [`InternsView::Delta`], and keys caches only
-/// on immutable original [`UniverseKey`]s.
+/// first actual miss (missing string/bytes/fact/sig/type/schema), uses O(delta) same-base fast
+/// paths when a caller reads a modified same-universe callee via [`InternsView::Delta`], and keys
+/// caches only on immutable original [`UniverseKey`]s.
 pub(super) struct ScratchBackend<'a, 'w, 'p> {
     pub(super) scratch_pool: &'a UniverseScratchPool,
     pub(super) graph_cache: &'a SameUnivGraphCache,
@@ -860,6 +928,13 @@ pub(super) struct ScratchBackend<'a, 'w, 'p> {
     pub(super) universe_overrides: &'a BTreeMap<UniverseKey, &'w Interns>,
     pub(super) checked_out: &'p mut Option<CheckedOutUniverse<'a>>,
     pub(super) cross_verified: &'p mut BTreeMap<(UniverseKey, TypeTableLen), HashSet<TypeId>>,
+    /// Optional worker-persistent verified-type cache for the current immutable `caller_base`:
+    /// populated only when verified types and their complete transitive closures reside in
+    /// `caller_base` with zero added types, specialized enum reprs, or export schemas.
+    pub(super) base_cross_verified:
+        Option<&'p mut BTreeMap<(UniverseKey, TypeTableLen), HashSet<TypeId>>>,
+    pub(super) caller_base_graph: Option<Arc<SameUnivGraph>>,
+    pub(super) last_source_graph: Option<(UniverseKey, TypeTableLen, Arc<SameUnivGraph>)>,
 }
 
 impl ScratchBackend<'_, '_, '_> {
@@ -879,6 +954,56 @@ impl ScratchBackend<'_, '_, '_> {
         body: &Func,
         call: OriginId,
     ) -> Res<(Func, bool)> {
+        let mut caller_origins = std::mem::take(&mut caller.origins);
+        let res = self.import_with_origin_mode(
+            caller,
+            provider,
+            provider_delta,
+            body,
+            OriginImportMode::Direct {
+                caller_origins: &mut caller_origins,
+                call,
+            },
+        );
+        caller.origins = caller_origins;
+        res
+    }
+
+    pub(super) fn import_template(
+        &mut self,
+        caller: &mut WorkMeta<'_>,
+        provider: MetaRef<'_>,
+        provider_delta: Option<&InternsDelta>,
+        body: &Func,
+    ) -> Res<PreparedCalleeTemplate> {
+        let caller_orig_len = caller.origins.as_ref().map(|o| o.origins.len());
+        let mut live_origins = None;
+        let (body, cross_universe) = self.import_with_origin_mode(
+            caller,
+            provider,
+            provider_delta,
+            body,
+            OriginImportMode::Template {
+                caller_orig_len,
+                out_live_origins: &mut live_origins,
+            },
+        )?;
+        Ok(PreparedCalleeTemplate {
+            body,
+            live_origins,
+            assert_msgs: Vec::new(),
+            cross_universe,
+        })
+    }
+
+    fn import_with_origin_mode(
+        &mut self,
+        caller: &mut WorkMeta<'_>,
+        provider: MetaRef<'_>,
+        provider_delta: Option<&InternsDelta>,
+        body: &Func,
+        origin_mode: OriginImportMode<'_, '_>,
+    ) -> Res<(Func, bool)> {
         let _scope = crate::profile::scope("inline.import");
         if !caller.compatible(provider) {
             return Err(InlineDecline::ObjectIncompatible);
@@ -890,21 +1015,17 @@ impl ScratchBackend<'_, '_, '_> {
         // True same-universe fast path: provider has no delta beyond `caller_base` (which is a
         // prefix of any checked-out scratch table), so zero remapping or checkout is needed.
         if same_base && effective_delta.is_none() {
-            let graph = self
-                .graph_cache
-                .get_or_build(self.caller_base_key, self.caller_base);
+            let graph = self.caller_base_graph.get_or_insert_with(|| {
+                self.graph_cache
+                    .get_or_build(self.caller_base_key, self.caller_base)
+            });
             graph.validate(self.caller_base, body, self.dense_scratch)?;
             let mut body = body.clone();
-            append_origins_same_universe(&mut caller.origins, provider.origins, &mut body, call)?;
+            apply_origin_import_mode(origin_mode, provider.origins, &mut body, |_| Ok(()))?;
             return Ok((body, false));
         }
 
-        let co = self.checked_out.get_or_insert_with(|| {
-            self.scratch_pool
-                .checkout(self.caller_base_key, self.caller_base)
-        });
-        let target = co.interns_mut();
-        let mark = target.checkpoint();
+        let had_checked_out_before = self.checked_out.is_some();
 
         if same_base {
             let delta = effective_delta.expect("checked Some above");
@@ -913,58 +1034,91 @@ impl ScratchBackend<'_, '_, '_> {
                 delta,
             };
             let source_sentinel = source.sentinel_none().map(str::to_owned);
-            let base_graph = self
-                .graph_cache
-                .get_or_build(self.caller_base_key, self.caller_base);
+            let base_graph = self.caller_base_graph.get_or_insert_with(|| {
+                self.graph_cache
+                    .get_or_build(self.caller_base_key, self.caller_base)
+            });
             let same_base_types = (!delta.has_base_export_schema()).then(|| {
-                let under_budget = matches!(&*base_graph, SameUnivGraph::UnderBudget { .. })
+                let under_budget = matches!(&**base_graph, SameUnivGraph::UnderBudget { .. })
                     && self.caller_base.types.len() + delta.extra_types.len() <= 4096;
-                let base_cur_stamp = match &*base_graph {
+                let base_cur_stamp = match &**base_graph {
                     SameUnivGraph::Dense { adj, .. } => self.dense_scratch.reset(adj.len()),
                     SameUnivGraph::UnderBudget { .. } => 0,
                 };
                 SameBaseTypeSkip {
                     delta,
-                    base_graph: &base_graph,
+                    base_graph,
                     dense_scratch: self.dense_scratch,
                     base_cur_stamp,
                     base_visited: 0,
                     under_budget,
                 }
             });
+            let mut mark: Option<InternsCheckpoint> = None;
             let result = run_remap_import_in_place(
                 source,
-                target,
-                &mut caller.origins,
+                RemapTarget::LazyScratch {
+                    scratch_pool: self.scratch_pool,
+                    caller_base_key: self.caller_base_key,
+                    caller_base: self.caller_base,
+                    checked_out: self.checked_out,
+                    mark: &mut mark,
+                },
+                origin_mode,
                 provider.origins,
                 body,
-                call,
                 RemapOptions {
                     already_verified: None,
+                    base_already_verified: None,
                     skip_verified: false,
                     same_base_delta: Some(delta),
                     same_base_types,
+                    verified_dense: None,
                 },
             );
             return match result {
                 Ok(out) => {
-                    commit_remap_outputs(
-                        co,
-                        source_sentinel.as_deref(),
-                        out.new_types,
-                        out.new_specialized_enum_reprs,
-                        out.new_export_schemas,
-                    );
-                    caller.interns = Cow::Borrowed(caller.universe);
-                    Ok((out.body, true))
+                    let has_type_outputs = !out.new_types.is_empty()
+                        || !out.new_specialized_enum_reprs.is_empty()
+                        || !out.new_export_schemas.is_empty();
+                    if has_type_outputs {
+                        let co = self.checked_out.get_or_insert_with(|| {
+                            self.scratch_pool
+                                .checkout(self.caller_base_key, self.caller_base)
+                        });
+                        commit_remap_outputs(
+                            co,
+                            source_sentinel.as_deref(),
+                            out.new_types,
+                            out.new_specialized_enum_reprs,
+                            out.new_export_schemas,
+                        );
+                    }
+                    let used_scratch = self.checked_out.is_some();
+                    if used_scratch {
+                        caller.interns = Cow::Borrowed(caller.universe);
+                    }
+                    Ok((out.body, used_scratch))
                 }
                 Err(err) => {
-                    co.interns_mut().rollback(mark);
+                    if let Some(m) = mark {
+                        if let Some(co) = self.checked_out.as_mut() {
+                            co.interns_mut().rollback(m);
+                        }
+                    }
+                    if !had_checked_out_before {
+                        *self.checked_out = None;
+                    }
                     Err(err)
                 }
             };
         }
 
+        let caller_types_unmodified = self.caller_base_key.is_some()
+            && self.checked_out.as_ref().is_none_or(|co| {
+                co.interns().types.len() == self.caller_base.types.len()
+                    && co.interns().export_schemas.len() == self.caller_base.export_schemas.len()
+            });
         let source = match effective_delta {
             Some(delta) => InternsView::Delta {
                 base: source_base,
@@ -982,41 +1136,115 @@ impl ScratchBackend<'_, '_, '_> {
             (source_uk, TypeTableLen::of(source_base))
         });
         let already_verified = cache_key.and_then(|k| self.cross_verified.get(&k));
+        let base_already_verified = cache_key.and_then(|k| {
+            self.base_cross_verified
+                .as_deref()
+                .and_then(|map| map.get(&k))
+        });
         let skip_verified = cache_key.is_some_and(|(_, len)| len.is_under_budget());
+        let has_any_verified = already_verified.is_some_and(|s| !s.is_empty())
+            || base_already_verified.is_some_and(|s| !s.is_empty());
+        let verified_dense = if !skip_verified && has_any_verified {
+            let (source_uk, source_len) = cache_key.expect("checked Some via has_any_verified");
+            let hit = self
+                .last_source_graph
+                .as_ref()
+                .is_some_and(|(uk, len, _)| *uk == source_uk && *len == source_len);
+            if !hit {
+                let built = self.graph_cache.get_or_build(Some(source_uk), source_base);
+                self.last_source_graph = Some((source_uk, source_len, built));
+            }
+            self.last_source_graph
+                .as_ref()
+                .and_then(|(_, _, g)| match &**g {
+                    SameUnivGraph::Dense { adj, .. } => {
+                        let cur_stamp = self.dense_scratch.reset(adj.len());
+                        Some(VerifiedDenseSkip {
+                            source_graph: g,
+                            dense_scratch: self.dense_scratch,
+                            cur_stamp,
+                            visited: 0,
+                        })
+                    }
+                    SameUnivGraph::UnderBudget { .. } => None,
+                })
+        } else {
+            None
+        };
+        let mut mark: Option<InternsCheckpoint> = None;
         let result = run_remap_import_in_place(
             source,
-            target,
-            &mut caller.origins,
+            RemapTarget::LazyScratch {
+                scratch_pool: self.scratch_pool,
+                caller_base_key: self.caller_base_key,
+                caller_base: self.caller_base,
+                checked_out: self.checked_out,
+                mark: &mut mark,
+            },
+            origin_mode,
             provider.origins,
             body,
-            call,
             RemapOptions {
                 already_verified,
+                base_already_verified,
                 skip_verified,
                 same_base_delta: None,
                 same_base_types: None,
+                verified_dense,
             },
         );
         match result {
             Ok(out) => {
-                commit_remap_outputs(
-                    co,
-                    source_sentinel.as_deref(),
-                    out.new_types,
-                    out.new_specialized_enum_reprs,
-                    out.new_export_schemas,
-                );
-                if let Some(k) = cache_key {
-                    self.cross_verified
-                        .entry(k)
-                        .or_default()
-                        .extend(out.verified_ids);
+                let has_type_outputs = !out.new_types.is_empty()
+                    || !out.new_specialized_enum_reprs.is_empty()
+                    || !out.new_export_schemas.is_empty();
+                if has_type_outputs {
+                    let co = self.checked_out.get_or_insert_with(|| {
+                        self.scratch_pool
+                            .checkout(self.caller_base_key, self.caller_base)
+                    });
+                    commit_remap_outputs(
+                        co,
+                        source_sentinel.as_deref(),
+                        out.new_types,
+                        out.new_specialized_enum_reprs,
+                        out.new_export_schemas,
+                    );
                 }
-                caller.interns = Cow::Borrowed(caller.universe);
-                Ok((out.body, true))
+                if let Some(k) = cache_key {
+                    if !out.verified_ids.is_empty() {
+                        if caller_types_unmodified && !has_type_outputs {
+                            if let Some(base_cv) = self.base_cross_verified.as_deref_mut() {
+                                base_cv.entry(k).or_default().extend(out.verified_ids);
+                            } else {
+                                self.cross_verified
+                                    .entry(k)
+                                    .or_default()
+                                    .extend(out.verified_ids);
+                            }
+                        } else {
+                            self.cross_verified
+                                .entry(k)
+                                .or_default()
+                                .extend(out.verified_ids);
+                        }
+                    }
+                }
+                let used_scratch = self.checked_out.is_some();
+                if used_scratch {
+                    caller.interns = Cow::Borrowed(caller.universe);
+                }
+                Ok((out.body, used_scratch))
             }
             Err(err) => {
-                co.interns_mut().rollback(mark);
+                if let Some(m) = mark {
+                    if let Some(co) = self.checked_out.as_mut() {
+                        co.interns_mut().rollback(m);
+                    }
+                }
+                if !had_checked_out_before {
+                    *self.checked_out = None;
+                }
                 Err(err)
             }
         }
@@ -1258,12 +1486,14 @@ impl InternsPool {
             let already_verified = self.cross_univ_verified.get(&cross_key);
             let mut remap = Remap::new(
                 source,
-                &mut target,
+                RemapTarget::Mut(&mut target),
                 RemapOptions {
                     already_verified,
+                    base_already_verified: None,
                     skip_verified,
                     same_base_delta: None,
                     same_base_types: None,
+                    verified_dense: None,
                 },
             );
             let mut body = body.clone();
@@ -1326,6 +1556,52 @@ impl InternsPool {
         body: &Func,
         call: OriginId,
     ) -> Res<(Func, bool)> {
+        let mut caller_origins = std::mem::take(&mut caller.origins);
+        let res = self.import_with_origin_mode(
+            caller,
+            provider,
+            body,
+            OriginImportMode::Direct {
+                caller_origins: &mut caller_origins,
+                call,
+            },
+        );
+        caller.origins = caller_origins;
+        res
+    }
+
+    pub(super) fn import_template(
+        &mut self,
+        caller: &mut WorkMeta<'_>,
+        provider: MetaRef<'_>,
+        body: &Func,
+    ) -> Res<PreparedCalleeTemplate> {
+        let caller_orig_len = caller.origins.as_ref().map(|o| o.origins.len());
+        let mut live_origins = None;
+        let (body, cross_universe) = self.import_with_origin_mode(
+            caller,
+            provider,
+            body,
+            OriginImportMode::Template {
+                caller_orig_len,
+                out_live_origins: &mut live_origins,
+            },
+        )?;
+        Ok(PreparedCalleeTemplate {
+            body,
+            live_origins,
+            assert_msgs: Vec::new(),
+            cross_universe,
+        })
+    }
+
+    fn import_with_origin_mode(
+        &mut self,
+        caller: &mut WorkMeta<'_>,
+        provider: MetaRef<'_>,
+        body: &Func,
+        origin_mode: OriginImportMode<'_, '_>,
+    ) -> Res<(Func, bool)> {
         let _scope = crate::profile::scope("inline.import");
         if !caller.compatible(provider) {
             return Err(InlineDecline::ObjectIncompatible);
@@ -1340,17 +1616,15 @@ impl InternsPool {
                 Self::get_or_build_same_univ_graph(&mut self.same_univ_cache, key, caller_interns);
             graph.validate(caller_interns, body, &mut self.dense_scratch)?;
             let mut body = body.clone();
-            append_origins_same_universe(&mut caller.origins, provider.origins, &mut body, call)?;
+            apply_origin_import_mode(origin_mode, provider.origins, &mut body, |_| Ok(()))?;
             return Ok((body, false));
         }
 
-        // Cross-universe import: ensure caller universe has one indexed copy in the pool.
-        let mut target = if let Some(existing) = self.universes.remove(&caller_uk) {
-            existing
-        } else {
-            caller.interns.as_ref().clone()
-        };
-        let mark = target.checkpoint();
+        // Cross-universe import: reuse existing pooled table or read `caller.interns` read-only
+        // until an entry actually misses, avoiding full `Interns::clone()` on empty-delta imports.
+        let existing_target = self.universes.remove(&caller_uk);
+        let mark = existing_target.as_ref().map(Interns::checkpoint);
+        let mut owned_target = existing_target;
         let source_interns = Self::interns_from_ref(&self.universes, provider);
         let source_uk = if provider.interns_is_borrowed {
             provider.universe_key()
@@ -1362,43 +1636,93 @@ impl InternsPool {
         let skip_verified = source_len.is_under_budget();
         let source_sentinel = source_interns.types.sentinel_none().map(str::to_owned);
         let result = {
-            let source = InternsView::Full(Self::interns_from_ref(&self.universes, provider));
+            let source_interns = Self::interns_from_ref(&self.universes, provider);
+            let source = InternsView::Full(source_interns);
             let already_verified = self.cross_univ_verified.get(&cross_key);
+            let source_graph =
+                if !skip_verified && already_verified.is_some_and(|set| !set.is_empty()) {
+                    Some(Self::get_or_build_same_univ_graph(
+                        &mut self.same_univ_cache,
+                        Some(source_uk),
+                        source_interns,
+                    ))
+                } else {
+                    None
+                };
+            let verified_dense = source_graph.as_deref().and_then(|g| match g {
+                SameUnivGraph::Dense { adj, .. } => {
+                    let cur_stamp = self.dense_scratch.reset(adj.len());
+                    Some(VerifiedDenseSkip {
+                        source_graph: g,
+                        dense_scratch: &mut self.dense_scratch,
+                        cur_stamp,
+                        visited: 0,
+                    })
+                }
+                SameUnivGraph::UnderBudget { .. } => None,
+            });
+            let target_mode = if let Some(target) = owned_target.as_mut() {
+                RemapTarget::Mut(target)
+            } else {
+                RemapTarget::LazyPool {
+                    base: caller.interns.as_ref(),
+                    owned: &mut owned_target,
+                }
+            };
             run_remap_import_in_place(
                 source,
-                &mut target,
-                &mut caller.origins,
+                target_mode,
+                origin_mode,
                 provider.origins,
                 body,
-                call,
                 RemapOptions {
                     already_verified,
+                    base_already_verified: None,
                     skip_verified,
                     same_base_delta: None,
                     same_base_types: None,
+                    verified_dense,
                 },
             )
         };
         match result {
             Ok(out) => {
-                commit_pool_remap_outputs(
-                    &mut target,
-                    source_sentinel.as_deref(),
-                    out.new_types,
-                    out.new_specialized_enum_reprs,
-                    out.new_export_schemas,
-                );
-                self.universes.insert(caller_uk, target);
-                self.cross_univ_verified
-                    .entry(cross_key)
-                    .or_default()
-                    .extend(out.verified_ids);
-                caller.interns = Cow::Borrowed(caller.universe);
-                Ok((out.body, true))
+                let has_type_outputs = !out.new_types.is_empty()
+                    || !out.new_specialized_enum_reprs.is_empty()
+                    || !out.new_export_schemas.is_empty();
+                if has_type_outputs {
+                    let target =
+                        owned_target.get_or_insert_with(|| caller.interns.as_ref().clone());
+                    commit_pool_remap_outputs(
+                        target,
+                        source_sentinel.as_deref(),
+                        out.new_types,
+                        out.new_specialized_enum_reprs,
+                        out.new_export_schemas,
+                    );
+                }
+                let promoted = if let Some(target) = owned_target {
+                    self.universes.insert(caller_uk, target);
+                    true
+                } else {
+                    false
+                };
+                if !out.verified_ids.is_empty() {
+                    self.cross_univ_verified
+                        .entry(cross_key)
+                        .or_default()
+                        .extend(out.verified_ids);
+                }
+                if promoted {
+                    caller.interns = Cow::Borrowed(caller.universe);
+                }
+                Ok((out.body, promoted))
             }
             Err(err) => {
-                target.rollback(mark);
-                self.universes.insert(caller_uk, target);
+                if let (Some(mut target), Some(mark)) = (owned_target, mark) {
+                    target.rollback(mark);
+                    self.universes.insert(caller_uk, target);
+                }
                 Err(err)
             }
         }
@@ -1492,9 +1816,7 @@ fn apply_delta_to_target(
     let mut new_types = Vec::new();
     let mut new_specs = Vec::new();
     for desc in &delta.extra_types {
-        let mut ty = desc.clone();
-        remap_type_descriptor(&mut mapper, &mut ty)?;
-        let source_spec = delta.specialized_enum_repr(ty.id);
+        let source_spec = delta.specialized_enum_repr(desc.id);
         if matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. })) {
             match (
                 delta.extra_sentinel_none.as_deref(),
@@ -1504,12 +1826,34 @@ fn apply_delta_to_target(
                 _ => {}
             }
         }
-        if let Some(existing) = target.ty(ty.id) {
-            ty.name = existing.name;
-            if &ty != existing || source_spec != target.types.specialized_enum_repr(ty.id) {
-                return Err(InlineDecline::TypeConflict);
+        if let Some(existing) = target.ty(desc.id) {
+            if !type_desc_needs_delta_remap(desc, &mapper)? {
+                let TypeDescriptor {
+                    id,
+                    name: _,
+                    kind,
+                    layout,
+                    js,
+                } = desc;
+                if *id != existing.id
+                    || *kind != existing.kind
+                    || *layout != existing.layout
+                    || *js != existing.js
+                    || source_spec != target.types.specialized_enum_repr(desc.id)
+                {
+                    return Err(InlineDecline::TypeConflict);
+                }
+            } else {
+                let mut ty = desc.clone();
+                remap_type_descriptor(&mut mapper, &mut ty)?;
+                ty.name = existing.name;
+                if &ty != existing || source_spec != target.types.specialized_enum_repr(ty.id) {
+                    return Err(InlineDecline::TypeConflict);
+                }
             }
         } else {
+            let mut ty = desc.clone();
+            remap_type_descriptor(&mut mapper, &mut ty)?;
             new_types.push(ty);
             if let Some(spec) = source_spec {
                 new_specs.push((desc.id, spec));
@@ -1544,21 +1888,30 @@ fn apply_delta_to_target(
     }
 
     if !(str_identity && bytes_identity && fact_identity) {
-        let mut body = func.as_func().clone();
-        remap_func(&mut mapper, &mut body)?;
-        let carriers = observed_carriers(&body);
-        let verified = body
-            .into_verified_carriers::<PreAbi>(&target.types, carriers)
-            .map_err(|_| InlineDecline::SpliceInvalid)?;
+        let remapped_func = if func_needs_delta_remap(func.as_func(), &mapper)? {
+            let mut body = func.as_func().clone();
+            remap_func(&mut mapper, &mut body)?;
+            let carriers = observed_carriers(&body);
+            Some(
+                body.into_verified_carriers::<PreAbi>(&target.types, carriers)
+                    .map_err(|_| InlineDecline::SpliceInvalid)?,
+            )
+        } else {
+            None
+        };
         if !(str_identity && fact_identity) {
             if let Some(orig_ref) = origins.as_mut() {
-                let next = orig_ref.make_mut();
-                for origin in &mut next.origins {
-                    remap_origin_fields(&mut mapper, origin)?;
+                if origins_need_delta_remap(orig_ref, &mapper)? {
+                    let next = orig_ref.make_mut();
+                    for origin in &mut next.origins {
+                        remap_origin_fields(&mut mapper, origin)?;
+                    }
                 }
             }
         }
-        *func = verified;
+        if let Some(verified) = remapped_func {
+            *func = verified;
+        }
     }
 
     Ok(())
@@ -1765,51 +2118,70 @@ fn collect_const_types(value: &ConstTree, need: &mut impl FnMut(TypeId)) {
     }
 }
 
-/// Collects the exact set of callee [`OriginId`]s referenced by `body` (values, cells, and all
-/// plain/invoke ops) plus their transitive `inline_stack` parents in `callee.origins`.
-fn collect_live_callee_origins(callee: &OriginTable, body: &Func) -> (Vec<bool>, usize) {
+/// Collects the sorted unique callee [`OriginId`]s referenced by `body` (values, cells, and all
+/// plain/invoke ops) plus their transitive `inline_stack` parents in `callee.origins`, in
+/// O(|body| + |live_origins|) time and space instead of O(|provider_object_origins|).
+fn collect_live_callee_origins(callee: &OriginTable, body: &Func) -> Vec<u32> {
     let callee_len = callee.origins.len();
-    let mut live = vec![false; callee_len];
     if callee_len == 0 {
-        return (live, 0);
+        return Vec::new();
     }
-    let mut worklist: Vec<u32> = Vec::new();
-    let mut live_count = 0usize;
-    let mark =
-        |id: OriginId, live: &mut [bool], live_count: &mut usize, worklist: &mut Vec<u32>| {
-            let idx = id.0 as usize;
-            if idx < callee_len && !live[idx] {
-                live[idx] = true;
-                *live_count += 1;
-                worklist.push(id.0);
-            }
-        };
+    let mut live_ids: Vec<u32> = Vec::new();
+    let mut last: u32 = u32::MAX;
+    let mut push = |id: OriginId| {
+        if id.0 != last && (id.0 as usize) < callee_len {
+            last = id.0;
+            live_ids.push(id.0);
+        }
+    };
     for def in &body.values {
-        mark(def.origin, &mut live, &mut live_count, &mut worklist);
+        push(def.origin);
     }
     for cell in &body.cells {
-        mark(cell.origin, &mut live, &mut live_count, &mut worklist);
+        push(cell.origin);
     }
     for op in body.blocks.iter().flat_map(|block| block.all_ops()) {
-        mark(op.origin, &mut live, &mut live_count, &mut worklist);
+        push(op.origin);
     }
-    while let Some(idx) = worklist.pop() {
+    if live_ids.is_empty() {
+        return live_ids;
+    }
+    live_ids.sort_unstable();
+    live_ids.dedup();
+    let mut extra: Vec<u32> = Vec::new();
+    for &idx in &live_ids {
         for &parent in &callee.origins[OriginId(idx)].inline_stack {
-            mark(parent, &mut live, &mut live_count, &mut worklist);
+            if (parent.0 as usize) < callee_len && live_ids.binary_search(&parent.0).is_err() {
+                extra.push(parent.0);
+            }
         }
     }
-    (live, live_count)
+    while !extra.is_empty() {
+        extra.sort_unstable();
+        extra.dedup();
+        let frontier = std::mem::take(&mut extra);
+        live_ids.extend_from_slice(&frontier);
+        live_ids.sort_unstable();
+        for &idx in &frontier {
+            for &parent in &callee.origins[OriginId(idx)].inline_stack {
+                if (parent.0 as usize) < callee_len && live_ids.binary_search(&parent.0).is_err() {
+                    extra.push(parent.0);
+                }
+            }
+        }
+    }
+    live_ids
 }
 
 #[inline]
 fn map_compacted_origin(
     id: OriginId,
-    id_map: &[Option<OriginId>],
+    live_ids: &[u32],
     caller_orig_len: usize,
     call: OriginId,
 ) -> Res<OriginId> {
-    if let Some(Some(mapped)) = id_map.get(id.0 as usize) {
-        Ok(*mapped)
+    if let Ok(pos) = live_ids.binary_search(&id.0) {
+        Ok(OriginId(caller_orig_len as u32 + pos as u32))
     } else if (call.0 as usize) < caller_orig_len {
         Ok(call)
     } else if caller_orig_len > 0 {
@@ -1823,18 +2195,18 @@ fn map_compacted_origin(
 
 fn remap_body_origin_ids(
     body: &mut Func,
-    id_map: &[Option<OriginId>],
+    live_ids: &[u32],
     caller_orig_len: usize,
     call: OriginId,
 ) -> Res<()> {
     for def in &mut body.values {
-        def.origin = map_compacted_origin(def.origin, id_map, caller_orig_len, call)?;
+        def.origin = map_compacted_origin(def.origin, live_ids, caller_orig_len, call)?;
     }
     for cell in &mut body.cells {
-        cell.origin = map_compacted_origin(cell.origin, id_map, caller_orig_len, call)?;
+        cell.origin = map_compacted_origin(cell.origin, live_ids, caller_orig_len, call)?;
     }
     for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
-        *op.origin_mut() = map_compacted_origin(op.origin(), id_map, caller_orig_len, call)?;
+        *op.origin_mut() = map_compacted_origin(op.origin(), live_ids, caller_orig_len, call)?;
     }
     Ok(())
 }
@@ -1851,6 +2223,131 @@ fn set_body_origin_id(body: &mut Func, call: OriginId) {
     }
 }
 
+#[inline]
+fn tag_template_origin(id: OriginId, live_ids: &[u32]) -> OriginId {
+    if let Ok(pos) = live_ids.binary_search(&id.0) {
+        OriginId(pos as u32)
+    } else if id.0 == u32::MAX {
+        ORIGIN_TEMPLATE_MAX
+    } else {
+        ORIGIN_TEMPLATE_OOB
+    }
+}
+
+#[inline]
+fn resolve_template_origin(
+    tag: OriginId,
+    live_count: usize,
+    caller_orig_len: usize,
+    call: OriginId,
+) -> Res<OriginId> {
+    if (tag.0 as usize) < live_count {
+        Ok(OriginId(caller_orig_len as u32 + tag.0))
+    } else if (call.0 as usize) < caller_orig_len {
+        Ok(call)
+    } else if caller_orig_len > 0 {
+        Ok(OriginId(0))
+    } else if tag == ORIGIN_TEMPLATE_MAX {
+        Ok(ORIGIN_TEMPLATE_MAX)
+    } else {
+        Err(InlineDecline::OriginInvalid)
+    }
+}
+
+fn remap_template_body_origins(
+    body: &mut Func,
+    live_count: usize,
+    caller_orig_len: usize,
+    call: OriginId,
+) -> Res<()> {
+    for def in &mut body.values {
+        def.origin = resolve_template_origin(def.origin, live_count, caller_orig_len, call)?;
+    }
+    for cell in &mut body.cells {
+        cell.origin = resolve_template_origin(cell.origin, live_count, caller_orig_len, call)?;
+    }
+    for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
+        *op.origin_mut() = resolve_template_origin(op.origin(), live_count, caller_orig_len, call)?;
+    }
+    Ok(())
+}
+
+enum OriginImportMode<'c, 'o> {
+    Direct {
+        caller_origins: &'c mut Option<OriginRef<'o>>,
+        call: OriginId,
+    },
+    Template {
+        caller_orig_len: Option<usize>,
+        out_live_origins: &'c mut Option<Vec<Origin>>,
+    },
+}
+
+fn apply_origin_import_mode(
+    mode: OriginImportMode<'_, '_>,
+    callee: Option<&OriginTable>,
+    body: &mut Func,
+    mut remap_fields: impl FnMut(&mut Origin) -> Res<()>,
+) -> Res<()> {
+    match mode {
+        OriginImportMode::Direct {
+            caller_origins,
+            call,
+        } => append_origins_with(caller_origins, callee, body, call, remap_fields),
+        OriginImportMode::Template {
+            caller_orig_len,
+            out_live_origins,
+        } => match (caller_orig_len, callee) {
+            (Some(caller_len), Some(callee)) => {
+                let live_ids = collect_live_callee_origins(callee, body);
+                let live_count = live_ids.len();
+                if caller_len.saturating_add(live_count) > 65536 {
+                    return Err(InlineDecline::OriginBudget);
+                }
+                let mut live_origins = Vec::with_capacity(live_count);
+                for &idx in &live_ids {
+                    let mut origin: Origin = callee.origins[OriginId(idx)].clone();
+                    remap_fields(&mut origin)?;
+                    for parent in &mut origin.inline_stack {
+                        *parent = tag_template_origin(*parent, &live_ids);
+                    }
+                    live_origins.push(origin);
+                }
+                for def in &mut body.values {
+                    def.origin = tag_template_origin(def.origin, &live_ids);
+                }
+                for cell in &mut body.cells {
+                    cell.origin = tag_template_origin(cell.origin, &live_ids);
+                }
+                for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
+                    *op.origin_mut() = tag_template_origin(op.origin(), &live_ids);
+                }
+                if caller_len == 0 && live_count == 0 {
+                    // Preserve fail-fast `OriginInvalid` rollback semantics when an empty caller
+                    // origin table encounters an out-of-range callee origin.
+                    let has_oob = body.values.iter().any(|d| d.origin == ORIGIN_TEMPLATE_OOB)
+                        || body.cells.iter().any(|c| c.origin == ORIGIN_TEMPLATE_OOB)
+                        || body
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .any(|o| o.origin == ORIGIN_TEMPLATE_OOB);
+                    if has_oob {
+                        return Err(InlineDecline::OriginInvalid);
+                    }
+                }
+                *out_live_origins = Some(live_origins);
+                Ok(())
+            }
+            (None, None) => {
+                *out_live_origins = None;
+                Ok(())
+            }
+            _ => Err(InlineDecline::OriginUnavailable),
+        },
+    }
+}
+
 /// Appends only the live callee [`Origin`]s referenced by `body` (and their transitive
 /// `inline_stack` parents) onto `caller` in deterministic ascending `OriginId` order, mutating
 /// `caller` in place once uniquely owned and truncating back atomically on error.
@@ -1864,41 +2361,31 @@ fn append_origins_with(
     match (caller.as_mut(), callee) {
         (Some(caller_ref), Some(callee)) => {
             let caller_orig_len = caller_ref.origins.len();
-            let (live, live_count) = collect_live_callee_origins(callee, body);
+            let live_ids = collect_live_callee_origins(callee, body);
+            let live_count = live_ids.len();
             if caller_orig_len.saturating_add(live_count) > 65536 {
                 return Err(InlineDecline::OriginBudget);
             }
             if live_count == 0 {
                 return remap_body_origin_ids(body, &[], caller_orig_len, call);
             }
-            let mut id_map: Vec<Option<OriginId>> = vec![None; callee.origins.len()];
-            let mut next_id = caller_orig_len as u32;
-            for (idx, &is_live) in live.iter().enumerate() {
-                if is_live {
-                    id_map[idx] = Some(OriginId(next_id));
-                    next_id += 1;
-                }
-            }
             let merged = caller_ref.make_mut();
             merged.origins.reserve(live_count);
             let res: Res<()> = (|| {
-                for (idx, &is_live) in live.iter().enumerate() {
-                    if !is_live {
-                        continue;
-                    }
-                    let mut origin: Origin = callee.origins[OriginId(idx as u32)].clone();
+                for &idx in &live_ids {
+                    let mut origin: Origin = callee.origins[OriginId(idx)].clone();
                     remap_fields(&mut origin)?;
                     origin.inline_stack = origin
                         .inline_stack
                         .into_iter()
-                        .map(|id| map_compacted_origin(id, &id_map, caller_orig_len, call))
+                        .map(|id| map_compacted_origin(id, &live_ids, caller_orig_len, call))
                         .collect::<Res<_>>()?;
                     if (call.0 as usize) < caller_orig_len {
                         origin.inline_stack.push(call);
                     }
                     merged.origins.push(origin);
                 }
-                remap_body_origin_ids(body, &id_map, caller_orig_len, call)
+                remap_body_origin_ids(body, &live_ids, caller_orig_len, call)
             })();
             if res.is_err() {
                 merged.origins.truncate(caller_orig_len);
@@ -1913,6 +2400,7 @@ fn append_origins_with(
     }
 }
 
+#[cfg(test)]
 fn append_origins_same_universe(
     caller: &mut Option<OriginRef<'_>>,
     callee: Option<&OriginTable>,
@@ -1925,7 +2413,7 @@ fn append_origins_same_universe(
 #[cfg(test)]
 fn pre_remap_origins(
     callee: Option<&OriginTable>,
-    remap: &mut Remap<'_>,
+    remap: &mut Remap<'_, '_, '_, '_>,
 ) -> Res<Option<OriginTable>> {
     let Some(callee) = callee else {
         return Ok(None);
@@ -1944,18 +2432,6 @@ fn pre_remap_origins(
         item_path: callee.item_path,
         root: callee.root,
     }))
-}
-
-fn append_origins_cross_universe(
-    caller: &mut Option<OriginRef<'_>>,
-    callee: Option<&OriginTable>,
-    body: &mut Func,
-    call: OriginId,
-    remap: &mut Remap<'_>,
-) -> Res<()> {
-    append_origins_with(caller, callee, body, call, |origin| {
-        remap_origin_fields(remap, origin)
-    })
 }
 
 /// Shared ID-remapping interface implemented by both full cross-universe [`Remap`] and O(delta)
@@ -1981,6 +2457,339 @@ struct DeltaIdMapper<'a> {
     fact_map: &'a [SourceFactId],
     base_sigs: usize,
     sig_map: &'a [SigId],
+}
+
+impl DeltaIdMapper<'_> {
+    #[inline]
+    fn str_changes(&self, id: StrId) -> Res<bool> {
+        Ok(map_delta_str(id, self.base_strings, self.str_map)? != id)
+    }
+
+    #[inline]
+    fn bytes_changes(&self, id: BytesId) -> Res<bool> {
+        let idx = id.index();
+        if idx < self.base_bytes {
+            Ok(false)
+        } else {
+            let mapped = self
+                .bytes_map
+                .get(idx - self.base_bytes)
+                .copied()
+                .ok_or(InlineDecline::HostBoundary)?;
+            Ok(mapped != id)
+        }
+    }
+
+    #[inline]
+    fn fact_changes(&self, id: SourceFactId) -> Res<bool> {
+        let idx = id.index();
+        if idx < self.base_facts {
+            Ok(false)
+        } else {
+            let mapped = self
+                .fact_map
+                .get(idx - self.base_facts)
+                .copied()
+                .ok_or(InlineDecline::SourceInvalid)?;
+            Ok(mapped != id)
+        }
+    }
+
+    #[inline]
+    fn sig_changes(&self, id: SigId) -> Res<bool> {
+        let idx = id.index();
+        if idx < self.base_sigs {
+            Ok(false)
+        } else {
+            let mapped = self
+                .sig_map
+                .get(idx - self.base_sigs)
+                .copied()
+                .ok_or(InlineDecline::SignatureInvalid)?;
+            Ok(mapped != id)
+        }
+    }
+}
+
+fn fields_need_delta_remap(fields: &[FieldDescriptor], m: &DeltaIdMapper<'_>) -> Res<bool> {
+    for field in fields {
+        if let FieldKey::Name(name) = field.key {
+            if m.str_changes(name)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn type_desc_needs_delta_remap(desc: &TypeDescriptor, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    if let Some(name) = desc.name {
+        // Validate bounds only; `existing.name` overwrites `ty.name` on existing descriptors.
+        let _ = m.str_changes(name)?;
+    }
+    match &desc.kind {
+        TypeKind::Adt { kind, .. } => match kind {
+            AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
+                if m.str_changes(*name)? || fields_need_delta_remap(fields, m)? {
+                    return Ok(true);
+                }
+            }
+            AdtKind::Enum {
+                variants, tag_key, ..
+            } => {
+                for variant in variants {
+                    if m.str_changes(variant.name)? || fields_need_delta_remap(&variant.fields, m)?
+                    {
+                        return Ok(true);
+                    }
+                }
+                if let Some(key) = *tag_key {
+                    if m.str_changes(key)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            AdtKind::Opaque => {}
+        },
+        TypeKind::FnDef { sig, instance, .. } => {
+            if m.sig_changes(*sig)? {
+                return Ok(true);
+            }
+            if let Some(item) = instance {
+                if m.str_changes(item.link_name)? {
+                    return Ok(true);
+                }
+            }
+        }
+        TypeKind::FnPtr { sig } => {
+            if m.sig_changes(*sig)? {
+                return Ok(true);
+            }
+        }
+        TypeKind::Closure {
+            fn_pointer_shim, ..
+        } => {
+            if let Some(item) = fn_pointer_shim {
+                if m.str_changes(item.link_name)? {
+                    return Ok(true);
+                }
+            }
+        }
+        TypeKind::Coroutine(coro) => {
+            for saved in &coro.saved_locals {
+                if m.str_changes(saved.key)? {
+                    return Ok(true);
+                }
+            }
+        }
+        TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
+        TypeKind::Tuple(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Pattern(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Foreign(_) => {}
+    }
+    fields_need_delta_remap(&desc.js.fields, m)
+}
+
+fn const_needs_delta_remap(value: &ConstTree, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    match value {
+        ConstTree::Str(id) => m.str_changes(*id),
+        ConstTree::Aggregate(fields)
+        | ConstTree::Variant { fields, .. }
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => {
+            for field in fields {
+                if const_needs_delta_remap(field, m)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        ConstTree::Reference(inner) => const_needs_delta_remap(inner, m),
+        ConstTree::Dyn { data, vtable, .. } => {
+            Ok(const_needs_delta_remap(data, m)? || m.str_changes(*vtable)?)
+        }
+        ConstTree::Global { target, .. } => match target {
+            GlobalReference::Function(item) => m.str_changes(item.link_name),
+            GlobalReference::Static(target) => m.str_changes(target.link_name),
+            GlobalReference::Type(_) => Ok(false),
+        },
+        ConstTree::StaticField { target, path } => {
+            if m.str_changes(target.link_name)? {
+                return Ok(true);
+            }
+            for step in path {
+                if let StaticStep::Field(name) = step {
+                    if m.str_changes(*name)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        ConstTree::StaticSlice { target, path, .. } => {
+            if m.str_changes(target.link_name)? {
+                return Ok(true);
+            }
+            for step in path {
+                if let StaticStep::Field(name) = step {
+                    if m.str_changes(*name)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        ConstTree::Unit
+        | ConstTree::Scalar { .. }
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. } => Ok(false),
+    }
+}
+
+fn host_payload_needs_delta_remap(payload: &HostPayload, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    match payload {
+        HostPayload::Extern(id) | HostPayload::Block(id) => m.bytes_changes(*id),
+        HostPayload::Marker {
+            section, helpers, ..
+        } => {
+            if m.str_changes(*section)? {
+                return Ok(true);
+            }
+            for (name, direct) in helpers {
+                if m.str_changes(*name)? || m.str_changes(direct.link_name)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        HostPayload::Map { marker } => m.str_changes(*marker),
+    }
+}
+
+fn callee_needs_delta_remap(callee: &RCallee, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    match callee {
+        RCallee::Direct { link_name, .. } => m.str_changes(*link_name),
+        RCallee::Foreign { symbol, .. } => m.str_changes(*symbol),
+        RCallee::Runtime { member, .. } => m.str_changes(*member),
+        RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Nop => Ok(false),
+    }
+}
+
+fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    use crate::jir::origin::CallerLocation;
+    for block in &body.blocks {
+        for op in block.all_ops() {
+            let needs = match &op.kind {
+                OpKind::Const(value) => const_needs_delta_remap(value, m)?,
+                OpKind::Drop { glue, .. } => match glue {
+                    DropGlue::Direct(target) => m.str_changes(target.link_name)?,
+                    DropGlue::None | DropGlue::Dynamic => false,
+                },
+                OpKind::Call {
+                    callee,
+                    track_caller,
+                    semantic,
+                    ..
+                } => {
+                    semantic
+                        .host_payload()
+                        .map_or(Ok(false), |p| host_payload_needs_delta_remap(p, m))?
+                        || callee_needs_delta_remap(callee, m)?
+                        || match *track_caller {
+                            CallerLocation::Site(id) => m.fact_changes(id)?,
+                            CallerLocation::None
+                            | CallerLocation::NotTracked
+                            | CallerLocation::Forward => false,
+                        }
+                }
+                OpKind::Intrinsic {
+                    name,
+                    fallback,
+                    track_caller,
+                    ..
+                } => {
+                    m.str_changes(*name)?
+                        || fallback
+                            .as_ref()
+                            .map_or(Ok(false), |item| m.str_changes(item.link_name))?
+                        || match *track_caller {
+                            CallerLocation::Site(id) => m.fact_changes(id)?,
+                            CallerLocation::None
+                            | CallerLocation::NotTracked
+                            | CallerLocation::Forward => false,
+                        }
+                }
+                OpKind::Assert { track_caller, .. } => match *track_caller {
+                    CallerLocation::Site(id) => m.fact_changes(id)?,
+                    CallerLocation::None | CallerLocation::NotTracked | CallerLocation::Forward => {
+                        false
+                    }
+                },
+                OpKind::Host { payload, .. } => host_payload_needs_delta_remap(payload, m)?,
+                OpKind::Aggregate { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::Zombie(_)
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. } => false,
+            };
+            if needs {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn origins_need_delta_remap(origins: &OriginTable, m: &DeltaIdMapper<'_>) -> Res<bool> {
+    for origin in &origins.origins {
+        if let Some(id) = origin.source {
+            if m.fact_changes(id)? {
+                return Ok(true);
+            }
+        }
+        if let Some(id) = origin.local_name {
+            if m.str_changes(id)? {
+                return Ok(true);
+            }
+        }
+        if let OriginKind::Generated(name) = origin.kind {
+            if m.str_changes(name)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 impl IdRemapper for DeltaIdMapper<'_> {
@@ -2038,11 +2847,179 @@ struct SameBaseTypeSkip<'a> {
     under_budget: bool,
 }
 
-struct RemapOptions<'a> {
-    already_verified: Option<&'a HashSet<TypeId>>,
+/// Dense reachability counter for cross-universe types already verified in `already_verified`
+/// (which is closed under transitive children), avoiding per-type `TypeTable` lookups and
+/// `HashSet` churn on large (`> 4096`-type) provider universes.
+struct VerifiedDenseSkip<'a> {
+    source_graph: &'a SameUnivGraph,
+    dense_scratch: &'a mut DenseScratch,
+    cur_stamp: u32,
+    visited: usize,
+}
+
+enum RemapTarget<'a, 'w, 'p> {
+    Mut(&'p mut Interns),
+    LazyPool {
+        base: &'w Interns,
+        owned: &'p mut Option<Interns>,
+    },
+    LazyScratch {
+        scratch_pool: &'a UniverseScratchPool,
+        caller_base_key: Option<UniverseKey>,
+        caller_base: &'w Interns,
+        checked_out: &'p mut Option<CheckedOutUniverse<'a>>,
+        mark: &'p mut Option<InternsCheckpoint>,
+    },
+}
+
+impl RemapTarget<'_, '_, '_> {
+    #[inline]
+    fn as_ref(&self) -> &Interns {
+        match self {
+            Self::Mut(t) => t,
+            Self::LazyPool { base, owned } => owned.as_ref().unwrap_or(base),
+            Self::LazyScratch {
+                caller_base,
+                checked_out,
+                ..
+            } => checked_out
+                .as_ref()
+                .map_or(caller_base, CheckedOutUniverse::interns),
+        }
+    }
+
+    #[inline]
+    fn interns_mut(&mut self) -> &mut Interns {
+        match self {
+            Self::Mut(t) => t,
+            Self::LazyPool { base, owned } => owned.get_or_insert_with(|| (*base).clone()),
+            Self::LazyScratch {
+                scratch_pool,
+                caller_base_key,
+                caller_base,
+                checked_out,
+                mark,
+            } => {
+                let co = checked_out
+                    .get_or_insert_with(|| scratch_pool.checkout(*caller_base_key, caller_base));
+                if mark.is_none() {
+                    **mark = Some(co.interns().checkpoint());
+                }
+                co.interns_mut()
+            }
+        }
+    }
+
+    #[inline]
+    fn intern_str(&mut self, value: &str) -> StrId {
+        match self {
+            Self::Mut(t) => t.intern_str(value),
+            Self::LazyPool { base, owned } if owned.is_none() => {
+                if let Some(id) = base.strings.find(value) {
+                    return id;
+                }
+                owned
+                    .get_or_insert_with(|| (*base).clone())
+                    .intern_str(value)
+            }
+            Self::LazyScratch {
+                caller_base,
+                checked_out,
+                ..
+            } if checked_out.is_none() => {
+                if let Some(id) = caller_base.strings.find(value) {
+                    return id;
+                }
+                self.interns_mut().intern_str(value)
+            }
+            _ => self.interns_mut().intern_str(value),
+        }
+    }
+
+    #[inline]
+    fn intern_bytes(&mut self, value: &[u8]) -> BytesId {
+        match self {
+            Self::Mut(t) => t.intern_bytes(value),
+            Self::LazyPool { base, owned } if owned.is_none() => {
+                if let Some(id) = base.bytes.find(value) {
+                    return id;
+                }
+                owned
+                    .get_or_insert_with(|| (*base).clone())
+                    .intern_bytes(value)
+            }
+            Self::LazyScratch {
+                caller_base,
+                checked_out,
+                ..
+            } if checked_out.is_none() => {
+                if let Some(id) = caller_base.bytes.find(value) {
+                    return id;
+                }
+                self.interns_mut().intern_bytes(value)
+            }
+            _ => self.interns_mut().intern_bytes(value),
+        }
+    }
+
+    #[inline]
+    fn intern_source_fact(&mut self, fact: SourceFact) -> SourceFactId {
+        match self {
+            Self::Mut(t) => t.intern_source_fact(fact),
+            Self::LazyPool { base, owned } if owned.is_none() => {
+                if let Some(id) = base.source_facts.find(&fact) {
+                    return id;
+                }
+                owned
+                    .get_or_insert_with(|| (*base).clone())
+                    .intern_source_fact(fact)
+            }
+            Self::LazyScratch {
+                caller_base,
+                checked_out,
+                ..
+            } if checked_out.is_none() => {
+                if let Some(id) = caller_base.source_facts.find(&fact) {
+                    return id;
+                }
+                self.interns_mut().intern_source_fact(fact)
+            }
+            _ => self.interns_mut().intern_source_fact(fact),
+        }
+    }
+
+    #[inline]
+    fn intern_sig(&mut self, sig: SigDescriptor) -> SigId {
+        match self {
+            Self::Mut(t) => t.intern_sig(sig),
+            Self::LazyPool { base, owned } if owned.is_none() => {
+                if let Some(id) = base.sigs.descriptors.find(&sig) {
+                    return id;
+                }
+                owned.get_or_insert_with(|| (*base).clone()).intern_sig(sig)
+            }
+            Self::LazyScratch {
+                caller_base,
+                checked_out,
+                ..
+            } if checked_out.is_none() => {
+                if let Some(id) = caller_base.sigs.descriptors.find(&sig) {
+                    return id;
+                }
+                self.interns_mut().intern_sig(sig)
+            }
+            _ => self.interns_mut().intern_sig(sig),
+        }
+    }
+}
+
+struct RemapOptions<'t> {
+    already_verified: Option<&'t HashSet<TypeId>>,
+    base_already_verified: Option<&'t HashSet<TypeId>>,
     skip_verified: bool,
-    same_base_delta: Option<&'a InternsDelta>,
-    same_base_types: Option<SameBaseTypeSkip<'a>>,
+    same_base_delta: Option<&'t InternsDelta>,
+    same_base_types: Option<SameBaseTypeSkip<'t>>,
+    verified_dense: Option<VerifiedDenseSkip<'t>>,
 }
 
 struct RemapImportOutput {
@@ -2053,26 +3030,21 @@ struct RemapImportOutput {
     verified_ids: HashSet<TypeId>,
 }
 
-fn run_remap_import_in_place<'a>(
-    source: InternsView<'a>,
-    target: &'a mut Interns,
-    caller_origins: &mut Option<OriginRef<'_>>,
+fn run_remap_import_in_place<'t, 'a, 'w, 'p>(
+    source: InternsView<'t>,
+    target: RemapTarget<'a, 'w, 'p>,
+    origin_mode: OriginImportMode<'_, '_>,
     provider_origins: Option<&OriginTable>,
     body: &Func,
-    call: OriginId,
-    opts: RemapOptions<'a>,
+    opts: RemapOptions<'t>,
 ) -> Res<RemapImportOutput> {
     let mut remap = Remap::new(source, target, opts);
     let mut body = body.clone();
     remap_func(&mut remap, &mut body)?;
     remap.types()?;
-    append_origins_cross_universe(
-        caller_origins,
-        provider_origins,
-        &mut body,
-        call,
-        &mut remap,
-    )?;
+    apply_origin_import_mode(origin_mode, provider_origins, &mut body, |origin| {
+        remap_origin_fields(&mut remap, origin)
+    })?;
     Ok(RemapImportOutput {
         body,
         new_types: std::mem::take(&mut remap.new_types),
@@ -2082,37 +3054,57 @@ fn run_remap_import_in_place<'a>(
     })
 }
 
-struct Remap<'a> {
-    source: InternsView<'a>,
-    target: &'a mut Interns,
+struct Remap<'t, 'a, 'w, 'p> {
+    source: InternsView<'t>,
+    target: RemapTarget<'a, 'w, 'p>,
     pending: Vec<TypeId>,
     seen: HashSet<TypeId>,
-    already_verified: Option<&'a HashSet<TypeId>>,
+    already_verified: Option<&'t HashSet<TypeId>>,
+    base_already_verified: Option<&'t HashSet<TypeId>>,
     skip_verified: bool,
-    same_base_delta: Option<&'a InternsDelta>,
-    same_base_types: Option<SameBaseTypeSkip<'a>>,
+    same_base_delta: Option<&'t InternsDelta>,
+    same_base_types: Option<SameBaseTypeSkip<'t>>,
+    verified_dense: Option<VerifiedDenseSkip<'t>>,
     new_types: Vec<TypeDescriptor>,
     new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
     copied_location: bool,
+    last_str: Option<(StrId, StrId)>,
+    last_fact: Option<(SourceFactId, SourceFactId)>,
 }
 
-impl<'a> Remap<'a> {
-    fn new(source: InternsView<'a>, target: &'a mut Interns, opts: RemapOptions<'a>) -> Self {
+impl<'t, 'a, 'w, 'p> Remap<'t, 'a, 'w, 'p> {
+    fn new(
+        source: InternsView<'t>,
+        target: RemapTarget<'a, 'w, 'p>,
+        opts: RemapOptions<'t>,
+    ) -> Self {
         Self {
             source,
             target,
             pending: Vec::new(),
             seen: HashSet::new(),
             already_verified: opts.already_verified,
+            base_already_verified: opts.base_already_verified,
             skip_verified: opts.skip_verified,
             same_base_delta: opts.same_base_delta,
             same_base_types: opts.same_base_types,
+            verified_dense: opts.verified_dense,
             new_types: Vec::new(),
             new_specialized_enum_reprs: Vec::new(),
             new_export_schemas: Vec::new(),
             copied_location: false,
+            last_str: None,
+            last_fact: None,
         }
+    }
+
+    #[inline]
+    fn is_already_verified(&self, id: TypeId) -> bool {
+        self.already_verified.is_some_and(|set| set.contains(&id))
+            || self
+                .base_already_verified
+                .is_some_and(|set| set.contains(&id))
     }
 
     fn types(&mut self) -> Res<()> {
@@ -2121,43 +3113,64 @@ impl<'a> Remap<'a> {
                 + self
                     .same_base_types
                     .as_ref()
-                    .map_or(0, |fast| fast.base_visited);
+                    .map_or(0, |fast| fast.base_visited)
+                + self.verified_dense.as_ref().map_or(0, |vd| vd.visited);
             if total_seen > 4096 {
                 return Err(InlineDecline::TypeBudget);
             }
-            if !self.skip_verified && self.already_verified.is_some_and(|set| set.contains(&id)) {
+            if !self.skip_verified && self.is_already_verified(id) {
                 if let Some(ty) = self.source.ty(id) {
-                    let pending = &mut self.pending;
-                    let seen = &mut self.seen;
-                    for_each_type_child(self.source, ty, |child| {
-                        if seen.insert(child) {
-                            pending.push(child);
-                        }
-                    })?;
+                    let source = self.source;
+                    for_each_type_child(source, ty, |child| self.need_type(child))?;
                     continue;
                 }
             }
-            let mut ty = self
-                .source
-                .ty(id)
-                .ok_or(InlineDecline::TypeUnavailable)?
-                .clone();
+            let source = self.source;
+            let source_ty = source.ty(id).ok_or(InlineDecline::TypeUnavailable)?;
+            let source_spec = source.specialized_enum_repr(id);
+            let target_ref = self.target.as_ref();
+            let sentinel_ok =
+                !matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. }))
+                    || !matches!(
+                        (source.sentinel_none(), target_ref.types.sentinel_none()),
+                        (Some(a), Some(b)) if a != b
+                    );
+            if sentinel_ok
+                && target_ref.ty(id).is_some_and(|existing| {
+                    source_spec == target_ref.types.specialized_enum_repr(id)
+                        && type_descriptor_matches_existing(source, target_ref, source_ty, existing)
+                })
+            {
+                for_each_type_child(source, source_ty, |child| self.need_type(child))?;
+                if let Some(schema) = source.export_schema(id) {
+                    if self.target.as_ref().export_schema(id).is_some() {
+                        validate_export_schema_strs(source, schema)?;
+                    } else {
+                        let remapped = remap_export_schema(self, schema)?;
+                        self.new_export_schemas.push((id, remapped));
+                    }
+                }
+                continue;
+            }
+
+            let mut ty = source_ty.clone();
             remap_type_descriptor(self, &mut ty)?;
-            let source_spec = self.source.specialized_enum_repr(id);
             if matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. })) {
                 match (
                     self.source.sentinel_none(),
-                    self.target.types.sentinel_none(),
+                    self.target.as_ref().types.sentinel_none(),
                 ) {
                     (Some(a), Some(b)) if a != b => return Err(InlineDecline::TypeConflict),
                     _ => {}
                 }
             }
-            if let Some(existing) = self.target.ty(id) {
+            if let Some(existing) = self.target.as_ref().ty(id) {
                 // Diagnostic type names may be absent in one producer. Every semantic and
                 // representation field must agree under the same stable TypeId.
                 ty.name = existing.name;
-                if &ty != existing || source_spec != self.target.types.specialized_enum_repr(id) {
+                if &ty != existing
+                    || source_spec != self.target.as_ref().types.specialized_enum_repr(id)
+                {
                     return Err(InlineDecline::TypeConflict);
                 }
             } else {
@@ -2167,8 +3180,10 @@ impl<'a> Remap<'a> {
                 }
             }
             if let Some(schema) = self.source.export_schema(id) {
-                let remapped = remap_export_schema(self, schema)?;
-                if self.target.export_schema(id).is_none() {
+                if self.target.as_ref().export_schema(id).is_some() {
+                    validate_export_schema_strs(self.source, schema)?;
+                } else {
+                    let remapped = remap_export_schema(self, schema)?;
                     self.new_export_schemas.push((id, remapped));
                 }
             }
@@ -2196,11 +3211,34 @@ impl<'a> Remap<'a> {
                 }
             }
         }
+        if let Some(vd) = self.verified_dense.as_mut() {
+            if let SameUnivGraph::Dense { adj, is_bad, .. } = vd.source_graph {
+                let cur = vd.cur_stamp;
+                while let Some(u) = vd.dense_scratch.pending.pop() {
+                    if self.seen.len() + vd.visited > 4096 {
+                        return Err(InlineDecline::TypeBudget);
+                    }
+                    if is_bad[u as usize] {
+                        let base = self.source.base_interns();
+                        let desc = &base.types.descriptors()[u as usize];
+                        for_each_type_child(InternsView::Full(base), desc, |_| {})?;
+                        return Err(InlineDecline::TypeUnavailable);
+                    }
+                    for &v in &adj[u as usize] {
+                        if vd.dense_scratch.seen_stamp[v as usize] != cur {
+                            vd.dense_scratch.seen_stamp[v as usize] = cur;
+                            vd.visited += 1;
+                            vd.dense_scratch.pending.push(v);
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
 
-impl IdRemapper for Remap<'_> {
+impl IdRemapper for Remap<'_, '_, '_, '_> {
     const REJECT_DISALLOWED_OPS: bool = true;
 
     fn map_str(&mut self, id: StrId) -> Res<StrId> {
@@ -2209,8 +3247,15 @@ impl IdRemapper for Remap<'_> {
                 return Ok(id);
             }
         }
+        if let Some((prev_in, prev_out)) = self.last_str {
+            if prev_in == id {
+                return Ok(prev_out);
+            }
+        }
         let value = self.source.str(id).ok_or(InlineDecline::StringInvalid)?;
-        Ok(self.target.intern_str(value))
+        let mapped = self.target.intern_str(value);
+        self.last_str = Some((id, mapped));
+        Ok(mapped)
     }
 
     fn map_bytes(&mut self, id: BytesId) -> Res<BytesId> {
@@ -2229,13 +3274,20 @@ impl IdRemapper for Remap<'_> {
                 return Ok(id);
             }
         }
+        if let Some((prev_in, prev_out)) = self.last_fact {
+            if prev_in == id {
+                return Ok(prev_out);
+            }
+        }
         let mut fact = self
             .source
             .source_fact(id)
             .ok_or(InlineDecline::SourceInvalid)?
             .clone();
         fact.file = self.map_str(fact.file)?;
-        Ok(self.target.intern_source_fact(fact))
+        let mapped = self.target.intern_source_fact(fact);
+        self.last_fact = Some((id, mapped));
+        Ok(mapped)
     }
 
     fn need_location_type(&mut self) {
@@ -2244,7 +3296,7 @@ impl IdRemapper for Remap<'_> {
         }
         self.copied_location = true;
         for id in self.source.location_type_ids() {
-            if self.target.ty(id).is_none() {
+            if self.target.as_ref().ty(id).is_none() {
                 self.need_type(id);
             }
         }
@@ -2305,13 +3357,411 @@ impl IdRemapper for Remap<'_> {
                 }
             }
         }
-        if self.skip_verified && self.already_verified.is_some_and(|set| set.contains(&id)) {
-            return;
+        if self.is_already_verified(id) {
+            if self.skip_verified {
+                return;
+            }
+            if let Some(vd) = self.verified_dense.as_mut() {
+                if let SameUnivGraph::Dense { id_to_idx, .. } = vd.source_graph {
+                    if let Some(&idx) = id_to_idx.get(&id) {
+                        if vd.dense_scratch.seen_stamp[idx as usize] != vd.cur_stamp {
+                            vd.dense_scratch.seen_stamp[idx as usize] = vd.cur_stamp;
+                            vd.visited += 1;
+                            vd.dense_scratch.pending.push(idx);
+                        }
+                        return;
+                    }
+                }
+            }
         }
         if self.seen.insert(id) {
             self.pending.push(id);
         }
     }
+}
+
+#[inline]
+fn strs_match(source: InternsView<'_>, target: &Interns, a: StrId, b: StrId) -> bool {
+    matches!((source.str(a), target.str(b)), (Some(sa), Some(sb)) if sa == sb)
+}
+
+#[inline]
+fn opt_strs_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: Option<StrId>,
+    b: Option<StrId>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) => strs_match(source, target, sa, sb),
+        _ => false,
+    }
+}
+
+#[inline]
+fn direct_items_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: &DirectItemRef,
+    b: &DirectItemRef,
+) -> bool {
+    a.item == b.item && strs_match(source, target, a.link_name, b.link_name)
+}
+
+#[inline]
+fn opt_direct_items_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: Option<&DirectItemRef>,
+    b: Option<&DirectItemRef>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(da), Some(db)) => direct_items_match(source, target, da, db),
+        _ => false,
+    }
+}
+
+fn fields_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: &[FieldDescriptor],
+    b: &[FieldDescriptor],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(fa, fb)| {
+            let FieldDescriptor { key, ty, offset } = fa;
+            *ty == fb.ty
+                && *offset == fb.offset
+                && match (*key, fb.key) {
+                    (FieldKey::Name(na), FieldKey::Name(nb)) => strs_match(source, target, na, nb),
+                    (FieldKey::Index(ia), FieldKey::Index(ib)) => ia == ib,
+                    (FieldKey::Transparent, FieldKey::Transparent) => true,
+                    _ => false,
+                }
+        })
+}
+
+fn variants_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: &[VariantDescriptor],
+    b: &[VariantDescriptor],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(va, vb)| {
+            let VariantDescriptor {
+                name,
+                fields,
+                logical_discr,
+            } = va;
+            *logical_discr == vb.logical_discr
+                && strs_match(source, target, *name, vb.name)
+                && fields_match(source, target, fields, &vb.fields)
+        })
+}
+
+fn sigs_match(source: InternsView<'_>, target: &Interns, a: SigId, b: SigId) -> bool {
+    let (Some(sa), Some(sb)) = (source.sig(a), target.sig(b)) else {
+        return false;
+    };
+    let SigDescriptor {
+        inputs,
+        output,
+        abi,
+        track_caller,
+        unwind,
+    } = sa;
+    inputs == &sb.inputs
+        && *output == sb.output
+        && *track_caller == sb.track_caller
+        && *unwind == sb.unwind
+        && match (*abi, sb.abi) {
+            (SigAbi::Rust, SigAbi::Rust) | (SigAbi::C, SigAbi::C) => true,
+            (SigAbi::RustCall { spread_arity: x }, SigAbi::RustCall { spread_arity: y }) => x == y,
+            (SigAbi::Other(x), SigAbi::Other(y)) => strs_match(source, target, x, y),
+            _ => false,
+        }
+}
+
+fn coroutines_match(
+    source: InternsView<'_>,
+    target: &Interns,
+    a: &CoroutineDesc,
+    b: &CoroutineDesc,
+) -> bool {
+    let CoroutineDesc {
+        def,
+        upvars,
+        saved_locals,
+        states,
+    } = a;
+    *def == b.def
+        && upvars == &b.upvars
+        && states == &b.states
+        && saved_locals.len() == b.saved_locals.len()
+        && saved_locals
+            .iter()
+            .zip(b.saved_locals.iter())
+            .all(|(sa, sb)| sa.ty == sb.ty && strs_match(source, target, sa.key, sb.key))
+}
+
+fn adt_kinds_match(source: InternsView<'_>, target: &Interns, a: &AdtKind, b: &AdtKind) -> bool {
+    match (a, b) {
+        (
+            AdtKind::Struct {
+                name: na,
+                fields: fa,
+            },
+            AdtKind::Struct {
+                name: nb,
+                fields: fb,
+            },
+        )
+        | (
+            AdtKind::Union {
+                name: na,
+                fields: fa,
+            },
+            AdtKind::Union {
+                name: nb,
+                fields: fb,
+            },
+        ) => strs_match(source, target, *na, *nb) && fields_match(source, target, fa, fb),
+        (
+            AdtKind::Enum {
+                variants: va,
+                tag_layout: ta,
+                result_ok_variant: ra,
+                tag_key: ka,
+            },
+            AdtKind::Enum {
+                variants: vb,
+                tag_layout: tb,
+                result_ok_variant: rb,
+                tag_key: kb,
+            },
+        ) => {
+            ta == tb
+                && ra == rb
+                && opt_strs_match(source, target, *ka, *kb)
+                && variants_match(source, target, va, vb)
+        }
+        (AdtKind::Opaque, AdtKind::Opaque) => true,
+        _ => false,
+    }
+}
+
+fn type_kinds_match(source: InternsView<'_>, target: &Interns, a: &TypeKind, b: &TypeKind) -> bool {
+    match (a, b) {
+        (TypeKind::Bool, TypeKind::Bool)
+        | (TypeKind::Char, TypeKind::Char)
+        | (TypeKind::Str, TypeKind::Str)
+        | (TypeKind::Never, TypeKind::Never) => true,
+        (
+            TypeKind::Integer {
+                signed: s1,
+                width: w1,
+            },
+            TypeKind::Integer {
+                signed: s2,
+                width: w2,
+            },
+        ) => s1 == s2 && w1 == w2,
+        (TypeKind::Float(f1), TypeKind::Float(f2)) => f1 == f2,
+        (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => t1 == t2,
+        (
+            TypeKind::Array {
+                element: e1,
+                length: l1,
+            },
+            TypeKind::Array {
+                element: e2,
+                length: l2,
+            },
+        ) => e1 == e2 && l1 == l2,
+        (TypeKind::Slice(e1), TypeKind::Slice(e2))
+        | (TypeKind::Pattern(e1), TypeKind::Pattern(e2)) => e1 == e2,
+        (
+            TypeKind::Reference {
+                pointee: p1,
+                mutable: m1,
+            },
+            TypeKind::Reference {
+                pointee: p2,
+                mutable: m2,
+            },
+        )
+        | (
+            TypeKind::RawPointer {
+                pointee: p1,
+                mutable: m1,
+            },
+            TypeKind::RawPointer {
+                pointee: p2,
+                mutable: m2,
+            },
+        ) => p1 == p2 && m1 == m2,
+        (
+            TypeKind::Adt {
+                def: d1,
+                args: a1,
+                kind: k1,
+                meta: m1,
+            },
+            TypeKind::Adt {
+                def: d2,
+                args: a2,
+                kind: k2,
+                meta: m2,
+            },
+        ) => d1 == d2 && a1 == a2 && m1 == m2 && adt_kinds_match(source, target, k1, k2),
+        (TypeKind::Opaque, _) => false,
+        (
+            TypeKind::FnDef {
+                def: d1,
+                sig: s1,
+                instance: i1,
+            },
+            TypeKind::FnDef {
+                def: d2,
+                sig: s2,
+                instance: i2,
+            },
+        ) => {
+            d1 == d2
+                && sigs_match(source, target, *s1, *s2)
+                && opt_direct_items_match(source, target, i1.as_ref(), i2.as_ref())
+        }
+        (TypeKind::FnPtr { sig: s1 }, TypeKind::FnPtr { sig: s2 }) => {
+            sigs_match(source, target, *s1, *s2)
+        }
+        (
+            TypeKind::Dynamic {
+                principal: p1,
+                auto: a1,
+            },
+            TypeKind::Dynamic {
+                principal: p2,
+                auto: a2,
+            },
+        ) => p1 == p2 && a1 == a2,
+        (
+            TypeKind::Closure {
+                def: d1,
+                upvars: u1,
+                fn_pointer_shim: f1,
+            },
+            TypeKind::Closure {
+                def: d2,
+                upvars: u2,
+                fn_pointer_shim: f2,
+            },
+        ) => {
+            d1 == d2 && u1 == u2 && opt_direct_items_match(source, target, f1.as_ref(), f2.as_ref())
+        }
+        (TypeKind::Coroutine(c1), TypeKind::Coroutine(c2)) => {
+            coroutines_match(source, target, c1, c2)
+        }
+        (
+            TypeKind::CoroutineClosure {
+                def: d1,
+                upvars: u1,
+            },
+            TypeKind::CoroutineClosure {
+                def: d2,
+                upvars: u2,
+            },
+        ) => d1 == d2 && u1 == u2,
+        (TypeKind::Foreign(d1), TypeKind::Foreign(d2)) => d1 == d2,
+        _ => false,
+    }
+}
+
+fn js_facts_match(source: InternsView<'_>, target: &Interns, a: &JsFacts, b: &JsFacts) -> bool {
+    let JsFacts {
+        int,
+        is_indirect,
+        needs_clone,
+        crosses_transparent_union,
+        transparent,
+        peeled,
+        unsized_tail,
+        enum_repr,
+        pointer_form,
+        byte_element,
+        fields,
+    } = a;
+    *int == b.int
+        && *is_indirect == b.is_indirect
+        && *needs_clone == b.needs_clone
+        && *crosses_transparent_union == b.crosses_transparent_union
+        && *transparent == b.transparent
+        && *peeled == b.peeled
+        && *unsized_tail == b.unsized_tail
+        && *enum_repr == b.enum_repr
+        && *pointer_form == b.pointer_form
+        && *byte_element == b.byte_element
+        && fields_match(source, target, fields, &b.fields)
+}
+
+/// Zero-allocation read-only structural equivalence check between `source_ty` (in `source`) and
+/// `existing` (already present in `target`), ignoring diagnostic `name` (validating that any
+/// present `source_ty.name` resolves to a valid string). Any mismatch or invalid reference returns
+/// `false` so the caller falls back to the clone+remap path with exact decline diagnostics.
+fn type_descriptor_matches_existing(
+    source: InternsView<'_>,
+    target: &Interns,
+    source_ty: &TypeDescriptor,
+    existing: &TypeDescriptor,
+) -> bool {
+    let TypeDescriptor {
+        id,
+        name,
+        kind,
+        layout,
+        js,
+    } = source_ty;
+    *id == existing.id
+        && *layout == existing.layout
+        && name.is_none_or(|s| source.str(s).is_some())
+        && js_facts_match(source, target, js, &existing.js)
+        && type_kinds_match(source, target, kind, &existing.kind)
+}
+
+fn validate_export_schema_strs(source: InternsView<'_>, schema: &ExportSchema) -> Res<()> {
+    for &(_, name) in &schema.variant_names {
+        if source.str(name).is_none() {
+            return Err(InlineDecline::StringInvalid);
+        }
+    }
+    for &(_, _, policy) in &schema.fields {
+        match policy {
+            ExportFieldPolicy::Omit { default_fn } => {
+                if let Some(d) = default_fn {
+                    if source.str(d.link_name).is_none() {
+                        return Err(InlineDecline::StringInvalid);
+                    }
+                }
+            }
+            ExportFieldPolicy::Wire {
+                rename, default, ..
+            } => {
+                if let Some(s) = rename {
+                    if source.str(s).is_none() {
+                        return Err(InlineDecline::StringInvalid);
+                    }
+                }
+                if let ExportFieldDefault::Default(Some(d)) = default {
+                    if source.str(d.link_name).is_none() {
+                        return Err(InlineDecline::StringInvalid);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn remap_origin_fields<M: IdRemapper>(m: &mut M, origin: &mut Origin) -> Res<()> {
@@ -3073,6 +4523,9 @@ mod tests {
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
                 cross_verified: &mut cross_verified,
+                base_cross_verified: None,
+                caller_base_graph: None,
+                last_source_graph: None,
             };
             let mut caller_work = WorkMeta::from_metadata(&base_meta);
             let (f, cross) = backend
@@ -3123,6 +4576,9 @@ mod tests {
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out2,
                 cross_verified: &mut cross_verified2,
+                base_cross_verified: None,
+                caller_base_graph: None,
+                last_source_graph: None,
             };
             let mut caller_work = WorkMeta::from_metadata(&base_meta);
             let (f, cross) = backend
@@ -3320,6 +4776,9 @@ mod tests {
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
                 cross_verified: &mut cross_verified,
+                base_cross_verified: None,
+                caller_base_graph: None,
+                last_source_graph: None,
             };
             let mut caller_work = WorkMeta::from_metadata(&base_meta);
             let (f, cross) = backend
@@ -3528,6 +4987,9 @@ mod tests {
                 universe_overrides: &empty_overrides,
                 checked_out: &mut checked_out,
                 cross_verified: &mut cross_verified,
+                base_cross_verified: None,
+                caller_base_graph: None,
+                last_source_graph: None,
             };
             let mut caller_work = WorkMeta::from_metadata(&base_meta);
             let (imported, cross) = backend
@@ -3861,5 +5323,355 @@ mod tests {
         .expect_err("must fail");
         assert_eq!(err, InlineDecline::StringInvalid);
         assert_eq!(trial.as_deref().unwrap().origins.len(), len_before_err);
+    }
+
+    #[test]
+    fn lazy_scratch_checkout_skips_clone_on_matching_cross_universe_and_populates_base_verified() {
+        let mut base = Interns::new();
+        let _pad = base.intern_str("base_only_padding");
+        let base_u32 = mk_u32(&mut base, 10);
+        let (base_enum, _) = mk_enum_with_schema(&mut base, 20, base_u32);
+        let _base_intr = base.intern_str("shared_intr");
+        let base_file = base.intern_str("shared.rs");
+        let _base_fact = base.intern_source_fact(SourceFact {
+            file: base_file,
+            line: 7,
+            col: 3,
+        });
+
+        // Distinct provider universe containing the exact same semantic type/schema/string/fact
+        // under shifted StrId / SourceFactId indices.
+        let mut prov = Interns::new();
+        let prov_u32 = mk_u32(&mut prov, 10);
+        let (prov_enum, _) = mk_enum_with_schema(&mut prov, 20, prov_u32);
+        let prov_intr = prov.intern_str("shared_intr");
+        let prov_file = prov.intern_str("shared.rs");
+        let prov_fact = prov.intern_source_fact(SourceFact {
+            file: prov_file,
+            line: 7,
+            col: 3,
+        });
+
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![prov_enum],
+                result: prov_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(prov_enum, OriginId(0));
+        let out = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: prov_intr,
+                types: vec![prov_u32],
+                fallback: None,
+                args: vec![p],
+                track_caller: crate::jir::origin::CallerLocation::Site(prov_fact),
+            },
+            prov_u32,
+            OriginId(0),
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        let prov_body = fb.finish();
+
+        let header = compatible_header();
+        let base_meta = Metadata {
+            universe: &base,
+            interns: Cow::Borrowed(&base),
+            origins: None,
+            header: Some(&header),
+            summary: None,
+        };
+        let prov_meta = Metadata {
+            universe: &prov,
+            interns: Cow::Borrowed(&prov),
+            origins: None,
+            header: Some(&header),
+            summary: None,
+        };
+
+        let scratch_pool = UniverseScratchPool::new(1);
+        let graph_cache = SameUnivGraphCache::default();
+        let empty_overrides = BTreeMap::new();
+        let mut dense_scratch = DenseScratch::default();
+        let mut checked_out = None;
+        let mut cross_verified = BTreeMap::new();
+        let mut base_cross_verified = BTreeMap::new();
+        {
+            let mut backend = ScratchBackend {
+                scratch_pool: &scratch_pool,
+                graph_cache: &graph_cache,
+                dense_scratch: &mut dense_scratch,
+                caller_base_key: Some(UniverseKey::of_interns(&base)),
+                caller_base: &base,
+                universe_overrides: &empty_overrides,
+                checked_out: &mut checked_out,
+                cross_verified: &mut cross_verified,
+                base_cross_verified: Some(&mut base_cross_verified),
+                caller_base_graph: None,
+                last_source_graph: None,
+            };
+            let mut caller_work = WorkMeta::from_metadata(&base_meta);
+            let (imported, used_scratch) = backend
+                .import_in_place(
+                    &mut caller_work,
+                    MetaRef::from_metadata(&prov_meta),
+                    None,
+                    &prov_body,
+                    OriginId(0),
+                )
+                .expect("matching cross-universe import succeeds");
+            assert!(
+                !used_scratch && backend.checked_out.is_none(),
+                "matching cross-universe import must not check out or clone scratch Interns"
+            );
+            imported
+                .verify(&base.types)
+                .expect("imported body verifies directly against immutable caller_base");
+            let key = (UniverseKey::of_interns(&prov), TypeTableLen::of(&prov));
+            let verified = base_cross_verified
+                .get(&key)
+                .expect("base_cross_verified populated");
+            assert!(verified.contains(&base_enum) && verified.contains(&base_u32));
+        }
+
+        // Now build a conflicting provider descriptor for `TypeId(10)` and verify read-only match
+        // falls back and still rejects with `TypeConflict` without leaving `checked_out` dirty.
+        let mut conflict_prov = Interns::new();
+        let conflict_ty = TypeId(10);
+        conflict_prov.intern_type(TypeDescriptor {
+            id: conflict_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: conflict_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let mut fb2 = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![conflict_ty],
+                result: conflict_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p2 = fb2.param(conflict_ty, OriginId(0));
+        fb2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p2)));
+        let conflict_body = fb2.finish();
+        let conflict_meta = Metadata {
+            universe: &conflict_prov,
+            interns: Cow::Borrowed(&conflict_prov),
+            origins: None,
+            header: Some(&header),
+            summary: None,
+        };
+        let mut backend = ScratchBackend {
+            scratch_pool: &scratch_pool,
+            graph_cache: &graph_cache,
+            dense_scratch: &mut dense_scratch,
+            caller_base_key: Some(UniverseKey::of_interns(&base)),
+            caller_base: &base,
+            universe_overrides: &empty_overrides,
+            checked_out: &mut checked_out,
+            cross_verified: &mut cross_verified,
+            base_cross_verified: Some(&mut base_cross_verified),
+            caller_base_graph: None,
+            last_source_graph: None,
+        };
+        let mut caller_work = WorkMeta::from_metadata(&base_meta);
+        let err = backend
+            .import_in_place(
+                &mut caller_work,
+                MetaRef::from_metadata(&conflict_meta),
+                None,
+                &conflict_body,
+                OriginId(0),
+            )
+            .expect_err("type conflict must be rejected");
+        assert_eq!(err, InlineDecline::TypeConflict);
+        assert!(backend.checked_out.is_none());
+    }
+
+    #[test]
+    fn prepared_callee_template_matches_direct_import_across_sites() {
+        let mut caller_interns = Interns::new();
+        let caller_file = caller_interns.intern_str("caller.rs");
+        let _caller_u32 = mk_u32(&mut caller_interns, 1);
+        let caller_fact = caller_interns.intern_source_fact(SourceFact {
+            file: caller_file,
+            line: 10,
+            col: 1,
+        });
+        let mut caller_origs = IndexVec::new();
+        caller_origs.push(Origin {
+            source: Some(caller_fact),
+            inline_stack: Vec::new(),
+            local_name: None,
+            kind: OriginKind::Statement,
+        });
+        caller_origs.push(Origin {
+            source: Some(caller_fact),
+            inline_stack: Vec::new(),
+            local_name: None,
+            kind: OriginKind::Statement,
+        });
+        let caller_origin_table = OriginTable {
+            origins: caller_origs,
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+            item_path: caller_file,
+            root: Some(caller_fact),
+        };
+
+        let mut prov_interns = Interns::new();
+        let prov_file = prov_interns.intern_str("prov.rs");
+        let prov_local = prov_interns.intern_str("x");
+        let prov_u32 = mk_u32(&mut prov_interns, 1);
+        let prov_fact = prov_interns.intern_source_fact(SourceFact {
+            file: prov_file,
+            line: 55,
+            col: 4,
+        });
+        let mut prov_origs = IndexVec::new();
+        prov_origs.push(Origin {
+            source: Some(prov_fact),
+            inline_stack: Vec::new(),
+            local_name: None,
+            kind: OriginKind::Statement,
+        });
+        prov_origs.push(Origin {
+            source: Some(prov_fact),
+            inline_stack: vec![OriginId(0)],
+            local_name: Some(prov_local),
+            kind: OriginKind::Statement,
+        });
+        let prov_origin_table = OriginTable {
+            origins: prov_origs,
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+            item_path: prov_file,
+            root: Some(prov_fact),
+        };
+
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![prov_u32],
+                result: prov_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = fb.param(prov_u32, OriginId(1));
+        let c = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(p),
+            prov_u32,
+            OriginId(u32::MAX),
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        let prov_body = fb.finish();
+
+        let header = compatible_header();
+        let caller_meta = Metadata {
+            universe: &caller_interns,
+            interns: Cow::Borrowed(&caller_interns),
+            origins: Some(Cow::Borrowed(&caller_origin_table)),
+            header: Some(&header),
+            summary: None,
+        };
+        let prov_meta = Metadata {
+            universe: &prov_interns,
+            interns: Cow::Borrowed(&prov_interns),
+            origins: Some(Cow::Borrowed(&prov_origin_table)),
+            header: Some(&header),
+            summary: None,
+        };
+
+        // Direct two-site import via `InternsPool`.
+        let mut direct_pool = InternsPool::new();
+        let mut direct_work = WorkMeta::from_metadata(&caller_meta);
+        let (d0, dc0) = direct_pool
+            .import_into_in_place(
+                &mut direct_work,
+                MetaRef::from_metadata(&prov_meta),
+                &prov_body,
+                OriginId(0),
+            )
+            .expect("direct site 0");
+        let (d1, dc1) = direct_pool
+            .import_into_in_place(
+                &mut direct_work,
+                MetaRef::from_metadata(&prov_meta),
+                &prov_body,
+                OriginId(1),
+            )
+            .expect("direct site 1");
+
+        // Template import once + instantiate at both sites via `InternsPool`.
+        let mut tpl_pool = InternsPool::new();
+        let mut tpl_work = WorkMeta::from_metadata(&caller_meta);
+        let tpl = tpl_pool
+            .import_template(
+                &mut tpl_work,
+                MetaRef::from_metadata(&prov_meta),
+                &prov_body,
+            )
+            .expect("template import");
+        let (t0, tc0) = tpl
+            .instantiate(&mut tpl_work, OriginId(0))
+            .expect("tpl site 0");
+        let (t1, tc1) = tpl
+            .instantiate(&mut tpl_work, OriginId(1))
+            .expect("tpl site 1");
+
+        assert_eq!((t0, tc0), (d0, dc0));
+        assert_eq!((t1, tc1), (d1, dc1));
+        assert_eq!(tpl_work.origins.as_deref(), direct_work.origins.as_deref());
+        assert_eq!(
+            tpl_pool.interns_of(&caller_meta),
+            direct_pool.interns_of(&caller_meta)
+        );
     }
 }

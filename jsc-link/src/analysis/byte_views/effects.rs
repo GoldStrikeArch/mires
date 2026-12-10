@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, RCallee, ValueId};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{BinaryOp, Body, CastKind, DropGlue};
+use rcgjs_object::jir::semantic::{BinaryOp, Body, CallSemantic, CastKind, DropGlue};
 use rcgjs_object::jir::types::{
     AdtKind, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
@@ -381,6 +381,7 @@ impl<'a> ByteViewFuncCx<'a> {
     pub(super) fn classify_stdlib_ptr_call(
         &self,
         callee: &RCallee,
+        semantic: &CallSemantic,
         result: Option<ValueId>,
         elem_size: Option<u64>,
         exact_target: Option<TypeId>,
@@ -411,12 +412,29 @@ impl<'a> ByteViewFuncCx<'a> {
                     CallEffect::Escape
                 }
             }
-            RCallee::Direct { link_name, .. } => {
+            RCallee::Direct { item, link_name } => {
                 let name = self.interns.str(*link_name).unwrap_or("");
                 if name.contains("__rust_dealloc") {
                     return CallEffect::Sink;
                 }
                 if name.contains("__rust_realloc") {
+                    return CallEffect::PropagateToResult;
+                }
+                if matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        rcgjs_object::jir::semantic::StandardOperation::TypedDealloc
+                            | rcgjs_object::jir::semantic::StandardOperation::TypedDeallocRaw
+                    )
+                ) {
+                    return CallEffect::Sink;
+                }
+                if matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        rcgjs_object::jir::semantic::StandardOperation::TypedRealloc
+                    )
+                ) {
                     return CallEffect::PropagateToResult;
                 }
                 let Some(target) = self.items.get(name) else {
@@ -428,9 +446,19 @@ impl<'a> ByteViewFuncCx<'a> {
                 let dp = target.debug_path.as_str();
                 let target_is_std = target.crate_name == "core"
                     || target.crate_name == "alloc"
-                    || target.jir.body().is_some_and(|b| {
-                        self.std_crate_ids.contains(&b.item().definition.crate_id)
-                    });
+                    || self.std_crate_ids.contains(&item.definition.crate_id)
+                    || target
+                        .jir
+                        .body()
+                        .map(|b| b.item().definition.crate_id)
+                        .or_else(|| {
+                            target
+                                .jir
+                                .summary()
+                                .and_then(|s| s.key.item)
+                                .map(|id| id.definition.crate_id)
+                        })
+                        .is_some_and(|cid| self.std_crate_ids.contains(&cid));
                 // True sinks (free memory or query nullness/metadata without returning a pointer).
                 if dp.starts_with("alloc::alloc::Global::deallocate")
                     || dp.starts_with("alloc::Global::deallocate")
@@ -472,7 +500,8 @@ impl<'a> ByteViewFuncCx<'a> {
                         && (dp.starts_with("std::alloc::realloc")
                             || dp.starts_with("std::alloc::Global::grow_impl")
                             || dp.starts_with("std::alloc::Global::shrink_impl")
-                            || dp.ends_with("::realloc_elems")))
+                            || dp.ends_with("::realloc_elems")
+                            || dp.contains("rcgjs_typed_realloc")))
                     || matches!(
                         target.jir.body().and_then(Body::semantic),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(

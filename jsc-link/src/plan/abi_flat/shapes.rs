@@ -6,9 +6,30 @@ use crate::jir::repr::{Func, Op, OpKind, RCallee, ValueId};
 use crate::jir::semantic::{ConstTree, TypeId};
 use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, NominalAbi, PinnedBoundary,
-    PointerForm, TypeKind, TypeTable,
+    PointerForm, TypeDescriptor, TypeKind, TypeTable,
 };
 use crate::opt::candidates;
+
+use super::FastSet;
+
+#[inline]
+fn is_i64_with_desc(table: &TypeTable, desc: &TypeDescriptor) -> bool {
+    let peeled_kind = if desc.js.peeled == desc.id {
+        &desc.kind
+    } else {
+        let Some(peeled) = table.get(desc.js.peeled) else {
+            return false;
+        };
+        &peeled.kind
+    };
+    matches!(
+        peeled_kind,
+        TypeKind::Integer {
+            width: IntWidth::W64,
+            ..
+        }
+    )
+}
 
 #[inline]
 fn is_opaque_native_type(
@@ -1282,20 +1303,32 @@ pub(super) fn flat_param_with_opaque(
     written: bool,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<FlatParam> {
-    let unpeeled_desc = table.get(ty);
-    let (aggregate, by_ref, mutable) =
-        match unpeeled_desc.map(|d| (&d.kind, d.boundary(), d.js.transparent)) {
-            Some((TypeKind::Reference { pointee, mutable }, PinnedBoundary::None, None)) => {
-                (*pointee, true, *mutable)
-            }
-            _ => (ty, false, false),
-        };
+    let unpeeled_desc = table.get(ty)?;
+    let (aggregate, by_ref, mutable) = match (
+        &unpeeled_desc.kind,
+        unpeeled_desc.boundary(),
+        unpeeled_desc.js.transparent,
+    ) {
+        (TypeKind::Reference { pointee, mutable }, PinnedBoundary::None, None) => {
+            (*pointee, true, *mutable)
+        }
+        _ => (ty, false, false),
+    };
     if by_ref {
-        let is_slot = unpeeled_desc.is_some_and(|d| d.js.pointer_form == Some(PointerForm::Slot));
+        let agg_desc = table.get(aggregate)?;
+        let is_slot = unpeeled_desc.js.pointer_form == Some(PointerForm::Slot);
         if is_slot && is_flattenable_scalar(table, aggregate) {
             return Some(FlatParam::scalar_ref(aggregate, mutable, written));
         }
-        if mutable {
+        if mutable
+            && matches!(
+                agg_desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Enum { .. },
+                    ..
+                }
+            )
+        {
             if let Some(mut_enum) = mut_enum_shape(func, table, aggregate, None) {
                 let mut field_tys = Vec::with_capacity(1 + mut_enum.payload_tys.len());
                 field_tys.push(mut_enum.discr_ty);
@@ -1304,60 +1337,109 @@ pub(super) fn flat_param_with_opaque(
                 return Some(FlatParam::mut_enum(aggregate, field_tys, passed, written));
             }
         }
-    }
-    if !by_ref {
-        if crate::lower::js::i64_pair::is_i64(table, aggregate) {
-            return Some(FlatParam::i64_pair(aggregate));
+        // The rewrite spells the reference as a borrow of the rebuilt aggregate with an empty path,
+        // which the verifier allows only for a value with storage to point at.
+        if !agg_desc.js.is_indirect {
+            return None;
         }
-        if let Some(tagged) = tagged_shape_with_opaque(table, aggregate, opaque_types) {
-            return Some(FlatParam::tagged_param(aggregate, tagged));
+        if !matches!(
+            agg_desc.kind,
+            TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+        ) {
+            return None;
         }
-        if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
-            return Some(FlatParam::recursive_param(aggregate, recursive));
+        let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
+        let access = if mutable {
+            ParamAccess::MutRef {
+                written_mask: if written {
+                    ParamAccess::all_written_mask(&passed)
+                } else {
+                    0
+                },
+            }
+        } else {
+            ParamAccess::SharedRef
+        };
+        return Some(FlatParam::aggregate(aggregate, field_tys, passed, access));
+    }
+
+    if is_i64_with_desc(table, unpeeled_desc) {
+        return Some(FlatParam::i64_pair(aggregate));
+    }
+    match &unpeeled_desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => {
+            let tagged = tagged_shape_with_opaque(table, aggregate, opaque_types)?;
+            Some(FlatParam::tagged_param(aggregate, tagged))
         }
+        TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        } => {
+            if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
+                return Some(FlatParam::recursive_param(aggregate, recursive));
+            }
+            let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
+            Some(FlatParam::aggregate(
+                aggregate,
+                field_tys,
+                passed,
+                ParamAccess::ByValue,
+            ))
+        }
+        _ => None,
     }
-    let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
-    // The rewrite spells the reference as a borrow of the rebuilt aggregate with an empty path,
-    // which the verifier allows only for a value with storage to point at.
-    if by_ref && !table.is_indirect(aggregate) {
-        return None;
-    }
-    let access = match (by_ref, mutable) {
-        (false, _) => ParamAccess::ByValue,
-        (true, false) => ParamAccess::SharedRef,
-        (true, true) => ParamAccess::MutRef {
-            written_mask: if written {
-                ParamAccess::all_written_mask(&passed)
-            } else {
-                0
-            },
-        },
-    };
-    Some(FlatParam::aggregate(aggregate, field_tys, passed, access))
+}
+
+pub(super) fn find_u32_type(table: &TypeTable) -> Option<TypeId> {
+    table.descriptors().iter().find_map(|descriptor| {
+        matches!(
+            descriptor.kind,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            }
+        )
+        .then_some(descriptor.id)
+    })
 }
 
 /// A slice pointer that can travel as its JavaScript buffer, offset, and scalar length.
-pub(super) fn slice_param(
+pub(super) fn slice_param_with_u32(
     func: &Func,
     table: &TypeTable,
     param: ValueId,
     ty: TypeId,
+    cached_u32: impl FnOnce() -> Option<TypeId>,
 ) -> Option<FlatParam> {
-    let pointee = match table
-        .get(table.peeled(ty))
-        .map(|descriptor| &descriptor.kind)
-    {
-        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-            *pointee
-        }
+    let desc = table.get(ty)?;
+    let peeled_desc = if desc.js.peeled == ty {
+        desc
+    } else {
+        table.get(desc.js.peeled)?
+    };
+    let pointee = match &peeled_desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => *pointee,
         _ => return None,
     };
-    if !matches!(
-        table
-            .get(table.peeled(pointee))
-            .map(|descriptor| &descriptor.kind),
-        Some(TypeKind::Slice(_))
-    ) {
+    let pointee_desc = table.get(pointee)?;
+    let pointee_peeled = if pointee_desc.js.peeled == pointee {
+        pointee_desc
+    } else {
+        table.get(pointee_desc.js.peeled)?
+    };
+    if !matches!(pointee_peeled.kind, TypeKind::Slice(_)) {
         return None;
     }
     let usize_ty = func
@@ -1372,18 +1454,7 @@ pub(super) fn slice_param(
             } if v == param => op.result.and_then(|result| func.ty(result)),
             _ => None,
         })
-        .or_else(|| {
-            table.descriptors().iter().find_map(|descriptor| {
-                matches!(
-                    descriptor.kind,
-                    TypeKind::Integer {
-                        signed: false,
-                        width: IntWidth::W32,
-                    }
-                )
-                .then_some(descriptor.id)
-            })
-        })?;
+        .or_else(cached_u32)?;
     // The first type is an opaque physical buffer lane. It deliberately retains the slice's
     // stable type identity in JIR reporting; JavaScript lowering never treats it as a Rust
     // pointer value on its own.
@@ -1413,30 +1484,45 @@ pub(super) fn flat_result_with_opaque(
     allow_sentinel: bool,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<FlatResult> {
-    if crate::lower::js::i64_pair::is_i64(table, ty) {
+    let desc = table.get(ty)?;
+    if is_i64_with_desc(table, desc) {
         return Some(FlatResult::i64_pair(ty));
     }
-    if allow_sentinel {
-        if let Some(sentinel) = sentinel_result_shape(table, ty) {
-            return Some(FlatResult::sentinel_result(ty, sentinel));
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => {
+            if allow_sentinel {
+                if let Some(sentinel) = sentinel_result_shape(table, ty) {
+                    return Some(FlatResult::sentinel_result(ty, sentinel));
+                }
+                if let Some(niche_product) =
+                    niche_product_result_shape_with_opaque(table, ty, opaque_types)
+                {
+                    return Some(FlatResult::niche_product_result(ty, niche_product));
+                }
+            }
+            let tagged = tagged_shape_with_opaque(table, ty, opaque_types)?;
+            Some(FlatResult::tagged_result(ty, tagged))
         }
-        if let Some(niche_product) = niche_product_result_shape_with_opaque(table, ty, opaque_types)
-        {
-            return Some(FlatResult::niche_product_result(ty, niche_product));
+        TypeKind::Reference { .. } => slice_result_shape(table, ty),
+        TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        } => {
+            if let Some(recursive) = recursive_shape_with_opaque(table, ty, opaque_types) {
+                return Some(FlatResult::recursive_result(ty, recursive));
+            }
+            let (field_tys, passed) = flat_shape_with_opaque(table, ty, opaque_types)?;
+            let passed = NonEmptyFields::from_vec(passed)?;
+            Some(FlatResult::aggregate(ty, field_tys, passed))
         }
+        _ => None,
     }
-    if let Some(tagged) = tagged_shape_with_opaque(table, ty, opaque_types) {
-        return Some(FlatResult::tagged_result(ty, tagged));
-    }
-    if let Some(slice) = slice_result_shape(table, ty) {
-        return Some(slice);
-    }
-    if let Some(recursive) = recursive_shape_with_opaque(table, ty, opaque_types) {
-        return Some(FlatResult::recursive_result(ty, recursive));
-    }
-    let (field_tys, passed) = flat_shape_with_opaque(table, ty, opaque_types)?;
-    let passed = NonEmptyFields::from_vec(passed)?;
-    Some(FlatResult::aggregate(ty, field_tys, passed))
 }
 
 /// Checks whether `ty` is an eligible two-variant payload-bearing enum for [`SentinelResultShape`].
@@ -2005,6 +2091,26 @@ pub(super) fn recursive_shape_with_opaque(
     ty: TypeId,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<RecursiveShape> {
+    // At depth 0, only expandable fixed products can form a `RecursiveShape`; bail before
+    // `product_node_with_opaque` allocates leaf `Vec<LaneComponent>`s for scalars or pointers.
+    let descriptor = table.get(ty)?;
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.needs_drop()
+        || descriptor.layout.is_zst()
+        || descriptor.js.pointer_form.is_some()
+        || !matches!(
+            descriptor.kind,
+            TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+        )
+    {
+        return None;
+    }
     let root = product_node_with_opaque(table, ty, 0, opaque_types)?;
     let ProductNode::Product { fields, .. } = &root else {
         return None;
@@ -2173,17 +2279,24 @@ fn flat_shape_with_opaque(
 
 /// The reference type of `(pointee, mutable)` this program has, if any.
 fn reference_ty(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
-    let of = |want: bool| {
-        table
-            .descriptors()
-            .iter()
-            .find(|descriptor| {
-                matches!(&descriptor.kind, TypeKind::Reference { pointee: p, mutable: m }
-                    if *p == pointee && *m == want)
-            })
-            .map(|descriptor| descriptor.id)
-    };
-    of(mutable).or_else(|| of(!mutable))
+    let mut fallback = None;
+    for descriptor in table.descriptors() {
+        if let TypeKind::Reference {
+            pointee: p,
+            mutable: m,
+        } = descriptor.kind
+        {
+            if p == pointee {
+                if m == mutable {
+                    return Some(descriptor.id);
+                }
+                if fallback.is_none() {
+                    fallback = Some(descriptor.id);
+                }
+            }
+        }
+    }
+    fallback
 }
 
 /// The type to give the view a copy-back stores through.
@@ -2196,6 +2309,37 @@ pub(super) fn store_view_ty(table: &TypeTable, field: TypeId) -> Option<TypeId> 
     })
 }
 
+/// Fast O(1) predicate equivalent to `store_view_ty(table, field).is_some()`.
+///
+/// Non-pointer/non-reference fields always fall back to `Some(field)` without scanning
+/// `table.descriptors()`. For reference/raw-pointer fields, checks the lazily built
+/// `ref_pointees` set (all `pointee`s with any `TypeKind::Reference` in `table`).
+pub(super) fn has_store_view_ty<'a>(
+    table: &'a TypeTable,
+    field: TypeId,
+    ref_pointees: impl FnOnce() -> &'a FastSet<TypeId>,
+) -> bool {
+    let peeled = table.peeled(field);
+    if !matches!(
+        table.get(peeled).map(|d| &d.kind),
+        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+    ) {
+        return true;
+    }
+    ref_pointees().contains(&field)
+}
+
+/// Collects every `pointee` that has at least one `TypeKind::Reference` descriptor in `table`.
+pub(super) fn build_ref_pointees(table: &TypeTable) -> FastSet<TypeId> {
+    let mut set = FastSet::default();
+    for descriptor in table.descriptors() {
+        if let TypeKind::Reference { pointee, .. } = descriptor.kind {
+            set.insert(pointee);
+        }
+    }
+    set
+}
+
 /// Whether `types` spells the same fields the plan chose, and (when `check_copy_back` is true)
 /// has a type for every view the copy-back needs.
 #[cfg(test)]
@@ -2203,12 +2347,57 @@ pub(super) fn shape_agrees(types: &TypeTable, shape: &FlatParam, check_copy_back
     shape_agrees_with_opaque(types, shape, check_copy_back, None)
 }
 
+#[cfg(test)]
 pub(super) fn shape_agrees_with_opaque(
     types: &TypeTable,
     shape: &FlatParam,
     check_copy_back: bool,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> bool {
+    let mut cached_refs: Option<FastSet<TypeId>> = None;
+    shape_agrees_with_ref_check(
+        types,
+        shape,
+        check_copy_back,
+        opaque_types,
+        false,
+        |field| {
+            let peeled = types.peeled(field);
+            if !matches!(
+                types.get(peeled).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+            ) {
+                return true;
+            }
+            cached_refs
+                .get_or_insert_with(|| build_ref_pointees(types))
+                .contains(&field)
+        },
+    )
+}
+
+pub(super) fn shape_agrees_with_ref_check(
+    types: &TypeTable,
+    shape: &FlatParam,
+    check_copy_back: bool,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+    same_table_as_callee: bool,
+    mut check_store_view: impl FnMut(TypeId) -> bool,
+) -> bool {
+    if same_table_as_callee {
+        // Every non-copy-back shape invariant was already established when constructing `shape`
+        // from this identical `TypeTable`; only `store_view_ty` copy-back availability remains.
+        return match &shape.kind {
+            FlatParamKind::Aggregate {
+                field_tys,
+                passed,
+                access,
+            } if check_copy_back => passed.iter().all(|&field| {
+                !access.field_written(field) || check_store_view(field_tys[field as usize])
+            }),
+            _ => true,
+        };
+    }
     match &shape.kind {
         FlatParamKind::I64Pair => crate::lower::js::i64_pair::is_i64(types, shape.ty),
         FlatParamKind::Slice { field_tys, .. } => {
@@ -2238,8 +2427,7 @@ pub(super) fn shape_agrees_with_opaque(
                 && candidates::field_reads_resolve(types, shape.ty, 0, field_tys.len())
                 && (!check_copy_back
                     || passed.iter().all(|&field| {
-                        !access.field_written(field)
-                            || store_view_ty(types, field_tys[field as usize]).is_some()
+                        !access.field_written(field) || check_store_view(field_tys[field as usize])
                     }))
         }
     }
@@ -2463,26 +2651,33 @@ fn enum_discr_type(
             }
         }
     }
-    if let Some((ty, bytes)) = table
-        .descriptors()
-        .iter()
-        .filter(|d| {
-            matches!(
-                d.kind,
-                TypeKind::Integer {
-                    signed: true,
-                    width: IntWidth::W32,
-                }
-            )
-        })
-        .find_map(|d| fits_discr_ty(table, d.id, variants).map(|bytes| (d.id, bytes)))
-    {
-        return Some((ty, bytes));
+    let mut fallback: Option<(TypeId, u8)> = None;
+    for d in table.descriptors() {
+        let Some(int) = d.js.int else { continue };
+        if int.bits() > 32 {
+            continue;
+        }
+        let bytes = (int.bits() / 8).max(1) as u8;
+        if !variants
+            .iter()
+            .all(|v| fits_int(v.logical_discr, int.signed, int.bits()))
+        {
+            continue;
+        }
+        if matches!(
+            d.kind,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            }
+        ) {
+            return Some((d.id, bytes));
+        }
+        if fallback.is_none() {
+            fallback = Some((d.id, bytes));
+        }
     }
-    table
-        .descriptors()
-        .iter()
-        .find_map(|d| fits_discr_ty(table, d.id, variants).map(|bytes| (d.id, bytes)))
+    fallback
 }
 
 pub(super) fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {

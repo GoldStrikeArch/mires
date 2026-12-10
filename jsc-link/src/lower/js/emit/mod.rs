@@ -35,8 +35,6 @@ mod terms;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, RBlockId, RTerm, ValueId};
 use mires_jsast::jsast::{self, Expr, Loc, Stmt};
@@ -50,19 +48,129 @@ use super::{decline, shim_call, JsCx, Res};
 
 pub(crate) use ops::{names_lang_fn, panic_function};
 
+macro_rules! prefix_table_64 {
+    ($p:literal) => {
+        [
+            concat!($p, "0"),
+            concat!($p, "1"),
+            concat!($p, "2"),
+            concat!($p, "3"),
+            concat!($p, "4"),
+            concat!($p, "5"),
+            concat!($p, "6"),
+            concat!($p, "7"),
+            concat!($p, "8"),
+            concat!($p, "9"),
+            concat!($p, "10"),
+            concat!($p, "11"),
+            concat!($p, "12"),
+            concat!($p, "13"),
+            concat!($p, "14"),
+            concat!($p, "15"),
+            concat!($p, "16"),
+            concat!($p, "17"),
+            concat!($p, "18"),
+            concat!($p, "19"),
+            concat!($p, "20"),
+            concat!($p, "21"),
+            concat!($p, "22"),
+            concat!($p, "23"),
+            concat!($p, "24"),
+            concat!($p, "25"),
+            concat!($p, "26"),
+            concat!($p, "27"),
+            concat!($p, "28"),
+            concat!($p, "29"),
+            concat!($p, "30"),
+            concat!($p, "31"),
+            concat!($p, "32"),
+            concat!($p, "33"),
+            concat!($p, "34"),
+            concat!($p, "35"),
+            concat!($p, "36"),
+            concat!($p, "37"),
+            concat!($p, "38"),
+            concat!($p, "39"),
+            concat!($p, "40"),
+            concat!($p, "41"),
+            concat!($p, "42"),
+            concat!($p, "43"),
+            concat!($p, "44"),
+            concat!($p, "45"),
+            concat!($p, "46"),
+            concat!($p, "47"),
+            concat!($p, "48"),
+            concat!($p, "49"),
+            concat!($p, "50"),
+            concat!($p, "51"),
+            concat!($p, "52"),
+            concat!($p, "53"),
+            concat!($p, "54"),
+            concat!($p, "55"),
+            concat!($p, "56"),
+            concat!($p, "57"),
+            concat!($p, "58"),
+            concat!($p, "59"),
+            concat!($p, "60"),
+            concat!($p, "61"),
+            concat!($p, "62"),
+            concat!($p, "63"),
+        ]
+    };
+}
+
+const LABELS_64: [&str; 64] = prefix_table_64!("L");
+const SELS_64: [&str; 64] = prefix_table_64!("$s");
+const TEMPS_64: [&str; 64] = prefix_table_64!("$t");
+const SPILLS_64: [&str; 64] = prefix_table_64!("$r");
+const SWITCHES_64: [&str; 64] = prefix_table_64!("$sw");
+
+/// Formats `<prefix><n>` into a `String` without `std::fmt` machinery, using static lookup tables
+/// for hot prefixes in `0..64`.
+pub(super) fn prefixed_u32(prefix: &str, mut n: u32) -> String {
+    if n < 64 {
+        let table = match prefix {
+            "L" => Some(&LABELS_64),
+            "$s" => Some(&SELS_64),
+            "$t" => Some(&TEMPS_64),
+            "$r" => Some(&SPILLS_64),
+            "$sw" => Some(&SWITCHES_64),
+            _ => None,
+        };
+        if let Some(table) = table {
+            return table[n as usize].to_owned();
+        }
+    }
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let tail = &digits[i..];
+    let mut out = String::with_capacity(prefix.len() + tail.len());
+    out.push_str(prefix);
+    out.push_str(std::str::from_utf8(tail).expect("ASCII decimal digits"));
+    out
+}
+
 /// The name of a structurizer label.
 pub fn label_name(label: Label) -> String {
-    format!("L{}", label.0)
+    prefixed_u32("L", label.0)
 }
 
 /// The name of a structurizer temporary (`emit.rs::tmp_name`).
 pub fn tmp_name(tmp: TmpId) -> String {
-    format!("$s{}", tmp.0)
+    prefixed_u32("$s", tmp.0)
 }
 
 /// The name of a structurizer dispatch selector.
 pub fn sel_name(sel: SelId) -> String {
-    format!("$s{}", sel.0)
+    prefixed_u32("$s", sel.0)
 }
 
 /// The name spill register `index` would prefer, one-based: `$r1`, `$r2`, ...
@@ -73,7 +181,7 @@ pub fn sel_name(sel: SelId) -> String {
 /// than fixed because the program may already call something `$r1`, in which case the plan
 /// allocates the register a name around it and hands the printer the list ([`spill_name_of`]).
 pub fn spill_name(index: u32) -> String {
-    format!("$r{index}")
+    prefixed_u32("$r", index)
 }
 
 /// The name the plan allocated spill register `index`, falling back to the preferred spelling
@@ -161,30 +269,34 @@ pub fn emit(
     }
     let mut emitter = Emitter {
         cx,
-        tmps: BTreeMap::new(),
-        sels: BTreeSet::new(),
+        tmps: Vec::new(),
+        sels: Vec::new(),
         next_switch_label: 0,
     };
     let body = emitter.region(region)?;
-    let mut decls: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (&tmp, &scrut) in &emitter.tmps {
-        let base = tmp_name(tmp);
-        let names = if scrut.is_scalar_value() && emitter.cx.is_i64_ty(scrut.ty()) {
-            let (lo, hi) = super::i64_pair::pair_names(&base);
-            vec![lo, hi]
-        } else {
-            vec![base]
-        };
-        decls.insert(tmp.0, names);
-    }
-    for &sel in &emitter.sels {
+    let max_id = emitter.tmps.len().max(emitter.sels.len());
+    let mut tmps: Vec<String> =
+        Vec::with_capacity(max_id + emitter.cx.env.i64_analysis.null_niche_i64.hi_decls.len());
+    for id in 0..max_id {
+        let has_tmp = emitter.tmps.get(id).copied().flatten();
+        let has_sel = emitter.sels.get(id).copied().unwrap_or(false);
         debug_assert!(
-            !decls.contains_key(&sel.0),
-            "dispatch selector {sel:?} collides with scrutinee temporary id",
+            !(has_tmp.is_some() && has_sel),
+            "dispatch selector SelId({id}) collides with scrutinee temporary id",
         );
-        decls.entry(sel.0).or_insert_with(|| vec![sel_name(sel)]);
+        if let Some(scrut) = has_tmp {
+            let base = tmp_name(TmpId(id as u32));
+            if scrut.is_scalar_value() && emitter.cx.is_i64_ty(scrut.ty()) {
+                let (lo, hi) = super::i64_pair::pair_names(&base);
+                tmps.push(lo);
+                tmps.push(hi);
+            } else {
+                tmps.push(base);
+            }
+        } else if has_sel {
+            tmps.push(sel_name(SelId(id as u32)));
+        }
     }
-    let mut tmps: Vec<String> = decls.into_values().flatten().collect();
     tmps.extend(
         emitter
             .cx
@@ -200,30 +312,62 @@ pub fn emit(
 
 struct Emitter<'a, 'b> {
     cx: &'a mut JsCx<'b>,
-    /// Every bound scrutinee temporary the tree names, with the scrutinee representation tests
-    /// read back.
-    tmps: BTreeMap<TmpId, ScrutRepr>,
-    /// Every dispatch selector variable the tree names.
-    sels: BTreeSet<SelId>,
+    /// Every bound scrutinee temporary the tree names (dense by `TmpId`), with the scrutinee
+    /// representation tests read back.
+    tmps: Vec<Option<ScrutRepr>>,
+    /// Every dispatch selector variable the tree names (dense by `SelId`).
+    sels: Vec<bool>,
     next_switch_label: u32,
 }
 
 impl Emitter<'_, '_> {
-    fn region(&mut self, region: Region<BlockPayload, RScrut>) -> Res<Vec<Stmt>> {
-        Ok(match region {
+    #[inline]
+    pub(super) fn record_tmp(&mut self, tmp: TmpId, repr: ScrutRepr) {
+        let idx = tmp.0 as usize;
+        if idx >= self.tmps.len() {
+            self.tmps.resize(idx + 1, None);
+        }
+        self.tmps[idx] = Some(repr);
+    }
+
+    #[inline]
+    pub(super) fn record_sel(&mut self, sel: SelId) {
+        let idx = sel.0 as usize;
+        if idx >= self.sels.len() {
+            self.sels.resize(idx + 1, false);
+        }
+        self.sels[idx] = true;
+    }
+
+    pub(super) fn region(&mut self, region: Region<BlockPayload, RScrut>) -> Res<Vec<Stmt>> {
+        let cap = match &region {
+            Region::Seq(regions) => regions.len(),
+            Region::Block(BlockPayload::Block { op_count, .. }) => *op_count as usize,
+            _ => 1,
+        };
+        let mut out = Vec::with_capacity(cap);
+        self.region_into(region, &mut out)?;
+        Ok(out)
+    }
+
+    fn region_into(
+        &mut self,
+        region: Region<BlockPayload, RScrut>,
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
+        match region {
             Region::Seq(regions) => {
-                let mut out = Vec::new();
+                out.reserve(regions.len());
                 for region in regions {
-                    out.extend(self.region(region)?);
+                    self.region_into(region, out)?;
                 }
-                out
             }
-            Region::Block(payload) => self.cx.payload(&payload)?,
+            Region::Block(payload) => self.cx.payload_into(&payload, out)?,
             Region::Labeled { label, body } => {
                 let body = self.region(*body)?;
-                vec![jsast::labeled(label_name(label), Stmt::Block(body))]
+                out.push(jsast::labeled(label_name(label), Stmt::Block(body)));
             }
-            Region::Loop { label, body } => self.loop_(label, *body)?,
+            Region::Loop { label, body } => self.loop_into(label, *body, out)?,
             Region::LetTmp { tmp, value } => {
                 let loc = self.scrutinee_loc(&Scrut::Payload(value));
                 let scrut = self.cx.scrut_repr(&value);
@@ -231,89 +375,92 @@ impl Emitter<'_, '_> {
                     if let RScrut::Value { value: val_id, .. } = value {
                         if self.cx.is_i64_pair_value(val_id) {
                             let (lo, hi) = self.cx.pair_of(val_id)?;
-                            self.tmps.insert(tmp, scrut);
+                            self.record_tmp(tmp, scrut);
                             let (dst_lo, dst_hi) = super::i64_pair::pair_names(&tmp_name(tmp));
-                            return Ok(with_loc(
-                                loc,
-                                vec![
-                                    jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo),
-                                    jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi),
-                                ],
-                            ));
+                            if let Some(loc) = loc {
+                                out.push(Stmt::Loc(loc));
+                            }
+                            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+                            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+                            return Ok(());
                         }
                     }
                 }
                 let (expr, ty) = self.cx.scrutinee(&value)?;
-                self.tmps.insert(tmp, ty);
-                with_loc(
-                    loc,
-                    vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(tmp_name(tmp)),
-                        expr,
-                    )],
-                )
+                self.record_tmp(tmp, ty);
+                if let Some(loc) = loc {
+                    out.push(Stmt::Loc(loc));
+                }
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(tmp_name(tmp)),
+                    expr,
+                ));
             }
             Region::If {
                 scrut,
                 test,
                 then_,
                 else_,
-            } => self.if_(scrut, test, *then_, *else_)?,
+            } => self.if_into(scrut, test, *then_, *else_, out)?,
             Region::Switch {
                 scrut,
                 arms,
                 default,
                 label,
-            } => self.switch(scrut, arms, *default, label)?,
+            } => self.switch_into(scrut, arms, *default, label, out)?,
             Region::Dispatch {
                 sel,
                 label,
                 cases,
                 trailing_break,
-            } => vec![self.dispatch(sel, label, cases, trailing_break)?],
+            } => out.push(self.dispatch(sel, label, cases, trailing_break)?),
             Region::SetSel { sel, case } => {
-                self.sels.insert(sel);
-                vec![jsast::assign_stmt(
+                self.record_sel(sel);
+                out.push(jsast::assign_stmt(
                     jsast::AssignTarget::ident(sel_name(sel)),
                     jsast::num(case.0),
-                )]
+                ));
             }
-            Region::Break(label) => vec![Stmt::Break(label.map(label_name))],
-            Region::Continue(label) => vec![Stmt::Continue(label.map(label_name))],
-            Region::Return => vec![self.cx.return_stmt()?],
-            Region::Unreachable => vec![jsast::throw_abort(
+            Region::Break(label) => out.push(Stmt::Break(label.map(label_name))),
+            Region::Continue(label) => out.push(Stmt::Continue(label.map(label_name))),
+            Region::Return => out.push(self.cx.return_stmt()?),
+            Region::Unreachable => out.push(jsast::throw_abort(
                 "rustc_codegen_js: entered unreachable code",
-            )],
-            Region::Throw if self.cx.has_invoke() => Vec::new(),
-            Region::Throw => vec![jsast::throw_abort(
+            )),
+            Region::Throw if self.cx.has_invoke() => {}
+            Region::Throw => out.push(jsast::throw_abort(
                 "rustc_codegen_js: unwinding is not supported",
-            )],
-        })
+            )),
+        }
+        Ok(())
     }
 
-    fn loop_(
+    fn loop_into(
         &mut self,
         label: Option<Label>,
         body: Region<BlockPayload, RScrut>,
-    ) -> Res<Vec<Stmt>> {
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         let mut body = self.region(body)?;
         // A marker-only body belongs to the executable empty loop itself.
         if body.iter().all(|stmt| matches!(stmt, Stmt::Loc(_))) {
-            body.push(maybe_labeled_loop(label, Vec::new()));
-            return Ok(body);
+            out.append(&mut body);
+            out.push(maybe_labeled_loop(label, Vec::new()));
+            return Ok(());
         }
-        Ok(match as_while(&mut body) {
+        match as_while(&mut body) {
             Some((test, inner)) => {
                 // `as_while` leaves the condition's leading source markers in `body`.
                 let statement = match label {
                     Some(label) => jsast::labeled(label_name(label), jsast::while_(test, inner)),
                     None => jsast::while_(test, inner),
                 };
-                body.push(statement);
-                body
+                out.append(&mut body);
+                out.push(statement);
             }
-            None => vec![maybe_labeled_loop(label, body)],
-        })
+            None => out.push(maybe_labeled_loop(label, body)),
+        }
+        Ok(())
     }
 }
 
@@ -322,15 +469,6 @@ fn maybe_labeled_loop(label: Option<Label>, body: Vec<Stmt>) -> Stmt {
         Some(label) => jsast::loop_forever(label_name(label), body),
         None => Stmt::LoopForever(body),
     }
-}
-
-fn with_loc(loc: Option<Loc>, mut statements: Vec<Stmt>) -> Vec<Stmt> {
-    if !statements.is_empty() {
-        if let Some(loc) = loc {
-            statements.insert(0, Stmt::Loc(loc));
-        }
-    }
-    statements
 }
 
 /// The test and body of a `for (;;)` that is really a `while` (`emit.rs::as_while`).
@@ -357,23 +495,31 @@ fn as_while(body: &mut Vec<Stmt>) -> Option<(Expr, Vec<Stmt>)> {
 }
 
 impl<'a> JsCx<'a> {
-    /// The statements of one block payload: its ops in order, each behind its source marker,
-    /// then the edge copies of the edge it carries.
-    pub fn payload(&mut self, payload: &BlockPayload) -> Res<Vec<Stmt>> {
-        let mut out = Vec::new();
+    /// Appends the statements of one block payload directly into `out`, avoiding per-op and
+    /// per-block temporary `Vec<Stmt>` heap allocations.
+    pub(super) fn payload_into(&mut self, payload: &BlockPayload, out: &mut Vec<Stmt>) -> Res<()> {
+        let start_len = out.len();
+        let emit_locs = self.emit_locs;
         let mut last: Option<Loc> = None;
         if let BlockPayload::Block { id, op_count, .. } = *payload {
+            out.reserve(op_count as usize);
+            let has_fresh_allocs = !self.plan.fresh_allocs.is_empty();
+            let has_invoke = self.has_invoke();
             for index in 0..op_count {
                 let op = self.op(id, index)?;
                 self.at(super::super::plan::origin_opt(op.origin));
-                let mut stmts = match op.kind {
-                    OpKind::CellAlloc(cell) if self.plan.fresh_allocs.contains(&(id, index)) => {
-                        self.fresh_container(cell)?
+                if has_invoke && self.func.blocks[id].is_invoke_op(index as usize) {
+                    let mut body = Vec::new();
+                    self.mark(&mut body, &mut None, self.op_loc(op));
+                    match op.kind {
+                        OpKind::CellAlloc(cell)
+                            if has_fresh_allocs
+                                && self.plan.fresh_allocs.contains(&(id, index)) =>
+                        {
+                            body.extend(self.fresh_container(cell)?);
+                        }
+                        _ => self.op_stmts_into(op, &mut body)?,
                     }
-                    _ => self.op_stmts(op)?,
-                };
-                let block = &self.func.blocks[id];
-                if block.is_invoke_op(index as usize) {
                     let (success, exception, binding) = self
                         .plan
                         .invoke
@@ -382,9 +528,6 @@ impl<'a> JsCx<'a> {
                         .ok_or_else(|| {
                             decline(OpClass::Terminator, "invoke control names missing")
                         })?;
-                    let mut body = Vec::new();
-                    self.mark(&mut body, &mut None, self.op_loc(op));
-                    body.append(&mut stmts);
                     body.push(jsast::assign_stmt(
                         jsast::AssignTarget::ident(success),
                         jsast::num(1.0),
@@ -407,24 +550,43 @@ impl<'a> JsCx<'a> {
                         jsast::AssignTarget::ident(success),
                         jsast::num(0.0),
                     ));
-                    stmts.push(Stmt::TryCatch {
+                    self.mark(out, &mut last, self.op_loc(op));
+                    out.push(Stmt::TryCatch {
                         body,
                         binding: binding.to_owned(),
                         handler,
                     });
-                }
-                if stmts.is_empty() {
                     continue;
                 }
-                self.mark(&mut out, &mut last, self.op_loc(op));
-                out.extend(stmts);
+                let before = out.len();
+                match op.kind {
+                    OpKind::CellAlloc(cell)
+                        if has_fresh_allocs && self.plan.fresh_allocs.contains(&(id, index)) =>
+                    {
+                        out.extend(self.fresh_container(cell)?);
+                    }
+                    _ => self.op_stmts_into(op, out)?,
+                }
+                if emit_locs && out.len() > before {
+                    if let Some(loc) = self.op_loc(op) {
+                        if last.as_ref() != Some(&loc) {
+                            last = Some(loc.clone());
+                            out.insert(before, Stmt::Loc(loc));
+                        }
+                    }
+                }
             }
             // What the block's terminator runs before it transfers control: a thrown value, and the
             // returned value parked for the `Region::Return` that follows.
-            let stmts = self.term_stmts(id)?;
-            if !stmts.is_empty() {
-                self.mark(&mut out, &mut last, self.term_loc(id));
-                out.extend(stmts);
+            let before = out.len();
+            self.term_stmts_into(id, out)?;
+            if emit_locs && out.len() > before {
+                if let Some(loc) = self.term_loc(id) {
+                    if last.as_ref() != Some(&loc) {
+                        last = Some(loc.clone());
+                        out.insert(before, Stmt::Loc(loc));
+                    }
+                }
             }
         }
         if let Some(edge) = payload.edge() {
@@ -432,225 +594,256 @@ impl<'a> JsCx<'a> {
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
                     // Keep its definition's source, including an imported provider's origin.
-                    if self.emit_locs {
+                    if emit_locs {
                         if let CopyOperand::Value(value) = copy.src {
                             if self.is_inline(value) {
                                 let loc = self.def_of(value).and_then(|op| self.op_loc(op));
-                                self.mark(&mut out, &mut last, loc);
+                                self.mark(out, &mut last, loc);
                             }
                         }
                     }
-                    self.emit_edge_copy(*copy, &mut out)?;
+                    self.emit_edge_copy(*copy, out)?;
                 }
             }
         }
-        while matches!(out.last(), Some(Stmt::Loc(_))) {
-            out.pop();
-        }
-        // An empty self-loop still executes its backedge. Its marker belongs
-        // on the recovered loop header rather than an absent body statement.
-        if out.is_empty() && self.emit_locs {
-            if let BlockPayload::Block { id: block, .. } = *payload {
-                if matches!(&self.func.blocks[block].term, RTerm::Goto(target) if target.block == block)
-                {
-                    self.mark(&mut out, &mut last, self.term_loc(block));
+        if emit_locs {
+            while out.len() > start_len && matches!(out.last(), Some(Stmt::Loc(_))) {
+                out.pop();
+            }
+            // An empty self-loop still executes its backedge. Its marker belongs
+            // on the recovered loop header rather than an absent body statement.
+            if out.len() == start_len {
+                if let BlockPayload::Block { id: block, .. } = *payload {
+                    if matches!(&self.func.blocks[block].term, RTerm::Goto(target) if target.block == block)
+                    {
+                        self.mark(out, &mut last, self.term_loc(block));
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn emit_edge_copy(&mut self, copy: plan::EdgeCopy, out: &mut Vec<Stmt>) -> Res<()> {
-        if let CopyOperand::Value(value) = copy.dst {
-            if self.plan.physical_slices.contains(&value) {
-                let src = match copy.src {
-                    CopyOperand::Value(v) => self.expr_of(v)?,
-                    CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
-                };
-                out.extend(self.assign_physical_slice(value, src)?);
-                return Ok(());
-            }
-            if self.plan.physical_slots.contains(&value) {
-                let src = if let Some(bv) = self.byte_view(value) {
-                    match copy.src {
-                        CopyOperand::Value(v) => mires_jsast::ptr::slot(
-                            self.byte_view_base_expr(bv, value)?,
-                            self.byte_view_off_expr(v)?,
-                        ),
-                        CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
-                    }
-                } else {
-                    match copy.src {
+        if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
+            if let CopyOperand::Value(value) = copy.dst {
+                if !self.plan.physical_slices.is_empty()
+                    && self.plan.physical_slices.contains(&value)
+                {
+                    let src = match copy.src {
                         CopyOperand::Value(v) => self.expr_of(v)?,
                         CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                    };
+                    out.extend(self.assign_physical_slice(value, src)?);
+                    return Ok(());
+                }
+                if !self.plan.physical_slots.is_empty() && self.plan.physical_slots.contains(&value)
+                {
+                    let src = if let Some(bv) = self.byte_view(value) {
+                        match copy.src {
+                            CopyOperand::Value(v) => mires_jsast::ptr::slot(
+                                self.byte_view_base_expr(bv, value)?,
+                                self.byte_view_off_expr(v)?,
+                            ),
+                            CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                        }
+                    } else {
+                        match copy.src {
+                            CopyOperand::Value(v) => self.expr_of(v)?,
+                            CopyOperand::Temp(_) => jsast::id(self.copy_operand_name(copy.src)?),
+                        }
+                    };
+                    out.extend(self.assign_physical_slot(value, src)?);
+                    return Ok(());
+                }
+            }
+        }
+        if self.has_i64_values {
+            let dst_is_i64 = match copy.dst {
+                CopyOperand::Value(v) => self.is_i64_pair_value(v),
+                CopyOperand::Temp(_) => false,
+            };
+            let src_is_i64 = match copy.src {
+                CopyOperand::Value(v) => self.is_i64_pair_value(v),
+                CopyOperand::Temp(_) => false,
+            };
+            if dst_is_i64 || src_is_i64 {
+                let dst_base = self.copy_operand_name(copy.dst)?;
+                let (dst_lo, dst_hi) = super::i64_pair::pair_names(&dst_base);
+                let (src_lo, src_hi) = match copy.src {
+                    CopyOperand::Value(v) => self.pair_of(v)?,
+                    CopyOperand::Temp(_) => {
+                        let src_base = self.copy_operand_name(copy.src)?;
+                        let (slo, shi) = super::i64_pair::pair_names(&src_base);
+                        (jsast::id(slo), jsast::id(shi))
                     }
                 };
-                out.extend(self.assign_physical_slot(value, src)?);
+                let mut pair_stmts = Vec::new();
+                super::i64_pair::emit_assign_pair(
+                    self,
+                    &mut pair_stmts,
+                    &dst_lo,
+                    &dst_hi,
+                    (src_lo, src_hi),
+                );
+                out.extend(pair_stmts);
                 return Ok(());
             }
         }
-        let dst_is_i64 = match copy.dst {
-            CopyOperand::Value(v) => self.is_i64_pair_value(v),
-            CopyOperand::Temp(_) => false,
-        };
-        let src_is_i64 = match copy.src {
-            CopyOperand::Value(v) => self.is_i64_pair_value(v),
-            CopyOperand::Temp(_) => false,
-        };
-        if dst_is_i64 || src_is_i64 {
-            let dst_base = self.copy_operand_name(copy.dst)?;
-            let (dst_lo, dst_hi) = super::i64_pair::pair_names(&dst_base);
-            let (src_lo, src_hi) = match copy.src {
-                CopyOperand::Value(v) => self.pair_of(v)?,
-                CopyOperand::Temp(_) => {
-                    let src_base = self.copy_operand_name(copy.src)?;
-                    let (slo, shi) = super::i64_pair::pair_names(&src_base);
-                    (jsast::id(slo), jsast::id(shi))
+        if !self.env.i64_analysis.null_niche_i64.values.is_empty() {
+            let is_null_niche_copy = match (copy.dst, copy.src) {
+                (CopyOperand::Value(d), _) => self.is_null_niche_i64_value(d),
+                (CopyOperand::Temp(_), CopyOperand::Value(s)) => self.is_null_niche_i64_value(s),
+                (CopyOperand::Temp(_), CopyOperand::Temp(_)) => false,
+            };
+            if is_null_niche_copy {
+                let (dst_lo, dst_hi) = match copy.dst {
+                    CopyOperand::Value(d) => self.null_niche_slot_names(d)?,
+                    CopyOperand::Temp(tmp_idx) => (
+                        self.copy_operand_name(copy.dst)?,
+                        self.copy_temp_lane_var(tmp_idx, 1),
+                    ),
+                };
+                let (src_lo, src_hi) = match copy.src {
+                    CopyOperand::Value(s) => self.null_niche_pair_of(s)?,
+                    CopyOperand::Temp(tmp_idx) => (
+                        jsast::id(self.copy_operand_name(copy.src)?),
+                        jsast::id(self.copy_temp_lane_var(tmp_idx, 1)),
+                    ),
+                };
+                let mut pair_stmts = Vec::new();
+                super::i64_pair::emit_assign_pair(
+                    self,
+                    &mut pair_stmts,
+                    &dst_lo,
+                    &dst_hi,
+                    (src_lo, src_hi),
+                );
+                out.extend(pair_stmts);
+                return Ok(());
+            }
+        }
+        self.ensure_virtual_carriers();
+        if self.state.has_special_values() {
+            let anchor = match (copy.dst, copy.src) {
+                (CopyOperand::Value(v), _) | (CopyOperand::Temp(_), CopyOperand::Value(v)) => {
+                    Some(v)
                 }
+                (CopyOperand::Temp(_), CopyOperand::Temp(_)) => None,
             };
-            let mut pair_stmts = Vec::new();
-            super::i64_pair::emit_assign_pair(
-                self,
-                &mut pair_stmts,
-                &dst_lo,
-                &dst_hi,
-                (src_lo, src_hi),
-            );
-            out.extend(pair_stmts);
-            return Ok(());
-        }
-        let is_null_niche_copy = match (copy.dst, copy.src) {
-            (CopyOperand::Value(d), _) => self.is_null_niche_i64_value(d),
-            (CopyOperand::Temp(_), CopyOperand::Value(s)) => self.is_null_niche_i64_value(s),
-            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => false,
-        };
-        if is_null_niche_copy {
-            let (dst_lo, dst_hi) = match copy.dst {
-                CopyOperand::Value(d) => self.null_niche_slot_names(d)?,
-                CopyOperand::Temp(tmp_idx) => (
-                    self.copy_operand_name(copy.dst)?,
-                    self.copy_temp_lane_var(tmp_idx, 1),
-                ),
-            };
-            let (src_lo, src_hi) = match copy.src {
-                CopyOperand::Value(s) => self.null_niche_pair_of(s)?,
-                CopyOperand::Temp(tmp_idx) => (
-                    jsast::id(self.copy_operand_name(copy.src)?),
-                    jsast::id(self.copy_temp_lane_var(tmp_idx, 1)),
-                ),
-            };
-            let mut pair_stmts = Vec::new();
-            super::i64_pair::emit_assign_pair(
-                self,
-                &mut pair_stmts,
-                &dst_lo,
-                &dst_hi,
-                (src_lo, src_hi),
-            );
-            out.extend(pair_stmts);
-            return Ok(());
-        }
-        let anchor = match (copy.dst, copy.src) {
-            (CopyOperand::Value(v), _) | (CopyOperand::Temp(_), CopyOperand::Value(v)) => Some(v),
-            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => None,
-        };
-        if let Some(anchor) = anchor {
-            match self.special_value(anchor).cloned() {
-                Some(super::SpecialValueRepr::VirtualSentinel(vs)) => match (copy.dst, copy.src) {
-                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
-                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
-                            return Err(decline(
-                                OpClass::Terminator,
-                                "virtual sentinel edge copy target has no slot",
-                            ));
-                        };
-                        out.extend(self.emit_assign_virtual_sentinel(
-                            &val_var,
-                            err_var.as_deref(),
-                            src_v,
-                        )?);
-                        return Ok(());
-                    }
-                    (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
-                        let dst_val = self.copy_operand_name(copy.dst)?;
-                        let dst_err = vs
-                            .shape
-                            .err_field
-                            .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
-                        out.extend(self.emit_assign_virtual_sentinel(
-                            &dst_val,
-                            dst_err.as_deref(),
-                            src_v,
-                        )?);
-                        return Ok(());
-                    }
-                    (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
-                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
-                            return Err(decline(
-                                OpClass::Terminator,
-                                "virtual sentinel edge copy target has no slot",
-                            ));
-                        };
-                        let src_val = jsast::id(self.copy_operand_name(copy.src)?);
-                        out.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(val_var),
-                            src_val,
-                        ));
-                        if let Some(de) = err_var {
-                            let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
-                            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(de), src_err));
-                        }
-                        return Ok(());
-                    }
-                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
-                },
-                Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
-                    match (copy.dst, copy.src) {
-                        (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
-                            let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
-                                return Err(decline(
-                                    OpClass::Terminator,
-                                    "virtual niche product edge copy target has no slot",
-                                ));
-                            };
-                            out.extend(self.emit_assign_virtual_niche_product(&lane_vars, src_v)?);
-                            return Ok(());
-                        }
-                        (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
-                            let lane_count = vnp.shape.fields() as usize;
-                            let mut dst_lanes = Vec::with_capacity(lane_count);
-                            dst_lanes.push(self.copy_operand_name(copy.dst)?);
-                            for lane_idx in 1..lane_count {
-                                dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+            if let Some(anchor) = anchor {
+                match self.state.special_value(anchor) {
+                    Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                        let vs = vs.clone();
+                        match (copy.dst, copy.src) {
+                            (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                                let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep
+                                else {
+                                    return Err(decline(
+                                        OpClass::Terminator,
+                                        "virtual sentinel edge copy target has no slot",
+                                    ));
+                                };
+                                out.extend(self.emit_assign_virtual_sentinel(
+                                    &val_var,
+                                    err_var.as_deref(),
+                                    src_v,
+                                )?);
+                                return Ok(());
                             }
-                            out.extend(self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?);
-                            return Ok(());
-                        }
-                        (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
-                            let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep else {
-                                return Err(decline(
-                                    OpClass::Terminator,
-                                    "virtual niche product edge copy target has no slot",
-                                ));
-                            };
-                            let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
-                            out.push(jsast::assign_stmt(
-                                jsast::AssignTarget::ident(lane_vars[0].clone()),
-                                src_primary,
-                            ));
-                            for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
-                                let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                                let dst_val = self.copy_operand_name(copy.dst)?;
+                                let dst_err = vs
+                                    .shape
+                                    .err_field
+                                    .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
+                                out.extend(self.emit_assign_virtual_sentinel(
+                                    &dst_val,
+                                    dst_err.as_deref(),
+                                    src_v,
+                                )?);
+                                return Ok(());
+                            }
+                            (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                                let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep
+                                else {
+                                    return Err(decline(
+                                        OpClass::Terminator,
+                                        "virtual sentinel edge copy target has no slot",
+                                    ));
+                                };
+                                let src_val = jsast::id(self.copy_operand_name(copy.src)?);
                                 out.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(dst_var.clone()),
-                                    jsast::id(src_var),
+                                    jsast::AssignTarget::ident(val_var),
+                                    src_val,
                                 ));
+                                if let Some(de) = err_var {
+                                    let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
+                                    out.push(jsast::assign_stmt(
+                                        jsast::AssignTarget::ident(de),
+                                        src_err,
+                                    ));
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
+                            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
                         }
-                        (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
                     }
+                    Some(super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                        let vnp = vnp.clone();
+                        match (copy.dst, copy.src) {
+                            (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                                let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep
+                                else {
+                                    return Err(decline(
+                                        OpClass::Terminator,
+                                        "virtual niche product edge copy target has no slot",
+                                    ));
+                                };
+                                out.extend(
+                                    self.emit_assign_virtual_niche_product(&lane_vars, src_v)?,
+                                );
+                                return Ok(());
+                            }
+                            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                                let lane_count = vnp.shape.fields() as usize;
+                                let mut dst_lanes = Vec::with_capacity(lane_count);
+                                dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                                for lane_idx in 1..lane_count {
+                                    dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+                                }
+                                out.extend(
+                                    self.emit_assign_virtual_niche_product(&dst_lanes, src_v)?,
+                                );
+                                return Ok(());
+                            }
+                            (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                                let super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep
+                                else {
+                                    return Err(decline(
+                                        OpClass::Terminator,
+                                        "virtual niche product edge copy target has no slot",
+                                    ));
+                                };
+                                let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
+                                out.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(lane_vars[0].clone()),
+                                    src_primary,
+                                ));
+                                for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                                    let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                                    out.push(jsast::assign_stmt(
+                                        jsast::AssignTarget::ident(dst_var.clone()),
+                                        jsast::id(src_var),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                            (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let dst = self.copy_operand_name(copy.dst)?;

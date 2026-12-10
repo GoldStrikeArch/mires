@@ -488,12 +488,13 @@ impl jsast::TryVisit for ItemRenameDelta<'_> {
                 jsast::try_walk_expr(self, expr)
             }
             jsast::Expr::CompoundAssign(jsast::CompoundOp::And | jsast::CompoundOp::Or, _, _)
-                if self.target == EcmaTarget::Es2018 =>
+                if !self.target.supports_logical_assignment() =>
             {
                 ControlFlow::Break(())
             }
             jsast::Expr::BigInt(_)
-                if self.target == EcmaTarget::Es2018 && self.renames.contains_key("BigInt") =>
+                if !self.target.supports_bigint_literals()
+                    && self.renames.contains_key("BigInt") =>
             {
                 ControlFlow::Break(())
             }
@@ -652,7 +653,7 @@ mod tests {
             ),
         ];
 
-        for target in [EcmaTarget::Latest, EcmaTarget::Es2018] {
+        for target in [EcmaTarget::Latest, EcmaTarget::Es2020, EcmaTarget::Es2018] {
             let mut opts = Opts::default();
             opts.link.ecma_target = target;
             for decl in &decls {

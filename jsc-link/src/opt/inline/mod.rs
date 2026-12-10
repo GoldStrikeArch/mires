@@ -292,7 +292,7 @@ pub(super) struct SameCalleeBatchCx<'a> {
     pub(super) processed: &'a mut [bool],
     pub(super) failed_callees: &'a mut BTreeSet<JsName>,
     pub(super) sole_full_batch_tried: &'a mut BTreeSet<JsName>,
-    pub(super) pre_blocked_blocks: &'a BTreeSet<RBlockId>,
+    pub(super) pre_blocked_blocks: &'a [bool],
 }
 
 pub(super) struct SiteCapQuery<'a> {

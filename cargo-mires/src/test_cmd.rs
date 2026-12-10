@@ -14,7 +14,8 @@ use std::time::Instant;
 use serde::Deserialize;
 
 use crate::cli::{
-    CfgSpec, DiffMode, PackageScope, PanicFmt, PanicMode, Profile, ProfileSelection, TestCliOptions,
+    CfgSpec, DiffMode, EcmaTarget, PackageScope, PanicFmt, PanicMode, Profile, ProfileSelection,
+    TestCliOptions,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
@@ -142,24 +143,24 @@ pub enum StdoutComparison {
 /// Execute `cargo mires test`.
 pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
-    let (profile, panic, panic_fmt, meta_cfgs) = resolve_test_settings(opts)?;
+    let settings = resolve_test_settings(opts)?;
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
-        profile,
-        panic,
-        panic_fmt,
+        profile: settings.profile,
+        panic: settings.panic,
+        panic_fmt: settings.panic_fmt,
         clean: false,
         verbose: opts.verbose,
     })?;
 
-    let binaries = compile_mires_tests(opts, &toolchain, profile, panic, &meta_cfgs)?;
+    let binaries = compile_mires_tests(opts, &toolchain, &settings)?;
 
     if opts.no_run {
         println!(
             "Compiled {} test target(s) for `{}` (profile={}) in {:.2}s:",
             binaries.len(),
             toolchain.target.name(),
-            profile,
+            settings.profile,
             started.elapsed().as_secs_f64()
         );
         for bin in &binaries {
@@ -180,11 +181,11 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     match opts.diff_mode {
         DiffMode::None => {}
         DiffMode::Outcomes => {
-            let native_res = execute_native_tests(opts, &toolchain.channel, profile)?;
+            let native_res = execute_native_tests(opts, &toolchain.channel, settings.profile)?;
             verify_differential_parity(&native_res, &mires_res, StdoutComparison::Ignore)?;
         }
         DiffMode::OutcomesAndStdout => {
-            let native_res = execute_native_tests(opts, &toolchain.channel, profile)?;
+            let native_res = execute_native_tests(opts, &toolchain.channel, settings.profile)?;
             verify_differential_parity(&native_res, &mires_res, StdoutComparison::Exact)?;
         }
     }
@@ -199,15 +200,22 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     Ok(())
 }
 
-fn resolve_test_settings(
-    opts: &TestCliOptions,
-) -> Result<(Profile, PanicMode, PanicFmt, Vec<CfgSpec>)> {
+struct ResolvedTestSettings {
+    profile: Profile,
+    ecma_target: EcmaTarget,
+    panic: PanicMode,
+    panic_fmt: PanicFmt,
+    meta_cfgs: Vec<CfgSpec>,
+}
+
+fn resolve_test_settings(opts: &TestCliOptions) -> Result<ResolvedTestSettings> {
     let meta = metadata::try_load_sysroot_metadata(
         opts.manifest_path.as_deref(),
         opts.scope.package_name(),
     )?;
 
     let meta_profile = meta.as_ref().and_then(|m| m.profile);
+    let meta_ecma_target = meta.as_ref().and_then(|m| m.ecma_target);
     let meta_panic = meta.as_ref().and_then(|m| m.panic);
     let meta_cfgs = meta.map(|m| m.cfgs).unwrap_or_default();
 
@@ -220,12 +228,22 @@ fn resolve_test_settings(
         None => Profile::Dev,
     };
 
+    let ecma_target = opts
+        .ecma_target
+        .or(meta_ecma_target)
+        .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
     let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
     // Test runs always default to `full` panic formatting (even with `--release`) so
     // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
     // is explicitly requested on the CLI.
     let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
-    Ok((profile, panic, panic_fmt, meta_cfgs))
+    Ok(ResolvedTestSettings {
+        profile,
+        ecma_target,
+        panic,
+        panic_fmt,
+        meta_cfgs,
+    })
 }
 
 fn compute_test_build_fp(
@@ -290,10 +308,11 @@ fn resolve_test_target_dir(opts: &TestCliOptions) -> Option<PathBuf> {
 fn compile_mires_tests(
     opts: &TestCliOptions,
     toolchain: &ToolchainInfo,
-    profile: Profile,
-    panic: PanicMode,
-    meta_cfgs: &[CfgSpec],
+    settings: &ResolvedTestSettings,
 ) -> Result<Vec<CompiledTestBinary>> {
+    let profile = settings.profile;
+    let panic = settings.panic;
+    let meta_cfgs = &settings.meta_cfgs;
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
@@ -303,6 +322,7 @@ fn compile_mires_tests(
         "js-runtime=inline",
         "js-dts=off",
         "js-source-map=off",
+        settings.ecma_target.backend_arg(),
     ];
 
     let rustflags_env = target_rustflags_env_name(toolchain.target.name());
@@ -1437,10 +1457,15 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&dev).unwrap();
+        let s = resolve_test_settings(&dev).unwrap();
         assert_eq!(
-            (p, panic, fmt),
-            (Profile::Dev, PanicMode::Unwind, PanicFmt::Full)
+            (s.profile, s.ecma_target, s.panic, s.panic_fmt),
+            (
+                Profile::Dev,
+                EcmaTarget::Latest,
+                PanicMode::Unwind,
+                PanicFmt::Full
+            )
         );
 
         let release = TestCliOptions {
@@ -1451,10 +1476,15 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&release).unwrap();
+        let s = resolve_test_settings(&release).unwrap();
         assert_eq!(
-            (p, panic, fmt),
-            (Profile::ReleaseSpeed, PanicMode::Unwind, PanicFmt::Full)
+            (s.profile, s.ecma_target, s.panic, s.panic_fmt),
+            (
+                Profile::ReleaseSpeed,
+                EcmaTarget::Es2020,
+                PanicMode::Unwind,
+                PanicFmt::Full
+            )
         );
 
         let explicit_minimal = TestCliOptions {
@@ -1462,14 +1492,20 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
                 profile: Profile::ReleaseSize,
                 cargo_release: true,
             }),
+            ecma_target: Some(EcmaTarget::Es2020),
             panic: Some(PanicMode::Unwind),
             panic_fmt: Some(PanicFmt::Minimal),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&explicit_minimal).unwrap();
+        let s = resolve_test_settings(&explicit_minimal).unwrap();
         assert_eq!(
-            (p, panic, fmt),
-            (Profile::ReleaseSize, PanicMode::Unwind, PanicFmt::Minimal)
+            (s.profile, s.ecma_target, s.panic, s.panic_fmt),
+            (
+                Profile::ReleaseSize,
+                EcmaTarget::Es2020,
+                PanicMode::Unwind,
+                PanicFmt::Minimal
+            )
         );
     }
 }

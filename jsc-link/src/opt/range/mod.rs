@@ -34,7 +34,8 @@ mod signed;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -46,8 +47,71 @@ use crate::jir::repr::{
     ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, TypeId, UnaryOp};
-use crate::jir::types::{IntRepr, TypeKind};
+use crate::jir::types::{IntRepr, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
+
+#[derive(Default)]
+pub(super) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(super) type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+#[inline]
+pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+    let desc = table.get(ty)?;
+    if desc.js.peeled == ty {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    }
+}
 
 use super::cfg::Cfg;
 use super::witness::{
@@ -135,7 +199,9 @@ pub fn nonneg_i31_u32_values(
     interns: &Interns,
 ) -> BTreeSet<ValueId> {
     let is_u32_num = |ty: TypeId| {
-        table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
+        table
+            .int_facts(ty)
+            .is_some_and(|int| !int.signed && int.bits() == 32 && int.repr() == IntRepr::Number)
     };
     let has_candidate = func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
@@ -242,7 +308,10 @@ fn run_impl(
                     msg: RAssertMessage::BoundsCheck { .. },
                     ..
                 } => any_bounds_assert = true,
-                OpKind::Binary { op, ty, .. } if CmpOp::from_binary(*op).is_some() => {
+                OpKind::Binary { op, ty, .. }
+                    if (!any_int_cmp || !has_signed_cmp_or_switch)
+                        && CmpOp::from_binary(*op).is_some() =>
+                {
                     if let Some((signed, _)) = table.int_info(*ty) {
                         any_int_cmp = true;
                         has_signed_cmp_or_switch |= signed;
@@ -251,14 +320,18 @@ fn run_impl(
                 _ => {}
             }
         }
-        if let RTerm::Switch {
-            scrut_ty, cases, ..
-        } = &block.term
+        if (!any_int_switch || !has_signed_cmp_or_switch)
+            && matches!(block.term, RTerm::Switch { .. })
         {
-            if !cases.is_empty() {
-                if let Some((signed, _)) = table.int_info(*scrut_ty) {
-                    any_int_switch = true;
-                    has_signed_cmp_or_switch |= signed;
+            if let RTerm::Switch {
+                scrut_ty, cases, ..
+            } = &block.term
+            {
+                if !cases.is_empty() {
+                    if let Some((signed, _)) = table.int_info(*scrut_ty) {
+                        any_int_switch = true;
+                        has_signed_cmp_or_switch |= signed;
+                    }
                 }
             }
         }
@@ -266,7 +339,14 @@ fn run_impl(
     if !any_bounds_assert && !any_int_cmp && !any_int_switch {
         return RangeStats::default();
     }
-    let mut analysis = Analysis::of(func, table, interns, arena_facts, effects);
+    let mut analysis = Analysis::of(
+        func,
+        table,
+        interns,
+        arena_facts,
+        effects,
+        any_bounds_assert,
+    );
     let mut stats = RangeStats::default();
 
     // Phase 1: Prove and schedule `BoundsCheck` assert deletions first, before folding comparisons
@@ -302,61 +382,72 @@ fn run_impl(
 
     for &block_id in &analysis.doms.rpo {
         let block = &func.blocks[block_id];
-        for (index, op) in block.plain_ops.iter().enumerate() {
-            if deleted.contains(&OpSite {
-                block: block_id,
-                index,
-            }) {
-                continue;
-            }
-            let Some(result) = op.result else {
-                continue;
-            };
-            if protected.is_value_protected(result, analysis.canon(result))
-                || deleted_only_assert_conds.contains(&result)
-            {
-                continue;
-            }
-            if let Some((left, right, cmp_op, value)) =
-                analysis.aligned_prefix_comparison(func, table, &op.kind)
-            {
-                folded_ops.push((block_id, index, value));
-                folded_bools.insert(result, value);
-                op_witnesses.push(Witness::AlignedPrefix {
-                    left,
-                    right,
-                    op: cmp_op,
-                    result: value,
-                });
-                continue;
-            }
-            if let Some((value, maybe_witness)) = analysis.interval_comparison(
-                func,
-                table,
-                signed.as_ref(),
-                block_id,
-                index,
-                &deleted,
-                &op.kind,
-            ) {
-                folded_ops.push((block_id, index, value));
-                folded_bools.insert(result, value);
-                if let Some(w) = maybe_witness {
-                    op_witnesses.push(w);
+        if any_int_cmp {
+            for (index, op) in block.plain_ops.iter().enumerate() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let is_cmp = matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
+                let is_not = !is_cmp
+                    && !folded_bools.is_empty()
+                    && matches!(
+                        &op.kind,
+                        OpKind::Unary {
+                            op: UnaryOp::Not,
+                            ..
+                        }
+                    );
+                if !is_cmp && !is_not {
+                    continue;
                 }
-                continue;
-            }
-            if let OpKind::Unary {
-                op: UnaryOp::Not,
-                v,
-                ty,
-            } = &op.kind
-            {
-                if is_bool_ty(table, *ty) {
-                    if let Some(inner) = resolve_folded_bool(func, &analysis, &folded_bools, *v) {
-                        let value = !inner;
+                if protected.is_value_protected(result, analysis.canon(result))
+                    || (!deleted_only_assert_conds.is_empty()
+                        && deleted_only_assert_conds.contains(&result))
+                {
+                    continue;
+                }
+                if is_cmp {
+                    if let Some((left, right, cmp_op, value)) =
+                        analysis.aligned_prefix_comparison(func, table, &op.kind)
+                    {
                         folded_ops.push((block_id, index, value));
                         folded_bools.insert(result, value);
+                        op_witnesses.push(Witness::AlignedPrefix {
+                            left,
+                            right,
+                            op: cmp_op,
+                            result: value,
+                        });
+                        continue;
+                    }
+                    if let Some((value, maybe_witness)) = analysis.interval_comparison(
+                        func,
+                        table,
+                        signed.as_ref(),
+                        block_id,
+                        index,
+                        &deleted,
+                        &op.kind,
+                    ) {
+                        folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                        if let Some(w) = maybe_witness {
+                            op_witnesses.push(w);
+                        }
+                    }
+                } else if let OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ty,
+                } = &op.kind
+                {
+                    if is_bool_ty(table, *ty) {
+                        if let Some(inner) = resolve_folded_bool(func, &analysis, &folded_bools, *v)
+                        {
+                            let value = !inner;
+                            folded_ops.push((block_id, index, value));
+                            folded_bools.insert(result, value);
+                        }
                     }
                 }
             }
@@ -369,7 +460,9 @@ fn run_impl(
             default,
         } = &block.term
         {
-            if !protected.switch_touches_guard(cases, default) {
+            if (any_int_switch || !folded_bools.is_empty() || cases.is_empty())
+                && !protected.switch_touches_guard(cases, default)
+            {
                 if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
                     func,
                     table,
@@ -656,7 +749,7 @@ impl ProtectedBoundsInfo {
     }
 
     fn is_value_protected(&self, v: ValueId, canon: ValueId) -> bool {
-        self.values.contains(&v) || self.values.contains(&canon)
+        !self.values.is_empty() && (self.values.contains(&v) || self.values.contains(&canon))
     }
 
     fn switch_touches_guard(&self, cases: &[SwitchCase], default: &BlockTarget) -> bool {
@@ -731,13 +824,13 @@ fn collect_deleted_only_assert_conds(func: &Func, deleted: &BTreeSet<OpSite>) ->
 
 fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
+        peeled_desc(table, ty).map(|d| &d.kind),
         Some(TypeKind::Bool)
     )
 }
 
 fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
-    match table.get(table.peeled(ty)).map(|d| &d.kind)? {
+    match peeled_desc(table, ty).map(|d| &d.kind)? {
         TypeKind::Bool => Some(IntBytes::B1),
         TypeKind::Char => Some(IntBytes::B4),
         TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
@@ -923,7 +1016,7 @@ struct Analysis {
     /// The unsigned bit width per value.
     widths: IndexVec<ValueId, Option<u32>>,
     /// Affine unsigned `const * x` / `x + const` definitions for on-demand fact refinement.
-    affine_defs: BTreeMap<ValueId, AffineDef>,
+    affine_defs: Option<IndexVec<ValueId, Option<AffineDef>>>,
     facts: Vec<Fact>,
     /// Fact indices valid on entry to each block (dominating edges and asserts).
     entry_facts: IndexVec<RBlockId, Vec<usize>>,
@@ -935,10 +1028,8 @@ struct Analysis {
     entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
     /// `ne_facts` indices established by `Site::Assert` directly inside each block.
     block_assert_ne_facts: IndexVec<RBlockId, Vec<usize>>,
-    /// Predecessor blocks, deduplicated.
-    preds: IndexVec<RBlockId, Vec<RBlockId>>,
     /// Exact length facts (`Const` / `OneShl` / `Dynamic`) attached during value numbering.
-    len_origins: BTreeMap<ValueId, LenOrigin>,
+    len_origins: Option<IndexVec<ValueId, Option<LenOrigin>>>,
     /// Downward-monotone loop parameters bounded against a canonical length.
     downward_bounds: Vec<DownwardBound>,
     /// Local non-escaping bounded-element `Vec` facts and `Deref` loads referencing them.

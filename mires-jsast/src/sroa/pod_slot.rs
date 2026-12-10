@@ -7,10 +7,10 @@ use crate::jsast::{
     walk_stmt_mut, ArgOrElem, AssignTarget, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::analyze::{identifiers, TryCatchOpaqueCache};
+use super::analyze::{collect_borrowed_identifiers, LocalIndex, TryCatchOpaqueCache};
 use super::SnapshotSink;
 
-fn is_single_slot_array_init(expr: &Expr) -> bool {
+pub(super) fn is_single_slot_array_init(expr: &Expr) -> bool {
     match expr {
         Expr::Array(elems) => {
             elems.is_empty() || matches!(elems.as_slice(), [ArgOrElem::Value(Expr::Undefined)])
@@ -601,38 +601,42 @@ impl ScanScope {
 }
 
 /// Scans a function body for non-escaping 1-element local slot arrays and their `pod_init_slot`
-/// wrappers.
+/// wrappers without cloning identifier strings.
 struct PodSlotScan<'a> {
-    arrs: &'a BTreeSet<String>,
-    wrappers: &'a BTreeSet<String>,
-    bad_arrs: BTreeSet<String>,
-    bad_wrappers: BTreeSet<String>,
-    wrapper_target: BTreeMap<String, String>,
-    has_pod_init: BTreeSet<String>,
+    arrs: &'a LocalIndex<'a>,
+    wrappers: &'a LocalIndex<'a>,
+    bad_arrs: Vec<bool>,
+    bad_wrappers: Vec<bool>,
+    wrapper_target: Vec<Option<u32>>,
+    has_pod_init: Vec<bool>,
     scope: ScanScope,
     saw_raw: bool,
 }
 
 impl PodSlotScan<'_> {
+    #[inline]
     fn mark_bad(&mut self, n: &str) {
-        if self.arrs.contains(n) {
-            self.bad_arrs.insert(n.to_owned());
+        if let Some(id) = self.arrs.get(n) {
+            self.bad_arrs[id as usize] = true;
         }
-        if self.wrappers.contains(n) {
-            self.bad_wrappers.insert(n.to_owned());
+        if let Some(id) = self.wrappers.get(n) {
+            self.bad_wrappers[id as usize] = true;
         }
     }
 }
 
 impl Visit for PodSlotScan<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.saw_raw {
+            return;
+        }
         match stmt {
             Stmt::Let(n, init) => {
                 if !self.scope.is_top_level() {
                     self.mark_bad(n);
                 }
                 if let Some(init) = init {
-                    if !(self.scope.is_top_level() && self.arrs.contains(n)) {
+                    if !(self.scope.is_top_level() && self.arrs.contains(n.as_str())) {
                         self.visit_expr(init);
                     }
                 }
@@ -643,7 +647,7 @@ impl Visit for PodSlotScan<'_> {
                         self.mark_bad(n);
                     }
                     if let Some(init) = init {
-                        if !(self.scope.is_top_level() && self.arrs.contains(n)) {
+                        if !(self.scope.is_top_level() && self.arrs.contains(n.as_str())) {
                             self.visit_expr(init);
                         }
                     }
@@ -665,20 +669,21 @@ impl Visit for PodSlotScan<'_> {
             }
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.scope.is_closure() => {
                 if let (AssignTarget::Ident(p), Some(arr)) = (lhs, match_pod_init_slot_call(rhs)) {
-                    if self.wrappers.contains(p) && self.arrs.contains(arr) {
-                        match self.wrapper_target.get(p) {
+                    if let (Some(w_id), Some(a_id)) =
+                        (self.wrappers.get(p.as_str()), self.arrs.get(arr))
+                    {
+                        match self.wrapper_target[w_id as usize] {
                             None => {
-                                self.wrapper_target.insert(p.clone(), arr.to_owned());
+                                self.wrapper_target[w_id as usize] = Some(a_id);
                             }
-                            Some(prev) if prev == arr => {}
+                            Some(prev) if prev == a_id => {}
                             Some(prev) => {
-                                let prev = prev.clone();
-                                self.bad_wrappers.insert(p.clone());
-                                self.bad_arrs.insert(prev);
-                                self.bad_arrs.insert(arr.to_owned());
+                                self.bad_wrappers[w_id as usize] = true;
+                                self.bad_arrs[prev as usize] = true;
+                                self.bad_arrs[a_id as usize] = true;
                             }
                         }
-                        self.has_pod_init.insert(arr.to_owned());
+                        self.has_pod_init[a_id as usize] = true;
                         return;
                     }
                 }
@@ -698,6 +703,9 @@ impl Visit for PodSlotScan<'_> {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
+        if self.saw_raw {
+            return;
+        }
         match expr {
             Expr::Raw(_) => {
                 self.saw_raw = true;
@@ -732,6 +740,9 @@ impl Visit for PodSlotScan<'_> {
     }
 
     fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.saw_raw {
+            return;
+        }
         match target {
             AssignTarget::Ident(n) => self.mark_bad(n),
             AssignTarget::Index(..) if !self.scope.is_closure() => {
@@ -875,112 +886,129 @@ pub(super) fn scalarize_pod_init_slots_in_place(
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
     };
-    let mut candidate_arrs: BTreeSet<String> = BTreeSet::new();
-    let mut candidate_wrappers: BTreeSet<String> = BTreeSet::new();
-    for stmt in body.iter() {
-        match stmt {
-            Stmt::Let(n, Some(init)) if !params.contains(n) && is_single_slot_array_init(init) => {
-                candidate_arrs.insert(n.clone());
-            }
-            Stmt::Let(n, None) if !params.contains(n) => {
-                candidate_wrappers.insert(n.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if params.contains(n) {
-                        continue;
-                    }
-                    match init {
-                        Some(init) if is_single_slot_array_init(init) => {
-                            candidate_arrs.insert(n.clone());
+    let (arr_to_scalar, active_wrappers) = {
+        let mut cand_arr_names: Vec<&str> = Vec::new();
+        let mut cand_wrapper_names: Vec<&str> = Vec::new();
+        for stmt in body.iter() {
+            match stmt {
+                Stmt::Let(n, Some(init))
+                    if !params.contains(n) && is_single_slot_array_init(init) =>
+                {
+                    cand_arr_names.push(n.as_str());
+                }
+                Stmt::Let(n, None) if !params.contains(n) => {
+                    cand_wrapper_names.push(n.as_str());
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if params.contains(n) {
+                            continue;
                         }
-                        None => {
-                            candidate_wrappers.insert(n.clone());
+                        match init {
+                            Some(init) if is_single_slot_array_init(init) => {
+                                cand_arr_names.push(n.as_str());
+                            }
+                            None => cand_wrapper_names.push(n.as_str()),
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if candidate_arrs.is_empty() || candidate_wrappers.is_empty() {
-        return false;
-    }
-    let try_opaque = try_cache.get(body);
-    if !try_opaque.is_empty() {
-        candidate_arrs.retain(|n| !try_opaque.contains(n));
-        candidate_wrappers.retain(|n| !try_opaque.contains(n));
-        if candidate_arrs.is_empty() || candidate_wrappers.is_empty() {
+        if cand_arr_names.is_empty() || cand_wrapper_names.is_empty() {
             return false;
         }
-    }
-
-    let mut scan = PodSlotScan {
-        arrs: &candidate_arrs,
-        wrappers: &candidate_wrappers,
-        bad_arrs: BTreeSet::new(),
-        bad_wrappers: BTreeSet::new(),
-        wrapper_target: BTreeMap::new(),
-        has_pod_init: BTreeSet::new(),
-        scope: ScanScope::TopLevel,
-        saw_raw: false,
-    };
-    scan.visit_stmts(body);
-    if scan.saw_raw {
-        return false;
-    }
-    for (p, arr) in &scan.wrapper_target {
-        if scan.bad_wrappers.contains(p) {
-            scan.bad_arrs.insert(arr.clone());
+        let try_opaque = try_cache.get(body);
+        if !try_opaque.is_empty() {
+            cand_arr_names.retain(|&n| !try_opaque.contains(n));
+            cand_wrapper_names.retain(|&n| !try_opaque.contains(n));
+            if cand_arr_names.is_empty() || cand_wrapper_names.is_empty() {
+                return false;
+            }
         }
-    }
-    let mut surviving: BTreeSet<String> = scan
-        .has_pod_init
-        .into_iter()
-        .filter(|arr| !scan.bad_arrs.contains(arr))
-        .collect();
-    if surviving.is_empty() {
-        return false;
-    }
 
-    let bad_arrs: Vec<String> = {
-        let verify_ctx = PodVerifyCtx::new(&surviving, &scan.wrapper_target);
-        let mut init_bad = verify_ctx.empty_bits();
-        let _ = verify_pod_inits_in_stmts(body, &verify_ctx, &mut init_bad);
-        verify_ctx
-            .arrs
+        let arrs_idx = LocalIndex::from_unsorted(cand_arr_names);
+        let wrappers_idx = LocalIndex::from_unsorted(cand_wrapper_names);
+        let mut scan = PodSlotScan {
+            arrs: &arrs_idx,
+            wrappers: &wrappers_idx,
+            bad_arrs: vec![false; arrs_idx.len()],
+            bad_wrappers: vec![false; wrappers_idx.len()],
+            wrapper_target: vec![None; wrappers_idx.len()],
+            has_pod_init: vec![false; arrs_idx.len()],
+            scope: ScanScope::TopLevel,
+            saw_raw: false,
+        };
+        scan.visit_stmts(body);
+        if scan.saw_raw {
+            return false;
+        }
+        for (w_id, &target) in scan.wrapper_target.iter().enumerate() {
+            if let Some(a_id) = target {
+                if scan.bad_wrappers[w_id] {
+                    scan.bad_arrs[a_id as usize] = true;
+                }
+            }
+        }
+        let mut surviving: BTreeSet<String> = (0..arrs_idx.len())
+            .filter(|&a_id| scan.has_pod_init[a_id] && !scan.bad_arrs[a_id])
+            .map(|a_id| arrs_idx.name(a_id as u32).to_owned())
+            .collect();
+        if surviving.is_empty() {
+            return false;
+        }
+        let wrapper_target_owned: BTreeMap<String, String> = scan
+            .wrapper_target
             .iter()
             .enumerate()
-            .filter(|&(id, _)| init_bad.contains(id))
-            .map(|(_, &arr)| arr.to_owned())
-            .collect()
+            .filter_map(|(w_id, target)| {
+                let a_id = (*target)?;
+                Some((
+                    wrappers_idx.name(w_id as u32).to_owned(),
+                    arrs_idx.name(a_id).to_owned(),
+                ))
+            })
+            .collect();
+
+        let bad_arrs: Vec<String> = {
+            let verify_ctx = PodVerifyCtx::new(&surviving, &wrapper_target_owned);
+            let mut init_bad = verify_ctx.empty_bits();
+            let _ = verify_pod_inits_in_stmts(body, &verify_ctx, &mut init_bad);
+            verify_ctx
+                .arrs
+                .iter()
+                .enumerate()
+                .filter(|&(id, _)| init_bad.contains(id))
+                .map(|(_, &arr)| arr.to_owned())
+                .collect()
+        };
+        for arr in bad_arrs {
+            surviving.remove(&arr);
+        }
+        if surviving.is_empty() {
+            return false;
+        }
+
+        let existing_idents = collect_borrowed_identifiers(body, params);
+        let mut minted: BTreeSet<String> = BTreeSet::new();
+        let mut arr_to_scalar: BTreeMap<String, String> = BTreeMap::new();
+        for arr in &surviving {
+            let mut scalar = format!("{arr}$0");
+            while existing_idents.contains(&scalar) || minted.contains(&scalar) {
+                scalar.push('$');
+            }
+            minted.insert(scalar.clone());
+            arr_to_scalar.insert(arr.clone(), scalar);
+        }
+        let active_wrappers: BTreeMap<String, String> = wrapper_target_owned
+            .into_iter()
+            .filter(|(_, arr)| surviving.contains(arr))
+            .collect();
+        (arr_to_scalar, active_wrappers)
     };
-    for arr in bad_arrs {
-        surviving.remove(&arr);
-    }
-    if surviving.is_empty() {
-        return false;
-    }
 
     snapshot.capture_fn(name, params, body);
-
-    let mut allocated = identifiers(body);
-    allocated.extend(params.iter().cloned());
-    let mut arr_to_scalar: BTreeMap<String, String> = BTreeMap::new();
-    for arr in &surviving {
-        let mut scalar = format!("{arr}$0");
-        while allocated.contains(&scalar) {
-            scalar.push('$');
-        }
-        allocated.insert(scalar.clone());
-        arr_to_scalar.insert(arr.clone(), scalar);
-    }
-    let active_wrappers: BTreeMap<String, String> = scan
-        .wrapper_target
-        .into_iter()
-        .filter(|(_, arr)| surviving.contains(arr))
-        .collect();
 
     PodSlotRewriter {
         arr_to_scalar: &arr_to_scalar,

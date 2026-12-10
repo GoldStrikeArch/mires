@@ -14,7 +14,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, Cfg};
 use super::super::witness::ArenaIndexSource;
-use super::{width_max, Analysis, ArenaValOrigin};
+use super::{peeled_desc, width_max, Analysis, ArenaValOrigin};
 
 struct ArenaPropCx<'a> {
     func: &'a Func,
@@ -76,7 +76,7 @@ struct ArenaOriginState {
 }
 
 fn adt_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
-    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+    match peeled_desc(table, ty).map(|d| &d.kind) {
         Some(TypeKind::Adt { def, .. }) => Some(*def),
         _ => None,
     }
@@ -84,7 +84,7 @@ fn adt_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
 
 fn slice_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
     let pt = table.pointee(ty)?;
-    match table.get(table.peeled(pt)).map(|d| &d.kind) {
+    match peeled_desc(table, pt).map(|d| &d.kind) {
         Some(TypeKind::Slice(e)) => adt_def(table, *e),
         _ => None,
     }
@@ -111,10 +111,26 @@ impl Analysis {
         interns: Option<&Interns>,
         af: &ProgramBoundsFacts,
     ) {
+        let has_prop_facts = !af.arenas.is_empty()
+            || !af.return_arena_index.is_empty()
+            || !af.return_vec_elem_bound.is_empty();
+        if !has_prop_facts && af.param_arena_indices.is_empty() {
+            return;
+        }
         let mut state = self.seed_arena_roots(func, table, af);
-        let incoming = Cfg::incoming_edges(func);
-        self.propagate_arena_refs(func, table, interns, af, &incoming, &mut state);
-        self.solve_arena_cursor_fixpoint(func, &incoming);
+        let has_non_entry_params =
+            func.blocks.len() > 1 && func.blocks.iter().skip(1).any(|b| !b.params.is_empty());
+        let incoming = if has_non_entry_params {
+            Cfg::incoming_edges(func)
+        } else {
+            Vec::new()
+        };
+        if has_prop_facts {
+            self.propagate_arena_refs(func, table, interns, af, &incoming, &mut state);
+        }
+        if !self.arena_val_origin.is_empty() && !incoming.is_empty() {
+            self.solve_arena_cursor_fixpoint(func, &incoming);
+        }
     }
 
     fn seed_arena_roots(
@@ -155,7 +171,7 @@ impl Analysis {
             // & copies so inlined `&mut self` accesses like `(*reborrowed_self).nodes` resolve.
             let base = table.pointee(pty).unwrap_or(pty);
             if matches!(
-                table.get(table.peeled(base)).map(|d| &d.kind),
+                peeled_desc(table, base).map(|d| &d.kind),
                 Some(TypeKind::Adt {
                     kind: rcgjs_object::jir::types::AdtKind::Struct { .. },
                     ..
@@ -289,7 +305,7 @@ impl Analysis {
         incoming: &[Vec<(RBlockId, &[ValueId])>],
         state: &mut ArenaOriginState,
     ) {
-        if b.0 == 0 {
+        if b.0 == 0 || incoming.is_empty() {
             return;
         }
         let bi = b.0 as usize;
@@ -298,10 +314,17 @@ impl Analysis {
             return;
         }
         let params = &func.blocks[b].params;
-        self.propagate_block_param_map(params, edges, &mut state.holder_ref, |_| true);
-        self.propagate_block_param_map(params, edges, &mut state.arena_refs, |r| {
-            matches!(r, ArenaRef::Arena { .. })
-        });
+        if params.is_empty() {
+            return;
+        }
+        if !state.holder_ref.is_empty() {
+            self.propagate_block_param_map(params, edges, &mut state.holder_ref, |_| true);
+        }
+        if !state.arena_refs.is_empty() {
+            self.propagate_block_param_map(params, edges, &mut state.arena_refs, |r| {
+                matches!(r, ArenaRef::Arena { .. })
+            });
+        }
     }
 
     fn propagate_arena_refs(
@@ -315,12 +338,44 @@ impl Analysis {
     ) {
         // Propagate arena handles, holder refs, slice lengths, element/field refs, and
         // `ReturnVecElemBound` in RPO (including across block parameters!).
-        for _ in 0..3 {
-            for &b in &self.doms.rpo.clone() {
+        let max_passes = if func.blocks.len() <= 1 { 1 } else { 3 };
+        for pass in 0..max_passes {
+            let before = (
+                state.arena_refs.len(),
+                state.holder_ref.len(),
+                state.ret_vec_bound_val.len(),
+                state.ret_vec_bound_cell.len(),
+                state.ret_vec_bound_elem_ref.len(),
+                self.arena_val_origin.len(),
+                self.arena_len_handle.len(),
+                self.ret_vec_elem_len.len(),
+            );
+            for rpo_idx in 0..self.doms.rpo.len() {
+                let b = self.doms.rpo[rpo_idx];
                 self.propagate_block_params(func, b, incoming, state);
                 for op in func.blocks[b].all_ops() {
                     self.propagate_op_arena_ref(func, table, interns, af, op, state);
                 }
+            }
+            let after = (
+                state.arena_refs.len(),
+                state.holder_ref.len(),
+                state.ret_vec_bound_val.len(),
+                state.ret_vec_bound_cell.len(),
+                state.ret_vec_bound_elem_ref.len(),
+                self.arena_val_origin.len(),
+                self.arena_len_handle.len(),
+                self.ret_vec_elem_len.len(),
+            );
+            if after == before
+                && (pass > 0
+                    || (state.arena_refs.is_empty()
+                        && state.holder_ref.is_empty()
+                        && state.ret_vec_bound_val.is_empty()
+                        && state.ret_vec_bound_cell.is_empty()
+                        && self.arena_val_origin.is_empty()))
+            {
+                break;
             }
         }
     }
