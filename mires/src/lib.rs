@@ -78,14 +78,13 @@ pub use mires_js::{
     js_bindings, js_exception_message, js_export, js_init, js_interface, js_once, js_opaque,
     json_parse, json_parse_js, json_stringify, marshal_from_js, marshal_from_js_unchecked,
     marshal_from_json, marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js,
-    spawn_local, spawn_local_catch, spawn_local_scoped, spawn_local_scoped_catch, throw_value,
-    to_json_js, to_json_string, try_host, web, with_scoped_fn, with_scoped_fn_mut,
-    with_scoped_fn_once, yield_task, DisposableCallback, DisposableFn, FromJs, HostBox,
-    HostBoxError, HostCallReturn, HostHandle, HostReturn, HostValue, InitialPoll, IntoJsCallback,
-    IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback, IntoScopedJsMutCallback,
-    IntoScopedJsOnceCallback, JsArray, JsArrayGetError, JsBTreeMapEntries, JsBTreeSetEntries,
-    JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array,
-    JsValue, Promise, PromiseFuture, ReactiveOwner, SpawnScope, ToJs, TypedPromise,
+    spawn_local, spawn_local_catch, throw_value, to_json_js, to_json_string, try_host, web,
+    with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once, yield_task, DisposableCallback,
+    DisposableFn, FromJs, HostBox, HostBoxError, HostCallReturn, HostHandle, HostReturn, HostValue,
+    IntoJsCallback, IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback,
+    IntoScopedJsMutCallback, IntoScopedJsOnceCallback, JsArray, JsArrayGetError, JsBTreeMapEntries,
+    JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries,
+    JsString, JsUint8Array, JsValue, Promise, PromiseFuture, ToJs, TypedPromise,
     TypedPromiseFuture, YieldTask,
 };
 
@@ -429,17 +428,17 @@ mod tests {
             msg.len() + tags.len()
         }
 
-        #[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
+        #[js_export(chunk = "counter", rename_all = "camelCase")]
         pub fn render_island(count: i32) -> i32 {
             count + 1
         }
 
-        #[js_export(raw, chunk = "worker-a", role = "worker")]
+        #[js_export(raw, chunk = "worker-a")]
         pub fn worker_tick(n: u32) -> u32 {
             n * 3
         }
 
-        #[js_export(chunk = "rpc", role = "procedure", rename_all = "camelCase")]
+        #[js_export(chunk = "rpc", rename_all = "camelCase")]
         pub async fn fetch_score(name: &str) -> usize {
             name.len()
         }
@@ -596,14 +595,12 @@ mod tests {
                 let _id: JsString = props.data_id();
                 props.set_step(2);
                 let _built: Wave3Props = Wave3Props::builder()
-                    .count_getter(|| 1)
-                    .label_getter(|| None)
+                    .count(1)
+                    .label(None)
                     .data_id(JsString::new("a"))
                     .step(3)
                     .build();
-                let _obj = JsObject::new()
-                    .with_prop("a", JsValue::erase(1_i32))
-                    .with_getter("b", || 2_i32);
+                let _obj = JsObject::new().with_prop("a", JsValue::erase(1_i32));
                 let _m: f64 = variadic_max(&[1.0, 2.0, 3.0]);
                 let _p: Promise = import_chunk("counter");
                 let _tp: TypedPromise<JsValue> = import_chunk_typed("counter");
@@ -644,53 +641,12 @@ mod tests {
         pub struct EmptyMarker;
 
         #[test]
-        fn spawn_scope_and_spawn_local_scoped_compile_and_run_under_forbid_unsafe() {
+        fn spawn_local_runs_under_forbid_unsafe() {
             use alloc::rc::Rc;
             use core::cell::Cell;
 
             use crate::prelude::*;
 
-            fn assert_copy<T: Copy>() {}
-            assert_copy::<SpawnScope>();
-            assert!(core::mem::size_of::<SpawnScope>() > 0);
-
-            type RunWithOwnerFn = JsFn<(JsValue, JsFn<(), ()>), ()>;
-            type OnCleanupFn = JsFn<(JsFn<(), ()>,), ()>;
-
-            // Type-check `SpawnScope`, `spawn_local_scoped`, and `spawn_local_scoped_catch`
-            // (both via `crate::prelude::*` and crate root) under `#[forbid(unsafe_code)]`.
-            fn check_scoped(
-                owner: JsValue,
-                run_with_owner: RunWithOwnerFn,
-                on_cleanup: Option<OnCleanupFn>,
-            ) {
-                let scope = SpawnScope {
-                    owner,
-                    run_with_owner,
-                    on_cleanup,
-                    defer: false,
-                };
-                let deferred = crate::SpawnScope {
-                    on_cleanup: None,
-                    defer: true,
-                    ..scope
-                };
-                spawn_local_scoped(async {}, scope);
-                crate::spawn_local_scoped(async {}, deferred);
-                spawn_local_scoped_catch(
-                    async { Err::<(), JsError>(JsError::new("scoped failure")) },
-                    scope,
-                    |_err| {},
-                );
-                crate::spawn_local_scoped_catch(
-                    async { Ok::<(), JsError>(()) },
-                    deferred,
-                    |_err| {},
-                );
-            }
-            let _keep: fn(JsValue, RunWithOwnerFn, Option<OnCleanupFn>) = check_scoped;
-
-            // Exercise the native host synchronous fallback that `spawn_local_scoped` delegates to.
             let polled = Rc::new(Cell::new(false));
             let polled_clone = Rc::clone(&polled);
             spawn_local(async move {

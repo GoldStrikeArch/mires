@@ -13,10 +13,11 @@ mod switch_lut;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, Visit};
+use rcgjs_object::item::JsName;
 
 use super::ast_util::collect_fn_locals;
 use super::loop_opt;
@@ -47,7 +48,7 @@ pub(super) enum PostOptMode {
 #[cfg(test)]
 pub(super) fn run_speed_post_opts(decl: &mut Stmt) {
     let empty = HashSet::new();
-    run_speed_post_opts_with_mode(decl, PostOptMode::SpeedFirst, &empty);
+    run_speed_post_opts_with_mode(decl, PostOptMode::SpeedFirst, &empty, None);
 }
 
 #[derive(Default)]
@@ -202,6 +203,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
     mode: PostOptMode,
     immutable_slices: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
 ) {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
         return;
@@ -238,6 +240,7 @@ pub(super) fn run_speed_post_opts_with_mode(
                 &mut local_names,
                 &mut extra_decls,
                 immutable_slices,
+                readonly_callees,
             );
         });
     }

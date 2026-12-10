@@ -592,55 +592,37 @@ impl From<Edition> for String {
     }
 }
 
-/// Deployment entry/chunk role shared across CLI options, linker manifests, and JSON IPC.
+/// Whether a deployment manifest or IPC entry is an executable entry chunk or the deduplicated
+/// shared chunk.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
-pub enum EntryRole {
-    /// Primary application entry module.
+pub enum EntryKind {
+    /// Executable entry chunk with one or more exported roots.
     #[default]
-    Main,
-    /// Dedicated Web Worker entry module.
-    Worker,
-    /// Lazy-loaded interactive island chunk.
-    Island,
-    /// Server/RPC procedure chunk.
-    Procedure,
+    Entry,
     /// Shared module holding items deduplicated across multiple chunks.
     Shared,
 }
 
-/// Alias for [`EntryRole`] in chunk-oriented APIs.
-pub type ChunkRole = EntryRole;
-
-impl EntryRole {
-    /// Canonical kebab-case wire spelling (`"main"`, `"worker"`, `"island"`, `"procedure"`, `"shared"`).
+impl EntryKind {
+    /// Canonical kebab-case wire spelling (`"entry"` or `"shared"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Main => "main",
-            Self::Worker => "worker",
-            Self::Island => "island",
-            Self::Procedure => "procedure",
+            Self::Entry => "entry",
             Self::Shared => "shared",
         }
     }
 
-    /// Parse a deployment entry role from its wire/CLI spelling.
+    /// Returns `true` when this entry is the deduplicated shared chunk.
     #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "main" => Some(Self::Main),
-            "worker" => Some(Self::Worker),
-            "island" => Some(Self::Island),
-            "procedure" => Some(Self::Procedure),
-            "shared" => Some(Self::Shared),
-            _ => None,
-        }
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
     }
 }
 
-impl fmt::Display for EntryRole {
+impl fmt::Display for EntryKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1519,7 +1501,7 @@ profile = \"minimal\"
         assert_serde::<MinifyMode>();
         assert_serde::<EcmaTarget>();
         assert_serde::<Edition>();
-        assert_serde::<EntryRole>();
+        assert_serde::<EntryKind>();
         assert_serde::<RustOptLevel>();
         assert_serde::<CfgSpec>();
         assert_serde::<SafeRelPath>();
@@ -1527,6 +1509,6 @@ profile = \"minimal\"
         assert_serde::<JsonChunkInfo>();
         assert_serde::<BuildJsonOutput>();
         assert_serde::<CompileJsonOutput>();
-        assert_eq!(IPC_JSON_SCHEMA, 1);
+        assert_eq!(IPC_JSON_SCHEMA, 2);
     }
 }

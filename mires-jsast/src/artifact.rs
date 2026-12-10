@@ -12,7 +12,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use rcgjs_object::artifact::{EntryRole, ARTIFACT_SCHEMA};
+pub use rcgjs_object::artifact::{EntryKind, ARTIFACT_SCHEMA};
 
 /// Reason a candidate SHA-256 hex digest was rejected by [`Sha256Hex`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -350,7 +350,7 @@ pub struct ArtifactManifest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    pub role: EntryRole,
+    pub kind: EntryKind,
     pub program: String,
     /// Exported root name to stable Rust item identity (or `export:<name>` for legacy objects).
     pub roots: BTreeMap<String, String>,
@@ -728,7 +728,7 @@ fn validate_manifest_ref(manifest: &ArtifactManifest) -> io::Result<()> {
                 entry.program
             )));
         }
-        if entry.role != EntryRole::Shared && entry.roots.is_empty() {
+        if !entry.kind.is_shared() && entry.roots.is_empty() {
             return Err(invalid(format!("entry {name} has no roots")));
         }
         if entry
@@ -844,7 +844,7 @@ mod tests {
             entries: BTreeMap::from([(
                 "app".to_owned(),
                 Entry {
-                    role: EntryRole::Main,
+                    kind: EntryKind::Entry,
                     program: "app.mjs".to_owned(),
                     roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
                 },

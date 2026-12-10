@@ -8,9 +8,9 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::cli::{
-    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EcmaTarget, EntryRole,
-    MessageFormat, OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime,
-    RuntimeMode, TargetSelection,
+    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EcmaTarget, MessageFormat,
+    OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
+    TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -47,7 +47,6 @@ pub struct PackageInfo {
 pub struct ChunkRequest {
     pub name: String,
     pub entry: String,
-    pub role: Option<EntryRole>,
 }
 
 /// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
@@ -137,7 +136,6 @@ struct RawMiresMetadata {
     #[serde(alias = "panic_fmt")]
     panic_fmt: Option<String>,
     chunks: Option<ChunksMetadata>,
-    islands: Option<Vec<String>>,
     shared_chunk: Option<String>,
     discover_chunks: Option<String>,
     cfgs: Option<Vec<String>>,
@@ -534,7 +532,7 @@ impl RawMiresMetadata {
             }
         }
 
-        let chunks = parse_metadata_chunks(self.chunks.as_ref(), self.islands.as_deref())?;
+        let chunks = parse_metadata_chunks(self.chunks.as_ref())?;
 
         let mut cfgs = Vec::new();
         if let Some(raw_cfgs) = self.cfgs {
@@ -709,10 +707,7 @@ fn resolve_npm_config(
     Ok(enabled.then_some(config))
 }
 
-fn parse_metadata_chunks(
-    meta_chunks: Option<&ChunksMetadata>,
-    meta_islands: Option<&[String]>,
-) -> Result<Vec<ChunkRequest>> {
+fn parse_metadata_chunks(meta_chunks: Option<&ChunksMetadata>) -> Result<Vec<ChunkRequest>> {
     let mut chunks = Vec::new();
     if let Some(spec) = meta_chunks {
         match spec {
@@ -729,7 +724,6 @@ fn parse_metadata_chunks(
                         ChunkRequest {
                             name: name.clone(),
                             entry: entry.clone(),
-                            role: None,
                         },
                     );
                 }
@@ -752,32 +746,10 @@ fn parse_metadata_chunks(
                         ChunkRequest {
                             name: name.to_owned(),
                             entry: entry.to_owned(),
-                            role: None,
                         },
                     );
                 }
             }
-        }
-    }
-    if let Some(islands) = meta_islands {
-        for item in islands {
-            let (name, entry) = match item.split_once(':') {
-                Some((n, e)) => (n, e),
-                None => (item.as_str(), item.as_str()),
-            };
-            if name.is_empty() || entry.is_empty() {
-                return Err(MiresError::Config(format!(
-                    "invalid `[package.metadata.mires].islands` entry `{item}`"
-                )));
-            }
-            upsert_chunk(
-                &mut chunks,
-                ChunkRequest {
-                    name: name.to_owned(),
-                    entry: entry.to_owned(),
-                    role: Some(EntryRole::Island),
-                },
-            );
         }
     }
     Ok(chunks)
@@ -791,17 +763,6 @@ fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<ChunkReque
             ChunkRequest {
                 name: item.name.clone(),
                 entry: item.entry.clone(),
-                role: Some(EntryRole::Main),
-            },
-        );
-    }
-    for item in &cli.islands {
-        upsert_chunk(
-            &mut chunks,
-            ChunkRequest {
-                name: item.name.clone(),
-                entry: item.entry.clone(),
-                role: Some(EntryRole::Island),
             },
         );
     }
@@ -1272,54 +1233,52 @@ mod tests {
         .unwrap();
         assert!(!cfg_script.dts);
 
-        // islands/chunking defaults runtime to external and assigns island role
-        let meta_islands = parse_mires_metadata(&serde_json::json!({
+        // chunking defaults runtime to external
+        let meta_chunks = parse_mires_metadata(&serde_json::json!({
             "mires": {
-                "islands": ["counter", "search:search_init"]
+                "chunks": ["counter:mount_counter", "search:search_init"]
             }
         }))
         .unwrap();
-        let cfg_islands = merge_config(
+        let cfg_chunks = merge_config(
             &BuildCliOptions::default(),
-            &meta_islands,
+            &meta_chunks,
             Path::new("/ws"),
             Path::new("/ws/target"),
         )
         .unwrap();
         assert_eq!(
-            cfg_islands.runtime,
+            cfg_chunks.runtime,
             ResolvedRuntime::External {
                 shim_module: "./shim.mjs".to_owned()
             }
         );
         assert_eq!(
-            cfg_islands.chunks,
+            cfg_chunks.chunks,
             vec![
                 ChunkRequest {
                     name: "counter".to_owned(),
-                    entry: "counter".to_owned(),
-                    role: Some(EntryRole::Island),
+                    entry: "mount_counter".to_owned(),
                 },
                 ChunkRequest {
                     name: "search".to_owned(),
                     entry: "search_init".to_owned(),
-                    role: Some(EntryRole::Island),
                 },
             ]
         );
 
-        // CLI --island defaults entry to `__island_<NAME>` and overrides metadata
+        // CLI --chunk overrides matching metadata chunk names
         let cli_chunks = BuildCliOptions {
-            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
-            islands: vec![
-                ChunkArg::parse_island_cli("counter").unwrap(),
-                ChunkArg::parse_island_cli("modal:open_modal").unwrap(),
+            chunks: vec![
+                ChunkArg::parse_chunk("app:boot").unwrap(),
+                ChunkArg::parse_chunk("counter:custom_counter").unwrap(),
+                ChunkArg::parse_chunk("modal:open_modal").unwrap(),
             ],
             ..Default::default()
         };
         let cfg_cli_chunks = merge_config(
             &cli_chunks,
-            &meta_islands,
+            &meta_chunks,
             Path::new("/ws"),
             Path::new("/ws/target"),
         )
@@ -1329,23 +1288,19 @@ mod tests {
             vec![
                 ChunkRequest {
                     name: "counter".to_owned(),
-                    entry: "__island_counter".to_owned(),
-                    role: Some(EntryRole::Island),
+                    entry: "custom_counter".to_owned(),
                 },
                 ChunkRequest {
                     name: "search".to_owned(),
                     entry: "search_init".to_owned(),
-                    role: Some(EntryRole::Island),
                 },
                 ChunkRequest {
                     name: "app".to_owned(),
                     entry: "boot".to_owned(),
-                    role: Some(EntryRole::Main),
                 },
                 ChunkRequest {
                     name: "modal".to_owned(),
                     entry: "open_modal".to_owned(),
-                    role: Some(EntryRole::Island),
                 },
             ]
         );

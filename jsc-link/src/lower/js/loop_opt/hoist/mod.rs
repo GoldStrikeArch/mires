@@ -160,22 +160,6 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
-) {
-    let active_readonly = crate::lower::js::active_readonly_callees();
-    hoist_loop_invariant_props_with_readonly(
-        stmts,
-        local_names,
-        extra_decls,
-        immutable_slices,
-        active_readonly.as_deref(),
-    );
-}
-
-pub(in super::super) fn hoist_loop_invariant_props_with_readonly(
-    stmts: &mut Vec<Stmt>,
-    local_names: &mut HashSet<String>,
-    extra_decls: &mut Vec<(String, Option<Expr>)>,
-    immutable_slices: &HashSet<String>,
     readonly_callees: Option<&BTreeSet<JsName>>,
 ) {
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {

@@ -1,4 +1,4 @@
-//! The pure binary object file: format 35.
+//! The pure binary object file: format 36.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
@@ -48,7 +48,7 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 35;
+pub const FORMAT_VERSION: u16 = 36;
 
 /// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -89,13 +89,6 @@ impl ItemKind {
     }
 }
 
-/// Attribute-declared code-split chunk target attached to an exported item.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ChunkTarget {
-    pub name: String,
-    pub role: crate::artifact::EntryRole,
-}
-
 /// How an item joins the program: its name, its rooting, and its visibility.
 ///
 /// The four legal combinations are represented directly as variants, making illegal boolean
@@ -120,10 +113,7 @@ pub enum Linkage {
     /// An item exposed to the host under `name` (`#[no_mangle]`, `#[export_name]`, `#[js_export]`):
     /// fixed name, DCE root, and named in ES module export clauses, optionally targeting a
     /// code-split chunk.
-    Exported {
-        name: JsName,
-        chunk: Option<ChunkTarget>,
-    },
+    Exported { name: JsName, chunk: Option<String> },
 }
 
 impl Linkage {
@@ -156,14 +146,11 @@ impl Linkage {
     /// # Panics
     ///
     /// Panics if called on a non-[`Linkage::Exported`] linkage.
-    pub fn with_chunk(self, chunk_name: String, role: crate::artifact::EntryRole) -> Self {
+    pub fn with_chunk(self, chunk_name: String) -> Self {
         match self {
             Linkage::Exported { name, .. } => Linkage::Exported {
                 name,
-                chunk: Some(ChunkTarget {
-                    name: chunk_name,
-                    role,
-                }),
+                chunk: Some(chunk_name),
             },
             other => panic!("cannot attach a chunk target to non-exported linkage {other:?}"),
         }
@@ -199,10 +186,10 @@ impl Linkage {
         self.fixed_name().map(JsName::as_str)
     }
 
-    /// The attribute-declared code-split chunk target, if exported into a chunk.
-    pub const fn chunk(&self) -> Option<&ChunkTarget> {
+    /// The attribute-declared code-split chunk name, if exported into a chunk.
+    pub fn chunk(&self) -> Option<&str> {
         match self {
-            Linkage::Exported { chunk, .. } => chunk.as_ref(),
+            Linkage::Exported { chunk, .. } => chunk.as_deref(),
             Linkage::Internal | Linkage::Fixed { .. } | Linkage::Rooted { .. } => None,
         }
     }
@@ -1489,14 +1476,8 @@ mod tests {
     #[test]
     fn chunk_target_round_trips_and_clears_on_demote() {
         let mut linkage = Linkage::exported(JsName::new("mount_counter".to_owned()))
-            .with_chunk("counter".to_owned(), crate::artifact::EntryRole::Island);
-        assert_eq!(
-            linkage.chunk(),
-            Some(&ChunkTarget {
-                name: "counter".to_owned(),
-                role: crate::artifact::EntryRole::Island,
-            })
-        );
+            .with_chunk("counter".to_owned());
+        assert_eq!(linkage.chunk(), Some("counter"));
 
         let mut writer = Writer::new(test_header("crate"), Interns::new());
         let mut entry = input("mount_counter", &[], None);

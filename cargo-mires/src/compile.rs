@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn serializes_compile_json_output_schema() {
         let out = CompileJsonOutput {
-            schema: 1,
+            schema: IPC_JSON_SCHEMA,
             input: PathBuf::from("hello.rs"),
             crate_name: "hello".to_owned(),
             profile: Profile::Dev,
@@ -636,7 +636,7 @@ mod tests {
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
-        assert_eq!(value["schema"], 1);
+        assert_eq!(value["schema"], IPC_JSON_SCHEMA);
         assert_eq!(value["program"], "dist/hello.mjs");
         assert_eq!(value["edition"], "2021");
         assert_eq!(value["dts"], "dist/hello.d.mts");

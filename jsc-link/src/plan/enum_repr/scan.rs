@@ -1103,9 +1103,6 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             | HostIntrinsic::CallbackOnce
             | HostIntrinsic::CallbackMut
             | HostIntrinsic::CallbackDisposable
-            | HostIntrinsic::Promise
-            | HostIntrinsic::LocalWaker
-            | HostIntrinsic::Microtask
             | HostIntrinsic::Task
             | HostIntrinsic::Try
                 if call.arguments.len() == 1 =>
@@ -1142,15 +1139,12 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
 
         // 2. Async-driver markers: JS stores `state.future` opaquely.
-        let (is_promise, expected_args) = match intrinsic {
-            HostIntrinsic::FuturePromise => (true, 1usize),
-            HostIntrinsic::Spawn => (false, 1usize),
-            HostIntrinsic::SpawnScoped => (false, 5usize),
+        let is_promise = match intrinsic {
+            HostIntrinsic::FuturePromise => true,
+            HostIntrinsic::Spawn => false,
             _ => return false,
         };
-        if !self.ctx.opts.applies(OptimizerPass::FuturePoller)
-            || call.arguments.len() != expected_args
-        {
+        if call.arguments.len() != 1 {
             return false;
         }
         let Some(host) = call.semantic.host_payload() else {

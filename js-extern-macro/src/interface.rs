@@ -1021,11 +1021,10 @@ fn emit_field_setter(
     }
 }
 
-/// Emits the value and reactive `_getter` builder methods for one `#[js_interface]` field.
+/// Emits the value builder method for one `#[js_interface]` field.
 fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> TokenStream {
     let field_vis = &field.vis;
     let field_ident = &field.ident;
-    let getter_ident = format_ident!("{}_getter", field.raw_name);
     let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
     let method_where = field.host_value_where(rt);
@@ -1042,18 +1041,6 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
                 let _ = self.obj.set(#js_key, __mires_val);
                 self
             }
-
-            #[must_use]
-            #field_vis fn #getter_ident<__MiresF: ::core::ops::Fn() -> #field_ty + 'static>(
-                self,
-                getter: __MiresF,
-            ) -> Self #method_where {
-                self.obj.define_getter(#js_key, move || match getter() {
-                    ::core::option::Option::Some(v) => #some_expr,
-                    ::core::option::Option::None => #rt::JsValue::undefined(),
-                });
-                self
-            }
         }
     } else if matches!(field.lowering, FieldValueLowering::HostValue { .. }) {
         quote! {
@@ -1062,39 +1049,20 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
                 let _ = self.obj.set(#js_key, #rt::JsValue::erase(value));
                 self
             }
-
-            #[must_use]
-            #field_vis fn #getter_ident<__MiresF: #rt::IntoJsCallback<(), #field_ty>>(
-                self,
-                getter: __MiresF,
-            ) -> Self #method_where {
-                self.obj.define_getter(#js_key, getter);
-                self
-            }
         }
     } else {
         let value_expr = field.erase_expr(quote! { value }, rt);
-        let getter_expr = field.erase_expr(quote! { getter() }, rt);
         quote! {
             #[must_use]
             #field_vis fn #field_ident(self, value: #field_ty) -> Self {
                 let _ = self.obj.set(#js_key, #value_expr);
                 self
             }
-
-            #[must_use]
-            #field_vis fn #getter_ident<__MiresF: ::core::ops::Fn() -> #field_ty + 'static>(
-                self,
-                getter: __MiresF,
-            ) -> Self {
-                self.obj.define_getter(#js_key, move || #getter_expr);
-                self
-            }
         }
     }
 }
 
-/// Emits the typed, getter-capable `<StructName>Builder` type and impls.
+/// Emits the typed `<StructName>Builder` type and impls.
 fn emit_builder(
     struct_ident: &Ident,
     builder_ident: &Ident,
@@ -1582,14 +1550,6 @@ mod tests {
         );
         assert!(!expanded.contains("fn set_initial_count"), "{expanded}");
         assert!(!expanded.contains("fn set_id"), "{expanded}");
-        // Builder emits value and lazy getter methods for every field.
-        assert!(
-            expanded.contains("pub fn initial_count_getter"),
-            "{expanded}"
-        );
-        assert!(expanded.contains("pub fn label_getter"), "{expanded}");
-        assert!(expanded.contains("pub fn data_id_getter"), "{expanded}");
-        assert!(expanded.contains("define_getter"), "{expanded}");
         // Field `#[js(..)]` attributes must be stripped.
         assert!(!expanded.contains("# [js"), "{expanded}");
     }
@@ -1734,7 +1694,6 @@ mod tests {
         assert_eq!(extract_ts_const(&raw), "{ type: string }");
         assert!(raw.contains("pub fn r#type"), "{raw}");
         assert!(raw.contains("pub fn set_type"), "{raw}");
-        assert!(raw.contains("pub fn type_getter"), "{raw}");
         assert!(raw.contains("rcgjs.ext.3.g-.-.0,4.type"), "{raw}");
         assert!(raw.contains("rcgjs.ext.3.t-.-.0,4.type"), "{raw}");
     }
@@ -2016,10 +1975,6 @@ mod tests {
         assert!(expanded.contains("value . as_value ()"), "{expanded}");
         assert!(
             expanded.contains("value . forget () . as_value ()"),
-            "{expanded}"
-        );
-        assert!(
-            expanded.contains("getter () . forget () . as_value ()"),
             "{expanded}"
         );
         // None of these framework wrapper fields should require `T: HostValue`.

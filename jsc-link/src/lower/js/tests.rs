@@ -11042,6 +11042,7 @@ fn licm_does_not_hoist_var_reassigned_before_continue_with_trailing_throw() {
         &mut local_names,
         &mut extra_decls,
         &imm,
+        None,
     );
     let printed = jsast::stmt_to_string(&Stmt::Block(body));
     assert!(

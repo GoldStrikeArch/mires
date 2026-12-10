@@ -1528,7 +1528,6 @@ fn build_entry_barrel<'a>(
         dest: UnitDest::Stdout,
         items: exported_items,
         exports: BTreeSet::new(),
-        entry: None,
         test_main,
     };
     let no_renames = BTreeMap::new();

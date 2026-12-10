@@ -153,41 +153,7 @@ struct ComponentAttr {
 
 struct ComponentExport {
     spec: ExportSpec,
-    chunk: Option<ChunkSpec>,
-}
-
-struct ChunkSpec {
-    name: LitStr,
-    role: Option<ChunkRole>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChunkRole {
-    Main,
-    Island,
-    Worker,
-    Procedure,
-}
-
-impl ChunkRole {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "main" => Some(Self::Main),
-            "island" => Some(Self::Island),
-            "worker" => Some(Self::Worker),
-            "procedure" => Some(Self::Procedure),
-            _ => None,
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Island => "island",
-            Self::Worker => "worker",
-            Self::Procedure => "procedure",
-        }
-    }
+    chunk: Option<LitStr>,
 }
 
 enum ExportSpec {
@@ -212,7 +178,6 @@ enum AttrEntry {
     Export(Span, Option<LitStr>),
     ExportDefault(Span),
     Chunk(Span, LitStr),
-    Role(Span, ChunkRole),
     NoMemo(Span),
 }
 
@@ -262,34 +227,6 @@ impl Parse for AttrEntry {
                 }
                 Ok(Self::Chunk(key.span(), lit))
             }
-            "role" => {
-                if !input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`role` in `#[component(...)]` requires a role string, \
-                         e.g. `#[component(export, chunk = \"counter\", role = \"island\")]`",
-                    ));
-                }
-                input.parse::<Token![=]>()?;
-                let lit: LitStr = input.parse()?;
-                let raw = lit.value();
-                if raw.is_empty() {
-                    return Err(syn::Error::new(
-                        lit.span(),
-                        "`role` in `#[component(...)]` must not be empty",
-                    ));
-                }
-                let parsed = ChunkRole::parse(&raw).ok_or_else(|| {
-                    syn::Error::new(
-                        lit.span(),
-                        format!(
-                            "unknown `#[component]` role `{raw}`; expected `\"main\"`, \
-                             `\"island\"`, `\"worker\"`, or `\"procedure\"`"
-                        ),
-                    )
-                })?;
-                Ok(Self::Role(key.span(), parsed))
-            }
             "no_memo" => {
                 if input.peek(Token![=]) {
                     return Err(syn::Error::new(
@@ -303,8 +240,7 @@ impl Parse for AttrEntry {
                 key.span(),
                 format!(
                     "unknown `#[component]` argument `{other}`; expected `export`, \
-                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, `role = \"..\"`, \
-                     or `no_memo`"
+                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, or `no_memo`"
                 ),
             )),
         }
@@ -319,7 +255,6 @@ impl Parse for ComponentAttr {
 
         let mut export_spec: Option<ExportSpec> = None;
         let mut chunk: Option<(Span, LitStr)> = None;
-        let mut role: Option<(Span, ChunkRole)> = None;
         let mut no_memo = false;
 
         for entry in Punctuated::<AttrEntry, Token![,]>::parse_terminated(input)? {
@@ -359,15 +294,6 @@ impl Parse for ComponentAttr {
                     }
                     chunk = Some((span, lit));
                 }
-                AttrEntry::Role(span, parsed_role) => {
-                    if role.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `role` in `#[component(...)]`",
-                        ));
-                    }
-                    role = Some((span, parsed_role));
-                }
                 AttrEntry::NoMemo(span) => {
                     if no_memo {
                         return Err(syn::Error::new(
@@ -388,33 +314,12 @@ impl Parse for ComponentAttr {
                         "`chunk` in `#[component(...)]` requires `export` or `export_default`",
                     ));
                 }
-                if let Some((role_span, _)) = role {
-                    return Err(syn::Error::new(
-                        role_span,
-                        "`role` in `#[component(...)]` requires `export` or `export_default`",
-                    ));
-                }
                 None
             }
-            Some(spec) => {
-                let chunk_spec = match (chunk, role) {
-                    (None, None) => None,
-                    (None, Some((role_span, _))) => {
-                        return Err(syn::Error::new(
-                            role_span,
-                            "`role` in `#[component(...)]` requires `chunk = \"..\"`",
-                        ));
-                    }
-                    (Some((_, name)), role) => Some(ChunkSpec {
-                        name,
-                        role: role.map(|(_, r)| r),
-                    }),
-                };
-                Some(ComponentExport {
-                    spec,
-                    chunk: chunk_spec,
-                })
-            }
+            Some(spec) => Some(ComponentExport {
+                spec,
+                chunk: chunk.map(|(_, name)| name),
+            }),
         };
 
         Ok(Self { export, no_memo })
@@ -604,13 +509,8 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
             parts.push(quote! { default });
         }
     }
-    if let Some(chunk) = &export.chunk {
-        let chunk_lit = &chunk.name;
+    if let Some(chunk_lit) = &export.chunk {
         parts.push(quote! { chunk = #chunk_lit });
-        if let Some(role) = chunk.role {
-            let role_str = role.as_str();
-            parts.push(quote! { role = #role_str });
-        }
     }
     parts.push(quote! { crate = ::mires_react::__private::mires });
 
@@ -2082,12 +1982,12 @@ mod tests {
         );
 
         let renamed = expand_ok(
-            r#"export = "CustomApp", chunk = "app", role = "island""#,
+            r#"export = "CustomApp", chunk = "app""#,
             "pub fn App(props: AppProps) -> Element { todo!() }",
         );
         assert!(
             renamed.contains(
-                r#"js_export (name = "CustomApp" , chunk = "app" , role = "island" , crate = :: mires_react :: __private :: mires)"#
+                r#"js_export (name = "CustomApp" , chunk = "app" , crate = :: mires_react :: __private :: mires)"#
             ),
             "{renamed}"
         );
@@ -2104,12 +2004,12 @@ mod tests {
         );
 
         let def_chunk = expand_ok(
-            r#"export_default, chunk = "entry", role = "island""#,
+            r#"export_default, chunk = "entry""#,
             "pub fn Root() -> Element { todo!() }",
         );
         assert!(
             def_chunk.contains(
-                r#"js_export (default , chunk = "entry" , role = "island" , crate = :: mires_react :: __private :: mires)"#
+                r#"js_export (default , chunk = "entry" , crate = :: mires_react :: __private :: mires)"#
             ),
             "{def_chunk}"
         );
@@ -2204,21 +2104,6 @@ mod tests {
             expand_err(r#"export, chunk = """#, "pub fn A() -> Element { todo!() }")
                 .contains("must not be empty")
         );
-        assert!(expand_err(
-            r#"export, role = "island""#,
-            "pub fn A() -> Element { todo!() }"
-        )
-        .contains("requires `chunk"));
-        assert!(expand_err(
-            r#"export, chunk = "a", role = """#,
-            "pub fn A() -> Element { todo!() }"
-        )
-        .contains("must not be empty"));
-        assert!(expand_err(
-            r#"export, chunk = "a", role = "bogus""#,
-            "pub fn A() -> Element { todo!() }"
-        )
-        .contains("unknown `#[component]` role `bogus`"));
         assert!(expand_err(
             r#"export_default = "X""#,
             "pub fn A() -> Element { todo!() }"

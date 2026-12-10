@@ -41,7 +41,7 @@ for link_only in \
 	'js-opt=off' \
 	'js-opt=on' \
 	'js-opt=on js-opt-passes=sroa' \
-	'js-opt=on js-opt-passes=ast-dce,future-poller' \
+	'js-opt=on js-opt-passes=ast-dce,sroa' \
 	'js-opt=on js-opt-passes=all' \
 	'js-opt=on js-opt-passes=none' \
 	'js-minify=off' \

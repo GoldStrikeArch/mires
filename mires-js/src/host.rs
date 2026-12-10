@@ -1,7 +1,5 @@
 //! Opaque host values and the small dynamic boundary that typed bindings cannot express.
 
-use core::task::Waker;
-
 /// A Rust value whose in-memory view is also a complete JavaScript host value.
 ///
 /// This trait is sealed. It includes primitives, native host handles, and `&str`, but deliberately
@@ -1913,55 +1911,6 @@ where
 marker!(host_throw(value: JsValue) -> !, "rcgjs.host.throw");
 marker!(host_abort(message: &str) -> !, "rcgjs.host.abort");
 
-/// Creates the executor's callback-backed local waker.
-pub(crate) fn local_waker<F>(f: F) -> Waker
-where
-    F: Fn() + 'static,
-{
-    host_local_waker(f)
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.localwaker"))]
-#[inline(never)]
-fn host_local_waker<F>(f: F) -> Waker
-where
-    F: Fn(),
-{
-    f();
-    Waker::noop().clone()
-}
-
-/// Schedules `f` in a microtask.
-pub(crate) fn microtask<F>(f: F)
-where
-    F: Fn(),
-{
-    host_microtask(f)
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.microtask"))]
-#[inline(never)]
-fn host_microtask<F>(f: F)
-where
-    F: Fn(),
-{
-    f();
-}
-
 /// Calls `f` with a Promise's value and success flag.
 pub(crate) fn on_settled<F>(value: JsValue, f: F)
 where
@@ -1984,31 +1933,6 @@ where
     F: Fn(JsValue, bool),
 {
     f(value, true);
-}
-
-/// Converts a resolver/rejecter registration closure into a Promise.
-pub(crate) fn promise_new<F>(f: F) -> JsValue
-where
-    F: FnOnce(JsValue, JsValue),
-{
-    host_promise_new(f)
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.promise"))]
-#[inline(never)]
-fn host_promise_new<F>(f: F) -> JsValue
-where
-    F: FnOnce(JsValue, JsValue),
-{
-    f(JsValue::undefined(), JsValue::undefined());
-    JsValue::undefined()
 }
 
 /// Schedules one browser task using `MessageChannel`.

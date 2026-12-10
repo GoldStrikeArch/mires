@@ -393,7 +393,7 @@ fn lowers_dense_ascii_luts_and_rejects_non_numeric_and_sparse() {
     };
     // Pricing trial (`PostOptMode::Probe`) must NOT emit 128-byte LUTs.
     let mut trial = pos.clone();
-    run_speed_post_opts_with_mode(&mut trial, PostOptMode::Probe, &HashSet::new());
+    run_speed_post_opts_with_mode(&mut trial, PostOptMode::Probe, &HashSet::new(), None);
     assert!(
         !jsast::stmt_to_string(&trial).contains("Uint8Array"),
         "pricing trial must not bloat AST with inline Uint8Array LUTs"
@@ -1575,11 +1575,11 @@ fn size_first_post_opt_skips_code_expanding_passes_while_keeping_shrinking_folds
 
     let empty = HashSet::new();
     let mut size_decl = mk_decl();
-    run_speed_post_opts_with_mode(&mut size_decl, PostOptMode::SizeFirst, &empty);
+    run_speed_post_opts_with_mode(&mut size_decl, PostOptMode::SizeFirst, &empty, None);
     let size_js = jsast::stmt_to_string(&size_decl);
 
     let mut speed_decl = mk_decl();
-    run_speed_post_opts_with_mode(&mut speed_decl, PostOptMode::SpeedFirst, &empty);
+    run_speed_post_opts_with_mode(&mut speed_decl, PostOptMode::SpeedFirst, &empty, None);
     let speed_js = jsast::stmt_to_string(&speed_decl);
 
     assert!(
@@ -1712,7 +1712,7 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
     };
 
     let mut probe = base_decl.clone();
-    run_speed_post_opts_with_mode(&mut probe, PostOptMode::Probe, &HashSet::new());
+    run_speed_post_opts_with_mode(&mut probe, PostOptMode::Probe, &HashSet::new(), None);
     let probe_js = jsast::stmt_to_string(&probe);
     assert!(
         !probe_js.contains("c.$b.length === 33026 ? c.$b :"),
@@ -1720,7 +1720,7 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
     );
 
     let mut size = base_decl.clone();
-    run_speed_post_opts_with_mode(&mut size, PostOptMode::SizeFirst, &HashSet::new());
+    run_speed_post_opts_with_mode(&mut size, PostOptMode::SizeFirst, &HashSet::new(), None);
     let size_js = jsast::stmt_to_string(&size);
     assert!(
         size_js.contains("c.$o === 0 && c.$b.length === 33026 ? c.$b : c.$b.subarray("),
@@ -1728,7 +1728,7 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
     );
 
     let mut speed = base_decl;
-    run_speed_post_opts_with_mode(&mut speed, PostOptMode::SpeedFirst, &HashSet::new());
+    run_speed_post_opts_with_mode(&mut speed, PostOptMode::SpeedFirst, &HashSet::new(), None);
     let speed_js = jsast::stmt_to_string(&speed);
     assert!(
         speed_js.contains("c.$o === 0 && c.$b.length === 33026 ? c.$b : c.$b.subarray("),
@@ -1764,7 +1764,12 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
         params: vec!["e".to_owned()],
         body: vec![Stmt::Return(Some(nested_arr))],
     };
-    run_speed_post_opts_with_mode(&mut nested_decl, PostOptMode::SpeedFirst, &HashSet::new());
+    run_speed_post_opts_with_mode(
+        &mut nested_decl,
+        PostOptMode::SpeedFirst,
+        &HashSet::new(),
+        None,
+    );
     let nested_js = jsast::stmt_to_string(&nested_decl);
     assert!(
         nested_js.contains(

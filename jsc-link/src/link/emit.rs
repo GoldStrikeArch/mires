@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mires_jsast::artifact::{
-    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, RuntimeRequirement,
+    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, EntryKind, RuntimeRequirement,
     ValidatedManifest, ARTIFACT_SCHEMA,
 };
 
@@ -21,7 +21,6 @@ use crate::jslex::TokenKind;
 use crate::opts::{Opts, RuntimeMode};
 use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions, RuntimeFormat};
 
-use super::chunks::chunk_registration;
 use super::classes::{synthesize_classes, ExportWireName};
 use super::SHIM_NAMESPACE;
 
@@ -124,7 +123,6 @@ struct UnitFragments<'a> {
     wide_bv_js: &'a str,
     classes_js: &'a str,
     exports_js: &'a str,
-    chunk_reg_js: &'a str,
     test_main_js: Option<&'a str>,
 }
 
@@ -143,7 +141,6 @@ fn assemble_unit_program(
         + fragments.wide_bv_js.len()
         + fragments.classes_js.len()
         + fragments.exports_js.len()
-        + fragments.chunk_reg_js.len()
         + fragments.test_main_js.map_or(0, |s| s.len() + 1)
         + sm_reserve;
     let mut text = String::with_capacity(total_cap);
@@ -173,7 +170,6 @@ fn assemble_unit_program(
     text.push_str(fragments.wide_bv_js);
     text.push_str(fragments.classes_js);
     text.push_str(fragments.exports_js);
-    text.push_str(fragments.chunk_reg_js);
     if let Some(snippet) = fragments.test_main_js {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -187,7 +183,6 @@ struct InlineRuntimeTails<'a> {
     wide_bv_js: &'a mut String,
     classes_js: &'a mut String,
     exports_js: &'a str,
-    chunk_reg_js: &'a str,
     test_main_js: Option<&'a str>,
 }
 
@@ -221,8 +216,6 @@ pub(super) struct Unit<'a> {
     /// Names the export clause must carry beyond the items' own linkage, because another unit
     /// imports them from this one.
     pub(super) exports: BTreeSet<&'a JsName>,
-    /// The entry a named chunk publishes for a module-script loader.
-    pub(super) entry: Option<&'a JsName>,
     /// Optional test-harness `main` symbol for which ES module output synthesizes
     /// `export function main() { return <sym>(); }` before source-map attachment and hashing.
     pub(super) test_main: Option<&'a str>,
@@ -275,7 +268,7 @@ pub(super) fn build_deployment_manifest(
                 deployment.entries.insert(
                     label.to_owned(),
                     Entry {
-                        role: opts.link.entry_role,
+                        kind: EntryKind::Entry,
                         program: file.into_string(),
                         roots,
                     },
@@ -381,7 +374,6 @@ pub(super) fn print_units_with_box_sym_mode(
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
-        let chunk_reg_js = chunk_registration(opts, unit, &renames);
         let test_main_js = test_main_export(opts, unit);
 
         let mut unit_members = item_members;
@@ -389,7 +381,6 @@ pub(super) fn print_units_with_box_sym_mode(
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
-            chunk_reg_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ] {
             crate::plan::cost::runtime_members_into(snippet, &mut unit_members);
@@ -402,7 +393,6 @@ pub(super) fn print_units_with_box_sym_mode(
                 wide_bv_js: &mut wide_bv_js,
                 classes_js: &mut classes_js,
                 exports_js: &exports_js,
-                chunk_reg_js: &chunk_reg_js,
                 test_main_js: test_main_js.as_deref(),
             };
             let prelude = prepare_inline_runtime(
@@ -428,7 +418,6 @@ pub(super) fn print_units_with_box_sym_mode(
             wide_bv_js: &wide_bv_js,
             classes_js: &classes_js,
             exports_js: &exports_js,
-            chunk_reg_js: &chunk_reg_js,
             test_main_js: test_main_js.as_deref(),
         };
         let AssembledUnit { mut text, starts } =
@@ -440,7 +429,6 @@ pub(super) fn print_units_with_box_sym_mode(
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
-            chunk_reg_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ];
         let (item_bytes, artifacts) = finalize_unit_outputs(
@@ -844,7 +832,6 @@ fn prepare_inline_runtime(
             tails.wide_bv_js.as_str(),
             tails.classes_js.as_str(),
             tails.exports_js,
-            tails.chunk_reg_js,
             tails.test_main_js.unwrap_or(""),
         ];
         let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
@@ -2464,7 +2451,6 @@ mod tests {
             dest: UnitDest::File(esm_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed = print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit], false);
@@ -2494,7 +2480,6 @@ mod tests {
             dest: UnitDest::File(min_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let min_printed =
@@ -2541,7 +2526,6 @@ assert.strictEqual(helperMin(), 7);
             dest: UnitDest::Stdout,
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let script_printed = print_units_with_opts(
@@ -2628,7 +2612,6 @@ assert.strictEqual(helperMin(), 7);
                 dest: UnitDest::File(esm_path.clone()),
                 items: items.clone(),
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2691,7 +2674,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items,
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2748,7 +2730,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&fn_a, &fn_b],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2767,7 +2748,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &cls_b_drop, &cls_b_ctor],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2786,7 +2766,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &fn_a],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2844,7 +2823,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::File(entry_path.clone()),
                 items: vec![&load_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             },
             Unit {
@@ -2852,7 +2830,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::File(counter_path),
                 items: vec![&counter_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             },
         ];
@@ -3097,7 +3074,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3118,7 +3094,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&mixed],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3145,7 +3120,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3235,7 +3209,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::File(out_path.clone()),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             true,
@@ -3281,7 +3254,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::File(bare_path.clone()),
                 items: vec![&bare_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3535,7 +3507,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&scalar_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3567,7 +3538,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&scalar_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed_min =
@@ -3586,7 +3556,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&agg_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3605,7 +3574,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&agg_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed_agg_min =
@@ -3626,7 +3594,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&plain_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3806,7 +3773,6 @@ assert.strictEqual(bare('ok'), 'ok');
                 dest: UnitDest::File(out_path),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             true,
@@ -3849,7 +3815,6 @@ assert.strictEqual(bare('ok'), 'ok');
                 dest: UnitDest::File(bad_path),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,

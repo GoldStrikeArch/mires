@@ -12,7 +12,7 @@ use crate::{
     BuildError, DiscoverChunks, ModuleFormat, PanicFmt, PanicMode, Profile, RuntimeMode,
     AUTO_INSTALL_ENV,
 };
-use mires_config::{Edition, EntryRole};
+use mires_config::{Edition, EntryKind};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -256,7 +256,7 @@ fn builder_methods_populate_all_cargo_mires_flags() {
         .cfg("topcoat_client")
         .cfg("mode=\"hydrate\"")
         .chunk("app", "boot")
-        .island("counter")
+        .chunk("counter", "mount_counter")
         .shared_chunk("common")
         .discover_chunks(DiscoverChunks::On)
         .out_dir("/custom/out")
@@ -306,8 +306,8 @@ fn builder_methods_populate_all_cargo_mires_flags() {
             "mode=\"hydrate\"",
             "--chunk",
             "app:boot",
-            "--island",
-            "counter",
+            "--chunk",
+            "counter:mount_counter",
             "--shared-chunk",
             "common",
             "--discover-chunks",
@@ -558,7 +558,7 @@ fn rerun_directives_watch_env_manifest_src_and_toolchain_binaries() {
 #[test]
 fn parse_cargo_mires_json_validates_schema_and_tolerates_prefixed_lines() {
     let payload = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "package": "demo",
         "profile": "dev",
         "format": "esm",
@@ -618,12 +618,12 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
 
     let entry_js = "export function hi() {}\n";
     let entry_sha = format!("{:x}", Sha256::digest(entry_js.as_bytes()));
-    let chunk_js = "export function __island_counter() {}\n";
+    let chunk_js = "export function mount_counter() {}\n";
     let chunk_sha = format!("{:x}", Sha256::digest(chunk_js.as_bytes()));
-    let manifest_text = r#"{"schema":2,"entries":{},"artifacts":{}}"#;
+    let manifest_text = r#"{"schema":3,"entries":{},"artifacts":{}}"#;
 
     let json_payload = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "package": "demo-client",
         "profile": "dev",
         "format": "esm",
@@ -635,11 +635,11 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
         "runtime_file": out_dir.join("shim.mjs"),
         "package_json": null,
         "manifest_path": out_dir.join("demo_client.artifacts.json"),
-        "manifest": { "schema": 2, "entries": {}, "artifacts": {} },
+        "manifest": { "schema": 3, "entries": {}, "artifacts": {} },
         "chunks": [
             {
                 "name": "counter",
-                "role": "island",
+                "kind": "entry",
                 "path": out_dir.join("counter.js"),
                 "source_map": out_dir.join("counter.js.map"),
                 "dts": out_dir.join("counter.d.ts"),
@@ -669,7 +669,7 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
             "printf 'export const __rt = {{}};\\n' >\"$out/shim.mjs\"\n",
             "printf '%s' '{}' >\"$out/counter.js\"\n",
             "printf '{{\"version\":3}}' >\"$out/counter.js.map\"\n",
-            "printf 'export function __island_counter(): void;\\n' >\"$out/counter.d.ts\"\n",
+            "printf 'export function mount_counter(): void;\\n' >\"$out/counter.d.ts\"\n",
             "printf '%s' '{}' >\"$out/demo_client.artifacts.json\"\n",
             "printf '%s\\n' '{}'\n",
         ),
@@ -687,8 +687,8 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
     let artifacts = Crate::new(&client_dir)
         .profile(Profile::Dev)
         .runtime(RuntimeMode::External)
-        .cfg("topcoat_client")
-        .island("counter")
+        .cfg("client_mode")
+        .chunk("counter", "mount_counter")
         .discover_chunks(DiscoverChunks::On)
         .out_dir(&out_dir)
         .toolchain_root(&toolchain_dir)
@@ -720,7 +720,7 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
     );
     assert_eq!(artifacts.chunks.len(), 1);
     assert_eq!(artifacts.chunks[0].name, "counter");
-    assert_eq!(artifacts.chunks[0].role, EntryRole::Island);
+    assert_eq!(artifacts.chunks[0].kind, EntryKind::Entry);
     assert_eq!(artifacts.chunks[0].sha256.as_str(), chunk_sha);
     assert_eq!(
         artifacts.external_imports,
@@ -801,10 +801,10 @@ fn build_parses_json_chunks_manifest_and_emits_compilable_rust_module() {
     assert!(recorded
         .windows(2)
         .any(|w| w == ["--message-format", "json"]));
+    assert!(recorded.windows(2).any(|w| w == ["--cfg", "client_mode"]));
     assert!(recorded
         .windows(2)
-        .any(|w| w == ["--cfg", "topcoat_client"]));
-    assert!(recorded.windows(2).any(|w| w == ["--island", "counter"]));
+        .any(|w| w == ["--chunk", "counter:mount_counter"]));
     assert!(recorded
         .windows(2)
         .any(|w| w == ["--discover-chunks", "on"]));
@@ -1035,7 +1035,7 @@ fn external_imports_parses_json_and_renders_into_rust_module() {
 
     // Older cargo-mires JSON without `external_imports` stays backward-compatible.
     let legacy_json = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "out_dir": out_dir,
         "program": program,
     });
@@ -1045,7 +1045,7 @@ fn external_imports_parses_json_and_renders_into_rust_module() {
 
     // JSON with `external_imports` surfaces them on CrateArtifacts and in EXTERNAL_IMPORTS.
     let modern_json = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "out_dir": out_dir,
         "program": program,
         "external_imports": ["react", "solid-js/web", "@scope/ui"],
@@ -1265,9 +1265,9 @@ fn single_file_build_delegates_to_cargo_mires_compile_and_parses_json() {
     let recorded_args = dir.path().join("recorded-compile-args.txt");
     let fake_cargo_mires = bundle_bin_dir.join("cargo-mires");
 
-    let manifest_text = r#"{"schema":2,"entries":{},"artifacts":{}}"#;
+    let manifest_text = r#"{"schema":3,"entries":{},"artifacts":{}}"#;
     let json_payload = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "input": input,
         "crate_name": "app",
         "profile": "release-speed",
@@ -1416,16 +1416,6 @@ fn fail_fast_validation_rejects_invalid_paths_editions_cfgs_and_conflicts_before
         .build();
     assert!(matches!(
         chunk_script,
-        Err(BuildError::InvalidConfig { .. })
-    ));
-
-    let island_script = Crate::new(dir.path().join("missing-crate"))
-        .out_dir(dir.path().join("out"))
-        .format(ModuleFormat::Script)
-        .island("counter")
-        .build();
-    assert!(matches!(
-        island_script,
         Err(BuildError::InvalidConfig { .. })
     ));
 

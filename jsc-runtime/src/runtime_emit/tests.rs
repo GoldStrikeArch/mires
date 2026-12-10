@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mires_jsast::artifact::{
-    Artifact, ArtifactKind, ArtifactManifest, Entry, EntryRole, RuntimeRequirement,
+    Artifact, ArtifactKind, ArtifactManifest, Entry, EntryKind, RuntimeRequirement,
     VerifiedManifest, ARTIFACT_SCHEMA,
 };
 use rcgjs_object::item::FORMAT_VERSION;
@@ -279,7 +279,7 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
             entries: BTreeMap::from([(
                 "program".to_owned(),
                 Entry {
-                    role: EntryRole::Main,
+                    kind: EntryKind::Entry,
                     program: program_name.to_owned(),
                     roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
                 },
@@ -475,7 +475,7 @@ fn emit_runtime_from_manifest_minified_round_trips_and_verifies() {
         entries: BTreeMap::from([(
             "program".to_owned(),
             Entry {
-                role: EntryRole::Main,
+                kind: EntryKind::Entry,
                 program: program_name.to_owned(),
                 roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
             },

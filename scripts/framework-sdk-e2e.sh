@@ -5,7 +5,7 @@
 #   - Cross-crate `#[js_opaque]` & `#[js_opaque(ts = "...")]` + `HostHandle`
 #   - `JsFn<Args, Ret>` typed callbacks (Rust->JS & JS->Rust) with exact TS arrow signatures
 #   - `#[js_export(rename_all = "camelCase")]` & `#[js_export(rename = "...")]` on structs & enums
-#   - Attribute-discovered chunks (`#[js_export(chunk = "...", role = "island")]`), multi-root
+#   - Attribute-discovered chunks (`#[js_export(chunk = "...")]`), multi-root
 #     chunked ES6 classes, per-chunk `.mjs` + `.d.mts`, and `--npm` subpath `"exports"`
 #   - `#[js_export(rename_all = "camelCase")]`, `#[js_export(skip)]`, safe `async` class methods
 #   - Rust `///` doc comments -> `.d.mts` JSDoc, short TS type names, `[Symbol.dispose]` compat
@@ -155,7 +155,7 @@ use mires::prelude::*;
 use shared::{format_badge, BadgeData};
 
 /// Mounts the counter island and formats a badge using shared logic.
-#[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "counter", rename_all = "camelCase")]
 pub fn mount_counter(root: DomNode, data: BadgeData) -> (DomNode, String) {
     let prefix = {
         #[cfg(topcoat_client)]
@@ -172,7 +172,7 @@ pub fn mount_counter(root: DomNode, data: BadgeData) -> (DomNode, String) {
 }
 
 /// Exercises camelCase struct props, `JsFn` callbacks, and renamed enum variant fields in `counter`.
-#[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "counter", rename_all = "camelCase")]
 pub fn run_counter_props(root: DomNode, props: CounterProps, action: UiAction) -> (i32, UiAction) {
     if let Some(cb) = props.on_click {
         cb.call1(root);
@@ -193,7 +193,7 @@ pub fn run_counter_props(root: DomNode, props: CounterProps, action: UiAction) -
 }
 
 /// Mounts the search island, sharing `format_badge` with `counter` so `shared.mjs` is emitted.
-#[js_export(chunk = "search", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "search", rename_all = "camelCase")]
 pub fn mount_search(owner: ReactiveOwner, query: &str, hits: i32) -> (ReactiveOwner, String) {
     let text = format_badge(query, hits);
     (owner, text)
@@ -205,7 +205,7 @@ pub struct Widget {
     value: i32,
 }
 
-#[js_export(chunk = "widget", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "widget", rename_all = "camelCase")]
 impl Widget {
     /// Creates a new Widget.
     pub fn new(start: i32) -> Self {
@@ -371,7 +371,7 @@ fn main() {
     assert!(chunk_names.contains(&"search"), "missing search chunk: {chunk_names:?}");
     assert!(chunk_names.contains(&"widget"), "missing widget chunk: {chunk_names:?}");
     let counter = islands_assets::CHUNKS.iter().find(|c| c.name == "counter").unwrap();
-    assert_eq!(counter.role, "island");
+    assert_eq!(counter.kind, "entry");
     assert!(counter.file_name.ends_with(".mjs"), "expected .mjs chunk, got {}", counter.file_name);
     assert!(!counter.bytes.is_empty());
     assert_eq!(counter.sha256.len(), 64);
@@ -424,7 +424,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const islandsBuild = JSON.parse(process.env.JSON_OUT);
-assert.equal(islandsBuild.schema, 1);
+assert.equal(islandsBuild.schema, 2);
 assert.equal(islandsBuild.package, "islands");
 assert.ok(islandsBuild.manifest && islandsBuild.manifest.entries, "embedded manifest missing");
 assert.ok(
@@ -442,12 +442,12 @@ assert.ok(chunkNames.includes("search"), "search chunk missing: " + JSON.stringi
 assert.ok(chunkNames.includes("widget"), "widget chunk missing: " + JSON.stringify(chunkNames));
 
 const counterChunk = islandsBuild.chunks.find((c) => c.name === "counter");
-assert.equal(counterChunk.role, "island");
+assert.equal(counterChunk.kind, "entry");
 assert.ok(counterChunk.path.endsWith("counter.mjs"), counterChunk.path);
 assert.ok(counterChunk.dts && counterChunk.dts.endsWith("counter.d.mts"), JSON.stringify(counterChunk));
 
 const widgetChunk = islandsBuild.chunks.find((c) => c.name === "widget");
-assert.equal(widgetChunk.role, "island");
+assert.equal(widgetChunk.kind, "entry");
 assert.ok(widgetChunk.path.endsWith("widget.mjs"), widgetChunk.path);
 assert.ok(widgetChunk.dts && widgetChunk.dts.endsWith("widget.d.mts"), JSON.stringify(widgetChunk));
 

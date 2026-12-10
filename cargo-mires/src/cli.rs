@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use mires_config::{
-    is_valid_cfg_ident, CfgSpec, DiscoverChunks, EcmaTarget, Edition, EntryRole, MinifyMode,
+    is_valid_cfg_ident, CfgSpec, DiscoverChunks, EcmaTarget, Edition, MinifyMode,
     Modules as OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, Sha256Hex,
 };
 
@@ -187,7 +187,7 @@ impl fmt::Display for ResolvedRuntime {
     }
 }
 
-/// Parsed `--chunk <name>:<entry>` or `--island <name>[:<entry>]` argument.
+/// Parsed `--chunk <name>:<entry>` argument.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChunkArg {
     pub name: String,
@@ -211,35 +211,6 @@ impl ChunkArg {
             name: name.to_owned(),
             entry: entry.to_owned(),
         })
-    }
-
-    /// Parse a CLI `--island <name>[:<entry>]` specification (default entry `__island_<name>`).
-    pub fn parse_island_cli(raw: &str) -> Result<Self> {
-        match raw.split_once(':') {
-            Some((name, entry)) => {
-                if name.trim().is_empty() || entry.trim().is_empty() {
-                    return Err(MiresError::Cli(format!(
-                        "invalid value `{raw}` for `--island` (expected `<name>` or `<name>:<entry>`)"
-                    )));
-                }
-                Ok(Self {
-                    name: name.to_owned(),
-                    entry: entry.to_owned(),
-                })
-            }
-            None => {
-                if raw.trim().is_empty() {
-                    return Err(MiresError::Cli(
-                        "option `--island` requires a non-empty island name (`<name>` or `<name>:<entry>`)"
-                            .to_owned(),
-                    ));
-                }
-                Ok(Self {
-                    name: raw.to_owned(),
-                    entry: format!("__island_{raw}"),
-                })
-            }
-        }
     }
 }
 
@@ -393,7 +364,6 @@ pub struct BuildCliOptions {
     pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
     pub chunks: Vec<ChunkArg>,
-    pub islands: Vec<ChunkArg>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<DiscoverChunks>,
     pub shim_module: Option<String>,
@@ -1015,10 +985,6 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                     ))
                 })?;
                 opts.reexport.push(normalized);
-            }
-            "--island" => {
-                let raw = parser.take_value(flag, inline_value)?;
-                opts.islands.push(ChunkArg::parse_island_cli(&raw)?);
             }
             "--shared-chunk" => {
                 opts.shared_chunk =
@@ -1869,8 +1835,7 @@ Options:
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `client_mode`)
       --reexport <CRATE>      Re-export `#[js_export]` items from a dependency crate (repeatable)
-      --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; role=main)
-      --island <NAME[:ENTRY]> Emit an island chunk (repeatable; default entry `__island_<NAME>`)
+      --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable)
       --shared-chunk <NAME>   Name for the shared chunk holding common items
       --discover-chunks <M>   Auto-discover `#[js_export(chunk = ...)]`: auto|on|off (default: auto)
       --message-format <FMT>  Build output format: human|json (default: human)
@@ -2281,7 +2246,6 @@ mod tests {
         assert!(parse_args(["cargo-mires", "build", "--discover-chunks", "maybe"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--message-format", "xml"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--chunk", "missing_colon"]).is_err());
-        assert!(parse_args(["cargo-mires", "build", "--island", "bad:"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--cfg", "123bad"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--reexport", ""]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--reexport", "123bad"]).is_err());
@@ -2291,27 +2255,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_framework_cfg_chunk_island_and_message_format_flags() {
+    fn parses_framework_cfg_chunk_and_message_format_flags() {
         let cmd = parse_args([
             "cargo-mires",
             "mires",
             "build",
             "--cfg",
-            "topcoat_client",
+            "client_mode",
             "--cfg=mode=\"hydrate\"",
             "--reexport",
             "shared-models",
             "--reexport=ui_kit",
             "--chunk",
             "app:boot",
-            "--island",
-            "counter",
-            "--island=search:init_search",
+            "--chunk=search:init_search",
             "--shared-chunk",
             "common",
             "--discover-chunks=on",
             "--shim-module",
-            "topcoat-dom",
+            "custom-runtime",
             "--message-format=json",
         ])
         .unwrap();
@@ -2322,7 +2284,7 @@ mod tests {
         assert_eq!(
             opts.cfgs,
             vec![
-                CfgSpec::Flag("topcoat_client".to_owned()),
+                CfgSpec::Flag("client_mode".to_owned()),
                 CfgSpec::KeyValue {
                     key: "mode".to_owned(),
                     value: "\"hydrate\"".to_owned(),
@@ -2335,17 +2297,10 @@ mod tests {
         );
         assert_eq!(
             opts.chunks,
-            vec![ChunkArg {
-                name: "app".to_owned(),
-                entry: "boot".to_owned(),
-            }]
-        );
-        assert_eq!(
-            opts.islands,
             vec![
                 ChunkArg {
-                    name: "counter".to_owned(),
-                    entry: "__island_counter".to_owned(),
+                    name: "app".to_owned(),
+                    entry: "boot".to_owned(),
                 },
                 ChunkArg {
                     name: "search".to_owned(),
@@ -2355,12 +2310,12 @@ mod tests {
         );
         assert_eq!(opts.shared_chunk.as_deref(), Some("common"));
         assert_eq!(opts.discover_chunks, Some(DiscoverChunks::On));
-        assert_eq!(opts.shim_module.as_deref(), Some("topcoat-dom"));
+        assert_eq!(opts.shim_module.as_deref(), Some("custom-runtime"));
         assert_eq!(opts.message_format, Some(MessageFormat::Json));
 
         assert_eq!(
-            check_cfg_expr("topcoat_client").as_deref(),
-            Some("cfg(topcoat_client)")
+            check_cfg_expr("client_mode").as_deref(),
+            Some("cfg(client_mode)")
         );
         assert_eq!(
             check_cfg_expr("mode=\"hydrate\"").as_deref(),

@@ -91,7 +91,7 @@ pub(super) fn build_artifacts_from_json(
         .into_iter()
         .map(|chunk| CrateChunk {
             name: chunk.name,
-            role: chunk.role,
+            kind: chunk.kind,
             path: chunk.path,
             source_map: chunk.source_map,
             dts: chunk.dts,
@@ -317,7 +317,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
          #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n\
          pub struct ChunkAsset {\n\
              pub name: &'static str,\n\
-             pub role: &'static str,\n\
+             pub kind: &'static str,\n\
              pub file_name: &'static str,\n\
              pub sha256: &'static str,\n\
              pub bytes: &'static [u8],\n\
@@ -352,7 +352,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
             out,
             "    ChunkAsset {{\n\
              \x20       name: {},\n\
-             \x20       role: {},\n\
+             \x20       kind: {},\n\
              \x20       file_name: {},\n\
              \x20       sha256: {},\n\
              \x20       bytes: include_bytes!({}),\n\
@@ -360,7 +360,7 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
              \x20       dts: {dts_expr},\n\
              \x20   }},",
             rust_str_lit(&chunk.name),
-            rust_str_lit(chunk.role.as_str()),
+            rust_str_lit(chunk.kind.as_str()),
             rust_str_lit(&chunk_file),
             rust_str_lit(chunk.sha256.as_str()),
             rust_str_lit(&chunk_inc),

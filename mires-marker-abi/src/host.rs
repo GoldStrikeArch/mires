@@ -250,21 +250,13 @@ define_host_intrinsics! {
         /// `rcgjs.host.callbackscopedonce`: scoped borrowed `FnOnce` callback.
         CallbackScopedOnce => "callbackscopedonce",
 
-        // Async runtime, promises, wakers, and future drivers
-        /// `rcgjs.host.localwaker`: construct a local task waker wrapping a closure.
-        LocalWaker => "localwaker",
-        /// `rcgjs.host.microtask`: schedule a closure via `queueMicrotask`.
-        Microtask => "microtask",
+        // Async runtime, promises, and future drivers
         /// `rcgjs.host.settled`: attach a settlement handler to a promise/thenable.
         Settled => "settled",
-        /// `rcgjs.host.promise`: construct `new Promise(executor)`.
-        Promise => "promise",
-        /// `rcgjs.host.task`: construct a host executor task handle.
+        /// `rcgjs.host.task`: schedule a browser task via `MessageChannel`.
         Task => "task",
         /// `rcgjs.host.spawn`: spawn a Rust `Future` onto the host microtask queue.
         Spawn => "spawn",
-        /// `rcgjs.host.spawnscoped`: spawn a cancellable scoped Rust `Future`.
-        SpawnScoped => "spawnscoped",
         /// `rcgjs.host.futurepromise`: drive a Rust `Future` into a `JsPromise`.
         FuturePromise => "futurepromise",
 
@@ -310,11 +302,10 @@ impl HostIntrinsic {
         }
     }
 
-    /// Returns `true` for async future-driver markers whose safe Rust bodies optimizer modes may
-    /// replace (`spawn`, `spawnscoped`, `futurepromise`).
+    /// Returns `true` for async future-driver markers (`spawn`, `futurepromise`).
     #[must_use]
     pub const fn is_async_driver(self) -> bool {
-        matches!(self, Self::Spawn | Self::SpawnScoped | Self::FuturePromise)
+        matches!(self, Self::Spawn | Self::FuturePromise)
     }
 
     /// Returns `true` for GC-managed `HostBox<T>` cell markers (`box*`).
@@ -466,11 +457,7 @@ mod tests {
             .collect();
         assert_eq!(
             async_drivers,
-            [
-                HostIntrinsic::Spawn,
-                HostIntrinsic::SpawnScoped,
-                HostIntrinsic::FuturePromise,
-            ]
+            [HostIntrinsic::Spawn, HostIntrinsic::FuturePromise]
         );
 
         let host_boxes: Vec<_> = HostIntrinsic::ALL

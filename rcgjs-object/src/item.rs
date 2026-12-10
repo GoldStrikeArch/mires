@@ -43,8 +43,8 @@ pub use crate::jir::semantic::Body;
 pub use crate::jir::summary::{ItemSummary, SemanticKey, SummaryPayload};
 pub use crate::jir::Decline;
 pub use crate::object::{
-    ChunkTarget, Header, ItemInput, ItemInputBody, ItemKind, ItemMap, Linkage, MapSegment, Object,
-    ObjectError, ObjectTables, RawObject, Writer, FORMAT_VERSION,
+    Header, ItemInput, ItemInputBody, ItemKind, ItemMap, Linkage, MapSegment, Object, ObjectError,
+    ObjectTables, RawObject, Writer, FORMAT_VERSION,
 };
 
 /// The allocator implementation selected for a final linked artifact.
@@ -1483,7 +1483,7 @@ mod tests {
     #[test]
     fn identical_duplicates_union_optimizer_metadata_canonically() {
         let mut first = link_item("z-pass");
-        first.optimization.apply("future-poller");
+        first.optimization.apply("sroa");
         let mut forward = first.clone();
         let mut second = link_item("a-pass");
         second.optimization.apply("ast-dce");
@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(forward.optimization.selections[1].pass, "z-pass");
         assert_eq!(
             forward.optimization.applied,
-            BTreeSet::from(["ast-dce".to_owned(), "future-poller".to_owned()])
+            BTreeSet::from(["ast-dce".to_owned(), "sroa".to_owned()])
         );
     }
 

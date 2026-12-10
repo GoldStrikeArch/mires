@@ -4,7 +4,7 @@ use std::{
 };
 
 pub use mires_config::{
-    CfgSpec, DiscoverChunks, Edition, EntryRole, Modules as ModuleFormat, PanicFmt, PanicMode,
+    CfgSpec, DiscoverChunks, Edition, EntryKind, Modules as ModuleFormat, PanicFmt, PanicMode,
     Profile, RuntimeMode, Sha256Hex,
 };
 

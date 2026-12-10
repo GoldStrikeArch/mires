@@ -12,7 +12,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
-| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 35`, `JIR_SCHEMA = 32`, `MANIFEST_VERSION = 13`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `SerZombie` |
+| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 36`, `JIR_SCHEMA = 32`, `MANIFEST_VERSION = 13`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `SerZombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
 | Linker phase pipeline & proofs | `jsc-link/src/link/lane/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/bstr/mod.rs`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
@@ -29,7 +29,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
   - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `scripts/sysroot-cache.sh`, `oracle/`).
   - **Abort mode (`PanicMode::Abort`):** `wasm32-unknown-unknown` with `-Cpanic=abort`. Default for `cargo mires build`/`compile` and `mires-build` (smaller bundles, zero landing-pad overhead; pass `--panic unwind` or `.panic_mode(PanicMode::Unwind)` to opt into unwind).
 - **Reproducible paths & backend identity:** Builds pass `--remap-path-prefix "$root/="` (so `#[track_caller]` locations and source maps are repository-relative) and `-Cllvm-args=js-producer=<sha256>` (covering the backend dylib so rustc incremental caches invalidate cleanly when the backend changes; missing, stale, or duplicate digests are rejected before queries run).
-- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires` or `scripts/build_sysroot.sh`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 35`, contiguous sections `S1..=S6`), then link whole-program via `jsc-link` (`JSC_LINK_BIN` overrides its path).
+- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires` or `scripts/build_sysroot.sh`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 36`, contiguous sections `S1..=S6`), then link whole-program via `jsc-link` (`JSC_LINK_BIN` overrides its path).
 
 ### Panic & Unwind Model
 
@@ -275,8 +275,8 @@ Requires `js-modules=esm`; writes `<name>.js` (plus `.map`) per entry and a `<sh
 
 After rustc's `StateTransform`, an `async fn` lowers as a stateful enum object (`EnumRepr::State`, numeric state index in `TAG`). Upvars are keyed by numeric index (`0`, `1`, ...); per-state saved locals are keyed `$s<n>` by `CoroutineSavedLocal` (never per-state field index, preventing cross-state aliasing on resume).
 
-- `view-async` drives futures under a captured reactive owner (safe `Rc<Task>` unoptimized; `__rt.host_spawn` optimized), deferring first poll to a microtask and coalescing wakes.
-- Promise bridge: `__rt.microtask(f)` (`queueMicrotask`) and `__rt.settled(v, f)` (reads `v.then` once, invokes with `v` as receiver, delivers `f(x, true)` / `f(e, false)`, and queues non-thenables). `mires_js::await_promise` catches subscription throws into `Poll::Ready(Err(e))`.
+- `mires::spawn_local` and `mires::future_to_promise` lower unconditionally to `__rt.host_spawn` and `__rt.host_future_promise`, polling synchronously on start and coalescing wakes onto `queueMicrotask`.
+- Promise bridge: `__rt.settled(v, f)` reads `v.then` once, invokes with `v` as receiver, delivers `f(x, true)` / `f(e, false)`, and queues non-thenables on `queueMicrotask`. `mires_js::await_promise` catches subscription throws into `Poll::Ready(Err(e))`.
 - Active-poll cleanup marks terminal state and removes the future from its slot before dropping so throwing polls or drops never leave a frame reachable (`scripts/cleanup-smoke.sh`, `scripts/cleanup-transport-test.py`).
 
 ### Host Callbacks

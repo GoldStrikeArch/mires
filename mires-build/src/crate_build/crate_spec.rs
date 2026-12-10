@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mires_config::{EntryRole, SafeRelPath, Sha256Hex};
+use mires_config::{EntryKind, SafeRelPath, Sha256Hex};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -97,8 +97,8 @@ impl FeatureSelection {
 pub struct CrateChunk {
     /// Chunk name (e.g., `"counter"`, `"shared"`).
     pub name: String,
-    /// Deployment role (`Main`, `Worker`, `Island`, `Procedure`, or `Shared`).
-    pub role: EntryRole,
+    /// Chunk kind (`Entry` or `Shared`).
+    pub kind: EntryKind,
     /// Published JavaScript file path inside `out_dir`.
     pub path: PathBuf,
     /// Source map emitted beside this chunk, if present.
@@ -157,7 +157,7 @@ impl CrateArtifacts {
 ///
 /// Defaults:
 /// * `format`: [`ModuleFormat::Esm`]
-/// * `runtime`: [`RuntimeMode::Inline`] (or [`RuntimeMode::External`] when chunks/islands or
+/// * `runtime`: [`RuntimeMode::Inline`] (or [`RuntimeMode::External`] when chunks or
 ///   `shim_module` are configured without an explicit `.runtime(...)`)
 /// * `dts`: `true`
 /// * `source_map`: `true`
@@ -190,7 +190,6 @@ pub struct Crate {
     skip_on_rust_analyzer: bool,
     features: FeatureSelection,
     chunks: Vec<ChunkSpec>,
-    islands: Vec<String>,
     shared_chunk: Option<String>,
     discover_chunks: Option<DiscoverChunks>,
     rust_module: Option<String>,
@@ -216,7 +215,6 @@ impl Crate {
             skip_on_rust_analyzer: false,
             features: FeatureSelection::default(),
             chunks: Vec::new(),
-            islands: Vec::new(),
             shared_chunk: None,
             discover_chunks: None,
             rust_module: None,
@@ -246,7 +244,7 @@ impl Crate {
     delegate_common_setters!();
 
     /// Select how the runtime shim is delivered (`--runtime`). Defaults to [`RuntimeMode::Inline`]
-    /// (or [`RuntimeMode::External`] when chunks/islands or [`shim_module`](Self::shim_module) are
+    /// (or [`RuntimeMode::External`] when chunks or [`shim_module`](Self::shim_module) are
     /// configured).
     #[must_use]
     pub fn runtime(mut self, runtime: RuntimeMode) -> Self {
@@ -361,14 +359,6 @@ impl Crate {
         self
     }
 
-    /// Request a code-split island chunk (`--island <name>`, default entry `__island_<name>`).
-    /// Calls accumulate in order.
-    #[must_use]
-    pub fn island(mut self, name: impl Into<String>) -> Self {
-        self.islands.push(name.into());
-        self
-    }
-
     /// Set the shared chunk name holding items common to multiple chunks (`--shared-chunk`).
     #[must_use]
     pub fn shared_chunk(mut self, name: impl Into<String>) -> Self {
@@ -427,13 +417,6 @@ impl Crate {
                 });
             }
         }
-        for island in &self.islands {
-            if island.trim().is_empty() {
-                return Err(BuildError::InvalidConfig {
-                    detail: "`.island(...)` requires a non-empty island name".to_owned(),
-                });
-            }
-        }
         if let Some(shared) = &self.shared_chunk {
             if shared.trim().is_empty() {
                 return Err(BuildError::InvalidConfig {
@@ -442,12 +425,11 @@ impl Crate {
             }
         }
 
-        let requests_chunks = !self.chunks.is_empty()
-            || !self.islands.is_empty()
-            || self.discover_chunks == Some(DiscoverChunks::On);
+        let requests_chunks =
+            !self.chunks.is_empty() || self.discover_chunks == Some(DiscoverChunks::On);
         if requests_chunks && self.common.format == ModuleFormat::Script {
             return Err(BuildError::InvalidConfig {
-                detail: "code-split chunks/islands (`chunk`, `island`, `discover_chunks(On)`) \
+                detail: "code-split chunks (`chunk`, `discover_chunks(On)`) \
                          require `ModuleFormat::Esm` and conflict with `ModuleFormat::Script`"
                     .to_owned(),
             });
@@ -655,10 +637,7 @@ impl Crate {
 
     pub(super) fn resolved_runtime(&self) -> RuntimeMode {
         self.common.runtime.unwrap_or_else(|| {
-            if !self.chunks.is_empty()
-                || !self.islands.is_empty()
-                || self.common.shim_module.is_some()
-            {
+            if !self.chunks.is_empty() || self.common.shim_module.is_some() {
                 RuntimeMode::External
             } else {
                 RuntimeMode::Inline
@@ -743,11 +722,6 @@ impl Crate {
         for chunk in &self.chunks {
             args.push(OsString::from("--chunk"));
             args.push(OsString::from(format!("{}:{}", chunk.name, chunk.entry)));
-        }
-
-        for name in &self.islands {
-            args.push(OsString::from("--island"));
-            args.push(OsString::from(name));
         }
 
         if let Some(shared) = &self.shared_chunk {

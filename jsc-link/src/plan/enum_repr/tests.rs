@@ -1206,10 +1206,8 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     t_discovered
         .get_mut(&JsName::new("exported_fn".to_owned()))
         .unwrap()
-        .linkage = crate::item::Linkage::exported("exported_fn".into()).with_chunk(
-        "island".to_owned(),
-        mires_jsast::artifact::EntryRole::Island,
-    );
+        .linkage =
+        crate::item::Linkage::exported("exported_fn".into()).with_chunk("island".to_owned());
     let plan_discovered = specialize_table(
         &mut t_discovered,
         &reachable,

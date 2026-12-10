@@ -15,8 +15,7 @@
 //! * **address-taken and direct** — a reference, raw pointer, or drop with glue is taken of the
 //!   local itself (no projection, or only downcasts, opaque casts, and fields of transparent
 //!   wrappers) and the type is not indirect. Such a cell is `boxed` (`[v]`), the one place a
-//!   `{ buf, off }` slot can point at. A borrow taken solely for a consumed `view-abi` marker
-//!   argument is discounted.
+//!   `{ buf, off }` slot can point at.
 //! * **written through projections and never assigned whole** — the storage has to exist before the
 //!   first field write, and a cell's does.
 //! * **read where no definition reaches** — a drop guarded by a drop flag reads a local that one

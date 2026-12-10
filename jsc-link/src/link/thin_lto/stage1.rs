@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
-use rcgjs_object::artifact::EntryRole;
 use rcgjs_object::item::{AllocShimBody, AllocatorProvider, SynthesizedItem, ZombieKind};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
@@ -3124,17 +3123,6 @@ fn hash_item_kind(hasher: &mut Hasher128, kind: ItemKind) {
     hasher.write(&[tag]);
 }
 
-fn hash_entry_role(hasher: &mut Hasher128, role: EntryRole) {
-    let tag: u8 = match role {
-        EntryRole::Main => 0,
-        EntryRole::Worker => 1,
-        EntryRole::Island => 2,
-        EntryRole::Procedure => 3,
-        EntryRole::Shared => 4,
-    };
-    hasher.write(&[tag]);
-}
-
 fn hash_linkage(hasher: &mut Hasher128, linkage: &Linkage) {
     match linkage {
         Linkage::Internal => hasher.write(&[0]),
@@ -3150,10 +3138,9 @@ fn hash_linkage(hasher: &mut Hasher128, linkage: &Linkage) {
             hasher.write(&[3]);
             hash_str(hasher, name.as_str());
             match chunk {
-                Some(target) => {
+                Some(chunk_name) => {
                     hasher.write(&[1]);
-                    hash_str(hasher, &target.name);
-                    hash_entry_role(hasher, target.role);
+                    hash_str(hasher, chunk_name);
                 }
                 None => hasher.write(&[0]),
             }
@@ -3331,7 +3318,6 @@ fn repr_facts_opts_digest(opts: &Opts) -> Hash128 {
     hasher.write(&[
         u8::from(opts.is_optimized()),
         u8::from(opts.applies(OptimizerPass::AstDce)),
-        u8::from(opts.applies(OptimizerPass::FuturePoller)),
         u8::from(opts.applies(OptimizerPass::NativeRepresentations)),
         u8::from(opts.chunks().is_empty()),
         discover_tag,

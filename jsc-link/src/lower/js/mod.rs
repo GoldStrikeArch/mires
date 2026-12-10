@@ -46,42 +46,8 @@ pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
-
-thread_local! {
-    static ACTIVE_READONLY_CALLEES: RefCell<Option<Arc<BTreeSet<JsName>>>> =
-        const { RefCell::new(None) };
-}
-
-/// Scoped RAII guard binding the active thread's read-only callee set across the
-/// `function::finish -> post_opt -> loop_opt::hoist` boundary so early returns or panics always
-/// restore the previous slot.
-pub(super) struct ReadonlyCalleesGuard {
-    prev: Option<Arc<BTreeSet<JsName>>>,
-}
-
-impl ReadonlyCalleesGuard {
-    pub(super) fn enter(callees: Option<Arc<BTreeSet<JsName>>>) -> Self {
-        let prev = ACTIVE_READONLY_CALLEES.with(|slot| slot.replace(callees));
-        Self { prev }
-    }
-}
-
-impl Drop for ReadonlyCalleesGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        ACTIVE_READONLY_CALLEES.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Returns the active thread's read-only callee set, if bound by [`ReadonlyCalleesGuard`].
-pub(super) fn active_readonly_callees() -> Option<Arc<BTreeSet<JsName>>> {
-    ACTIVE_READONLY_CALLEES.with(|slot| slot.borrow().clone())
-}
+use std::sync::OnceLock;
 
 /// The eleven link-time JS-AST / representation optimization groups toggleable via
 /// `JSC_DISABLE_PASSES` (comma/whitespace-separated).

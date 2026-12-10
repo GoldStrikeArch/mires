@@ -462,7 +462,7 @@ fn dynamic_host_import_refuses_item_owned_state() {
         ("rcgjs.host.isnull", true),
         ("rcgjs.host.invoke", true),
         ("rcgjs.host.futurepromise", false),
-        ("rcgjs.tc.text", false),
+        ("rcgjs.host.unknown", false),
     ] {
         let section = interns.intern_str(marker);
         let payload = HostPayload::Marker {

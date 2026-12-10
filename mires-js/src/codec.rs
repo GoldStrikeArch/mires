@@ -216,38 +216,10 @@ impl JsObject {
         }
     }
 
-    /// Defines an enumerable, configurable reactive getter property on this object
-    /// (`Object.defineProperty(self, key, { get, enumerable: true, configurable: true })`).
-    ///
-    /// Ideal for constructing reactive props objects (such as SolidJS component props) without
-    /// eagerly evaluating signals.
-    pub fn define_getter<T: HostValue, F: crate::IntoJsCallback<(), T>>(
-        &self,
-        key: &str,
-        getter: F,
-    ) {
-        let descriptor = Self::new();
-        let _ = descriptor.set("get", crate::callback::<(), T, F>(getter));
-        let _ = descriptor.set("enumerable", JsValue::erase(true));
-        let _ = descriptor.set("configurable", JsValue::erase(true));
-        object_define_property(self.as_value(), key, descriptor.as_value());
-    }
-
     /// Sets property `key` to `value` and returns `self` for fluent builder chaining.
     #[must_use]
     pub fn with_prop(self, key: &str, value: JsValue) -> Self {
         let _ = self.set(key, value);
-        self
-    }
-
-    /// Defines a reactive getter for property `key` and returns `self` for fluent builder chaining.
-    #[must_use]
-    pub fn with_getter<T: HostValue, F: crate::IntoJsCallback<(), T>>(
-        self,
-        key: &str,
-        getter: F,
-    ) -> Self {
-        self.define_getter(key, getter);
         self
     }
 
@@ -780,9 +752,6 @@ js_bindings! {
     #[js(call = "Reflect.deleteProperty")]
     fn reflect_delete(target: JsValue, key: &str) -> bool;
 
-    #[js(call = "Object.defineProperty")]
-    fn object_define_property(target: JsValue, key: &str, descriptor: JsValue);
-
     #[js(call = "Object.prototype.hasOwnProperty.call")]
     fn object_has_own(target: JsValue, key: &str) -> bool;
 
@@ -901,13 +870,10 @@ mod tests {
             let obj = JsObject::from_value_unchecked(raw);
             assert_eq!(obj.as_value().raw(), 42);
 
-            // Compile-time type check for `JsObject::{define_getter, with_prop, with_getter}`
-            // and `#[js_interface]` lazy getters, setters, and getter-capable builders.
+            // Compile-time type check for `JsObject::with_prop` and `#[js_interface]` lazy
+            // getters, setters, and typed builders.
             fn check_reactive_surfaces(props: CounterProps, config: MutableConfig) {
-                let obj = JsObject::new()
-                    .with_prop("static", JsValue::erase(1_i32))
-                    .with_getter("count", || 7_i32);
-                obj.define_getter("title", || JsString::new("hello"));
+                let _obj = JsObject::new().with_prop("static", JsValue::erase(1_i32));
 
                 let _n: i32 = props.initial_count();
                 let _lbl: Option<JsString> = props.label();
@@ -926,24 +892,15 @@ mod tests {
 
                 let _built: CounterProps = CounterProps::builder()
                     .initial_count(1)
-                    .initial_count_getter(|| 2_i32)
                     .label(Some(JsString::new("hi")))
-                    .label_getter(|| None)
                     .on_change(JsFn::new(|_next: i32| {}))
-                    .on_change_getter(|| JsFn::new(|_next: i32| {}))
                     .data_id(JsString::new("c-1"))
-                    .data_id_getter(|| JsString::new("c-2"))
                     .count(0)
-                    .count_getter(|| 3_i32)
                     .id(JsString::new("id-1"))
                     .aria_label(None)
-                    .aria_label_getter(|| Some(JsString::new("live")))
                     .data_step(1)
-                    .data_step_getter(|| 2_i32)
                     .on_reset(Some(JsFn::new(|| {})))
-                    .on_reset_getter(|| None)
                     .r#type(JsString::new("button"))
-                    .type_getter(|| JsString::new("submit"))
                     .build();
 
                 let _max: u32 = config.max_items();
@@ -953,19 +910,12 @@ mod tests {
                 config.set_note(None);
 
                 let _cfg: MutableConfig = MutableConfigBuilder::default()
-                    .max_items_getter(|| 5_u32)
+                    .max_items(5_u32)
                     .fixed_tag(JsString::new("v1"))
-                    .note_getter(|| Some(JsString::new("ok")))
+                    .note(Some(JsString::new("ok")))
                     .build();
             }
             let _keep: fn(CounterProps, MutableConfig) = check_reactive_surfaces;
-        }
-
-        #[test]
-        #[should_panic(expected = "is only available on the mires JS target")]
-        fn js_object_define_getter_panics_cleanly_on_host() {
-            let obj = JsObject::from_value_unchecked(JsValue::from_raw(1));
-            obj.define_getter("count", || 1_i32);
         }
 
         #[test]
@@ -1157,20 +1107,13 @@ mod tests {
 
                 let _built_i32: ListProps<i32> = ListProps::<i32>::builder()
                     .items(items_i32)
-                    .items_getter(move || items_i32)
                     .on_select(cb_i32)
-                    .on_select_getter(move || cb_i32)
                     .selected(Some(3))
-                    .selected_getter(|| Some(4))
                     .label(JsString::new("nums"))
                     .boxed(boxed_i32)
-                    .boxed_getter(|| HostBox::new(11))
                     .extra(extra)
-                    .extra_getter(move || extra)
                     .on_dispose(DisposableCallback::new(|_n: i32| {}))
-                    .on_dispose_getter(|| DisposableCallback::new(|_n: i32| {}))
                     .pending(pending_i32)
-                    .pending_getter(move || pending_i32)
                     .build();
 
                 // Non-Copy / non-HostValue `T` still supports `JsArray<T>`, `JsFn<(T,), ()>`,
@@ -1183,15 +1126,9 @@ mod tests {
                 let _built_nc: ListProps<NonCopyModel> =
                     ListPropsBuilder::<NonCopyModel>::default()
                         .items(nc_items)
-                        .items_getter(move || nc_items)
                         .on_select(nc_cb)
                         .label(JsString::new("models"))
                         .boxed(nc_box)
-                        .boxed_getter(|| {
-                            HostBox::new(NonCopyModel {
-                                title: String::from("a"),
-                            })
-                        })
                         .extra(extra)
                         .pending(nc_prom)
                         .build();
@@ -1203,11 +1140,8 @@ mod tests {
                 let _built_ext: ExtendedProps<i32> = ExtendedProps::<i32>::builder()
                     .items(items_i32)
                     .active(Some(1))
-                    .active_getter(|| None)
                     .state(Some(HostBox::new(2)))
-                    .state_getter(|| None)
                     .cleanup(Some(DisposableCallback::new(|_x: i32| {})))
-                    .cleanup_getter(|| None)
                     .build();
 
                 let keys: JsArray<JsString> = map.keys();
@@ -1222,10 +1156,7 @@ mod tests {
                     .build();
 
                 let _cur: i32 = acc.current();
-                let _built_acc: AccessorProps<i32> = AccessorProps::builder()
-                    .current(5)
-                    .current_getter(|| 6)
-                    .build();
+                let _built_acc: AccessorProps<i32> = AccessorProps::builder().current(5).build();
             }
             let _keep = check_generic_surfaces;
         }

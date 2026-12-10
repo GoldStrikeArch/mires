@@ -44,7 +44,7 @@ export type MiresDiscoverChunksMode = "auto" | "on" | "off";
  */
 export interface MiresChunkArtifact {
   readonly name: string;
-  readonly role: string;
+  readonly kind: "entry" | "shared";
   readonly path: string;
   readonly source_map: string | null;
   readonly dts: string | null;

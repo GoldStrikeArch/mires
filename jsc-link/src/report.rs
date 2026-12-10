@@ -379,7 +379,6 @@ fn actually_applied_passes(
         .filter(|pass| match pass {
             OptimizerPass::Sroa => applied("sroa"),
             OptimizerPass::AstDce => applied("ast-dce"),
-            OptimizerPass::FuturePoller => applied("future-poller"),
             OptimizerPass::NativeRepresentations => {
                 lane.is_some_and(|l| l.repr().is_some_and(|r| r.applied > 0))
             }

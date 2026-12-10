@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use mires_jsast::artifact::{ArtifactManifest, ArtifactPath, Entry, EntryRole};
+use mires_jsast::artifact::{ArtifactManifest, ArtifactPath, Entry, EntryKind};
 use rcgjs_object::index_vec::{Idx, IndexVec};
 
 use crate::diag::Sink;
@@ -47,8 +47,6 @@ pub(crate) enum ChunkOwner {
 pub(crate) struct ChunkSpec {
     /// Exported entry names routed to this chunk, deduplicated in deterministic order.
     pub(crate) entries: Vec<String>,
-    /// Deployment manifest role for this chunk.
-    pub(crate) role: EntryRole,
 }
 
 /// Validated output target for a link run: either a single bundle or an entry + split chunks.
@@ -132,29 +130,22 @@ impl<'a> ResolvedLinkConfig<'a> {
         let discover = !matches!(esm.discover_chunks, DiscoverChunks::Off);
 
         let mut chunks_list = esm.chunks.clone();
-        let mut roles: BTreeMap<String, EntryRole> = esm.chunk_roles.iter().cloned().collect();
 
         if discover {
-            let explicit_roles: BTreeSet<String> = esm
-                .chunk_roles
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect();
             let explicit_by_name: BTreeMap<String, String> = esm.chunks.iter().cloned().collect();
             let mut seen_pairs: BTreeSet<(String, String)> = esm.chunks.iter().cloned().collect();
-            let mut discovered_roles: BTreeMap<String, (EntryRole, String)> = BTreeMap::new();
 
-            let mut discovered: Vec<(&str, &str, EntryRole)> = table
+            let mut discovered: Vec<(&str, &str)> = table
                 .values()
                 .filter_map(|item| {
                     let chunk = item.linkage.chunk()?;
-                    Some((chunk.name.as_str(), export_name_of(item), chunk.role))
+                    Some((chunk, export_name_of(item)))
                 })
                 .collect();
-            discovered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            discovered.sort();
 
             let mut had_error = false;
-            for (chunk_name, entry_name, role) in discovered {
+            for (chunk_name, entry_name) in discovered {
                 if chunk_name == esm.shared_chunk {
                     dcx.err(format!(
                         "the attribute-discovered chunk `{chunk_name}` (on `{entry_name}`) has the same \
@@ -165,9 +156,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                     continue;
                 }
                 if let Some(existing_entry) = explicit_by_name.get(chunk_name) {
-                    if existing_entry == entry_name {
-                        roles.entry(chunk_name.to_owned()).or_insert(role);
-                    } else {
+                    if existing_entry != entry_name {
                         dcx.err(format!(
                             "chunk `{chunk_name}` is pinned to `{existing_entry}` by \
                              `-Cllvm-args=js-chunk`, conflicting with attribute-discovered chunk \
@@ -177,24 +166,9 @@ impl<'a> ResolvedLinkConfig<'a> {
                     }
                     continue;
                 }
-                if let Some((prev_role, prev_entry)) = discovered_roles.get(chunk_name) {
-                    if *prev_role != role && !explicit_roles.contains(chunk_name) {
-                        dcx.err(format!(
-                            "attribute-discovered chunk `{chunk_name}` has conflicting roles: \
-                             `{prev_entry}` declares `{}` while `{entry_name}` declares `{}`",
-                            prev_role.as_str(),
-                            role.as_str(),
-                        ));
-                        had_error = true;
-                        continue;
-                    }
-                } else {
-                    discovered_roles.insert(chunk_name.to_owned(), (role, entry_name.to_owned()));
-                }
                 if seen_pairs.insert((chunk_name.to_owned(), entry_name.to_owned())) {
                     chunks_list.push((chunk_name.to_owned(), entry_name.to_owned()));
                 }
-                roles.entry(chunk_name.to_owned()).or_insert(role);
             }
 
             if had_error {
@@ -204,10 +178,8 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let mut chunks: BTreeMap<String, ChunkSpec> = BTreeMap::new();
         for (name, entry) in &chunks_list {
-            let role = roles.get(name).copied().unwrap_or(EntryRole::Main);
             let spec = chunks.entry(name.clone()).or_insert_with(|| ChunkSpec {
                 entries: Vec::new(),
-                role,
             });
             if !spec.entries.contains(entry) {
                 spec.entries.push(entry.clone());
@@ -217,7 +189,6 @@ impl<'a> ResolvedLinkConfig<'a> {
         let mut effective = opts.clone();
         if let Some(effective_esm) = effective.esm_mut() {
             effective_esm.chunks = chunks_list;
-            effective_esm.chunk_roles = roles.into_iter().collect();
         }
 
         if chunks.is_empty() {
@@ -331,7 +302,6 @@ impl<'a> ChunkBucket<'a> {
 
 struct EntryChunkBucket<'a> {
     plan: ChunkPlan<'a>,
-    role: EntryRole,
     bucket: ChunkBucket<'a>,
 }
 
@@ -390,10 +360,10 @@ impl<'a> ChunkPartition<'a> {
             )))
     }
 
-    fn role(&self, owner: ChunkOwner) -> EntryRole {
+    fn kind(&self, owner: ChunkOwner) -> EntryKind {
         match owner {
-            ChunkOwner::Entry(id) => self.entries[id].role,
-            ChunkOwner::Shared => EntryRole::Shared,
+            ChunkOwner::Entry(_) => EntryKind::Entry,
+            ChunkOwner::Shared => EntryKind::Shared,
         }
     }
 
@@ -401,13 +371,6 @@ impl<'a> ChunkPartition<'a> {
         match owner {
             ChunkOwner::Entry(id) => &self.entries[id].plan.roots,
             ChunkOwner::Shared => &[],
-        }
-    }
-
-    fn registry_entry(&self, owner: ChunkOwner) -> Option<&'a JsName> {
-        match owner {
-            ChunkOwner::Entry(id) => self.entries[id].plan.roots.first().copied(),
-            ChunkOwner::Shared => None,
         }
     }
 
@@ -487,7 +450,6 @@ pub(super) fn write_chunks(
                     reachable,
                     parents,
                 },
-                role: spec.role,
                 bucket: ChunkBucket::new(name.as_str()),
             });
         }
@@ -603,7 +565,6 @@ pub(super) fn write_chunks(
     // would declare one name twice, a `SyntaxError` before the module runs. A cycle of statics is
     // always owned by one unit, and is initialized in two steps there (`link/statics.rs`).
     let chunk_ext = opts.chunk_ext().js_ext();
-    let chunk_registry = opts.esm().is_some_and(|esm| esm.chunk_registry);
     for &at in &owners {
         let crossings: Vec<LinkItem> = partition
             .bucket(at)
@@ -635,11 +596,6 @@ pub(super) fn write_chunks(
             dest: UnitDest::File(output.with_file_name(format!("{}.{chunk_ext}", bucket.label))),
             items,
             exports: bucket.exported.clone(),
-            entry: if chunk_registry {
-                partition.registry_entry(at)
-            } else {
-                None
-            },
             test_main: None,
         });
     }
@@ -671,7 +627,7 @@ pub(super) fn write_chunks(
                     .map(|item| (item.name.to_string(), root_identity(item)))
             })
             .collect();
-        let role = partition.role(at);
+        let kind = partition.kind(at);
         let file_name = match ArtifactPath::from_file_name(path) {
             Ok(name) => name,
             Err(err) => {
@@ -685,7 +641,7 @@ pub(super) fn write_chunks(
         deployment.entries.insert(
             unit.label.clone(),
             Entry {
-                role,
+                kind,
                 program: file_name.into_string(),
                 roots,
             },
@@ -773,42 +729,4 @@ fn replicated_imports(
         }
     }
     wanted
-}
-
-/// Registers a chunk's entry so an ES2018 loader can fetch it with a module script element.
-///
-/// Dynamic `import()` is ES2020 syntax. A module script still executes ordinary ES2018 module
-/// syntax, and this shared map gives its loader the entry value after the script's load event.
-pub(super) fn chunk_registration(
-    opts: &Opts,
-    unit: &Unit<'_>,
-    renames: &BTreeMap<String, String>,
-) -> String {
-    let Some(entry) = unit.entry else {
-        return String::new();
-    };
-    let entry = renames
-        .get(entry.as_str())
-        .map_or(entry.as_str(), String::as_str);
-    let registry = jsast::binary(
-        jsast::BinOp::Or,
-        jsast::member(jsast::id("globalThis"), "__rcgjsChunks"),
-        jsast::assign(
-            jsast::AssignTarget::member(jsast::id("globalThis"), "__rcgjsChunks"),
-            jsast::new(jsast::id("Map"), Vec::new()),
-        ),
-    );
-    let register = jsast::call(
-        jsast::member(registry, "set"),
-        vec![jsast::string(&unit.label), jsast::id(entry)],
-    );
-    let style = match opts.link.minify.is_enabled() {
-        true => jsast::Style::Compact,
-        false => jsast::Style::Readable,
-    };
-    jsast::program_to_string_styled_for_target(
-        &[jsast::expr_stmt(register)],
-        style,
-        opts.link.ecma_target,
-    )
 }

@@ -13,11 +13,8 @@
 //! -Cllvm-args=js-modules=script   esm|script         ES module or plain script (link.rs)
 //! -Cllvm-args=js-runtime=external external|inline|none how the runtime shim is supplied (link.rs)
 //! -Cllvm-args=js-shim-module=...  a module specifier where `__rt` is imported from
-//! -Cllvm-args=js-entry-role=main  main|worker|island|procedure|shared deployment role
-//! -Cllvm-args=js-chunk-role=NAME:ROLE repeatable     declared role of a chunk root
 //! -Cllvm-args=js-chunk=NAME:ENTRY repeatable         split the program per entry point (link.rs)
 //! -Cllvm-args=js-chunk-shared=... a chunk name       where two chunks' common items go
-//! -Cllvm-args=js-chunk-registry=off on|off           register each chunk's entry for a loader
 //! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
 //! -Cllvm-args=js-chunk-ext=js     js|mjs             file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
 //! -Cllvm-args=js-opt=off          off|on             whole-program optimizer mode
@@ -118,16 +115,14 @@ pub fn apply_profile(profile: Profile, opts: &mut RawOpts) {
 pub enum OptimizerPass {
     Sroa,
     AstDce,
-    FuturePoller,
     NativeRepresentations,
     LinkDedup,
 }
 
 impl OptimizerPass {
-    pub const ORDERED: [Self; 5] = [
+    pub const ORDERED: [Self; 4] = [
         Self::Sroa,
         Self::AstDce,
-        Self::FuturePoller,
         Self::NativeRepresentations,
         Self::LinkDedup,
     ];
@@ -136,7 +131,6 @@ impl OptimizerPass {
         match self {
             Self::Sroa => "sroa",
             Self::AstDce => "ast-dce",
-            Self::FuturePoller => "future-poller",
             Self::NativeRepresentations => "native-representations",
             Self::LinkDedup => "link-dedup",
         }
@@ -146,7 +140,6 @@ impl OptimizerPass {
         match value {
             "sroa" => Some(Self::Sroa),
             "ast-dce" => Some(Self::AstDce),
-            "future-poller" => Some(Self::FuturePoller),
             "native-representations" => Some(Self::NativeRepresentations),
             "link-dedup" => Some(Self::LinkDedup),
             _ => None,
@@ -157,9 +150,8 @@ impl OptimizerPass {
         match self {
             Self::Sroa => 1 << 0,
             Self::AstDce => 1 << 1,
-            Self::FuturePoller => 1 << 2,
-            Self::NativeRepresentations => 1 << 3,
-            Self::LinkDedup => 1 << 4,
+            Self::NativeRepresentations => 1 << 2,
+            Self::LinkDedup => 1 << 3,
         }
     }
 }
@@ -174,7 +166,6 @@ impl OptimizerPassMask {
     pub const ALL: Self = Self(
         OptimizerPass::Sroa.bit()
             | OptimizerPass::AstDce.bit()
-            | OptimizerPass::FuturePoller.bit()
             | OptimizerPass::NativeRepresentations.bit()
             | OptimizerPass::LinkDedup.bit(),
     );
@@ -253,16 +244,12 @@ pub const DEFAULT_WEIGHT_ALLOC: u64 = 24;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EsmConfig {
     /// Explicit deployment roles for named chunks; unspecified chunks are main entries.
-    pub chunk_roles: Vec<(String, crate::artifact::EntryRole)>,
     /// The chunks to split the program into, as `(name, entry)` pairs in request order.
     ///
     /// Empty means one file.
     pub chunks: Vec<(String, String)>,
     /// The name of the chunk holding what two or more chunks both reach.
     pub shared_chunk: String,
-    /// Whether each named chunk registers its entry in `globalThis.__rcgjsChunks`.
-    #[serde(default)]
-    pub chunk_registry: bool,
     /// Whether the linker auto-discovers `#[js_export(chunk = "...")]` splits.
     #[serde(default)]
     pub discover_chunks: DiscoverChunks,
@@ -274,10 +261,8 @@ pub struct EsmConfig {
 impl Default for EsmConfig {
     fn default() -> Self {
         Self {
-            chunk_roles: Vec::new(),
             chunks: Vec::new(),
             shared_chunk: "shared".to_owned(),
-            chunk_registry: false,
             discover_chunks: DiscoverChunks::Auto,
             chunk_ext: ChunkExt::Js,
         }
@@ -488,8 +473,6 @@ pub struct LinkOpts {
     /// How the runtime shim is supplied to the linked program.
     #[serde(default)]
     pub runtime: RuntimeDelivery,
-    /// Declared deployment role of the unsplit program.
-    pub entry_role: crate::artifact::EntryRole,
     /// Whether the link step writes a `.d.ts` beside each output file.
     pub dts: bool,
     /// Whole-program optimizer configuration (`Off` or `On` with passes, warnings, and weights).
@@ -538,7 +521,6 @@ impl Default for LinkOpts {
             ecma_target: EcmaTarget::Latest,
             module: ModuleConfig::Script,
             runtime: RuntimeDelivery::default(),
-            entry_role: crate::artifact::EntryRole::Main,
             dts: false,
             optimizer: OptimizerConfig::default(),
             thin_lto: ThinLtoMode::Auto,
@@ -743,11 +725,8 @@ pub struct RawOpts {
     pub modules: Modules,
     pub runtime: RuntimeMode,
     pub shim_module: String,
-    pub entry_role: crate::artifact::EntryRole,
-    pub chunk_roles: Vec<(String, crate::artifact::EntryRole)>,
     pub chunks: Vec<(String, String)>,
     pub shared_chunk: String,
-    pub chunk_registry: bool,
     pub discover_chunks: DiscoverChunks,
     pub chunk_ext: ChunkExt,
     pub dts: bool,
@@ -780,12 +759,9 @@ impl Default for RawOpts {
             modules: Modules::Script,
             runtime: RuntimeMode::External,
             shim_module: "./shim.js".to_owned(),
-            entry_role: crate::artifact::EntryRole::Main,
-            chunk_roles: Vec::new(),
             chunks: Vec::new(),
             dts: false,
             shared_chunk: "shared".to_owned(),
-            chunk_registry: false,
             discover_chunks: DiscoverChunks::Auto,
             chunk_ext: ChunkExt::Js,
             optimizer: OptimizerMode::Off,
@@ -905,18 +881,6 @@ impl RawOpts {
                     .to_owned(),
             );
         }
-
-        for (index, (name, _)) in self.chunk_roles.iter().enumerate() {
-            if !self.chunks.iter().any(|(chunk, _)| chunk == name) {
-                errors.push(format!("`js-chunk-role` names an undeclared chunk: {name}"));
-            }
-            if self.chunk_roles[..index]
-                .iter()
-                .any(|(earlier, _)| earlier == name)
-            {
-                errors.push(format!("`js-chunk-role` was given twice for {name}"));
-            }
-        }
     }
 
     fn into_validated_unchecked(self) -> Opts {
@@ -928,10 +892,8 @@ impl RawOpts {
         let module = match self.modules {
             Modules::Script => ModuleConfig::Script,
             Modules::Esm => ModuleConfig::Esm(EsmConfig {
-                chunk_roles: self.chunk_roles,
                 chunks: self.chunks,
                 shared_chunk: self.shared_chunk,
-                chunk_registry: self.chunk_registry,
                 discover_chunks: self.discover_chunks,
                 chunk_ext: self.chunk_ext,
             }),
@@ -962,7 +924,6 @@ impl RawOpts {
                 ecma_target: self.ecma_target,
                 module,
                 runtime,
-                entry_role: self.entry_role,
                 dts: self.dts,
                 optimizer,
                 thin_lto: self.thin_lto,
@@ -1118,16 +1079,6 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
             Some(spec) if !spec.is_empty() => opts.shim_module = spec.to_owned(),
             other => bad_value(dcx, key, other, "a module specifier"),
         },
-        "js-entry-role" => match value.and_then(crate::artifact::EntryRole::parse) {
-            Some(role) => opts.entry_role = role,
-            None => bad_value(
-                dcx,
-                key,
-                value,
-                "main`, `worker`, `island`, `procedure`, `shared",
-            ),
-        },
-        "js-chunk-role" => parse_chunk_role(dcx, key, value, opts),
         "js-chunk" => match value.and_then(|value| value.split_once(':')) {
             Some((name, entry)) if is_chunk_name(name) && !entry.is_empty() => {
                 opts.chunks.push((name.to_owned(), entry.to_owned()));
@@ -1138,7 +1089,6 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
             Some(name) if is_chunk_name(name) => opts.shared_chunk = name.to_owned(),
             other => bad_value(dcx, key, other, "a chunk name"),
         },
-        "js-chunk-registry" => set_on_off(dcx, key, value, &mut opts.chunk_registry),
         "js-discover-chunks" => match value.and_then(DiscoverChunks::parse) {
             Some(mode) => opts.discover_chunks = mode,
             None => bad_value(dcx, key, value, "auto`, `on`, `off"),
@@ -1163,7 +1113,7 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
                 dcx,
                 key,
                 value,
-                "all`, `none`, a comma list of `sroa`, `ast-dce`, `future-poller`, \
+                "all`, `none`, a comma list of `sroa`, `ast-dce`, \
                  `native-representations`, and `link-dedup`, or `+`/`-` deltas of them",
             ),
         },
@@ -1229,19 +1179,6 @@ fn set_file_path(
     match value {
         Some(path) if !path.is_empty() => *target = Some(path.to_owned()),
         other => bad_value(dcx, key, other, "a file path"),
-    }
-}
-
-fn parse_chunk_role(dcx: &dyn Diagnostics, key: &str, value: Option<&str>, opts: &mut RawOpts) {
-    const EXPECTED: &str = "<chunk name>:<main|worker|island|procedure|shared>";
-    match value.and_then(|value| value.split_once(':')) {
-        Some((name, role)) if is_chunk_name(name) => {
-            match crate::artifact::EntryRole::parse(role) {
-                Some(role) => opts.chunk_roles.push((name.to_owned(), role)),
-                None => bad_value(dcx, key, value, EXPECTED),
-            }
-        }
-        _ => bad_value(dcx, key, value, EXPECTED),
     }
 }
 
@@ -1561,7 +1498,6 @@ mod tests {
         for pass in [
             OptimizerPass::Sroa,
             OptimizerPass::AstDce,
-            OptimizerPass::FuturePoller,
             OptimizerPass::NativeRepresentations,
         ] {
             assert!(speed.applies(pass), "{pass:?}");
@@ -1709,26 +1645,6 @@ mod tests {
     }
 
     #[test]
-    fn chunk_entry_registration_is_explicit() {
-        assert_eq!(opts_of("").esm(), None);
-        assert!(!opts_of("js-modules=esm").esm().unwrap().chunk_registry);
-        assert!(
-            opts_of("js-modules=esm js-chunk-registry=on")
-                .esm()
-                .unwrap()
-                .chunk_registry
-        );
-        assert!(
-            !opts_of("js-modules=esm js-chunk-registry=off")
-                .esm()
-                .unwrap()
-                .chunk_registry
-        );
-        let (_, collected) = parse_line("js-chunk-registry=maybe");
-        assert_eq!(collected.errors.borrow().len(), 1);
-    }
-
-    #[test]
     fn the_jir_lane_runs_the_optimizer_itself() {
         for line in [
             "js-opt=on",
@@ -1831,21 +1747,14 @@ mod tests {
 
     #[test]
     fn optimizer_pass_masks_are_canonical_and_deduplicated() {
-        let mask = OptimizerPassMask::parse(
-            "link-dedup,native-representations,future-poller,ast-dce,sroa,future-poller",
-        )
-        .unwrap();
+        let mask =
+            OptimizerPassMask::parse("link-dedup,native-representations,ast-dce,sroa,ast-dce")
+                .unwrap();
         let names: Vec<_> = mask.ordered().map(OptimizerPass::as_str).collect();
 
         assert_eq!(
             names,
-            [
-                "sroa",
-                "ast-dce",
-                "future-poller",
-                "native-representations",
-                "link-dedup"
-            ]
+            ["sroa", "ast-dce", "native-representations", "link-dedup"]
         );
         assert_eq!(OptimizerPassMask::parse("all"), Some(mask));
         assert_eq!(
@@ -1877,7 +1786,7 @@ mod tests {
         };
         assert!(opts.is_optimized());
         assert!(opts.applies(OptimizerPass::AstDce));
-        assert!(!opts.applies(OptimizerPass::FuturePoller));
+        assert!(!opts.applies(OptimizerPass::Sroa));
         assert_eq!(
             opts.enabled_passes().collect::<Vec<_>>(),
             vec![OptimizerPass::AstDce]

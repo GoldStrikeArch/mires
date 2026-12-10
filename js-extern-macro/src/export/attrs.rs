@@ -1,8 +1,6 @@
 //! Attribute parsing, validation, and identifier checks for `#[js_export]` items and members.
 
-use mires_marker_abi::export::{
-    is_js_reserved_word, ChunkName, ChunkRole, ChunkSpec, ExportSection, RenameRule,
-};
+use mires_marker_abi::export::{is_js_reserved_word, ChunkName, ExportSection, RenameRule};
 use proc_macro2::Span;
 use syn::{
     parse::{Parse, ParseStream},
@@ -22,7 +20,7 @@ pub(super) struct RawExportAttr {
     pub(super) default: Option<Span>,
     pub(super) raw: Option<Span>,
     pub(super) crate_path: Option<Path>,
-    pub(super) chunk: Option<(Span, ChunkSpec)>,
+    pub(super) chunk: Option<(Span, ChunkName)>,
     pub(super) rename_all: Option<(Span, RenameRule)>,
     pub(super) tag: Option<(Span, String)>,
 }
@@ -91,8 +89,8 @@ impl RawExportAttr {
                 ));
             }
             let section = match self.chunk {
-                Some((_, spec)) => ExportSection::Chunk {
-                    spec,
+                Some((_, name)) => ExportSection::Chunk {
+                    name,
                     marshal: true,
                 },
                 None => ExportSection::MarshalOnly,
@@ -100,7 +98,7 @@ impl RawExportAttr {
             FnExportKind::Async { section }
         } else {
             let raw = self.raw.is_some();
-            let section = ExportSection::from_parts(!raw, self.chunk.map(|(_, spec)| spec));
+            let section = ExportSection::from_parts(!raw, self.chunk.map(|(_, name)| name));
             FnExportKind::Sync { section, raw }
         };
         let naming = match (self.name, self.rename_all) {
@@ -196,8 +194,8 @@ impl RawExportAttr {
             ));
         }
         let section = match self.chunk {
-            Some((_, spec)) => ExportSection::Chunk {
-                spec,
+            Some((_, name)) => ExportSection::Chunk {
+                name,
                 marshal: true,
             },
             None => ExportSection::MarshalOnly,
@@ -219,7 +217,6 @@ pub(super) enum ExportEntry {
     Raw(Span),
     Crate(Span, Path),
     Chunk(Span, String),
-    Role(Span, String),
     RenameAll(Span, String),
     Rename(Span, String),
     Tag(Span, String),
@@ -262,15 +259,6 @@ impl Parse for ExportEntry {
                      e.g. `#[js_export(chunk = \"counter\")]`",
                 )?;
                 Ok(Self::Chunk(lit.span(), lit.value()))
-            }
-            "role" => {
-                let lit = parse_required_str(
-                    key.span(),
-                    input,
-                    "`role` in `#[js_export(..)]` requires a role string, \
-                     e.g. `#[js_export(chunk = \"counter\", role = \"island\")]`",
-                )?;
-                Ok(Self::Role(lit.span(), lit.value()))
             }
             "rename_all" => {
                 let lit = parse_required_str(
@@ -324,7 +312,7 @@ impl Parse for ExportEntry {
                 key.span(),
                 format!(
                     "unknown `#[js_export]` argument `{other}`; expected `name = \"..\"`, \
-                     `default`, `raw`, `chunk = \"..\"`, `role = \"..\"`, `rename_all = \"..\"`, \
+                     `default`, `raw`, `chunk = \"..\"`, `rename_all = \"..\"`, \
                      `rename = \"..\"`, `tag = \"..\"`, `getter`, `setter`, `skip`, \
                      `skip_serializing_if_none`, or `crate = <path>`"
                 ),
@@ -340,7 +328,6 @@ impl Parse for RawExportAttr {
         let mut raw = None;
         let mut crate_path = None;
         let mut chunk_name: Option<(Span, ChunkName)> = None;
-        let mut role = None;
         let mut rename_all = None;
         let mut tag = None;
 
@@ -382,24 +369,6 @@ impl Parse for RawExportAttr {
                         )
                     })?;
                     chunk_name = Some((span, validated));
-                }
-                ExportEntry::Role(span, value) => {
-                    if role.is_some() {
-                        return Err(syn::Error::new(
-                            span,
-                            "duplicate `role` in `#[js_export(..)]`",
-                        ));
-                    }
-                    let parsed = ChunkRole::parse(&value).ok_or_else(|| {
-                        syn::Error::new(
-                            span,
-                            format!(
-                                "unknown `#[js_export]` role `{value}`; expected `\"main\"`, \
-                                 `\"island\"`, `\"worker\"`, or `\"procedure\"`"
-                            ),
-                        )
-                    })?;
-                    role = Some((span, parsed));
                 }
                 ExportEntry::RenameAll(span, value) => {
                     if rename_all.is_some() {
@@ -456,23 +425,7 @@ impl Parse for RawExportAttr {
             }
         }
 
-        let chunk = match (chunk_name, role) {
-            (Some((span, name)), Some((_, role))) => Some((span, ChunkSpec { name, role })),
-            (Some((span, name)), None) => Some((
-                span,
-                ChunkSpec {
-                    name,
-                    role: ChunkRole::Main,
-                },
-            )),
-            (None, Some((role_span, _))) => {
-                return Err(syn::Error::new(
-                    role_span,
-                    "`role` in `#[js_export(..)]` requires `chunk = \"..\"`",
-                ));
-            }
-            (None, None) => None,
-        };
+        let chunk = chunk_name;
 
         Ok(Self {
             name,
@@ -589,12 +542,6 @@ impl Parse for MethodExportMode {
                         "`chunk` is not supported on methods inside `#[js_export] impl`",
                     ));
                 }
-                ExportEntry::Role(span, _) => {
-                    return Err(syn::Error::new(
-                        span,
-                        "`role` is not supported on methods inside `#[js_export] impl`",
-                    ));
-                }
                 ExportEntry::RenameAll(span, _) => {
                     return Err(syn::Error::new(
                         span,
@@ -679,7 +626,6 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
             ExportEntry::Raw(span)
             | ExportEntry::Crate(span, _)
             | ExportEntry::Chunk(span, _)
-            | ExportEntry::Role(span, _)
             | ExportEntry::RenameAll(span, _)
             | ExportEntry::Tag(span, _)
             | ExportEntry::Getter(span)
@@ -730,7 +676,6 @@ pub(super) fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVaria
             | ExportEntry::Raw(span)
             | ExportEntry::Crate(span, _)
             | ExportEntry::Chunk(span, _)
-            | ExportEntry::Role(span, _)
             | ExportEntry::Tag(span, _)
             | ExportEntry::Getter(span)
             | ExportEntry::Setter(span)

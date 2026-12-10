@@ -584,7 +584,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
     ) -> Vec<(StrId, DirectItemRef)> {
         let (helper, argument) = match intrinsic {
-            HostIntrinsic::Spawn | HostIntrinsic::SpawnScoped => ("poll_once", 0),
+            HostIntrinsic::Spawn => ("poll_once", 0),
             HostIntrinsic::FuturePromise => ("poll_result", 0),
             _ => return Vec::new(),
         };
@@ -618,6 +618,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let instance = Instance::try_resolve(tcx, typing_env(), helper, arguments)
             .ok()
             .flatten()?;
+        self.core.types.queue_pending_instance(instance);
         Some(self.core.direct_item(instance))
     }
 
@@ -710,8 +711,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 
     /// Records closure/fn bodies and drop glue referenced by `rcgjs.host.*` markers (`callback*`,
-    /// `try`, `spawn`, `spawnscoped`, `futurepromise`, `futurenativepromise`, `promise`,
-    /// `microtask`, `task`, `settled`, `localwaker`).
+    /// `try`, `spawn`, `futurepromise`, `task`, `settled`).
     fn record_host_marker_refs(&mut self, args: &[rustc_span::Spanned<mir::Operand<'tcx>>]) {
         let tcx = self.tcx();
         for arg in args {

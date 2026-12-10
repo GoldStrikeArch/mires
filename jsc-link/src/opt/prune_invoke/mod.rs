@@ -278,13 +278,9 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
                     | HostIntrinsic::CallbackScoped
                     | HostIntrinsic::CallbackScopedMut
                     | HostIntrinsic::CallbackScopedOnce
-                    | HostIntrinsic::LocalWaker
-                    | HostIntrinsic::Microtask
                     | HostIntrinsic::Settled
-                    | HostIntrinsic::Promise
                     | HostIntrinsic::Task
                     | HostIntrinsic::Spawn
-                    | HostIntrinsic::SpawnScoped
                     | HostIntrinsic::FuturePromise
                     | HostIntrinsic::BoxNew
                     | HostIntrinsic::BoxRef

@@ -1722,11 +1722,11 @@ fn finish(
                     } else {
                         super::post_opt::PostOptMode::SpeedFirst
                     };
-                    let _ro_guard = super::ReadonlyCalleesGuard::enter(readonly_callees.cloned());
                     super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
                         mode,
                         immutable_slices,
+                        readonly_callees.map(std::sync::Arc::as_ref),
                     );
                 }
                 LoweringPhase::InlineSizingProbe => {}
@@ -1735,6 +1735,7 @@ fn finish(
                         &mut decl,
                         super::post_opt::PostOptMode::Probe,
                         immutable_slices,
+                        None,
                     );
                 }
             }

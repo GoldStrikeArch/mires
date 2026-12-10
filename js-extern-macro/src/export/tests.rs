@@ -449,58 +449,54 @@ fn impl_export_rejects_invalid_forms() {
 }
 
 #[test]
-fn chunk_and_role_encode_sections_on_sync_async_map_and_raw_fns() {
-    let default_role = expand_str(r#"chunk = "counter""#, "pub fn render() {}").unwrap();
+fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
+    let basic = expand_str(r#"chunk = "counter""#, "pub fn render() {}").unwrap();
     assert!(
-        default_role.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.main.counter")"#),
-        "{default_role}"
+        basic.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.counter")"#),
+        "{basic}"
     );
 
-    let island = expand_str(
-        r#"chunk = "counter-1", role = "island", rename_all = "camelCase""#,
+    let renamed = expand_str(
+        r#"chunk = "counter-1", rename_all = "camelCase""#,
         "pub fn render_counter() {}",
     )
     .unwrap();
     assert!(
-        island.contains(r#"unsafe (export_name = "renderCounter")"#),
-        "{island}"
+        renamed.contains(r#"unsafe (export_name = "renderCounter")"#),
+        "{renamed}"
     );
     assert!(
-        island.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.counter-1")"#),
-        "{island}"
+        renamed.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.counter-1")"#),
+        "{renamed}"
     );
 
-    let raw_worker = expand_str(
-        r#"raw, chunk = "worker_a", role = "worker""#,
-        "pub fn handle_msg() {}",
-    )
-    .unwrap();
+    let raw_chunk = expand_str(r#"raw, chunk = "worker_a""#, "pub fn handle_msg() {}").unwrap();
     assert!(
-        raw_worker.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker.worker_a")"#),
-        "{raw_worker}"
+        raw_chunk.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker_a")"#),
+        "{raw_chunk}"
     );
-    assert!(!raw_worker.contains("rcgjs.export.v1"), "{raw_worker}");
+    assert!(!raw_chunk.contains("rcgjs.export.v1"), "{raw_chunk}");
 
-    let async_proc = expand_str(
-        r#"chunk = "rpc$1", role = "procedure", rename_all = "camelCase""#,
+    let async_chunk = expand_str(
+        r#"chunk = "rpc$1", rename_all = "camelCase""#,
         "pub async fn fetch_user(id: u32) -> String { String::new() }",
     )
     .unwrap();
     assert!(
-        async_proc.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
-        "{async_proc}"
+        async_chunk.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
+        "{async_chunk}"
     );
     assert!(
-        async_proc.contains(r#"unsafe (export_name = "fetchUser")"#),
-        "{async_proc}"
+        async_chunk.contains(r#"unsafe (export_name = "fetchUser")"#),
+        "{async_chunk}"
     );
     assert!(
-        async_proc.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.procedure.rpc$1")"#),
-        "{async_proc}"
+        async_chunk.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.rpc$1")"#),
+        "{async_chunk}"
     );
 
     let map_chunk = expand_str(
-        r#"chunk = "scores", role = "island", rename_all = "camelCase""#,
+        r#"chunk = "scores", rename_all = "camelCase""#,
         "pub fn sum_scores(scores: BTreeMap<String, i32>) -> i32 { 0 }",
     )
     .unwrap();
@@ -509,15 +505,14 @@ fn chunk_and_role_encode_sections_on_sync_async_map_and_raw_fns() {
         "{map_chunk}"
     );
     assert!(
-        map_chunk.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.scores")"#),
+        map_chunk.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.scores")"#),
         "{map_chunk}"
     );
 }
 
 #[test]
-fn chunk_role_and_rename_all_reject_invalid_forms() {
+fn chunk_and_rename_all_reject_invalid_forms() {
     for (attr, item, expected) in [
-        (r#"role = "island""#, "pub fn f() {}", "requires `chunk"),
         (r#"chunk = """#, "pub fn f() {}", "not a valid chunk name"),
         (
             r#"chunk = "a.b""#,
@@ -530,19 +525,9 @@ fn chunk_role_and_rename_all_reject_invalid_forms() {
             "not a valid chunk name",
         ),
         (
-            r#"chunk = "a", role = "bogus""#,
-            "pub fn f() {}",
-            "unknown `#[js_export]` role `bogus`",
-        ),
-        (
             r#"chunk = "a", chunk = "b""#,
             "pub fn f() {}",
             "duplicate `chunk`",
-        ),
-        (
-            r#"chunk = "a", role = "main", role = "island""#,
-            "pub fn f() {}",
-            "duplicate `role`",
         ),
         (
             r#"rename_all = "TitleCase""#,
@@ -721,7 +706,7 @@ fn struct_and_enum_rename_all_and_field_rename_emit_export_schema_const() {
     );
 
     let chunked_cls = expand_str(
-        r#"chunk = "widget", role = "island", rename_all = "camelCase""#,
+        r#"chunk = "widget", rename_all = "camelCase""#,
         r#"
         impl Widget {
             pub fn new() -> Self { Self }
@@ -731,7 +716,7 @@ fn struct_and_enum_rename_all_and_field_rename_emit_export_schema_const() {
     )
     .unwrap();
     assert!(
-        chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.widget")"#),
+        chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.widget")"#),
         "{chunked_cls}"
     );
     assert!(
@@ -855,7 +840,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
     );
 
     let renamed_fn = expand_str(
-        r#"default, name = "renderApp", chunk = "entry", role = "island""#,
+        r#"default, name = "renderApp", chunk = "entry""#,
         "pub fn render() -> String { String::new() }",
     )
     .unwrap();
@@ -864,12 +849,12 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{renamed_fn}"
     );
     assert!(
-        renamed_fn.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.entry")"#),
+        renamed_fn.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.entry")"#),
         "{renamed_fn}"
     );
 
     let camel_fn = expand_str(
-        r#"default, rename_all = "camelCase", raw, chunk = "worker", role = "worker""#,
+        r#"default, rename_all = "camelCase", raw, chunk = "worker""#,
         "pub fn handle_message(x: i32) -> i32 { x }",
     )
     .unwrap();
@@ -878,7 +863,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{camel_fn}"
     );
     assert!(
-        camel_fn.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker.worker")"#),
+        camel_fn.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker")"#),
         "{camel_fn}"
     );
 
@@ -906,7 +891,7 @@ fn default_export_supports_impl_classes_and_round_trips_wire_symbols() {
     use mires_marker_abi::export::{parse_class_export, parse_default_export};
 
     let expanded = expand_str(
-        r#"default, chunk = "app", role = "island", rename_all = "camelCase""#,
+        r#"default, chunk = "app", rename_all = "camelCase""#,
         r#"
         impl App {
             pub fn new(initial: i32) -> Self { Self { initial } }
@@ -920,7 +905,7 @@ fn default_export_supports_impl_classes_and_round_trips_wire_symbols() {
     .unwrap();
 
     assert!(
-        expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.app")"#),
+        expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.app")"#),
         "{expanded}"
     );
     for (sym, expected_op) in [

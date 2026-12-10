@@ -27,7 +27,7 @@ Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-lin
 | Option | Effect |
 | --- | --- |
 | `js-opt=off\|on` | Disable passes (`off`, default without a profile) or emit optimized code (`on`). |
-| `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `future-poller`, `native-representations`, `link-dedup`. |
+| `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `native-representations`, `link-dedup`. |
 | `js-ecma-target=2018\|2020\|latest` | Syntax ceiling for the JS printer. |
 | `js-minify=off\|locals\|on` | Rename local variables only (`locals`) or both locals and internal item names (`on`). |
 | `js-thin-lto=auto\|on\|off` | Partitioned ThinLTO linking (default `auto`: enabled on `release-fast`, `release-speed`, and `release-size`). |

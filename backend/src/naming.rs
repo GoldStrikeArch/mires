@@ -359,13 +359,13 @@ impl<'tcx> Namer<'tcx> {
             Linkage::exported(JsName::new(self.tcx.symbol_name(instance).name.to_owned()));
         if let ty::InstanceKind::Item(def_id) = instance.def {
             if let Some(chunk) = self.export_chunk(def_id) {
-                linkage = linkage.with_chunk(chunk.name.into_string(), map_chunk_role(chunk.role));
+                linkage = linkage.with_chunk(chunk.into_string());
             }
         }
         linkage
     }
 
-    fn export_chunk(&self, def_id: DefId) -> Option<mires_marker_abi::export::ChunkSpec> {
+    fn export_chunk(&self, def_id: DefId) -> Option<mires_marker_abi::export::ChunkName> {
         let section = self.tcx.codegen_fn_attrs(def_id).link_section?;
         mires_marker_abi::export::parse_export_section(section.as_str())?.into_chunk()
     }
@@ -605,17 +605,6 @@ fn const_value_str(tcx: TyCtxt<'_>, value: ConstValue) -> Option<String> {
     crate::const_raw::read_str(allocation.inner(), Size::ZERO, meta)
         .ok()
         .map(str::to_owned)
-}
-
-fn map_chunk_role(role: mires_marker_abi::export::ChunkRole) -> rcgjs_object::artifact::EntryRole {
-    use mires_marker_abi::export::ChunkRole;
-    use rcgjs_object::artifact::EntryRole;
-    match role {
-        ChunkRole::Main => EntryRole::Main,
-        ChunkRole::Island => EntryRole::Island,
-        ChunkRole::Worker => EntryRole::Worker,
-        ChunkRole::Procedure => EntryRole::Procedure,
-    }
 }
 
 /// The readable half of a name: the item's path, spelled the same from every crate.

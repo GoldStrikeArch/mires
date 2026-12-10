@@ -1689,7 +1689,6 @@ impl FinalizedProgram<'_> {
                     dest: self.config.target.unit_dest(),
                     items: self.ordered_items(),
                     exports: BTreeSet::new(),
-                    entry: None,
                     test_main: unit_test_main,
                 };
                 let mode =
@@ -1710,7 +1709,6 @@ impl FinalizedProgram<'_> {
                             dest: self.config.target.unit_dest(),
                             items: self.ordered_items(),
                             exports: BTreeSet::new(),
-                            entry: None,
                             test_main: unit_test_main,
                         };
                         select_box_sym_mode(&self.config.opts, 1, &unit)
@@ -1734,7 +1732,6 @@ impl FinalizedProgram<'_> {
             dest: self.config.target.unit_dest(),
             items: self.ordered_items(),
             exports: BTreeSet::new(),
-            entry: None,
             test_main: unit_test_main,
         });
         let wide_byte_views = self.lane_run.wide_byte_views();
@@ -2524,7 +2521,7 @@ pub(crate) struct TestJirFnSpec<'a> {
 mod tests {
     use std::path::PathBuf;
 
-    use mires_jsast::artifact::{ArtifactManifest, EntryRole, ARTIFACT_SCHEMA};
+    use mires_jsast::artifact::{ArtifactManifest, EntryKind, ARTIFACT_SCHEMA};
 
     use crate::item::{ItemMap, Linkage, CLEANUP_LOWERING_REQUIRED, FORMAT_VERSION};
     use crate::jir::conflict::ConflictRelation;
@@ -3702,7 +3699,6 @@ mod tests {
             dest: UnitDest::File(out_path),
             items: vec![&item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]);
@@ -3781,7 +3777,6 @@ mod tests {
             dest: UnitDest::File(PathBuf::from("/tmp/nonexistent-test-unit.js")),
             items: vec![&ext_item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let inline_opts = crate::opts::Opts::from_link(LinkOpts {
@@ -3798,7 +3793,6 @@ mod tests {
             dest: UnitDest::File(PathBuf::from("/tmp/nonexistent-test-unit.js")),
             items: vec![&ext_item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let none_opts = crate::opts::Opts::from_link(LinkOpts {
@@ -3911,7 +3905,6 @@ mod tests {
             dest: UnitDest::File(esm_path.clone()),
             items: items.clone(),
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let esm_opts = crate::opts::Opts::from_link(LinkOpts {
@@ -3999,7 +3992,6 @@ assert.strictEqual(get_drops(), 2);
             dest: UnitDest::Stdout,
             items,
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let script_opts = crate::opts::Opts::from_link(LinkOpts {
@@ -4077,8 +4069,8 @@ assert.strictEqual(get_drops(), 2);
         counter_fn
             .refs
             .insert(JsName::new("shared_helper".to_owned()));
-        counter_fn.linkage = Linkage::exported("mount_counter".into())
-            .with_chunk("counter".to_owned(), EntryRole::Island);
+        counter_fn.linkage =
+            Linkage::exported("mount_counter".into()).with_chunk("counter".to_owned());
 
         let mut worker_fn = duplicate(
             "run_worker",
@@ -4089,8 +4081,7 @@ assert.strictEqual(get_drops(), 2);
         worker_fn
             .refs
             .insert(JsName::new("shared_helper".to_owned()));
-        worker_fn.linkage =
-            Linkage::exported("run_worker".into()).with_chunk("bg".to_owned(), EntryRole::Worker);
+        worker_fn.linkage = Linkage::exported("run_worker".into()).with_chunk("bg".to_owned());
 
         let table: BTreeMap<JsName, LinkItem> = [shared_helper, counter_fn, worker_fn]
             .into_iter()
@@ -4173,15 +4164,14 @@ assert.strictEqual(get_drops(), 2);
             false,
         );
         assert_eq!(dcx.errors(), 0);
-        assert_eq!(deployment.entries["counter"].role, EntryRole::Island);
-        assert_eq!(deployment.entries["bg"].role, EntryRole::Worker);
-        assert_eq!(deployment.entries["shared"].role, EntryRole::Shared);
+        assert_eq!(deployment.entries["counter"].kind, EntryKind::Entry);
+        assert_eq!(deployment.entries["bg"].kind, EntryKind::Entry);
+        assert_eq!(deployment.entries["shared"].kind, EntryKind::Shared);
         assert!(dir.join("counter.js").exists());
         assert!(dir.join("bg.js").exists());
         assert!(dir.join("shared.js").exists());
 
-        // 4. Explicit `js-chunk=` matching discovered `(name, entry)` deduplicates cleanly and
-        //    preserves discovered role unless explicit `js-chunk-role=` overrides it.
+        // 4. Explicit `js-chunk=` matching discovered `(name, entry)` deduplicates cleanly.
         let mut dedup_opts = esm_opts.clone();
         dedup_opts
             .link
@@ -4195,25 +4185,6 @@ assert.strictEqual(get_drops(), 2);
             .expect("dedup succeeds");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(cfg.opts.chunks().len(), 2);
-        let LinkTarget::Split { chunks, .. } = &cfg.target else {
-            panic!("expected split target");
-        };
-        assert_eq!(chunks["counter"].role, EntryRole::Island);
-        dedup_opts
-            .link
-            .module
-            .esm_mut()
-            .unwrap()
-            .chunk_roles
-            .push(("counter".to_owned(), EntryRole::Procedure));
-        let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &dedup_opts, &table, Some(&out_path))
-            .expect("override succeeds");
-        assert_eq!(dcx.errors(), 0);
-        let LinkTarget::Split { chunks, .. } = &cfg.target else {
-            panic!("expected split target");
-        };
-        assert_eq!(chunks["counter"].role, EntryRole::Procedure);
 
         // 5. Explicit `js-chunk=` pinning the same name to a different entry errors.
         let mut conflict_opts = esm_opts.clone();
@@ -4245,28 +4216,13 @@ assert.strictEqual(get_drops(), 2);
         );
         assert_eq!(dcx.errors(), 1);
 
-        // 7. Two different exported items claiming the same discovered chunk name with conflicting
-        //    roles errors.
-        let mut dup_table = table.clone();
-        dup_table
-            .get_mut(&JsName::new("run_worker".to_owned()))
-            .unwrap()
-            .linkage = Linkage::exported("run_worker".into())
-            .with_chunk("counter".to_owned(), EntryRole::Worker);
-        let dcx = Sink::new();
-        assert!(
-            ResolvedLinkConfig::resolve(&dcx, &esm_opts, &dup_table, Some(&out_path)).is_none()
-        );
-        assert_eq!(dcx.errors(), 1);
-
-        // 8. Two different exported items claiming the same discovered chunk name with the SAME
-        //    role group cleanly into one chunk, and `ChunkExt::Mjs` emits `.mjs` + `.d.mts`.
+        // 7. Two different exported items claiming the same discovered chunk name group cleanly
+        //    into one chunk, and `ChunkExt::Mjs` emits `.mjs` + `.d.mts`.
         let mut multi_table = table.clone();
         multi_table
             .get_mut(&JsName::new("run_worker".to_owned()))
             .unwrap()
-            .linkage = Linkage::exported("run_worker".into())
-            .with_chunk("counter".to_owned(), EntryRole::Island);
+            .linkage = Linkage::exported("run_worker".into()).with_chunk("counter".to_owned());
         let mjs_opts = Opts::from_link(LinkOpts {
             module: ModuleConfig::Esm(EsmConfig {
                 discover_chunks: DiscoverChunks::Auto,
@@ -4375,7 +4331,6 @@ assert.strictEqual(get_drops(), 2);
                 dest: UnitDest::Stdout,
                 items: refs,
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             };
             let dcx = Sink::new();
@@ -4437,7 +4392,6 @@ assert.strictEqual(get_drops(), 2);
             dest: UnitDest::File(PathBuf::from("..")),
             items: vec![&entry],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let opts = Opts::from_link(LinkOpts {
@@ -4557,8 +4511,7 @@ assert.strictEqual(get_drops(), 2);
             TestJirFnSpec {
                 name: "mount_panel",
                 kind: TestJirFnKind::Const(2),
-                linkage: Linkage::exported("mount_panel".into())
-                    .with_chunk("panel".to_owned(), EntryRole::Island),
+                linkage: Linkage::exported("mount_panel".into()).with_chunk("panel".to_owned()),
                 debug_path: "mount_panel",
                 dts: Some(make_dts("mount_panel")),
             },

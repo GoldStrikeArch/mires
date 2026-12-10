@@ -6,7 +6,7 @@
 #   scripts/compile_core.sh <src.rs> <out.js> [--extern NAME=PATH]... [--crate-type KIND] [--crate-name NAME] [--cfg NAME]... [--search DIR]...
 #
 # `--extern` puts another crate on the search path, which is what a client fixture
-# needs: it is compiled against `view-abi`, and `view-abi` is built by this same
+# Extra rustc flags (for example `--extern` library paths) can be passed via `RUSTC_EXTRA_ARGS`.
 # backend into an rlib first. `--crate-type` overrides the default `cdylib`, so
 # that a dependency can be built as an `rlib` through the same command.
 # `--crate-name` overrides the name rustc derives from the file, which every

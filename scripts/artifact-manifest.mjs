@@ -34,7 +34,7 @@ function artifactBytes(directory, name, artifact) {
 export function readArtifactManifest(file) {
   const manifest = JSON.parse(readFileSync(file, 'utf8'));
   fields(manifest, ['schema', 'object_format', 'jir_schema', 'semantic_policy', 'syntax_ceiling', 'entries', 'artifacts']);
-  if (manifest.schema !== 2 || manifest.object_format !== 35 || manifest.jir_schema !== 32
+  if (manifest.schema !== 3 || manifest.object_format !== 36 || manifest.jir_schema !== 32
     || manifest.semantic_policy !== 'faithful' || !['2018', '2020', 'latest'].includes(manifest.syntax_ceiling)) {
     throw new Error(`${file}: unsupported compiler artifact contract`);
   }
@@ -76,13 +76,13 @@ export function readArtifactManifest(file) {
     }
   }
   for (const [name, entry] of record(manifest.entries)) {
-    fields(entry, ['role', 'program', 'roots']);
+    fields(entry, ['kind', 'program', 'roots']);
     const roots = record(entry.roots);
     const program = manifest.artifacts[entry.program];
-    if (typeof entry.program !== 'string' || program?.kind !== 'program' || !['main', 'worker', 'island', 'procedure', 'shared'].includes(entry.role)
-      || entry.role !== 'shared' && !roots.length
+    if (typeof entry.program !== 'string' || program?.kind !== 'program' || !['entry', 'shared'].includes(entry.kind)
+      || entry.kind !== 'shared' && !roots.length
       || roots.some(([, root]) => typeof root !== 'string' || !program.items.includes(root))) {
-      throw new Error(`${name}: invalid entry root or role`);
+      throw new Error(`${name}: invalid entry root or kind`);
     }
   }
   return { manifest, directory, contents };

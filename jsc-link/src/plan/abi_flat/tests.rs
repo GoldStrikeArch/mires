@@ -2821,10 +2821,7 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     discovered_opts.link.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
     let mut discovered_table = table;
     if let Some(entry_item) = discovered_table.get_mut(&JsName::new("entry".to_owned())) {
-        entry_item.linkage = Linkage::exported("entry".into()).with_chunk(
-            "island".to_owned(),
-            mires_jsast::artifact::EntryRole::Island,
-        );
+        entry_item.linkage = Linkage::exported("entry".into()).with_chunk("island".to_owned());
     }
     let discovered_plan = plan_excluding(
         &discovered_table,

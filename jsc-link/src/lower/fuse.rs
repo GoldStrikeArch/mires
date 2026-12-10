@@ -1245,7 +1245,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// A closure environment handed to a host marker call (`rcgjs.host.*`, `view-abi`) is a
+    /// A closure environment handed to a host marker call (`rcgjs.host.*`) is a
     /// value the marker takes ownership of at the call, spelled inside the thunk the host runs
     /// later: it has to be materialized before the call, so such an argument stays a named value
     /// whatever the purity ladder says.
