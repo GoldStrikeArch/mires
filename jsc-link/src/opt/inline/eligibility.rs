@@ -220,14 +220,13 @@ pub(super) fn try_import_assert_panic_dep(
     let (Some(provider_dep), None) = (provider_matches.next(), provider_matches.next()) else {
         return false;
     };
-    let caller_matches: Vec<&JsName> = caller_summary
+    let mut caller_matches = caller_summary
         .deps
         .iter()
-        .filter(|dep| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn))
-        .collect();
-    match caller_matches.as_slice() {
-        [existing] => *existing == provider_dep,
-        [] => {
+        .filter(|dep| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn));
+    match (caller_matches.next(), caller_matches.next()) {
+        (Some(existing), None) => existing == provider_dep,
+        (None, None) => {
             let dep = provider_dep.clone();
             let deps = &mut imported
                 .summary
@@ -248,56 +247,6 @@ pub(super) fn try_import_assert_panic_dep(
 pub(super) struct CleanResult {
     pub(super) verified: VerifiedFunc<PreAbi>,
     pub(super) dce: DceRunOutcome,
-}
-
-/// Checks O(arity + callee.blocks) entry/return edge type and carrier compatibility before
-/// splicing so skipping eager full `verify_carriers` can never let DCE hide a mismatched boundary.
-pub(super) fn splice_boundary_compatible(
-    func: &Func,
-    block_id: RBlockId,
-    at: usize,
-    callee: &Func,
-) -> bool {
-    let Some(call_op) = func.blocks.get(block_id).and_then(|b| b.op(at)) else {
-        return false;
-    };
-    let OpKind::Call { args, .. } = &call_op.kind else {
-        return false;
-    };
-    let callee_params = callee.params();
-    if args.len() != callee_params.len() {
-        return false;
-    }
-    for (&arg, &param) in args.iter().zip(callee_params.iter()) {
-        let Some(arg_def) = func.values.get(arg) else {
-            return false;
-        };
-        let Some(param_def) = callee.values.get(param) else {
-            return false;
-        };
-        if arg_def.ty != param_def.ty || arg_def.carrier != param_def.carrier {
-            return false;
-        }
-    }
-    if let Some(res) = call_op.result {
-        let Some(res_def) = func.values.get(res) else {
-            return false;
-        };
-        for block in &callee.blocks {
-            if let RTerm::Return(ret_v) = block.term {
-                let Some(rv) = ret_v else {
-                    return false;
-                };
-                let Some(rv_def) = callee.values.get(rv) else {
-                    return false;
-                };
-                if rv_def.ty != res_def.ty || rv_def.carrier != res_def.carrier {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 pub(super) fn callee_has_copy(callee: &Func) -> bool {
@@ -332,16 +281,8 @@ pub(super) fn clean_candidate_scoped(
     sentinel_assert_origin: Option<OriginId>,
     scope: DceScope,
     fresh_cache: &mut FreshOwnedTypeCache,
+    dce_workspace: &mut crate::opt::dce::DceWorkspace,
 ) -> Result<CleanResult, InlineDecline> {
-    let has_sentinel_assert = |func: &Func| {
-        sentinel_assert_origin.is_some_and(|sentinel| {
-            func.blocks.iter().any(|block| {
-                block
-                    .all_ops()
-                    .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
-            })
-        })
-    };
     crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.promote_cell", || {
@@ -350,15 +291,25 @@ pub(super) fn clean_candidate_scoped(
     }
     let dce_opts = crate::opt::dce::Options::with_policy(true, true, None);
     let dce = crate::profile::time("clean.dce", || {
-        crate::opt::dce::run_scoped_with(
+        crate::opt::dce::run_scoped_with_workspace(
             &mut candidate,
             table,
             &dce_opts,
             scope,
             fresh_cache,
             &mut Vec::new(),
+            dce_workspace,
         )
     });
+    if sentinel_assert_origin.is_some_and(|sentinel| {
+        candidate.blocks.iter().any(|block| {
+            block
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
+        })
+    }) {
+        return Err(InlineDecline::TrackCallerUnavailable);
+    }
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.unbox", || {
             partial_escape::unbox_cells(&mut candidate, table)
@@ -370,9 +321,6 @@ pub(super) fn clean_candidate_scoped(
             .into_verified_carriers::<PreAbi>(table, carriers)
             .map_err(|_| InlineDecline::CleanupInvalid)
     })?;
-    if has_sentinel_assert(&verified) {
-        return Err(InlineDecline::TrackCallerUnavailable);
-    }
     Ok(CleanResult { verified, dce })
 }
 
@@ -383,12 +331,14 @@ pub(super) fn clean_candidate(
     sentinel_assert_origin: Option<OriginId>,
 ) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
     let mut fresh_cache = FreshOwnedTypeCache::default();
+    let mut dce_workspace = crate::opt::dce::DceWorkspace::default();
     clean_candidate_scoped(
         candidate,
         table,
         sentinel_assert_origin,
         DceScope::default(),
         &mut fresh_cache,
+        &mut dce_workspace,
     )
     .map(|res| res.verified)
 }

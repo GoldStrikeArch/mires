@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mires_jsast::jsast::{
-    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, VisitMut,
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 
 use super::super::ast_util::{
@@ -1630,7 +1630,236 @@ impl AsciiLutLowerer {
     }
 }
 
+fn is_u32_sub_lo(expr: &Expr) -> bool {
+    let Expr::Binary(BinOp::UShr, l, r) = expr else {
+        return false;
+    };
+    if exact_u32(r) != Some(0) {
+        return false;
+    }
+    let Expr::Binary(BinOp::Sub, x, lo_e) = l.as_ref() else {
+        return false;
+    };
+    exact_u8(lo_e).is_some() && is_pure_range_operand(x)
+}
+
+fn has_first_ladder_operand(mut expr: &Expr) -> bool {
+    loop {
+        match expr {
+            Expr::Unary(UnOp::Not, inner) => expr = inner,
+            Expr::Binary(BinOp::And | BinOp::Or, l, _) => expr = l,
+            Expr::Binary(
+                BinOp::StrictEq | BinOp::StrictNe | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                l,
+                r,
+            ) => {
+                return is_u32_sub_lo(l)
+                    || is_u32_sub_lo(r)
+                    || (exact_u8(r).is_some() && is_pure_range_operand(l))
+                    || (exact_u8(l).is_some() && is_pure_range_operand(r));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn has_byte_bound_shape(expr: &Expr, want_in: bool) -> bool {
+    let Expr::Binary(cop, cl, cr) = expr else {
+        return false;
+    };
+    let check = |c: u8, operand: &Expr, flipped: bool| {
+        if !is_pure_range_operand(operand) {
+            return false;
+        }
+        let op = if flipped {
+            match *cop {
+                BinOp::Ge => BinOp::Le,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Lt => BinOp::Gt,
+                _ => return false,
+            }
+        } else {
+            *cop
+        };
+        match (op, want_in) {
+            (BinOp::Ge | BinOp::Le, true) | (BinOp::Lt | BinOp::Gt, false) => true,
+            (BinOp::Gt, true) | (BinOp::Le, false) => c < 255,
+            (BinOp::Lt, true) | (BinOp::Ge, false) => c > 0,
+            _ => false,
+        }
+    };
+    exact_u8(cr).is_some_and(|c| check(c, cl, false))
+        || exact_u8(cl).is_some_and(|c| check(c, cr, true))
+}
+
+/// Zero-allocation syntactic superset of [`extract_byte_set_term`].
+fn has_byte_set_term_shape(mut expr: &Expr, mut expect_in: bool) -> bool {
+    loop {
+        match expr {
+            Expr::Unary(UnOp::Not, inner) => {
+                expr = inner;
+                expect_in = !expect_in;
+            }
+            Expr::Binary(op, l, r) => {
+                let is_eq = if expect_in {
+                    *op == BinOp::StrictEq
+                } else {
+                    *op == BinOp::StrictNe
+                };
+                if is_eq {
+                    return (exact_u8(r).is_some() && is_pure_range_operand(l))
+                        || (exact_u8(l).is_some() && is_pure_range_operand(r));
+                }
+                if ((is_u32_sub_lo(l) && exact_u8(r).is_some())
+                    || (is_u32_sub_lo(r) && exact_u8(l).is_some()))
+                    && matches!(op, BinOp::Le | BinOp::Lt | BinOp::Gt | BinOp::Ge)
+                {
+                    return true;
+                }
+                if (*op == BinOp::And && expect_in) || (*op == BinOp::Or && !expect_in) {
+                    return has_byte_bound_shape(l, expect_in)
+                        && has_byte_bound_shape(r, expect_in);
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn labeled_has_ascii_ladder_head(mut cur: &Stmt) -> bool {
+    loop {
+        match cur {
+            Stmt::Labeled(_, inner) => cur = inner.as_ref(),
+            Stmt::Block(b) if b.len() == 1 && matches!(b[0], Stmt::Labeled(..)) => {
+                cur = &b[0];
+            }
+            _ => break,
+        }
+    }
+    let first = match cur {
+        Stmt::Block(b) => b.first(),
+        other => Some(other),
+    };
+    matches!(first, Some(Stmt::If(c, _, _)) if has_first_ladder_operand(c))
+}
+
+/// Fast zero-allocation pre-scan that returns `false` only when no expression, `switch`, or
+/// labeled ladder in `body` can possibly trigger [`AsciiLutLowerer`].
+fn may_contain_ascii_lut(body: &[Stmt]) -> bool {
+    struct PreScan {
+        found: bool,
+    }
+
+    impl PreScan {
+        fn scan_logical_chain(&mut self, expr: &Expr, op: BinOp) {
+            let expect_eq = op == BinOp::Or;
+            let mut matching = 0usize;
+            let mut cur = expr;
+            // Iterative traversal of maximal `op` tree; we only allocate if the right branch also
+            // nests `op` (rare — MIR/jsast builds left-associative logical chains).
+            let mut deferred_rights: Vec<&Expr> = Vec::new();
+            loop {
+                if let Expr::Binary(eop, l, r) = cur {
+                    if *eop == op {
+                        if matches!(r.as_ref(), Expr::Binary(rop, _, _) if *rop == op) {
+                            deferred_rights.push(r.as_ref());
+                        } else if has_byte_set_term_shape(r.as_ref(), expect_eq) {
+                            matching += 1;
+                            if matching >= 3 {
+                                self.found = true;
+                                return;
+                            }
+                        } else {
+                            self.visit_expr(r.as_ref());
+                            if self.found {
+                                return;
+                            }
+                        }
+                        cur = l.as_ref();
+                        continue;
+                    }
+                }
+                if has_byte_set_term_shape(cur, expect_eq) {
+                    matching += 1;
+                    if matching >= 3 {
+                        self.found = true;
+                        return;
+                    }
+                } else {
+                    self.visit_expr(cur);
+                    if self.found {
+                        return;
+                    }
+                }
+                let Some(next) = deferred_rights.pop() else {
+                    break;
+                };
+                cur = next;
+            }
+        }
+    }
+
+    impl jsast::Visit for PreScan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            match stmt {
+                Stmt::Labeled(_, _) if labeled_has_ascii_ladder_head(stmt) => {
+                    self.found = true;
+                    return;
+                }
+                Stmt::Switch(_, cases) => {
+                    let mut u8_tests = 0usize;
+                    for c in cases {
+                        for t in c.tests() {
+                            if exact_u8(t).is_some() {
+                                u8_tests += 1;
+                                if u8_tests >= MIN_LUT_DISTINCT_BYTES {
+                                    self.found = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Binary(op @ (BinOp::And | BinOp::Or), l, r) = expr {
+                let is_chain3 = matches!(l.as_ref(), Expr::Binary(lop, _, _) if lop == op)
+                    || matches!(r.as_ref(), Expr::Binary(rop, _, _) if rop == op);
+                if is_chain3 {
+                    self.scan_logical_chain(expr, *op);
+                    return;
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+
+    let mut scan = PreScan { found: false };
+    for stmt in body {
+        jsast::Visit::visit_stmt(&mut scan, stmt);
+        if scan.found {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn lower_dense_ascii_luts(body: &mut [Stmt]) {
+    if !may_contain_ascii_lut(body) {
+        return;
+    }
     let mut env = NumEnv::default();
     let mut lowerer = AsciiLutLowerer::new();
     lowerer.walk_stmts(body, &mut env, None);
@@ -1668,16 +1897,66 @@ fn extract_switch_key_lit(expr: &Expr) -> Option<SwitchKey> {
     }
 }
 
+fn switch_key_lit_is_str(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Str(_) => Some(true),
+        _ => exact_i32(expr).map(|_| false),
+    }
+}
+
+/// Zero-allocation peek of the candidate scrutinee `(ident, key_is_str)` at the leftmost leaf of
+/// `cond`. Returns `None` immediately for non-equality conditions without heap allocations.
+fn peek_eq_key_scrut(mut expr: &Expr) -> Option<(&str, bool)> {
+    loop {
+        match expr {
+            Expr::Unary(UnOp::Not, inner) => expr = inner,
+            Expr::Binary(BinOp::And | BinOp::Or, l, _) => expr = l,
+            Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
+                if let (Expr::Ident(id), Some(is_str)) = (l.as_ref(), switch_key_lit_is_str(r)) {
+                    return Some((id.as_str(), is_str));
+                }
+                if let (Some(is_str), Expr::Ident(id)) = (switch_key_lit_is_str(l), r.as_ref()) {
+                    return Some((id.as_str(), is_str));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Extracts `(ident, is_positive, keys)` from a strict-equality disjunction
 /// (`x === "A" || x === "B"`, `is_positive = true`) or negated conjunction
 /// (`!(x === "A") && !(x === "B")` / `x !== "A" && x !== "B"`, `is_positive = false`).
 fn extract_eq_keys(cond: &Expr) -> Option<(String, bool, Vec<SwitchKey>)> {
+    // Fast path for the common single-clause condition (`x === k`, `!(x === k)`, `x !== k`):
+    // avoids allocating the explicit traversal stack.
+    let mut root = cond;
+    let mut root_neg = false;
+    while let Expr::Unary(UnOp::Not, inner) = root {
+        root = inner;
+        root_neg = !root_neg;
+    }
+    if let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = root {
+        let is_pos = (*op == BinOp::StrictEq) ^ root_neg;
+        if let (Expr::Ident(id), Some(k)) = (l.as_ref(), extract_switch_key_lit(r)) {
+            return Some((id.clone(), is_pos, vec![k]));
+        }
+        if let (Some(k), Expr::Ident(id)) = (extract_switch_key_lit(l), r.as_ref()) {
+            return Some((id.clone(), is_pos, vec![k]));
+        }
+        return None;
+    }
+    if !matches!(root, Expr::Binary(BinOp::And | BinOp::Or, _, _)) {
+        return None;
+    }
+
     let mut keys: Vec<SwitchKey> = Vec::new();
     let mut expected_id: Option<&str> = None;
     let mut expected_pos: Option<bool> = None;
     let mut expected_is_str: Option<bool> = None;
     // Stack entries carry `(expr, negated_polarity_from_outer_nots)`.
-    let mut stack: Vec<(&Expr, bool)> = vec![(cond, false)];
+    let mut stack: Vec<(&Expr, bool)> = vec![(root, root_neg)];
 
     while let Some((cur, neg)) = stack.pop() {
         match cur {
@@ -1843,16 +2122,31 @@ fn collect_switch_arms<'a>(
 }
 
 fn try_build_chained_switch(slice: &[Stmt]) -> Option<(usize, Stmt)> {
-    let Stmt::If(first_cond, _, _) = slice.first()? else {
+    let Stmt::If(first_cond, then_b, else_opt) = slice.first()? else {
         return None;
     };
-    let (scrut, _, first_keys) = extract_eq_keys(first_cond)?;
-    let key_is_str = first_keys[0].is_str();
+    // Any chain reaching `MIN_CHAIN_SWITCH_ARMS` (>= 4) must be able to match at least a second
+    // `if` arm from `else_b`, `then_b`, or `slice[1]`.
+    let can_continue = match else_opt {
+        Some(else_b) => {
+            matches!(then_b.first(), Some(Stmt::If(..)))
+                || matches!(else_b.first(), Some(Stmt::If(..)))
+        }
+        None => {
+            slice.len() >= 2
+                && (matches!(slice[1], Stmt::If(..))
+                    || matches!(then_b.first(), Some(Stmt::If(..))))
+        }
+    };
+    if !can_continue {
+        return None;
+    }
+    let (scrut, key_is_str) = peek_eq_key_scrut(first_cond)?;
 
     let mut arms: Vec<(Vec<SwitchKey>, &[Stmt])> = Vec::new();
     let mut seen: HashSet<SwitchKey> = HashSet::new();
     let (consumed, default_body) =
-        collect_switch_arms(slice, &scrut, key_is_str, false, &mut arms, &mut seen)?;
+        collect_switch_arms(slice, scrut, key_is_str, false, &mut arms, &mut seen)?;
     if consumed == 0 || arms.len() < MIN_CHAIN_SWITCH_ARMS {
         return None;
     }

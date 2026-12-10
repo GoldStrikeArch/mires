@@ -29,22 +29,20 @@ mod rewrite;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::jsast::{
-    self, try_walk_expr, walk_expr, walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt,
-    TryVisit, Visit,
+    self, try_walk_expr, try_walk_stmt, ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt, TryVisit,
 };
 use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
 
 use self::alias::{
-    forward_stable_aliases_in_place, rewrite_stmt, AliasPassOutcome, FreshAllocations,
+    forward_stable_aliases_in_place, rewrite_stmt_tracked, AliasPassOutcome, FreshAllocations,
 };
 use self::analyze::{TryCatchOpaqueCache, MAX_ARRAY_LEN};
 use self::box_sink::sink_boxed_array_inits_in_place;
-use self::pod_slot::scalarize_pod_init_slots_in_place;
-use self::rewrite::split_locals_in_place;
+use self::pod_slot::{is_single_slot_array_init, scalarize_pod_init_slots_in_place};
+use self::rewrite::{split_locals_in_place, SplitOutcome};
 
 /// Runs the finished-AST rewrite for a JIR-lowered declaration with explicit speed-priority loop
 /// allocation policy, reporting whether any iterative SROA round modified the AST.
@@ -225,7 +223,7 @@ fn is_better_sroa_cost(
     }
 }
 
-fn is_fixed_path(mut expr: &Expr) -> bool {
+pub(super) fn is_fixed_path(mut expr: &Expr) -> bool {
     loop {
         match expr {
             Expr::Ident(_) => return true,
@@ -243,7 +241,7 @@ fn is_literal_rewrite_call(callee: &Expr, args: &[ArgOrElem]) -> bool {
             Expr::Member(receiver, name)
                 if name == "slice" && matches!(receiver.as_ref(), Expr::Array(_))
         )
-    } else if let [ArgOrElem::Value(Expr::Array(_))] = args {
+    } else if matches!(args, [ArgOrElem::Value(Expr::Array(_))]) {
         matches!(
             callee,
             Expr::Arrow(params, ArrowBody::Expr(_)) if params.len() == 1
@@ -251,6 +249,28 @@ fn is_literal_rewrite_call(callee: &Expr, args: &[ArgOrElem]) -> bool {
     } else {
         false
     }
+}
+
+#[inline]
+pub(super) fn is_split_literal_rhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Object(_) => true,
+        Expr::Array(elems) => {
+            !elems.is_empty()
+                && elems.len() <= MAX_ARRAY_LEN
+                && !elems.iter().any(ArgOrElem::is_spread)
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_pod_init_slot_call(callee: &Expr) -> bool {
+    matches!(
+        callee,
+        Expr::Member(ns, method)
+            if method == "pod_init_slot" && matches!(ns.as_ref(), Expr::Ident(rt) if rt == "__rt")
+    )
 }
 
 fn stmt_has_literal_rewrite_candidate(stmt: &Stmt) -> bool {
@@ -269,213 +289,161 @@ fn stmt_has_literal_rewrite_candidate(stmt: &Stmt) -> bool {
     Scan.visit_stmt(stmt).is_break()
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Exact zero-allocation structural pre-scan for all SROA sub-passes on a `Stmt::FunctionDecl`.
+#[derive(Clone, Copy, Debug, Default)]
 struct SroaPresence {
     has_uninit_local: bool,
-    has_literal_rewrite: bool,
-    has_pod_slot: bool,
-    has_alias_candidate: bool,
-    has_split_candidate: bool,
-    has_box_sink: bool,
+    has_empty_array_init: bool,
+    has_single_slot_array_init: bool,
+    has_pod_init_slot: bool,
+    has_try_catch: bool,
+    has_literal_rewrite_cand: bool,
+    has_alias_cand: bool,
+    has_split_literal_assign: bool,
 }
 
 impl SroaPresence {
-    const fn has_round_work(self) -> bool {
-        self.has_uninit_local
-            && (self.has_pod_slot
-                || self.has_alias_candidate
-                || self.has_split_candidate
-                || self.has_literal_rewrite)
-    }
-
-    const fn any(self) -> bool {
-        self.has_literal_rewrite || self.has_box_sink || self.has_round_work()
-    }
-}
-
-fn is_single_slot_array_decl_init(expr: &Expr) -> bool {
-    match expr {
-        Expr::Array(elems) => {
-            elems.is_empty() || matches!(elems.as_slice(), [ArgOrElem::Value(Expr::Undefined)])
-        }
-        Expr::New(callee, args) => {
-            matches!(callee.as_ref(), Expr::Ident(name) if name == "Array")
-                && matches!(args.as_slice(), [ArgOrElem::Value(Expr::Num(n))] if *n == 1.0)
-        }
-        _ => false,
-    }
-}
-
-fn is_splittable_rhs(expr: &Expr) -> bool {
-    match expr {
-        Expr::Object(_) => true,
-        Expr::Array(elems) => {
-            !elems.is_empty()
-                && elems.len() <= MAX_ARRAY_LEN
-                && !elems.iter().any(ArgOrElem::is_spread)
-        }
-        _ => false,
-    }
-}
-
-/// Fast single-pass presence scan classifying which SROA sub-passes (`rewrite_stmt`,
-/// `scalarize_pod_init_slots_in_place`, `forward_stable_aliases_in_place`,
-/// `split_locals_in_place`, `sink_boxed_array_inits_in_place`) can possibly rewrite `body`.
-fn scan_sroa_candidates(body: &[Stmt]) -> SroaPresence {
-    let mut uninit_locals: BTreeSet<&str> = BTreeSet::new();
-    let mut has_empty_array_decl = false;
-    let mut has_single_slot_array_decl = false;
-    for stmt in body {
-        match stmt {
-            Stmt::Let(name, None) => {
-                uninit_locals.insert(name.as_str());
-            }
-            Stmt::Let(_, Some(init)) => {
-                if matches!(init, Expr::Array(xs) if xs.is_empty()) {
-                    has_empty_array_decl = true;
-                }
-                if is_single_slot_array_decl_init(init) {
-                    has_single_slot_array_decl = true;
-                }
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    match init {
-                        None => {
-                            uninit_locals.insert(name.as_str());
-                        }
-                        Some(init) => {
-                            if matches!(init, Expr::Array(xs) if xs.is_empty()) {
-                                has_empty_array_decl = true;
-                            }
-                            if is_single_slot_array_decl_init(init) {
-                                has_single_slot_array_decl = true;
-                            }
+    fn scan_fn(params: &[String], body: &[Stmt]) -> Self {
+        let mut p = Self::default();
+        for stmt in body {
+            match stmt {
+                Stmt::Let(_, None) => p.has_uninit_local = true,
+                Stmt::Let(n, Some(init)) => {
+                    if !params.contains(n) {
+                        if matches!(init, Expr::Array(xs) if xs.is_empty()) {
+                            p.has_empty_array_init = true;
+                            p.has_single_slot_array_init = true;
+                        } else if is_single_slot_array_init(init) {
+                            p.has_single_slot_array_init = true;
                         }
                     }
                 }
-            }
-            _ => {}
-        }
-    }
-
-    let has_uninit_local = !uninit_locals.is_empty();
-    let check_pod_slot = has_uninit_local && has_single_slot_array_decl;
-
-    struct Scan<'a> {
-        uninit_locals: &'a BTreeSet<&'a str>,
-        check_pod_slot: bool,
-        has_literal_rewrite: bool,
-        has_pod_slot: bool,
-        has_alias_candidate: bool,
-        has_split_candidate: bool,
-    }
-
-    impl Scan<'_> {
-        fn all_found(&self) -> bool {
-            self.has_literal_rewrite
-                && (!self.check_pod_slot || self.has_pod_slot)
-                && (self.uninit_locals.is_empty()
-                    || (self.has_alias_candidate && self.has_split_candidate))
-        }
-    }
-
-    impl Visit for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.all_found() {
-                return;
-            }
-            if !self.uninit_locals.is_empty() && !self.has_alias_candidate {
-                match stmt {
-                    Stmt::Let(name, Some(init)) | Stmt::Const(name, init)
-                        if self.uninit_locals.contains(name.as_str()) && is_fixed_path(init) =>
-                    {
-                        self.has_alias_candidate = true;
-                    }
-                    Stmt::Lets(decls) => {
-                        for (name, init) in decls {
-                            if self.uninit_locals.contains(name.as_str())
-                                && init.as_ref().is_some_and(is_fixed_path)
-                            {
-                                self.has_alias_candidate = true;
-                                break;
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        match init {
+                            None => p.has_uninit_local = true,
+                            Some(init) if !params.contains(n) => {
+                                if matches!(init, Expr::Array(xs) if xs.is_empty()) {
+                                    p.has_empty_array_init = true;
+                                    p.has_single_slot_array_init = true;
+                                } else if is_single_slot_array_init(init) {
+                                    p.has_single_slot_array_init = true;
+                                }
                             }
+                            _ => {}
                         }
-                    }
-                    _ => {}
-                }
-            }
-            walk_stmt(self, stmt);
-        }
-
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.all_found() {
-                return;
-            }
-            match expr {
-                Expr::Call(callee, args) => {
-                    if !self.has_literal_rewrite && is_literal_rewrite_call(callee, args) {
-                        self.has_literal_rewrite = true;
-                    }
-                    if self.check_pod_slot && !self.has_pod_slot {
-                        if let Expr::Member(ns, method) = callee.as_ref() {
-                            if method == "pod_init_slot"
-                                && matches!(ns.as_ref(), Expr::Ident(rt) if rt == "__rt")
-                            {
-                                self.has_pod_slot = true;
-                            }
-                        }
-                    }
-                }
-                Expr::Assign(AssignTarget::Ident(name), rhs)
-                    if self.uninit_locals.contains(name.as_str()) =>
-                {
-                    if !self.has_split_candidate && is_splittable_rhs(rhs) {
-                        self.has_split_candidate = true;
-                    }
-                    if !self.has_alias_candidate && is_fixed_path(rhs) {
-                        self.has_alias_candidate = true;
                     }
                 }
                 _ => {}
             }
-            walk_expr(self, expr);
         }
+
+        struct Scan<'a>(&'a mut SroaPresence);
+
+        impl Scan<'_> {
+            #[inline]
+            fn all_known(&self) -> bool {
+                let p = &*self.0;
+                p.has_try_catch
+                    && p.has_literal_rewrite_cand
+                    && (!p.has_uninit_local
+                        || (p.has_alias_cand
+                            && p.has_split_literal_assign
+                            && (!p.has_single_slot_array_init || p.has_pod_init_slot)))
+            }
+        }
+
+        impl TryVisit for Scan<'_> {
+            type Break = ();
+
+            fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+                match stmt {
+                    Stmt::TryCatch { .. } => {
+                        self.0.has_try_catch = true;
+                        if self.all_known() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    Stmt::Let(_, Some(init)) | Stmt::Const(_, init)
+                        if self.0.has_uninit_local
+                            && !self.0.has_alias_cand
+                            && is_fixed_path(init) =>
+                    {
+                        self.0.has_alias_cand = true;
+                        if self.all_known() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    Stmt::Lets(decls)
+                        if self.0.has_uninit_local
+                            && !self.0.has_alias_cand
+                            && decls
+                                .iter()
+                                .any(|(_, init)| init.as_ref().is_some_and(is_fixed_path)) =>
+                    {
+                        self.0.has_alias_cand = true;
+                        if self.all_known() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    _ => {}
+                }
+                try_walk_stmt(self, stmt)
+            }
+
+            fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                match expr {
+                    Expr::Assign(AssignTarget::Ident(_), rhs) if self.0.has_uninit_local => {
+                        if !self.0.has_alias_cand && is_fixed_path(rhs) {
+                            self.0.has_alias_cand = true;
+                        }
+                        if !self.0.has_split_literal_assign && is_split_literal_rhs(rhs) {
+                            self.0.has_split_literal_assign = true;
+                        }
+                        if self.all_known() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    Expr::Call(callee, args) => {
+                        if !self.0.has_literal_rewrite_cand && is_literal_rewrite_call(callee, args)
+                        {
+                            self.0.has_literal_rewrite_cand = true;
+                        }
+                        if self.0.has_uninit_local
+                            && self.0.has_single_slot_array_init
+                            && !self.0.has_pod_init_slot
+                            && is_pod_init_slot_call(callee)
+                        {
+                            self.0.has_pod_init_slot = true;
+                        }
+                        if self.all_known() {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    _ => {}
+                }
+                try_walk_expr(self, expr)
+            }
+        }
+
+        let _ = Scan(&mut p).visit_stmts(body);
+        p
     }
 
-    let mut scan = Scan {
-        uninit_locals: &uninit_locals,
-        check_pod_slot,
-        has_literal_rewrite: false,
-        has_pod_slot: false,
-        has_alias_candidate: false,
-        has_split_candidate: false,
-    };
-    scan.visit_stmts(body);
-
-    SroaPresence {
-        has_uninit_local,
-        has_literal_rewrite: scan.has_literal_rewrite,
-        has_pod_slot: scan.has_pod_slot,
-        has_alias_candidate: scan.has_alias_candidate,
-        has_split_candidate: scan.has_split_candidate,
-        has_box_sink: has_empty_array_decl,
+    #[cfg(test)]
+    const fn has_any_candidate(self) -> bool {
+        self.has_literal_rewrite_cand
+            || self.has_empty_array_init
+            || (self.has_uninit_local
+                && (self.has_alias_cand
+                    || self.has_split_literal_assign
+                    || (self.has_single_slot_array_init && self.has_pod_init_slot)))
     }
 }
 
 #[cfg(test)]
 fn has_sroa_candidates(body: &[Stmt]) -> bool {
-    scan_sroa_candidates(body).any()
-}
-
-fn decl_sroa_presence(decl: &Stmt) -> SroaPresence {
-    match decl {
-        Stmt::FunctionDecl { body, .. } => scan_sroa_candidates(body),
-        other => SroaPresence {
-            has_literal_rewrite: stmt_has_literal_rewrite_candidate(other),
-            ..SroaPresence::default()
-        },
-    }
+    SroaPresence::scan_fn(&[], body).has_any_candidate()
 }
 
 fn optimize_jir_with_mode(
@@ -488,52 +456,95 @@ fn optimize_jir_with_mode(
     if mode == OptimizerMode::Off {
         return (decl, false);
     }
-    let presence = decl_sroa_presence(&decl);
-    if !presence.any() {
+
+    let presence = match &decl {
+        Stmt::FunctionDecl { params, body, .. } => SroaPresence::scan_fn(params, body),
+        other => {
+            if !stmt_has_literal_rewrite_candidate(other) {
+                return (decl, false);
+            }
+            return (rewrite_stmt_tracked(decl).0, false);
+        }
+    };
+
+    let mut may_pod = presence.has_uninit_local
+        && presence.has_single_slot_array_init
+        && presence.has_pod_init_slot;
+    let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
+    let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
+    let mut may_box_sink = sroa_mode.run_box_sink() && presence.has_empty_array_init;
+
+    if !presence.has_literal_rewrite_cand && !may_pod && !may_alias && !may_split && !may_box_sink {
         return (decl, false);
     }
 
-    let mut rewritten = if presence.has_literal_rewrite {
-        rewrite_stmt(decl)
+    let (mut rewritten, lit_changed) = if presence.has_literal_rewrite_cand {
+        rewrite_stmt_tracked(decl)
     } else {
-        decl
+        (decl, false)
     };
-    let mut try_cache = TryCatchOpaqueCache::for_decl(&rewritten);
+    if lit_changed {
+        if presence.has_uninit_local {
+            may_alias = true;
+            may_split = true;
+            if presence.has_pod_init_slot {
+                may_pod = true;
+            }
+        }
+        if sroa_mode.run_box_sink() {
+            may_box_sink = true;
+        }
+    }
+
+    let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch);
     let mut best = BestState::Initial;
+    let mut cur_in_loop: Option<u64> = None;
     let mut any_accepted = false;
     let max_split_lanes = sroa_mode.max_split_lanes(speed_priority);
-    if presence.has_round_work() {
-        let mut try_pod_slot = presence.has_pod_slot;
-        let mut try_alias =
-            presence.has_alias_candidate || presence.has_literal_rewrite || presence.has_pod_slot;
-        let mut try_split =
-            presence.has_split_candidate || presence.has_literal_rewrite || presence.has_pod_slot;
+    if may_pod || may_alias || may_split {
         let mut consecutive_rejects = 0u8;
         for _ in 0..sroa_mode.max_rounds() {
+            if !may_pod && !may_alias && !may_split {
+                break;
+            }
             let guaranteed_direct_accept = sroa_mode.accept_round_directly()
-                || (!try_pod_slot && !try_split && !matches!(best, BestState::SavedBest { .. }));
+                || (!may_pod && !may_split && !matches!(best, BestState::SavedBest { .. }));
             let mut snapshot = if guaranteed_direct_accept {
                 SnapshotSink::Skip
             } else {
                 best.snapshot_sink()
             };
-            let pod_changed = if try_pod_slot {
-                let changed = scalarize_pod_init_slots_in_place(
-                    &mut rewritten,
-                    &mut try_cache,
-                    &mut snapshot,
-                );
-                if changed {
-                    try_cache.invalidate();
-                }
-                changed
+            let pod_changed = if may_pod {
+                scalarize_pod_init_slots_in_place(&mut rewritten, &mut try_cache, &mut snapshot)
             } else {
                 false
             };
-            let alias_outcome = if try_alias || pod_changed {
-                let outcome = forward_stable_aliases_in_place(
+            if pod_changed {
+                try_cache.invalidate();
+                may_alias = true;
+                may_split = true;
+            }
+            let alias_outcome = if may_alias {
+                forward_stable_aliases_in_place(
                     &mut rewritten,
                     sroa_mode.allow_copy_components(),
+                    &mut try_cache,
+                    &mut snapshot,
+                )
+            } else {
+                AliasPassOutcome::UNCHANGED
+            };
+            let alias_changed = alias_outcome.changed;
+            if alias_changed {
+                try_cache.invalidate();
+            }
+            let split_outcome = if !may_split || alias_outcome.known_no_split {
+                SplitOutcome::UNCHANGED
+            } else {
+                let outcome = split_locals_in_place(
+                    &mut rewritten,
+                    true,
+                    max_split_lanes,
                     &mut try_cache,
                     &mut snapshot,
                 );
@@ -541,34 +552,20 @@ fn optimize_jir_with_mode(
                     try_cache.invalidate();
                 }
                 outcome
-            } else {
-                AliasPassOutcome {
-                    changed: false,
-                    used_copy_components: false,
-                    known_no_split: !try_split,
-                    precomputed_shapes: None,
-                }
             };
-            let alias_changed = alias_outcome.changed;
-            let split_changed = if alias_outcome.known_no_split || (!try_split && !pod_changed) {
-                false
-            } else {
-                let changed = split_locals_in_place(
-                    &mut rewritten,
-                    true,
-                    max_split_lanes,
-                    alias_outcome.precomputed_shapes,
-                    &mut try_cache,
-                    &mut snapshot,
-                );
-                if changed {
-                    try_cache.invalidate();
-                }
-                changed
-            };
+            let split_changed = split_outcome.changed;
             if !pod_changed && !alias_changed && !split_changed {
                 break;
             }
+            // Narrow next-round triggers based on what actually changed this round.
+            may_pod = pod_changed || (may_pod && alias_changed);
+            may_split = if split_changed {
+                split_outcome.may_split_again
+            } else {
+                pod_changed || (may_split && alias_outcome.may_retrigger)
+            };
+            may_alias = split_changed || pod_changed || alias_outcome.may_retrigger;
+
             // In inline-probe mode accept bounded single-round rewrites directly without snapshotting
             // or two full JS pretty-prints (`sroa_cost`). In cost-trial probe mode without
             // `split_locals`, `pod_init_slot` and direct alias forwarding strictly simplify/shrink.
@@ -578,10 +575,11 @@ fn optimize_jir_with_mode(
                 any_accepted = true;
                 break;
             }
+            let alias_only = !pod_changed && !split_changed;
             // Pure alias forwarding (`!pod_changed && !split_changed`) on an already-accepted AST
             // only drops single-write ident aliases or copy components that already passed analytic
             // compact-length pricing; accept directly without two full-AST `sroa_cost` scans.
-            if !pod_changed && !split_changed && !matches!(best, BestState::SavedBest { .. }) {
+            if alias_only && !matches!(best, BestState::SavedBest { .. }) {
                 any_accepted = true;
                 consecutive_rejects = 0;
                 best = match best {
@@ -592,24 +590,29 @@ fn optimize_jir_with_mode(
                     }
                     BestState::SavedBest { .. } => unreachable!("excluded above"),
                 };
-                if !alias_outcome.used_copy_components && !try_pod_slot && max_split_lanes.is_none()
-                {
-                    break;
-                }
-                try_pod_slot = false;
-                try_alias = alias_outcome.used_copy_components;
                 continue;
             }
             let (start_cost, cur_best_cost, saved_decl) = match (best, snapshot) {
                 (BestState::Initial, SnapshotSink::Captured(prev)) => {
-                    let cost = sroa_cost(&prev, target);
+                    let prev_in_loop = FreshAllocations::of(&prev).in_loop;
+                    cur_in_loop = Some(prev_in_loop);
+                    let cost = SroaCost {
+                        compact: sroa_compact_len_ref(&prev, target),
+                        in_loop: prev_in_loop,
+                    };
                     (cost, cost, prev)
                 }
                 (BestState::CurrentBest { start, best }, SnapshotSink::Captured(prev)) => {
                     (start, best, prev)
                 }
                 (BestState::CurrentBestUnpriced { start }, SnapshotSink::Captured(prev)) => {
-                    let cost = sroa_cost(&prev, target);
+                    let prev_in_loop =
+                        cur_in_loop.unwrap_or_else(|| FreshAllocations::of(&prev).in_loop);
+                    cur_in_loop = Some(prev_in_loop);
+                    let cost = SroaCost {
+                        compact: sroa_compact_len_ref(&prev, target),
+                        in_loop: prev_in_loop,
+                    };
                     (start, cost, prev)
                 }
                 (BestState::SavedBest { start, best, decl }, _) => (start, best, decl),
@@ -618,7 +621,17 @@ fn optimize_jir_with_mode(
                     break;
                 }
             };
-            let next_cost = sroa_cost(&rewritten, target);
+            // Pure alias forwarding never adds or removes allocation expressions or loops.
+            let next_in_loop = if alias_only {
+                cur_in_loop.unwrap_or_else(|| FreshAllocations::of(&rewritten).in_loop)
+            } else {
+                FreshAllocations::of(&rewritten).in_loop
+            };
+            cur_in_loop = Some(next_in_loop);
+            let next_cost = SroaCost {
+                compact: sroa_compact_len_ref(&rewritten, target),
+                in_loop: next_in_loop,
+            };
             if is_better_sroa_cost(next_cost, cur_best_cost, start_cost, speed_priority) {
                 best = BestState::CurrentBest {
                     start: start_cost,
@@ -640,20 +653,6 @@ fn optimize_jir_with_mode(
                     break;
                 }
             }
-            // If only direct single-write aliases fired (no pod_slot, no split_locals, no
-            // copy-component expansion) and `split_locals` just ran unbounded and found no
-            // splittable shapes, another round cannot expose new aliases or splits.
-            if !pod_changed
-                && !split_changed
-                && !alias_outcome.used_copy_components
-                && !try_pod_slot
-                && max_split_lanes.is_none()
-            {
-                break;
-            }
-            try_pod_slot &= pod_changed || split_changed;
-            try_alias = pod_changed || split_changed || alias_outcome.used_copy_components;
-            try_split = try_split && (pod_changed || split_changed || alias_changed);
         }
     }
     let rolled_back = matches!(best, BestState::SavedBest { .. });
@@ -661,7 +660,7 @@ fn optimize_jir_with_mode(
     if rolled_back {
         try_cache.invalidate();
     }
-    if sroa_mode.run_box_sink() && presence.has_box_sink {
+    if may_box_sink {
         sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
     }
     // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
@@ -691,19 +690,12 @@ fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget) -> u64 {
     jsast::decl_compact_len(&decl, target) as u64
 }
 
-pub(super) fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget) -> u64 {
+fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget) -> u64 {
     if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
         let raw_len = jsast::decl_compact_len(decl, target) as isize;
         return (raw_len + delta).max(0) as u64;
     }
     sroa_compact_len_owned(decl.clone(), target)
-}
-
-fn sroa_cost(decl: &Stmt, target: EcmaTarget) -> SroaCost {
-    SroaCost {
-        compact: sroa_compact_len_ref(decl, target),
-        in_loop: FreshAllocations::of(decl).in_loop,
-    }
 }
 
 #[cfg(test)]
@@ -727,9 +719,9 @@ mod fast_path_tests {
             ),
             Stmt::Return(Some(jsast::arrow(vec!["k".to_owned()], jsast::id("k")))),
         ];
-        let presence = scan_sroa_candidates(&no_cand_body);
+        let presence = SroaPresence::scan_fn(&[], &no_cand_body);
         assert!(
-            !presence.any(),
+            !presence.has_any_candidate(),
             "scalar/TypedArray/closure function without object/array local alloc or alias should exit fast: {presence:?}"
         );
 
@@ -818,8 +810,9 @@ mod fast_path_tests {
             jsast::id("consume"),
             vec![jsast::array(vec![jsast::id("a"), jsast::id("b")])],
         )))];
-        assert!(!scan_sroa_candidates(&ordinary_call).has_literal_rewrite);
-        assert!(!scan_sroa_candidates(&ordinary_call).any());
+        let ordinary_presence = SroaPresence::scan_fn(&[], &ordinary_call);
+        assert!(!ordinary_presence.has_literal_rewrite_cand);
+        assert!(!ordinary_presence.has_any_candidate());
 
         // Named array `.slice()` is NOT a literal-rewrite candidate.
         let named_slice = vec![Stmt::Return(Some(jsast::method_call(
@@ -827,7 +820,7 @@ mod fast_path_tests {
             "slice",
             vec![],
         )))];
-        assert!(!scan_sroa_candidates(&named_slice).has_literal_rewrite);
+        assert!(!SroaPresence::scan_fn(&[], &named_slice).has_literal_rewrite_cand);
 
         // Fresh array `.slice()` IS a literal-rewrite candidate.
         let fresh_slice = vec![Stmt::Return(Some(jsast::method_call(
@@ -835,7 +828,7 @@ mod fast_path_tests {
             "slice",
             vec![],
         )))];
-        assert!(scan_sroa_candidates(&fresh_slice).has_literal_rewrite);
+        assert!(SroaPresence::scan_fn(&[], &fresh_slice).has_literal_rewrite_cand);
 
         // Single-param expression-arrow IIFE on an array literal IS a literal-rewrite candidate.
         let array_iife = vec![Stmt::Return(Some(jsast::call(
@@ -845,6 +838,6 @@ mod fast_path_tests {
             ),
             vec![jsast::array(vec![jsast::id("a")])],
         )))];
-        assert!(scan_sroa_candidates(&array_iife).has_literal_rewrite);
+        assert!(SroaPresence::scan_fn(&[], &array_iife).has_literal_rewrite_cand);
     }
 }

@@ -376,31 +376,6 @@ impl TypeEscapeAudit {
         self.mark_closure_with(roots, flags, |ty| types.get(ty), interns);
     }
 
-    /// Propagates `flags` across every argument type and the result type of `body.signature`.
-    pub(crate) fn mark_signature_closure(
-        &mut self,
-        body: &Body,
-        flags: TypeEscapeFlags,
-        interns: &Interns,
-        global: &BTreeMap<TypeId, TypeDescriptor>,
-    ) {
-        let mut roots = Vec::new();
-        match body {
-            Body::Function(fn_body) => {
-                roots.extend(fn_body.signature.arguments.iter().copied());
-                roots.push(fn_body.signature.result);
-            }
-            Body::Static(static_body) => roots.push(static_body.ty),
-            Body::Vtable(vtable) => roots.push(vtable.concrete),
-        }
-        self.mark_closure_with(
-            roots,
-            flags,
-            |ty| lookup_desc(ty, &interns.types, global),
-            Some(interns),
-        );
-    }
-
     /// Core worklist closure propagator: stamps `flags` onto every [`TypeId`] reachable from
     /// `roots` under [`ChildTypeMode::Full`], skipping nodes whose `closure_done` already covers
     /// every bit of `flags`.

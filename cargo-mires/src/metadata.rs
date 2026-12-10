@@ -8,9 +8,9 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::cli::{
-    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EntryRole, MessageFormat,
-    OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
-    TargetSelection,
+    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EcmaTarget, EntryRole,
+    MessageFormat, OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime,
+    RuntimeMode, TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -65,6 +65,7 @@ pub struct ResolvedNpmConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedConfig {
     pub profile: Profile,
+    pub ecma_target: EcmaTarget,
     pub cargo_release: bool,
     pub debug_names: bool,
     pub format: OutputFormat,
@@ -103,6 +104,7 @@ pub struct MiresMetadata {
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
     pub profile: Option<Profile>,
+    pub ecma_target: Option<EcmaTarget>,
     pub out_dir: Option<String>,
     pub npm: Option<NpmMetadata>,
     pub shim_module: Option<String>,
@@ -126,6 +128,8 @@ struct RawMiresMetadata {
     dts: Option<bool>,
     source_map: Option<bool>,
     profile: Option<String>,
+    #[serde(alias = "ecma_target")]
+    ecma_target: Option<String>,
     out_dir: Option<String>,
     npm: Option<NpmMetadata>,
     shim_module: Option<String>,
@@ -494,6 +498,12 @@ impl RawMiresMetadata {
             Profile::parse,
             "dev`, `release`, `release-fast`, `release-speed`, or `release-size",
         )?;
+        let ecma_target = parse_opt_field(
+            "ecma-target",
+            self.ecma_target.as_deref(),
+            EcmaTarget::parse,
+            "2018`, `2020`, or `latest",
+        )?;
         let panic = parse_opt_field(
             "panic",
             self.panic.as_deref(),
@@ -560,6 +570,7 @@ impl RawMiresMetadata {
             dts: self.dts,
             source_map: self.source_map,
             profile,
+            ecma_target,
             out_dir: self.out_dir,
             npm: self.npm,
             shim_module: self.shim_module,
@@ -615,6 +626,10 @@ pub fn merge_config(
 
     let (profile, cargo_release) =
         ProfileSelection::resolve_with_metadata(cli.profile, meta.profile);
+    let ecma_target = cli
+        .ecma_target
+        .or(meta.ecma_target)
+        .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
     let panic_fmt = cli
         .panic_fmt
         .or(meta.panic_fmt)
@@ -640,6 +655,7 @@ pub fn merge_config(
 
     Ok(ResolvedConfig {
         profile,
+        ecma_target,
         cargo_release,
         debug_names: cli.debug_names,
         format,
@@ -1063,6 +1079,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cfg.profile, Profile::Dev);
+        assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
         assert!(!cfg.cargo_release);
         assert!(!cfg.debug_names);
         assert_eq!(cfg.format, OutputFormat::Esm);
@@ -1085,6 +1102,7 @@ mod tests {
             dts: Some(true),
             source_map: Some(false),
             profile: Some(Profile::ReleaseSize),
+            ecma_target: Some(EcmaTarget::Es2020),
             out_dir: Some("dist".to_owned()),
             npm: Some(NpmMetadata::Enabled(true)),
             shim_module: Some("./runtime/rt.mjs".to_owned()),
@@ -1117,6 +1135,7 @@ mod tests {
         assert!(cfg.dts);
         assert!(!cfg.source_map);
         assert_eq!(cfg.profile, Profile::ReleaseSize);
+        assert_eq!(cfg.ecma_target, EcmaTarget::Es2020);
         assert!(cfg.cargo_release);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/my-pkg/dist"));
         assert_eq!(cfg.npm, Some(ResolvedNpmConfig::default()));
@@ -1138,6 +1157,7 @@ mod tests {
                 profile: Profile::Dev,
                 cargo_release: false,
             }),
+            ecma_target: Some(EcmaTarget::Es2018),
             debug_names: true,
             out_dir: Some(PathBuf::from("override-out")),
             npm: Some(false),
@@ -1163,6 +1183,7 @@ mod tests {
         assert!(!cfg2.dts);
         assert!(cfg2.source_map);
         assert_eq!(cfg2.profile, Profile::Dev);
+        assert_eq!(cfg2.ecma_target, EcmaTarget::Es2018);
         assert!(!cfg2.cargo_release);
         assert!(cfg2.debug_names);
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
@@ -1218,6 +1239,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg.ecma_target, EcmaTarget::Es2020);
         assert!(cfg.cargo_release);
         assert_eq!(cfg.panic_fmt, PanicFmt::Minimal);
 
@@ -1234,6 +1256,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg_size.profile, Profile::ReleaseSize);
+        assert_eq!(cfg_size.ecma_target, EcmaTarget::Es2018);
 
         // --format script defaults dts to false
         let cli_script = BuildCliOptions {
@@ -1576,6 +1599,7 @@ mod tests {
             serde_json::json!({ "mires": { "panic": "catch" } }),
             serde_json::json!({ "mires": { "reexport": ["123bad"] } }),
             serde_json::json!({ "mires": { "panic-fmt": "compact" } }),
+            serde_json::json!({ "mires": { "ecma-target": "2021" } }),
         ] {
             assert!(
                 MiresMetadata::parse_validated(&raw).is_err(),
@@ -1626,6 +1650,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg_cli.panic_fmt, PanicFmt::Minimal);
+    }
+
+    #[test]
+    fn parses_ecma_target_metadata_kebab_and_snake_case_with_precedence() {
+        let meta_kebab = parse_mires_metadata(&serde_json::json!({
+            "mires": { "ecma-target": "2018" }
+        }))
+        .unwrap();
+        assert_eq!(meta_kebab.ecma_target, Some(EcmaTarget::Es2018));
+
+        let meta_snake = parse_mires_metadata(&serde_json::json!({
+            "mires": { "ecma_target": "es2020" }
+        }))
+        .unwrap();
+        assert_eq!(meta_snake.ecma_target, Some(EcmaTarget::Es2020));
+
+        // Profile defaults when neither CLI nor metadata sets `ecma-target`.
+        for (profile, expected) in [
+            (Profile::Dev, EcmaTarget::Latest),
+            (Profile::ReleaseFast, EcmaTarget::Es2020),
+            (Profile::ReleaseSpeed, EcmaTarget::Es2020),
+            (Profile::ReleaseSize, EcmaTarget::Es2018),
+        ] {
+            let cli = BuildCliOptions {
+                profile: Some(ProfileSelection::Explicit {
+                    profile,
+                    cargo_release: profile.is_release(),
+                }),
+                ..Default::default()
+            };
+            let cfg = merge_config(
+                &cli,
+                &MiresMetadata::default(),
+                Path::new("/ws"),
+                Path::new("/ws/target"),
+            )
+            .unwrap();
+            assert_eq!(cfg.ecma_target, expected, "{profile}");
+        }
+
+        // Metadata overrides profile default (`release-speed` default Es2020 -> Es2018).
+        let cli_release = BuildCliOptions {
+            profile: Some(ProfileSelection::Release),
+            ..Default::default()
+        };
+        let cfg_meta = merge_config(
+            &cli_release,
+            &meta_kebab,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(cfg_meta.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg_meta.ecma_target, EcmaTarget::Es2018);
+
+        // CLI overrides metadata (`meta=2018`, `cli=latest` -> `Latest`).
+        let cli_override = BuildCliOptions {
+            profile: Some(ProfileSelection::Release),
+            ecma_target: Some(EcmaTarget::Latest),
+            ..Default::default()
+        };
+        let cfg_cli = merge_config(
+            &cli_override,
+            &meta_kebab,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(cfg_cli.ecma_target, EcmaTarget::Latest);
     }
 
     #[test]

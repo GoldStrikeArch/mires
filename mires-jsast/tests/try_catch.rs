@@ -152,7 +152,7 @@ console.log(checks);
     for mode in [OptimizerMode::Off, OptimizerMode::On] {
         for rename in [false, true] {
             for style in [Style::Readable, Style::Compact] {
-                for target in [EcmaTarget::Es2018, EcmaTarget::Latest] {
+                for target in [EcmaTarget::Es2018, EcmaTarget::Es2020, EcmaTarget::Latest] {
                     let original = fixture();
                     let declarations: Vec<_> = original
                         .iter()

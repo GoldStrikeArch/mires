@@ -12,129 +12,140 @@ use super::spill_name_of;
 
 impl<'a> JsCx<'a> {
     pub(super) fn try_sentinel_or_virtual_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        if let Some(call_shape) = self.flat_virtual_call_shape(op) {
+            return match call_shape {
+                super::super::FlatVirtualCallShape::Sentinel(shape) => {
+                    self.sentinel_call_stmts(op, shape).map(Some)
+                }
+                super::super::FlatVirtualCallShape::NicheProduct(shape) => {
+                    self.niche_product_call_stmts(op, shape).map(Some)
+                }
+            };
+        }
         if let OpKind::Drop {
             root: Root::Value(v),
             path,
             glue: rcgjs_object::jir::semantic::DropGlue::None,
         } = &op.kind
         {
-            if path.is_empty()
-                && matches!(
-                    self.special_value(*v),
+            if path.is_empty() {
+                self.ensure_virtual_carriers();
+                if matches!(
+                    self.state.special_value(*v),
                     Some(
                         super::super::SpecialValueRepr::VirtualSentinel(_)
                             | super::super::SpecialValueRepr::VirtualNicheProduct(_)
                     )
-                )
-            {
-                return Ok(Some(Vec::new()));
+                ) {
+                    return Ok(Some(Vec::new()));
+                }
             }
+            return Ok(None);
         }
-        if let Some(shape) = self.sentinel_call_shape(op) {
-            return self.sentinel_call_stmts(op, shape).map(Some);
+        let Some(result) = op.result else {
+            return Ok(None);
+        };
+        self.ensure_virtual_carriers();
+        if !self.state.has_special_values() {
+            return Ok(None);
         }
-        if let Some(shape) = self.niche_product_call_shape(op) {
-            return self.niche_product_call_stmts(op, &shape).map(Some);
-        }
-        if let Some(result) = op.result {
-            match self.special_value(result).cloned() {
-                Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => match vs.rep {
-                    super::super::VirtualSentinelRep::InlineAlias(_)
-                    | super::super::VirtualSentinelRep::InlineConstruct => {
-                        return Ok(Some(Vec::new()))
+        match self.state.special_value(result) {
+            Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => match &vs.rep {
+                super::super::VirtualSentinelRep::InlineAlias(_)
+                | super::super::VirtualSentinelRep::InlineConstruct => return Ok(Some(Vec::new())),
+                super::super::VirtualSentinelRep::Slot { val_var, err_var } => match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) => {
+                        let val_var = val_var.clone();
+                        let err_var = err_var.clone();
+                        return self
+                            .emit_assign_virtual_sentinel(&val_var, err_var.as_deref(), *src)
+                            .map(Some);
                     }
-                    super::super::VirtualSentinelRep::Slot { val_var, err_var } => match &op.kind {
-                        OpKind::Move(src) | OpKind::Copy(src) => {
-                            return self
-                                .emit_assign_virtual_sentinel(&val_var, err_var.as_deref(), *src)
-                                .map(Some);
-                        }
-                        OpKind::Aggregate { .. }
-                        | OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant {
-                            ..
-                        }) => {
-                            return self
-                                .emit_construct_virtual_sentinel(
-                                    &val_var,
-                                    err_var.as_deref(),
-                                    vs.shape,
-                                    op,
-                                )
-                                .map(Some);
-                        }
-                        _ => {}
-                    },
-                },
-                Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => match vnp.rep {
-                    super::super::VirtualNicheProductRep::InlineAlias(_)
-                    | super::super::VirtualNicheProductRep::InlineConstruct => {
-                        return Ok(Some(Vec::new()));
+                    OpKind::Aggregate { .. }
+                    | OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant { .. }) => {
+                        let val_var = val_var.clone();
+                        let err_var = err_var.clone();
+                        let shape = vs.shape;
+                        return self
+                            .emit_construct_virtual_sentinel(
+                                &val_var,
+                                err_var.as_deref(),
+                                shape,
+                                op,
+                            )
+                            .map(Some);
                     }
-                    super::super::VirtualNicheProductRep::Slot { lane_vars } => match &op.kind {
-                        OpKind::Move(src) | OpKind::Copy(src) => {
-                            return self
-                                .emit_assign_virtual_niche_product(&lane_vars, *src)
-                                .map(Some);
-                        }
-                        OpKind::Aggregate { .. }
-                        | OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant {
-                            ..
-                        }) => {
-                            return self
-                                .emit_construct_virtual_niche_product(&lane_vars, &vnp.shape, op)
-                                .map(Some);
-                        }
-                        _ => {}
-                    },
+                    _ => {}
                 },
-                Some(super::super::SpecialValueRepr::VirtualNichePayload) => {
-                    if let OpKind::Field { base, .. } = &op.kind {
-                        let resolved = self.resolve_virtual_niche_product(*base);
-                        if let Some(vnp) = self.virtual_niche_product(resolved) {
-                            if let super::super::VirtualNicheProductRep::Slot { lane_vars } =
-                                vnp.rep
-                            {
-                                let primary = self
-                                    .name_of(result)
-                                    .ok_or_else(|| {
-                                        decline(
-                                            OpClass::Place,
-                                            "virtual niche payload unwrap has no local name",
-                                        )
-                                    })?
-                                    .to_owned();
-                                let mut dst_lanes = Vec::with_capacity(lane_vars.len());
-                                dst_lanes.push(primary);
-                                for _ in 1..lane_vars.len() {
-                                    dst_lanes.push(self.alloc_temp());
-                                }
-                                let mut stmts = Vec::with_capacity(lane_vars.len());
-                                for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
-                                    stmts.push(jsast::assign_stmt(
-                                        jsast::AssignTarget::ident(dst.clone()),
-                                        jsast::id(src.clone()),
-                                    ));
-                                }
-                                let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
-                                let Some(virt_expr) = value::niche_payload_value(
-                                    self.table,
-                                    self.interns,
-                                    &vnp.shape.payload,
-                                    lane_exprs,
-                                ) else {
-                                    return Err(decline(
+            },
+            Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => match &vnp.rep {
+                super::super::VirtualNicheProductRep::InlineAlias(_)
+                | super::super::VirtualNicheProductRep::InlineConstruct => {
+                    return Ok(Some(Vec::new()));
+                }
+                super::super::VirtualNicheProductRep::Slot { lane_vars } => match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) => {
+                        let lane_vars = lane_vars.clone();
+                        return self
+                            .emit_assign_virtual_niche_product(&lane_vars, *src)
+                            .map(Some);
+                    }
+                    OpKind::Aggregate { .. }
+                    | OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant { .. }) => {
+                        let lane_vars = lane_vars.clone();
+                        let shape = vnp.shape.clone();
+                        return self
+                            .emit_construct_virtual_niche_product(&lane_vars, &shape, op)
+                            .map(Some);
+                    }
+                    _ => {}
+                },
+            },
+            Some(super::super::SpecialValueRepr::VirtualNichePayload) => {
+                if let OpKind::Field { base, .. } = &op.kind {
+                    let resolved = self.resolve_virtual_niche_product(*base);
+                    if let Some(vnp) = self.virtual_niche_product(resolved) {
+                        if let super::super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep {
+                            let primary = self
+                                .name_of(result)
+                                .ok_or_else(|| {
+                                    decline(
                                         OpClass::Place,
-                                        "virtual niche payload rebuild failed",
-                                    ));
-                                };
-                                self.bind_tagged_expr(result, virt_expr);
-                                return Ok(Some(stmts));
+                                        "virtual niche payload unwrap has no local name",
+                                    )
+                                })?
+                                .to_owned();
+                            let mut dst_lanes = Vec::with_capacity(lane_vars.len());
+                            dst_lanes.push(primary);
+                            for _ in 1..lane_vars.len() {
+                                dst_lanes.push(self.alloc_temp());
                             }
+                            let mut stmts = Vec::with_capacity(lane_vars.len());
+                            for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
+                                stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(dst.clone()),
+                                    jsast::id(src.clone()),
+                                ));
+                            }
+                            let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
+                            let Some(virt_expr) = value::niche_payload_value(
+                                self.table,
+                                self.interns,
+                                &vnp.shape.payload,
+                                lane_exprs,
+                            ) else {
+                                return Err(decline(
+                                    OpClass::Place,
+                                    "virtual niche payload rebuild failed",
+                                ));
+                            };
+                            self.bind_tagged_expr(result, virt_expr);
+                            return Ok(Some(stmts));
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
         // A tagged result is a virtual canonical object backed by captured scalar locals. Its
         // admission proof permits only field/discriminant reads and Move/Copy aliases leading to
@@ -142,12 +153,14 @@ impl<'a> JsCx<'a> {
         // `Object.assign` with no observable copy semantics. Propagate the virtual description
         // instead; a true escape was refused by the ABI planner and never reaches this path.
         if let (Some(result), OpKind::Move(source) | OpKind::Copy(source)) = (op.result, &op.kind) {
-            match self.state.special_values.get(source).cloned() {
+            match self.state.special_value(*source) {
                 Some(super::super::SpecialValueRepr::TaggedExpr(value)) => {
+                    let value = value.clone();
                     self.bind_tagged_expr(result, value);
                     return Ok(Some(Vec::new()));
                 }
                 Some(super::super::SpecialValueRepr::I64Overflow { lo, hi, ovf }) => {
+                    let (lo, hi, ovf) = (lo.clone(), hi.clone(), ovf.clone());
                     self.state.bind_i64_overflow(result, lo, hi, ovf);
                     return Ok(Some(Vec::new()));
                 }

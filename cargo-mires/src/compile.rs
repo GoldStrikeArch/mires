@@ -13,8 +13,8 @@ use mires_config::{CompileJsonOutput, IPC_JSON_SCHEMA};
 
 use crate::build;
 use crate::cli::{
-    CfgSpec, CompileCliOptions, Edition, ExternArg, MessageFormat, OutputFormat, PanicFmt,
-    PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
+    CfgSpec, CompileCliOptions, EcmaTarget, Edition, ExternArg, MessageFormat, OutputFormat,
+    PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
@@ -30,6 +30,7 @@ pub struct ResolvedCompileConfig {
     pub out_dir: PathBuf,
     pub crate_name: String,
     pub profile: Profile,
+    pub ecma_target: EcmaTarget,
     pub format: OutputFormat,
     pub runtime: ResolvedRuntime,
     pub dts: bool,
@@ -208,6 +209,9 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
 /// Resolve defaults and output paths from raw `CompileCliOptions`.
 pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompileConfig> {
     let profile = ProfileSelection::resolve_with_default(opts.profile, Profile::Dev);
+    let ecma_target = opts
+        .ecma_target
+        .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
     let format = opts.format.unwrap_or(OutputFormat::Esm);
     let runtime = ResolvedRuntime::resolve(
         opts.runtime.unwrap_or(RuntimeMode::Inline),
@@ -257,6 +261,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         out_dir,
         crate_name,
         profile,
+        ecma_target,
         format,
         runtime,
         dts,
@@ -346,6 +351,7 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         toolchain.dylib_sha256
     ));
     args.push(format!("-Cllvm-args=js-profile={}", cfg.profile.as_str()));
+    args.push(format!("-Cllvm-args={}", cfg.ecma_target.backend_arg()));
     args.push(format!("-Cllvm-args=js-modules={}", cfg.format.as_str()));
     args.push(format!(
         "-Cllvm-args=js-runtime={}",
@@ -440,6 +446,7 @@ mod tests {
         assert_eq!(cfg.out_dir, PathBuf::from("."));
         assert_eq!(cfg.crate_name, "hello_world");
         assert_eq!(cfg.profile, Profile::Dev);
+        assert_eq!(cfg.ecma_target, EcmaTarget::Latest);
         assert_eq!(cfg.format, OutputFormat::Esm);
         assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert!(cfg.dts);
@@ -459,6 +466,7 @@ mod tests {
         assert_eq!(script_cfg.out, PathBuf::from("01_counter.js"));
         assert_eq!(script_cfg.crate_name, "_01_counter");
         assert_eq!(script_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(script_cfg.ecma_target, EcmaTarget::Es2020);
         assert_eq!(script_cfg.panic, PanicMode::Abort);
         assert_eq!(script_cfg.panic_fmt, PanicFmt::Minimal);
         assert!(!script_cfg.dts);
@@ -472,11 +480,13 @@ mod tests {
         let override_opts = CompileCliOptions {
             input: PathBuf::from("02_full.rs"),
             profile: Some(ProfileSelection::Release),
+            ecma_target: Some(EcmaTarget::Es2018),
             panic_fmt: Some(PanicFmt::Full),
             ..Default::default()
         };
         let override_cfg = resolve_compile_config(&override_opts).unwrap();
         assert_eq!(override_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(override_cfg.ecma_target, EcmaTarget::Es2018);
         assert_eq!(override_cfg.panic_fmt, PanicFmt::Full);
     }
 
@@ -527,6 +537,7 @@ mod tests {
             .any(|w| w == ["--extern", "view_abi=deps/libview_abi.rlib"]));
         assert!(dev_args.windows(2).any(|w| w == ["-L", "dependency=deps"]));
         assert!(dev_args.contains(&"-Cllvm-args=js-profile=dev".to_owned()));
+        assert!(dev_args.contains(&"-Cllvm-args=js-ecma-target=latest".to_owned()));
         assert!(dev_args.contains(&"-Cllvm-args=js-modules=esm".to_owned()));
         assert!(dev_args.contains(&"-Cllvm-args=js-runtime=inline".to_owned()));
         assert!(dev_args.contains(&"-Cllvm-args=js-dts=on".to_owned()));
@@ -564,6 +575,7 @@ mod tests {
         assert!(rel_args.contains(&"-Cdebug-assertions=off".to_owned()));
         assert!(rel_args.contains(&"-Copt-level=3".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-profile=release-size".to_owned()));
+        assert!(rel_args.contains(&"-Cllvm-args=js-ecma-target=2018".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-runtime=external".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-shim-module=./runtime.mjs".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-dts=off".to_owned()));

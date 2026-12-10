@@ -11,7 +11,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
 use super::super::witness::LocalVecRoot;
-use super::{width_max, Analysis, Bound, LocalBoundedVecFact, LocalElemBound, Rel, Site};
+use super::{width_max, Analysis, Bound, LocalBoundedVecFact, LocalElemBound, Rel};
 
 /// How a candidate local `Vec` root was initialized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,22 +197,8 @@ impl LocalVecProveCx<'_> {
                 }
             }
         }
-        let active_facts: Vec<usize> = self.analysis.entry_facts[block]
-            .iter()
-            .copied()
-            .chain(self.analysis.facts.iter().enumerate().filter_map(|(i, f)| {
-                matches!(f.site, Site::Assert { block: fb, index: fi, .. } if fb == block && fi < op_idx)
-                    .then_some(i)
-            }))
-            .collect();
-        let active_ne: Vec<usize> = self.analysis.entry_ne_facts[block]
-            .iter()
-            .copied()
-            .chain(self.analysis.ne_facts.iter().enumerate().filter_map(|(i, f)| {
-                matches!(f.site, Site::Assert { block: fb, index: fi, .. } if fb == block && fi < op_idx)
-                    .then_some(i)
-            }))
-            .collect();
+        let no_deleted = BTreeSet::new();
+        let (active_facts, active_ne) = self.analysis.active_facts_at(block, op_idx, &no_deleted);
 
         // Constant check:
         if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
@@ -328,8 +314,23 @@ impl Analysis {
     /// `Vec<u32|usize|u16|u8, Global>` roots — BOTH `CellId`s and PEA-unboxed SSA `ValueId`s
     /// (e.g. `earcut::refine::{ht_sl, he_sl, stack_sl}`, `fflate::h_tree::{node_left, node_right}`,
     /// `d3-hierarchy::circles::siblings::{next, prev}`, `minisearch::order`).
-    pub(super) fn compute_local_bounded_vecs(&mut self, func: &Func, table: &TypeTable) {
+    pub(super) fn compute_local_bounded_vecs(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        has_vec: bool,
+    ) {
+        if !has_vec {
+            return;
+        }
         let mut tracker = self.discover_roots(func, table);
+        if !tracker
+            .roots
+            .values()
+            .any(|s| matches!(s, VecRootState::Tracked { .. }))
+        {
+            return;
+        }
         self.collect_writes_and_escapes(func, &mut tracker);
         self.prove_element_bounds(func, table, &tracker);
     }

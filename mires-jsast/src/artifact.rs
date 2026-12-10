@@ -655,7 +655,7 @@ fn validate_manifest_ref(manifest: &ArtifactManifest) -> io::Result<()> {
         ));
     }
     if manifest.semantic_policy != "faithful"
-        || !matches!(manifest.syntax_ceiling.as_str(), "2018" | "latest")
+        || !matches!(manifest.syntax_ceiling.as_str(), "2018" | "2020" | "latest")
     {
         return Err(invalid(
             "unsupported artifact semantic policy or syntax ceiling".to_owned(),
@@ -947,6 +947,19 @@ mod tests {
         )
         .expect("tamper app.mjs");
         assert!(VerifiedManifest::read_and_verify(&manifest_file, &dir).is_err());
+
+        // Syntax ceiling accepts 2018, 2020, and latest, and rejects unsupported values.
+        for ceiling in ["2018", "2020", "latest"] {
+            let mut m = valid_manifest(js);
+            m.syntax_ceiling = ceiling.to_owned();
+            assert!(
+                ValidatedManifest::validate(m).is_ok(),
+                "expected `{ceiling}` to validate"
+            );
+        }
+        let mut bad_ceiling = valid_manifest(js);
+        bad_ceiling.syntax_ceiling = "2021".to_owned();
+        assert!(ValidatedManifest::validate(bad_ceiling).is_err());
 
         // Malformed manifest path must be rejected at validation.
         let mut bad = valid_manifest(js);

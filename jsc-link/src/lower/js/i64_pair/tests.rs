@@ -4214,17 +4214,17 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
         let structured = structure::structure(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
-        let mut cx = JsCx::new(func, &plan, &interns.types, interns, &opts, &summary, None);
-        cx.env.i64_analysis = analyze_i64_function_with_flat(
+        let mut cx = JsCx::with_plans(
             func,
             &plan,
             &interns.types,
             interns,
-            &cx.env.defs,
-            &cx.env.carried_pairs,
-            None,
-            None,
-            Some(flat_plan),
+            &opts,
+            &summary,
+            crate::lower::js::ProgramPlans {
+                flat_i64_array: Some(flat_plan),
+                ..crate::lower::js::ProgramPlans::default()
+            },
         );
         for &v in &plan.physical_slots {
             if cx.pair_arrays().is_skipped_decl(v) {

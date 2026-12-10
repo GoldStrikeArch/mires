@@ -20,6 +20,9 @@ use std::sync::OnceLock;
 
 use mires_jir_ssa::repr::{CellId, Func, RBlockId, ValueId};
 use rcgjs_object::jir::decline::Decline;
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::DefinitionId;
+use rcgjs_object::jir::types::{TypeId, TypeTable};
 
 use crate::item::{JsName, LinkItem};
 use crate::plan::native_types::NativeBody;
@@ -221,13 +224,13 @@ impl ScalarOrigin {
 
 /// Byte-view hazards discovered in one function (or accumulated across the program).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct ByteViewHazard {
-    pub(super) raw_byte_derefs: bool,
-    pub(super) scalar_byte_views: bool,
+pub(crate) struct ByteViewHazard {
+    pub(crate) raw_byte_derefs: bool,
+    pub(crate) scalar_byte_views: bool,
 }
 
 impl ByteViewHazard {
-    pub(super) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         self.raw_byte_derefs |= other.raw_byte_derefs;
         self.scalar_byte_views |= other.scalar_byte_views;
     }
@@ -239,7 +242,7 @@ impl ByteViewHazard {
         }
     }
 
-    pub(super) fn into_plan(self) -> ByteViewPlan {
+    pub(crate) fn into_plan(self) -> ByteViewPlan {
         if self.raw_byte_derefs {
             ByteViewPlan::RawByteDerefs
         } else if self.scalar_byte_views {
@@ -248,6 +251,41 @@ impl ByteViewHazard {
             ByteViewPlan::ProxyFreeElideScalar
         }
     }
+}
+
+/// Computes the [`ByteViewHazard`] flags for a single function during per-partition scanning
+/// without requiring sibling partitions' bodies to be decoded.
+pub(crate) fn analyze_func_for_partition(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
+    std_crate_ids: &BTreeSet<u64>,
+    pod_flat: Option<&PodFlatPlan>,
+) -> ByteViewHazard {
+    analyze_func_with_pod_flat(item, func, interns, items, std_crate_ids, pod_flat, false)
+}
+
+/// Collects every `(concrete, principal)` vtable query key reachable from a
+/// `CastKind::PointerCoercion` unsizing `src_ty -> dst_ty` using only `ty_table`.
+pub(crate) fn collect_unsize_vtable_keys(
+    ty_table: &TypeTable,
+    src_ty: TypeId,
+    dst_ty: TypeId,
+    out: &mut BTreeSet<(TypeId, Option<DefinitionId>)>,
+) {
+    let mut ignored = BTreeSet::new();
+    collect_unsize_vtables_with(
+        ty_table,
+        src_ty,
+        dst_ty,
+        &mut |concrete, principal| {
+            out.insert((concrete, principal));
+            None
+        },
+        &mut ignored,
+        0,
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

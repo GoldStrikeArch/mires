@@ -13,8 +13,8 @@ use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, Visit};
 
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmts, collect_written_idents_stmts_with,
-    stmts_definitely_diverge, WriteScanMode,
+    collect_written_idents_expr, collect_written_idents_stmts_with, stmts_definitely_diverge,
+    WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
     collect_any_prop_name_writes_stmts, stmts_have_loop, stmts_have_mutating_nested_fn,
@@ -520,21 +520,21 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 hoist_props_in_block(body, cx, &mut b_st);
             }
             let mut written = HashSet::new();
-            collect_written_idents_stmts(body, &mut written);
+            collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
             state.invalidate_effects(written, std::iter::empty(), true);
             if stmts_have_loop(handler) {
                 let mut h_st = state.clone();
                 hoist_props_in_block(handler, cx, &mut h_st);
             }
             let mut h_written = HashSet::new();
-            collect_written_idents_stmts(handler, &mut h_written);
+            collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
             state.invalidate_effects(h_written, std::iter::empty(), true);
         }
         Stmt::Labeled(_, inner) => match inner.as_mut() {
             Stmt::Block(b) => {
                 let mut written = HashSet::new();
                 let mut prop_w = HashSet::new();
-                collect_written_idents_stmts(b, &mut written);
+                collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
                 collect_any_prop_name_writes_stmts(b, &mut prop_w);
                 let has_call =
                     stmts_have_mutating_call(b, cx.local_names, cx.readonly_callees, false);

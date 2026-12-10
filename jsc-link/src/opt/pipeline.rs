@@ -735,6 +735,7 @@ fn run<T: PipelineTarget>(
     // exposes its inner one to the next round (a `Some((a, b))` merge takes two). The trailing
     // `dce` of the last round is the cleanup the escape analysis counts on: its optimistic
     // per-field parameters are deleted wherever nothing varies.
+    let mut promote_clean = false;
     let mut dce_clean = false;
     let mut pea_clean = false;
     for round_idx in 0..cx.mode.max_pea_rounds() {
@@ -742,9 +743,10 @@ fn run<T: PipelineTarget>(
         let skip_initial_preclean =
             round_idx == 0 && cx.mode.skips_initial_preclean() && stats.host_args.would_lower == 0;
         if skip_initial_preclean {
+            promote_clean = true;
             dce_clean = true;
         }
-        if runs_pea && target.has_cells() && !skip_initial_preclean {
+        if runs_pea && target.has_cells() && !skip_initial_preclean && !promote_clean {
             let (next, promoted) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
                 let changed = crate::profile::time("opt.promote_cell", || {
                     super::partial_escape::promote_cell_borrows(func, table)
@@ -759,17 +761,27 @@ fn run<T: PipelineTarget>(
             if promoted {
                 stats.sroa_changed = true;
                 round = true;
+                promote_clean = false;
                 dce_clean = false;
+                pea_clean = false;
+            } else {
+                promote_clean = true;
             }
         }
-        if runs_dce && !skip_initial_preclean {
+        if runs_dce && !skip_initial_preclean && !dce_clean {
             let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
             target = next;
             stats.ast_dce_changed |= changed;
-            round |= changed;
-            dce_clean = !changed;
+            if changed {
+                round = true;
+                promote_clean = false;
+                dce_clean = false;
+                pea_clean = false;
+            } else {
+                dce_clean = true;
+            }
         }
-        if runs_pea {
+        if runs_pea && !pea_clean {
             let (next, (pea, changed)) =
                 target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
                     let pea = crate::profile::time("opt.pea", || {
@@ -800,11 +812,14 @@ fn run<T: PipelineTarget>(
             if changed {
                 stats.sroa_changed = true;
                 round = true;
+                promote_clean = false;
                 dce_clean = false;
+                pea_clean = false;
+            } else {
+                pea_clean = true;
             }
         }
         if !round {
-            pea_clean = true;
             break;
         }
     }
@@ -814,6 +829,7 @@ fn run<T: PipelineTarget>(
         stats.ast_dce_changed |= changed;
         if changed {
             pea_clean = false;
+            promote_clean = false;
         }
     }
 
@@ -822,6 +838,7 @@ fn run<T: PipelineTarget>(
         target = next;
         if lowered {
             pea_clean = false;
+            promote_clean = false;
         }
     }
 
@@ -838,6 +855,7 @@ fn run<T: PipelineTarget>(
         target = next;
         if forwarded > 0 {
             pea_clean = false;
+            promote_clean = false;
             let (next, dce_changed) =
                 run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
             target = next;
@@ -870,6 +888,7 @@ fn run<T: PipelineTarget>(
         target = epoch.finish_and_check(cx, stats)?;
         if gvn_changed {
             pea_clean = false;
+            promote_clean = false;
             stats.ast_dce_changed = true;
             let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
             target = next;
@@ -899,6 +918,7 @@ fn run<T: PipelineTarget>(
         target = epoch.finish_and_check(cx, stats)?;
         if range.changed() {
             pea_clean = false;
+            promote_clean = false;
             stats.asserts_removed += range.asserts_removed;
             stats.range_comparisons_folded += range.comparisons_folded;
         }
@@ -911,12 +931,21 @@ fn run<T: PipelineTarget>(
         target = next;
         if changed {
             pea_clean = false;
+            promote_clean = false;
             stats.ast_dce_changed = true;
         }
     }
-    if runs_pea && !pea_clean && target.has_cells() {
-        target =
-            run_post_cell_cleanup(target, cx, runs_dce, &dce_options, stats, &mut any_changed)?;
+    if runs_pea && (!pea_clean || !promote_clean) && target.has_cells() {
+        target = run_post_cell_cleanup(
+            target,
+            cx,
+            runs_dce,
+            &dce_options,
+            promote_clean,
+            pea_clean,
+            stats,
+            &mut any_changed,
+        )?;
     }
     if runs_pea && cx.mode.sinks_pure_ops() {
         let (next, sunk) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
@@ -940,43 +969,60 @@ fn run<T: PipelineTarget>(
 
 /// Runs trailing cell-borrow promotion, cleanup DCE (if promoted), and cell unboxing when late
 /// passes exposed newly unboxed or promotable cells.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-cell cleanup threads pipeline context, cleanliness flags, and stats"
+)]
 fn run_post_cell_cleanup<T: PipelineTarget>(
     mut target: T,
     cx: &PipelineCx<'_>,
     runs_dce: bool,
     dce_options: &dce::Options<'_>,
+    promote_clean: bool,
+    mut pea_clean: bool,
     stats: &mut OptStats,
     any_changed: &mut bool,
 ) -> Result<T, Decline> {
     let table = cx.table;
-    let (next, promoted) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
-        if super::partial_escape::promote_cell_borrows(func, table) {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
-        }
-    })?;
-    target = next;
-    if promoted {
-        stats.sroa_changed = true;
-        if runs_dce {
-            let (next, changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
-            target = next;
+    if !promote_clean {
+        let (next, promoted) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+            let changed = crate::profile::time("opt.promote_cell", || {
+                super::partial_escape::promote_cell_borrows(func, table)
+            });
             if changed {
-                stats.ast_dce_changed = true;
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        target = next;
+        if promoted {
+            stats.sroa_changed = true;
+            pea_clean = false;
+            if runs_dce {
+                let (next, changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+                target = next;
+                if changed {
+                    stats.ast_dce_changed = true;
+                }
             }
         }
     }
-    let (next, unboxed) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
-        if super::partial_escape::unbox_cells(func, table) {
-            PassResult::Changed(true)
-        } else {
-            PassResult::Unchanged(false)
+    if !pea_clean {
+        let (next, unboxed) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+            let changed = crate::profile::time("opt.unbox_cells", || {
+                super::partial_escape::unbox_cells(func, table)
+            });
+            if changed {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        target = next;
+        if unboxed {
+            stats.sroa_changed = true;
         }
-    })?;
-    target = next;
-    if unboxed {
-        stats.sroa_changed = true;
     }
     Ok(target)
 }
@@ -1696,5 +1742,143 @@ mod tests {
         assert!(full_stats.pea.aux_changed);
         assert!(!has_add(&full_out.blocks[entry]));
         assert!(has_add(&full_out.blocks[cold]));
+    }
+
+    #[test]
+    fn pipeline_skips_redundant_pea_when_dce_changed_before_clean_pea() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{FuncBuilder, OpKind, PreAbi, RTerm};
+        use crate::jir::semantic::{
+            AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        };
+        use crate::jir::types::{
+            FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
+        };
+        use crate::jir::OriginId;
+
+        const U32: TypeId = TypeId(1);
+        const PAIR: TypeId = TypeId(2);
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        let width = rcgjs_object::jir::types::IntWidth::W32;
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, U32]),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: PAIR,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![
+                    FieldDescriptor {
+                        ty: U32,
+                        offset: 0,
+                        key: rcgjs_object::jir::types::FieldKey::Index(0),
+                    },
+                    FieldDescriptor {
+                        ty: U32,
+                        offset: 4,
+                        key: rcgjs_object::jir::types::FieldKey::Index(1),
+                    },
+                ],
+            },
+        });
+        let interns = Interns {
+            types: table.clone(),
+            ..Interns::default()
+        };
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+
+        // Dead constant triggers round-0 DCE; escaping tuple `(x, x)` passed to `Throw` gives
+        // PEA 1 candidate object that escapes (`changed = false`). Round 1 must not re-run PEA
+        // on the unchanged IR (which would double-count `stats.pea.objects` / `escaped`).
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 4,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let _dead = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            U32,
+            O,
+        );
+        let pair = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, x],
+            },
+            PAIR,
+            O,
+        );
+        b.terminate(entry, RTerm::Throw(Some(pair)));
+        let func = b
+            .finish()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
+
+        let mut stats = OptStats::default();
+        let _out = optimize_verified_with_facts_and_effects(
+            func, &table, &interns, &opts, None, None, &mut stats,
+        )
+        .expect("optimize ok");
+        assert!(stats.ast_dce_changed);
+        assert!(!stats.sroa_changed);
+        assert_eq!(stats.pea.objects, 1);
+        assert_eq!(stats.pea.escaped, 1);
+        assert_eq!(stats.pea.scalarized, 0);
     }
 }

@@ -13,18 +13,26 @@
 //! - `jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>`
 //!   extracts a minimal (or full) canonical runtime shim from an artifact manifest.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
+
+const ONESHOT_EXIT_ENV: &str = "JSC_LINK_ONESHOT_EXIT";
+
+fn flush_stdio() {
+    drop(std::io::stdout().flush());
+    drop(std::io::stderr().flush());
+}
 
 const USAGE: &str = "\
 usage:
   jsc-link --daemon --socket <path>
   jsc-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
-[--chunk <name:entry>]... [--profile dev|release|release-speed|release-size] \
-[--opt on|off] [--minify on|locals|off] [--modules esm|script] \
+[--chunk <name:entry>]... [--profile dev|release|release-fast|release-speed|release-size] \
+[--opt on|off] [--minify on|locals|off] [--ecma-target 2018|2020|latest] [--modules esm|script] \
 [--runtime inline|external|none] [--shim-module <spec>] [--dts] [--source-map] \
 [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --print-manifest <path>
@@ -136,6 +144,8 @@ fn run_daemon_mode(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Daemon processes stay resident across many links and must always free whole-program state.
+    std::env::remove_var(ONESHOT_EXIT_ENV);
     jsc_link::daemon::run_daemon_server(&socket_path)
 }
 
@@ -173,11 +183,17 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
 
+    // One-shot CLI invocation (no worker threads spawned yet): let the OS reclaim whole-program
+    // linker arenas on clean exit after all outputs, diagnostics, and cost profiles are written.
+    std::env::set_var(ONESHOT_EXIT_ENV, "1");
+
     if let Some(crate_name) = parsed.test_main {
         let mut plan = jsc_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
         plan.assert_zero_witness_failures = parsed.assert_zero_witness_failures;
         let result = jsc_link::link_plan(&plan);
+        flush_stdio();
         return if result.is_ok() {
+            std::mem::forget(plan);
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -186,9 +202,13 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
 
     let _strict_guard =
         jsc_link::StrictZeroFailuresGuard::scoped(parsed.assert_zero_witness_failures);
-    match jsc_link::run(&manifest) {
-        0 => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
+    let errors = jsc_link::run(&manifest);
+    flush_stdio();
+    if errors == 0 {
+        std::mem::forget(manifest);
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -208,8 +228,11 @@ fn run_direct_link(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    std::env::set_var(ONESHOT_EXIT_ENV, "1");
     let result = jsc_link::link_plan(&plan);
+    flush_stdio();
     if result.is_ok() {
+        std::mem::forget(plan);
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

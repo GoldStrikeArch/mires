@@ -1041,6 +1041,7 @@ impl OpKind {
     }
 
     /// The value this op moves out of, if it is a `Move`.
+    #[inline]
     pub fn moved(&self) -> Option<ValueId> {
         match self {
             Self::Move(v) => Some(*v),
@@ -1049,19 +1050,8 @@ impl OpKind {
     }
 
     /// Invokes `f` with every [`ValueId`] operand read by this op, in operand order.
+    #[inline]
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
-        let path_uses = |path: &[Proj], f: &mut dyn FnMut(ValueId)| {
-            for proj in path {
-                if let Proj::Index(v) = proj {
-                    f(*v);
-                }
-            }
-        };
-        let root_uses = |root: &Root, f: &mut dyn FnMut(ValueId)| {
-            if let Root::Value(v) = root {
-                f(*v);
-            }
-        };
         match self {
             Self::Const(_)
             | Self::CellAlloc(_)
@@ -1087,8 +1077,14 @@ impl OpKind {
             Self::BorrowView { root, path, .. }
             | Self::RawView { root, path, .. }
             | Self::Drop { root, path, .. } => {
-                root_uses(root, &mut f);
-                path_uses(path, &mut f);
+                if let Root::Value(v) = root {
+                    f(*v);
+                }
+                for proj in path {
+                    if let Proj::Index(v) = proj {
+                        f(*v);
+                    }
+                }
             }
             Self::SliceView { ptr, len } => {
                 f(*ptr);

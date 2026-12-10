@@ -1,10 +1,9 @@
 //! Loop-invariant field-property and slice-property candidate analysis and hoisting.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::ControlFlow;
 
 use jsc_runtime::rt_helper::ShimHelper;
-use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, TryVisit, Visit};
+use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, Visit};
 
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
@@ -13,8 +12,7 @@ use crate::lower::js::ast_util::{
     WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
-    collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts,
-    extract_iter0_then_body_mut, is_pure_char_callee, loop_guaranteed_iter0_body, stmts_have_loop,
+    extract_iter0_then_body_mut, is_pure_char_callee, loop_guaranteed_iter0_body,
 };
 
 use super::alias::{
@@ -31,29 +29,40 @@ use super::{
     LoopHoistAnalysis,
 };
 
-struct LoopHoistScan<'a> {
+/// Single-pass borrowed-key loop scanner fusing all candidate, write, read, unwindow, call,
+/// nested-loop, and alias-presence analyses that previously required 10+ full-loop AST walks.
+struct FusedLoopScan<'a> {
     local_names: &'a HashSet<String>,
     readonly_callees: Option<&'a BTreeSet<JsName>>,
-    assigned_in_loop: HashSet<String>,
-    props_written_in_loop: HashSet<(String, String)>,
-    any_prop_name_written: HashSet<String>,
-    field_prop_reads: HashMap<(String, String), usize>,
-    unwindow_field_reads: HashSet<(String, String)>,
-    unwindow_targets: HashSet<String>,
-    unwindow_assigned_fields: Vec<(String, String, String)>,
+    // Active-scope tracking flags preserving exact per-visitor semantics.
+    writes_active: bool,
+    prop_reads_active: bool,
+    unwindow_active: bool,
+    mut_nondiv_active: bool,
+    in_try_any: bool,
+    in_try_body: bool,
+    in_throw: bool,
+    in_panic_call_args: bool,
+    in_raw_array_ternary: bool,
+    // Collected borrowed results (converted to owned `String` at most once per unique key).
+    assigned_in_loop: HashSet<&'a str>,
+    assigned_in_loop_closure: HashSet<String>,
+    props_written_in_loop: HashSet<(&'a str, &'a str)>,
+    any_prop_name_written: HashSet<&'a str>,
+    field_prop_reads: HashMap<(&'a str, &'a str), usize>,
+    slice_prop_reads: HashMap<(&'a str, &'a str), usize>,
+    unwindow_field_reads: HashSet<(&'a str, &'a str)>,
+    unwindow_target_idents: HashSet<&'a str>,
+    unwindow_assigned_fields: Vec<(&'a str, &'a str, &'a str)>,
+    ident_copy_srcs: Vec<&'a str>,
     has_non_panic: bool,
     has_mutating_call: bool,
-    // Per-subanalysis enable/mode flags preserving exact semantics of the 7 individual passes.
-    collect_written: bool,
-    written_ignore_div: bool,
-    collect_field_reads: bool,
-    collect_unwindow: bool,
-    check_non_panic: bool,
-    check_mutating: bool,
-    mutating_skip_div: bool,
+    has_mutating_call_all: bool,
+    has_nested_loop: bool,
+    has_window_op: bool,
 }
 
-impl<'a> LoopHoistScan<'a> {
+impl<'a> FusedLoopScan<'a> {
     fn new(
         local_names: &'a HashSet<String>,
         readonly_callees: Option<&'a BTreeSet<JsName>>,
@@ -61,396 +70,554 @@ impl<'a> LoopHoistScan<'a> {
         Self {
             local_names,
             readonly_callees,
+            writes_active: true,
+            prop_reads_active: true,
+            unwindow_active: true,
+            mut_nondiv_active: true,
+            in_try_any: false,
+            in_try_body: false,
+            in_throw: false,
+            in_panic_call_args: false,
+            in_raw_array_ternary: false,
             assigned_in_loop: HashSet::new(),
+            assigned_in_loop_closure: HashSet::new(),
             props_written_in_loop: HashSet::new(),
             any_prop_name_written: HashSet::new(),
             field_prop_reads: HashMap::new(),
+            slice_prop_reads: HashMap::new(),
             unwindow_field_reads: HashSet::new(),
-            unwindow_targets: HashSet::new(),
+            unwindow_target_idents: HashSet::new(),
             unwindow_assigned_fields: Vec::new(),
+            ident_copy_srcs: Vec::new(),
             has_non_panic: false,
             has_mutating_call: false,
-            collect_written: true,
-            written_ignore_div: true,
-            collect_field_reads: true,
-            collect_unwindow: true,
-            check_non_panic: true,
-            check_mutating: true,
-            mutating_skip_div: true,
+            has_mutating_call_all: false,
+            has_nested_loop: false,
+            has_window_op: false,
         }
     }
 
-    fn record_unwindow_assign(&mut self, dst: &str, rhs: &Expr) {
-        if let Some((Expr::Ident(obj), prop)) = static_prop_access(rhs) {
-            if is_hoistable_field_prop(prop) {
-                self.unwindow_assigned_fields
-                    .push((dst.to_owned(), obj.clone(), prop.to_owned()));
+    fn flush_unwindow_phase(&mut self) {
+        if !self.unwindow_target_idents.is_empty() {
+            for &(dst, obj, prop) in &self.unwindow_assigned_fields {
+                if self.unwindow_target_idents.contains(dst) {
+                    self.unwindow_field_reads.insert((obj, prop));
+                }
+            }
+        }
+        self.unwindow_target_idents.clear();
+        self.unwindow_assigned_fields.clear();
+    }
+
+    #[inline]
+    fn record_assign_meta(&mut self, dst: &'a str, rhs: &'a Expr) {
+        if self.unwindow_active {
+            if let Some((Expr::Ident(obj), prop)) = static_prop_access(rhs) {
+                if is_hoistable_field_prop(prop) {
+                    self.unwindow_assigned_fields
+                        .push((dst, obj.as_str(), prop));
+                }
+            }
+        }
+        if let Expr::Ident(src) = rhs {
+            if src.as_str() != dst {
+                self.ident_copy_srcs.push(src.as_str());
             }
         }
     }
 
-    fn visit_if_arm(&mut self, arm: &[Stmt]) {
-        let need_div = (self.collect_written && self.written_ignore_div)
-            || self.collect_field_reads
-            || (self.check_mutating && !self.has_mutating_call && self.mutating_skip_div);
-        if need_div && stmts_definitely_diverge(arm) {
-            let prev_cw = self.collect_written;
-            let prev_cf = self.collect_field_reads;
-            let prev_cm = self.check_mutating;
-            if self.written_ignore_div {
-                self.collect_written = false;
-            }
-            self.collect_field_reads = false;
-            if self.mutating_skip_div {
-                self.check_mutating = false;
-            }
-            self.visit_stmts(arm);
-            self.collect_written = prev_cw;
-            self.collect_field_reads = prev_cf;
-            self.check_mutating = prev_cm;
-        } else {
-            self.visit_stmts(arm);
+    #[inline]
+    fn note_mutating_call(&mut self) {
+        self.has_mutating_call_all = true;
+        if self.mut_nondiv_active {
+            self.has_mutating_call = true;
         }
     }
 
-    fn finish_unwindow(&mut self) {
-        for (dst, obj, prop) in self.unwindow_assigned_fields.drain(..) {
-            if self.unwindow_targets.contains(&dst) {
-                self.unwindow_field_reads.insert((obj, prop));
-            }
-        }
-    }
-}
-
-impl Visit for LoopHoistScan<'_> {
-    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+    fn scan_stmts(&mut self, stmts: &'a [Stmt]) {
         for (i, stmt) in stmts.iter().enumerate() {
-            let skip_mut = self.check_mutating
-                && !self.has_mutating_call
-                && self.mutating_skip_div
+            let skip_mut_stmt = !self.in_try_body
                 && matches!(stmt, Stmt::ExprStmt(_))
                 && matches!(stmts.get(i + 1), Some(Stmt::Throw(_)));
-            if skip_mut {
-                let prev = self.check_mutating;
-                self.check_mutating = false;
-                self.visit_stmt(stmt);
-                self.check_mutating = prev;
+            if skip_mut_stmt {
+                let prev = self.mut_nondiv_active;
+                self.mut_nondiv_active = false;
+                self.scan_stmt(stmt);
+                self.mut_nondiv_active = prev;
             } else {
-                self.visit_stmt(stmt);
+                self.scan_stmt(stmt);
             }
         }
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt) {
+    fn scan_if_branch(&mut self, branch: &'a [Stmt]) {
+        let div = (self.writes_active || self.prop_reads_active || self.mut_nondiv_active)
+            && stmts_definitely_diverge(branch);
+        if !div {
+            self.scan_stmts(branch);
+            return;
+        }
+        let prev_w = self.writes_active;
+        let prev_pr = self.prop_reads_active;
+        let prev_m = self.mut_nondiv_active;
+        if !self.in_try_any {
+            self.writes_active = false;
+        }
+        self.prop_reads_active = false;
+        if !self.in_try_body {
+            self.mut_nondiv_active = false;
+        }
+        self.scan_stmts(branch);
+        self.writes_active = prev_w;
+        self.prop_reads_active = prev_pr;
+        self.mut_nondiv_active = prev_m;
+    }
+
+    fn scan_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             Stmt::FunctionDecl { .. } => {
-                if self.collect_written {
+                if self.writes_active {
                     collect_written_idents_stmts_with(
                         std::slice::from_ref(stmt),
-                        &mut self.assigned_in_loop,
-                        WriteScanMode::NON_DIVERGING,
+                        &mut self.assigned_in_loop_closure,
+                        WriteScanMode::ALL,
                     );
                 }
             }
-            Stmt::Let(n, init) => {
-                if self.collect_written {
-                    self.assigned_in_loop.insert(n.clone());
+            Stmt::Let(dst, init) => {
+                if self.writes_active {
+                    self.assigned_in_loop.insert(dst.as_str());
                 }
                 if let Some(rhs) = init {
-                    if self.collect_unwindow {
-                        self.record_unwindow_assign(n, rhs);
-                    }
-                    self.visit_expr(rhs);
+                    self.record_assign_meta(dst.as_str(), rhs);
+                    self.scan_expr(rhs);
                 }
             }
-            Stmt::Const(n, rhs) => {
-                if self.collect_written {
-                    self.assigned_in_loop.insert(n.clone());
+            Stmt::Const(dst, rhs) => {
+                if self.writes_active {
+                    self.assigned_in_loop.insert(dst.as_str());
                 }
-                if self.collect_unwindow {
-                    self.record_unwindow_assign(n, rhs);
-                }
-                self.visit_expr(rhs);
+                self.record_assign_meta(dst.as_str(), rhs);
+                self.scan_expr(rhs);
             }
             Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if self.collect_written {
-                        self.assigned_in_loop.insert(n.clone());
+                for (dst, init) in decls {
+                    if self.writes_active {
+                        self.assigned_in_loop.insert(dst.as_str());
                     }
                     if let Some(rhs) = init {
-                        if self.collect_unwindow {
-                            self.record_unwindow_assign(n, rhs);
-                        }
-                        self.visit_expr(rhs);
+                        self.record_assign_meta(dst.as_str(), rhs);
+                        self.scan_expr(rhs);
                     }
+                }
+            }
+            Stmt::ExprStmt(e) => self.scan_expr(e),
+            Stmt::Return(opt) => {
+                if let Some(e) = opt {
+                    self.scan_expr(e);
                 }
             }
             Stmt::Throw(e) => {
-                let prev_np = self.check_non_panic;
-                let prev_mut = self.check_mutating;
-                self.check_non_panic = false;
-                self.check_mutating = false;
-                self.visit_expr(e);
-                self.check_non_panic = prev_np;
-                self.check_mutating = prev_mut;
+                let prev = self.in_throw;
+                self.in_throw = true;
+                self.scan_expr(e);
+                self.in_throw = prev;
             }
             Stmt::If(c, a, b) => {
-                self.visit_expr(c);
-                self.visit_if_arm(a);
+                self.scan_expr(c);
+                self.scan_if_branch(a);
                 if let Some(eb) = b {
-                    self.visit_if_arm(eb);
+                    self.scan_if_branch(eb);
                 }
             }
             Stmt::Switch(disc, cases) => {
-                self.visit_expr(disc);
+                self.scan_expr(disc);
                 for case in cases {
-                    let prev_cf = self.collect_field_reads;
-                    self.collect_field_reads = false;
-                    for test in case.tests() {
-                        self.visit_expr(test);
+                    let prev_pr = self.prop_reads_active;
+                    self.prop_reads_active = false;
+                    for t in case.tests() {
+                        self.scan_expr(t);
                     }
-                    self.collect_field_reads = prev_cf;
-                    self.visit_stmts(case.body());
+                    self.prop_reads_active = prev_pr;
+                    self.scan_stmts(case.body());
                 }
             }
+            Stmt::LoopForever(b) => {
+                self.has_nested_loop = true;
+                self.scan_stmts(b);
+            }
+            Stmt::While(c, b) => {
+                self.has_nested_loop = true;
+                self.scan_expr(c);
+                self.scan_stmts(b);
+            }
+            Stmt::Block(b) => self.scan_stmts(b),
+            Stmt::Labeled(_, inner) => self.scan_stmt(inner),
             Stmt::TryCatch {
                 body,
                 binding,
                 handler,
             } => {
-                if self.collect_written {
-                    self.assigned_in_loop.insert(binding.clone());
+                if self.writes_active {
+                    self.assigned_in_loop.insert(binding.as_str());
                 }
-                let prev_w_div = self.written_ignore_div;
-                let prev_m_div = self.mutating_skip_div;
-                self.written_ignore_div = false;
-                self.mutating_skip_div = false;
-                self.visit_stmts(body);
-                self.mutating_skip_div = prev_m_div;
-                self.visit_stmts(handler);
-                self.written_ignore_div = prev_w_div;
+                let prev_any = self.in_try_any;
+                let prev_body = self.in_try_body;
+                self.in_try_any = true;
+                self.in_try_body = true;
+                self.scan_stmts(body);
+                self.in_try_body = prev_body;
+                self.scan_stmts(handler);
+                self.in_try_any = prev_any;
             }
-            _ => jsast::walk_stmt(self, stmt),
+            Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Arrow(..) => {
-                if self.collect_written {
-                    collect_written_idents_expr(expr, &mut self.assigned_in_loop);
-                }
-                return;
+    fn scan_assign_target(&mut self, target: &'a AssignTarget) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => self.scan_expr(obj),
+            AssignTarget::Index(obj, key) => {
+                self.scan_expr(obj);
+                self.scan_expr(key);
             }
-            Expr::Raw(_) => {
-                if self.check_non_panic {
-                    self.has_non_panic = true;
-                }
-                if self.check_mutating {
-                    self.has_mutating_call = true;
-                }
-                return;
-            }
-            Expr::New(..) => {
-                if self.check_non_panic {
-                    self.has_non_panic = true;
-                }
-                if self.check_mutating {
-                    self.has_mutating_call = true;
-                }
-                jsast::walk_expr(self, expr);
-                return;
-            }
-            Expr::Cond(c, t, _) => {
-                if matches!(
-                    (c.as_ref(), t.as_ref()),
-                    (Expr::Ident(hw), Expr::Ident(hb))
-                        if hw.starts_with("$hw_") && hb.starts_with("$hb_")
-                ) {
-                    let prev_cf = self.collect_field_reads;
-                    let prev_cu = self.collect_unwindow;
-                    self.collect_field_reads = false;
-                    self.collect_unwindow = false;
-                    jsast::walk_expr(self, expr);
-                    self.collect_field_reads = prev_cf;
-                    self.collect_unwindow = prev_cu;
-                    return;
-                }
-                if let Some(p) = match_raw_array_to_ref_ident(expr, self.local_names) {
-                    if self.collect_unwindow {
-                        self.unwindow_targets.insert(p.to_owned());
-                    }
-                    let prev_mut = self.check_mutating;
-                    self.check_mutating = false;
-                    jsast::walk_expr(self, expr);
-                    self.check_mutating = prev_mut;
-                    return;
-                }
-                jsast::walk_expr(self, expr);
-                return;
-            }
-            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                match lhs {
-                    AssignTarget::Ident(id) => {
-                        if self.collect_written {
-                            self.assigned_in_loop.insert(id.clone());
-                        }
-                        if self.collect_unwindow && matches!(expr, Expr::Assign(..)) {
-                            self.record_unwindow_assign(id, rhs);
-                        }
-                    }
-                    AssignTarget::Member(obj, prop) => {
-                        self.any_prop_name_written.insert(prop.clone());
-                        if let Expr::Ident(id) = obj.as_ref() {
-                            self.props_written_in_loop
-                                .insert((id.clone(), prop.clone()));
-                        }
-                    }
-                    AssignTarget::Index(obj, key) => {
-                        if let Expr::Str(prop) = key.as_ref() {
-                            self.any_prop_name_written.insert(prop.clone());
-                            if let Expr::Ident(id) = obj.as_ref() {
-                                self.props_written_in_loop
-                                    .insert((id.clone(), prop.clone()));
+        }
+    }
+
+    fn scan_call_expr(&mut self, callee: &'a Expr, args: &'a [ArgOrElem]) {
+        let shim = rt_shim_member(callee);
+        match shim {
+            Some(ShimHelper::Unwindow) => {
+                self.has_window_op = true;
+                if self.unwindow_active {
+                    if let Some(ArgOrElem::Value(arg0)) = args.first() {
+                        if let Some((Expr::Ident(obj), prop)) = static_prop_access(arg0) {
+                            if is_hoistable_field_prop(prop) {
+                                self.unwindow_field_reads.insert((obj.as_str(), prop));
                             }
+                        } else if let Expr::Ident(id) = arg0 {
+                            self.unwindow_target_idents.insert(id.as_str());
                         }
                     }
                 }
-                self.visit_assign_target(lhs);
-                self.visit_expr(rhs);
-                return;
             }
-            Expr::Call(callee, args) => {
-                if self.collect_unwindow {
-                    if let Some((ShimHelper::Unwindow, cargs)) = rt_shim_call(expr) {
-                        if let Some(ArgOrElem::Value(arg0)) = cargs.first() {
-                            if let Some((Expr::Ident(obj), prop)) = static_prop_access(arg0) {
-                                if is_hoistable_field_prop(prop) {
-                                    self.unwindow_field_reads
-                                        .insert((obj.clone(), prop.to_owned()));
-                                }
-                            } else if let Expr::Ident(id) = arg0 {
-                                self.unwindow_targets.insert(id.clone());
-                            }
-                        }
-                    }
-                }
-                if is_panic_callee(callee) {
-                    let prev_np = self.check_non_panic;
-                    let prev_mut = self.check_mutating;
-                    self.check_non_panic = false;
-                    self.check_mutating = false;
-                    jsast::walk_expr(self, expr);
-                    self.check_non_panic = prev_np;
-                    self.check_mutating = prev_mut;
-                    return;
-                }
-                let has_spread = args.iter().any(|a| a.as_value().is_none());
-                if self.check_non_panic
-                    && !self.has_non_panic
-                    && (has_spread
-                        || (!is_pure_math_callee(callee) && !is_pure_char_callee(callee)))
-                {
-                    self.has_non_panic = true;
-                }
-                if self.check_mutating && !self.has_mutating_call {
-                    let is_readonly_rt = matches!(
-                        rt_shim_member(callee),
-                        Some(ShimHelper::Unwindow | ShimHelper::ArrayRef)
-                    );
-                    let is_pure_array_check = matches!(
-                        callee.as_ref(),
-                        Expr::Member(obj, prop)
-                            if (prop == "isView"
-                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
-                                && !self.local_names.contains("ArrayBuffer"))
-                                || (prop == "isArray"
-                                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
-                                    && !self.local_names.contains("Array"))
-                    );
-                    let is_readonly_user = matches!(
-                        callee.as_ref(),
-                        Expr::Ident(name)
-                            if !self.local_names.contains(name)
-                                && self
-                                    .readonly_callees
-                                    .is_some_and(|ro| ro.contains(name.as_str()))
-                    );
-                    if has_spread
-                        || (!is_pure_math_callee(callee)
-                            && !is_pure_char_callee(callee)
-                            && !is_readonly_rt
-                            && !is_pure_array_check
-                            && !is_readonly_user)
-                    {
-                        self.has_mutating_call = true;
-                    }
-                }
-                jsast::walk_expr(self, expr);
-                return;
+            Some(ShimHelper::ArrayRef) => {
+                self.has_window_op = true;
             }
             _ => {}
         }
-        if self.collect_field_reads {
-            if let Some((obj, prop)) = static_prop_access(expr) {
-                if is_hoistable_field_prop(prop) {
-                    if let Expr::Ident(id) = obj {
-                        *self
-                            .field_prop_reads
-                            .entry((id.clone(), prop.to_owned()))
-                            .or_default() += 1;
-                    }
-                    self.visit_expr(obj);
-                    return;
-                }
+        let is_panic = is_panic_callee(callee);
+        if !self.in_throw && !self.in_panic_call_args && !is_panic {
+            let pure_math_or_char = is_pure_math_callee(callee) || is_pure_char_callee(callee);
+            let has_spread = args.iter().any(|a| a.as_value().is_none());
+            if !self.has_non_panic && (!pure_math_or_char || has_spread) {
+                self.has_non_panic = true;
             }
-        }
-        jsast::walk_expr(self, expr);
-    }
-}
-
-fn loop_has_invariant_alias_def(stmts: &[Stmt], assigned_in_loop: &HashSet<String>) -> bool {
-    struct Finder<'a>(&'a HashSet<String>);
-    impl TryVisit for Finder<'_> {
-        type Break = ();
-        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
-            match stmt {
-                Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
-                Stmt::Const(dst, Expr::Ident(src)) | Stmt::Let(dst, Some(Expr::Ident(src)))
-                    if !self.0.contains(src) && src != dst =>
+            if !self.in_raw_array_ternary
+                && (!self.has_mutating_call_all
+                    || (self.mut_nondiv_active && !self.has_mutating_call))
+            {
+                let is_readonly_rt =
+                    matches!(shim, Some(ShimHelper::Unwindow | ShimHelper::ArrayRef));
+                let is_pure_array_check = matches!(
+                    callee,
+                    Expr::Member(obj, prop)
+                        if (prop == "isView"
+                            && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                            && !self.local_names.contains("ArrayBuffer"))
+                            || (prop == "isArray"
+                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
+                                && !self.local_names.contains("Array"))
+                );
+                let is_readonly_user = matches!(
+                    callee,
+                    Expr::Ident(name)
+                        if !self.local_names.contains(name)
+                            && self
+                                .readonly_callees
+                                .is_some_and(|ro| ro.contains(name.as_str()))
+                );
+                if has_spread
+                    || (!pure_math_or_char
+                        && !is_readonly_rt
+                        && !is_pure_array_check
+                        && !is_readonly_user)
                 {
-                    ControlFlow::Break(())
+                    self.note_mutating_call();
                 }
-                _ => jsast::try_walk_stmt(self, stmt),
             }
         }
-        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            match expr {
-                Expr::Arrow(..) => ControlFlow::Continue(()),
-                Expr::Assign(AssignTarget::Ident(dst), rhs) if matches!(rhs.as_ref(), Expr::Ident(src) if !self.0.contains(src) && src != dst) => {
-                    ControlFlow::Break(())
+        let prev_panic = self.in_panic_call_args;
+        if is_panic {
+            self.in_panic_call_args = true;
+        }
+        self.scan_expr(callee);
+        for a in args {
+            self.scan_expr(a.expr());
+        }
+        self.in_panic_call_args = prev_panic;
+    }
+
+    fn scan_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Arrow(..) => {
+                if self.writes_active {
+                    collect_written_idents_expr(expr, &mut self.assigned_in_loop_closure);
                 }
-                _ => jsast::try_walk_expr(self, expr),
+            }
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Ident(_) => {}
+            Expr::Raw(_) => {
+                if !self.in_throw && !self.in_panic_call_args {
+                    self.has_non_panic = true;
+                    if !self.in_raw_array_ternary {
+                        self.note_mutating_call();
+                    }
+                }
+            }
+            Expr::Member(obj, prop) => {
+                if self.prop_reads_active {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        if is_hoistable_field_prop(prop) {
+                            *self
+                                .field_prop_reads
+                                .entry((id.as_str(), prop.as_str()))
+                                .or_default() += 1;
+                        } else if is_slice_prop(prop) {
+                            *self
+                                .slice_prop_reads
+                                .entry((id.as_str(), prop.as_str()))
+                                .or_default() += 1;
+                        }
+                    }
+                }
+                self.scan_expr(obj);
+            }
+            Expr::Index(obj, key) => {
+                if let Expr::Str(prop) = key.as_ref() {
+                    if self.prop_reads_active {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            if is_hoistable_field_prop(prop) {
+                                *self
+                                    .field_prop_reads
+                                    .entry((id.as_str(), prop.as_str()))
+                                    .or_default() += 1;
+                            } else if is_slice_prop(prop) {
+                                *self
+                                    .slice_prop_reads
+                                    .entry((id.as_str(), prop.as_str()))
+                                    .or_default() += 1;
+                            }
+                        }
+                    }
+                    self.scan_expr(obj);
+                } else {
+                    self.scan_expr(obj);
+                    self.scan_expr(key);
+                }
+            }
+            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                let is_plain_assign = matches!(expr, Expr::Assign(..));
+                match lhs {
+                    AssignTarget::Ident(dst) => {
+                        if self.writes_active {
+                            self.assigned_in_loop.insert(dst.as_str());
+                        }
+                        if is_plain_assign {
+                            self.record_assign_meta(dst.as_str(), rhs);
+                        }
+                    }
+                    AssignTarget::Member(obj, prop) => {
+                        self.any_prop_name_written.insert(prop.as_str());
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            self.props_written_in_loop
+                                .insert((id.as_str(), prop.as_str()));
+                        }
+                        self.scan_expr(obj);
+                    }
+                    AssignTarget::Index(obj, key) => {
+                        if let Expr::Str(prop) = key.as_ref() {
+                            self.any_prop_name_written.insert(prop.as_str());
+                            if let Expr::Ident(id) = obj.as_ref() {
+                                self.props_written_in_loop
+                                    .insert((id.as_str(), prop.as_str()));
+                            }
+                        }
+                        self.scan_assign_target(lhs);
+                    }
+                }
+                self.scan_expr(rhs);
+            }
+            Expr::Cond(c, t, e) => {
+                let is_hoisted_window = matches!(
+                    (c.as_ref(), t.as_ref()),
+                    (Expr::Ident(hw), Expr::Ident(hb))
+                        if hw.starts_with("$hw_") && hb.starts_with("$hb_")
+                );
+                let raw_arr_p = if matches!(rt_shim_call(e), Some((ShimHelper::ArrayRef, _))) {
+                    self.has_window_op = true;
+                    match_raw_array_to_ref_ident(expr, self.local_names)
+                } else {
+                    None
+                };
+                if let Some(p) = raw_arr_p {
+                    if self.unwindow_active && !is_hoisted_window {
+                        self.unwindow_target_idents.insert(p);
+                    }
+                }
+                let prev_pr = self.prop_reads_active;
+                let prev_uw = self.unwindow_active;
+                let prev_ra = self.in_raw_array_ternary;
+                if is_hoisted_window {
+                    self.prop_reads_active = false;
+                    self.unwindow_active = false;
+                }
+                if raw_arr_p.is_some() {
+                    self.in_raw_array_ternary = true;
+                }
+                self.scan_expr(c);
+                self.scan_expr(t);
+                self.scan_expr(e);
+                self.prop_reads_active = prev_pr;
+                self.unwindow_active = prev_uw;
+                self.in_raw_array_ternary = prev_ra;
+            }
+            Expr::Call(callee, args) => self.scan_call_expr(callee, args),
+            Expr::New(callee, args) => {
+                if !self.in_throw && !self.in_panic_call_args {
+                    self.has_non_panic = true;
+                    if !self.in_raw_array_ternary {
+                        self.note_mutating_call();
+                    }
+                }
+                self.scan_expr(callee);
+                for a in args {
+                    self.scan_expr(a.expr());
+                }
+            }
+            Expr::Unary(_, inner) => self.scan_expr(inner),
+            Expr::Binary(_, l, r) => {
+                self.scan_expr(l);
+                self.scan_expr(r);
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    self.scan_expr(e.expr());
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.scan_expr(v);
+                }
+            }
+            Expr::Seq(items) => {
+                for item in items {
+                    self.scan_expr(item);
+                }
             }
         }
     }
-    Finder(assigned_in_loop).visit_stmts(stmts).is_break()
 }
 
-pub(super) fn analyze_loop_hoist_candidates(
+struct ScannedLoop {
+    analysis: LoopHoistAnalysis,
+    slice_prop_reads: HashMap<(String, String), usize>,
+    has_nested_loop: bool,
+    has_window_op: bool,
+    has_mutating_call_all: bool,
+    has_inv_ident_copy: bool,
+}
+
+fn scan_loop(
     stmts: &[Stmt],
     loop_idx: usize,
     local_names: &HashSet<String>,
     readonly_callees: Option<&BTreeSet<JsName>>,
     state: &LicmState,
-) -> LoopHoistAnalysis {
+) -> ScannedLoop {
     let lp = stmts[loop_idx].as_loop().expect("loop");
-    let mut scan = LoopHoistScan::new(local_names, readonly_callees);
+    let mut scan = FusedLoopScan::new(local_names, readonly_callees);
     if let Some(c) = lp.cond {
-        scan.visit_expr(c);
+        scan.scan_expr(c);
+        scan.flush_unwindow_phase();
     }
-    scan.visit_stmts(lp.body);
-    scan.finish_unwindow();
+    scan.scan_stmts(lp.body);
+    scan.flush_unwindow_phase();
+
+    let mut assigned_in_loop = scan.assigned_in_loop_closure;
+    assigned_in_loop.reserve(scan.assigned_in_loop.len());
+    for id in scan.assigned_in_loop {
+        assigned_in_loop.insert(id.to_owned());
+    }
+    let any_prop_name_written: HashSet<String> = scan
+        .any_prop_name_written
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let has_inv_ident_copy = scan
+        .ident_copy_srcs
+        .iter()
+        .any(|src| !assigned_in_loop.contains(*src));
+
+    // When the loop has a mutating call and no slice-property reads, neither field hoisting,
+    // slice hoisting, nor window hoisting can fire: skip allocating the remaining maps and
+    // computing `loop_non_null`.
+    if scan.has_mutating_call && scan.slice_prop_reads.is_empty() {
+        return ScannedLoop {
+            analysis: LoopHoistAnalysis {
+                assigned_in_loop,
+                props_written_in_loop: HashSet::new(),
+                any_prop_name_written,
+                field_prop_reads: HashMap::new(),
+                unwindow_field_reads: HashSet::new(),
+                has_non_panic: scan.has_non_panic,
+                has_mutating_call: true,
+                loop_non_null: HashSet::new(),
+            },
+            slice_prop_reads: HashMap::new(),
+            has_nested_loop: scan.has_nested_loop,
+            has_window_op: scan.has_window_op,
+            has_mutating_call_all: scan.has_mutating_call_all,
+            has_inv_ident_copy,
+        };
+    }
+
+    let props_written_in_loop: HashSet<(String, String)> = scan
+        .props_written_in_loop
+        .into_iter()
+        .map(|(o, p)| (o.to_owned(), p.to_owned()))
+        .collect();
+    let field_prop_reads: HashMap<(String, String), usize> = if scan.has_mutating_call {
+        HashMap::new()
+    } else {
+        scan.field_prop_reads
+            .into_iter()
+            .map(|((o, p), n)| ((o.to_owned(), p.to_owned()), n))
+            .collect()
+    };
+    let slice_prop_reads: HashMap<(String, String), usize> = scan
+        .slice_prop_reads
+        .into_iter()
+        .map(|((o, p), n)| ((o.to_owned(), p.to_owned()), n))
+        .collect();
+    let unwindow_field_reads: HashSet<(String, String)> = if scan.has_mutating_call {
+        HashSet::new()
+    } else {
+        scan.unwindow_field_reads
+            .into_iter()
+            .map(|(o, p)| (o.to_owned(), p.to_owned()))
+            .collect()
+    };
 
     let mut loop_non_null = state.non_null.clone();
     // Any object unconditionally dereferenced on loop entry (e.g. `while (g < a.len)` or
@@ -477,15 +644,69 @@ pub(super) fn analyze_loop_hoist_candidates(
         collect_iter0_non_null_stmts(body0, local_names, &mut loop_non_null);
     }
 
-    LoopHoistAnalysis {
-        assigned_in_loop: scan.assigned_in_loop,
-        props_written_in_loop: scan.props_written_in_loop,
-        any_prop_name_written: scan.any_prop_name_written,
-        field_prop_reads: scan.field_prop_reads,
-        unwindow_field_reads: scan.unwindow_field_reads,
-        has_non_panic: scan.has_non_panic,
-        has_mutating_call: scan.has_mutating_call,
-        loop_non_null,
+    ScannedLoop {
+        analysis: LoopHoistAnalysis {
+            assigned_in_loop,
+            props_written_in_loop,
+            any_prop_name_written,
+            field_prop_reads,
+            unwindow_field_reads,
+            has_non_panic: scan.has_non_panic,
+            has_mutating_call: scan.has_mutating_call,
+            loop_non_null,
+        },
+        slice_prop_reads,
+        has_nested_loop: scan.has_nested_loop,
+        has_window_op: scan.has_window_op,
+        has_mutating_call_all: scan.has_mutating_call_all,
+        has_inv_ident_copy,
+    }
+}
+
+/// Refreshes `field_prop_reads`, `unwindow_field_reads`, `props_written_in_loop`, and
+/// `any_prop_name_written` after Round 1 hoisted fields (rare path: only runs when Round 1 hoisted
+/// at least one container field).
+fn refresh_after_field_hoist(
+    loop_stmt: &Stmt,
+    analysis: &mut LoopHoistAnalysis,
+    local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+    need_reads: bool,
+) {
+    let Some(lp) = loop_stmt.as_loop() else {
+        return;
+    };
+    if let Some(c) = lp.cond {
+        collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
+    }
+    collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
+    let mut scan = FusedLoopScan::new(local_names, readonly_callees);
+    scan.writes_active = false;
+    scan.prop_reads_active = need_reads;
+    scan.unwindow_active = false;
+    scan.in_throw = true;
+    if let Some(c) = lp.cond {
+        scan.scan_expr(c);
+    }
+    scan.scan_stmts(lp.body);
+    for p in scan.any_prop_name_written {
+        analysis.any_prop_name_written.insert(p.to_owned());
+    }
+    if need_reads {
+        analysis.unwindow_field_reads.clear();
+        if let Some(c) = lp.cond {
+            collect_unwindow_field_reads_expr(c, local_names, &mut analysis.unwindow_field_reads);
+        }
+        collect_unwindow_field_reads_stmts(
+            lp.body,
+            local_names,
+            &mut analysis.unwindow_field_reads,
+        );
+        for ((o, p), n) in scan.field_prop_reads {
+            analysis
+                .field_prop_reads
+                .insert((o.to_owned(), p.to_owned()), n);
+        }
     }
 }
 
@@ -493,65 +714,57 @@ pub(super) fn analyze_loop_hoist_candidates(
 /// `a.b.field`) and propagate straight-line loop-local aliases (`G = $hp_0; G.buf` ->
 /// `$hp_0.buf`, `ai = $hp_1; __rt.unwindow(ai)` -> `__rt.unwindow($hp_1)`) so Round 2 / Round 3
 /// can hoist the underlying `.buf`/`.off`/`.len` and window-slot lanes out of the loop too.
-pub(super) fn hoist_loop_field_props(
+///
+/// Returns `(mutated_loop, ran_alias_prop)`.
+fn hoist_loop_field_props(
     loop_stmt: &mut Stmt,
-    analysis: &mut LoopHoistAnalysis,
+    scanned: &mut ScannedLoop,
     cx: &mut HoistPropsCx<'_>,
     state: &LicmState,
     pre_hoisted_stmts: &mut Vec<Stmt>,
-) {
-    if analysis.has_mutating_call {
-        return;
+) -> (bool, bool) {
+    if scanned.analysis.has_mutating_call {
+        return (false, false);
     }
-    let has_nested_loop = loop_stmt
-        .as_loop()
-        .is_some_and(|lp| stmts_have_loop(lp.body));
+    let has_nested_loop = scanned.has_nested_loop;
+    let may_alias_prop_without_hoist = scanned.has_inv_ident_copy
+        && (!scanned.slice_prop_reads.is_empty() || scanned.has_window_op);
+    let mut mutated_loop = false;
+    let mut ran_alias_prop = false;
     for round in 0..2 {
-        if round > 0 {
-            analysis.unwindow_field_reads.clear();
-            if let Some(lp) = loop_stmt.as_loop() {
-                if let Some(c) = lp.cond {
-                    collect_field_prop_reads_expr(c, &mut analysis.field_prop_reads);
-                    collect_unwindow_field_reads_expr(
-                        c,
-                        cx.local_names,
-                        &mut analysis.unwindow_field_reads,
-                    );
-                }
-                collect_field_prop_reads_stmts(lp.body, &mut analysis.field_prop_reads);
-                collect_unwindow_field_reads_stmts(
-                    lp.body,
-                    cx.local_names,
-                    &mut analysis.unwindow_field_reads,
-                );
-            }
-        }
-        let mut field_cands: Vec<(String, String)> = analysis
+        let mut field_cands: Vec<(String, String)> = scanned
+            .analysis
             .field_prop_reads
             .drain()
             .filter_map(|((obj, prop), count)| {
-                let key = (obj.clone(), prop.clone());
-                let allow_single = has_nested_loop
-                    || state.non_null_props.contains(&key)
-                    || analysis.unwindow_field_reads.contains(&key);
-                if (count < 2 && !allow_single)
-                    || matches!(
-                        obj.as_str(),
-                        "__rt"
-                            | "Math"
-                            | "BigInt"
-                            | "Object"
-                            | "Array"
-                            | "ArrayBuffer"
-                            | "String"
-                            | "Number"
-                            | "Reflect"
-                    )
-                    || analysis.assigned_in_loop.contains(&obj)
-                    || analysis.any_prop_name_written.contains(&prop)
-                    || !analysis.loop_non_null.contains(&obj)
+                if matches!(
+                    obj.as_str(),
+                    "__rt"
+                        | "Math"
+                        | "BigInt"
+                        | "Object"
+                        | "Array"
+                        | "ArrayBuffer"
+                        | "String"
+                        | "Number"
+                        | "Reflect"
+                ) || scanned.analysis.assigned_in_loop.contains(&obj)
+                    || scanned.analysis.any_prop_name_written.contains(&prop)
+                    || !scanned.analysis.loop_non_null.contains(&obj)
                 {
                     return None;
+                }
+                if count < 2 && !has_nested_loop {
+                    let allow_single = (!state.non_null_props.is_empty()
+                        || !scanned.analysis.unwindow_field_reads.is_empty())
+                        && {
+                            let key = (obj.clone(), prop.clone());
+                            state.non_null_props.contains(&key)
+                                || scanned.analysis.unwindow_field_reads.contains(&key)
+                        };
+                    if !allow_single {
+                        return None;
+                    }
                 }
                 Some((obj, prop))
             })
@@ -559,6 +772,7 @@ pub(super) fn hoist_loop_field_props(
         field_cands.sort();
         let hoisted_any = !field_cands.is_empty();
         if hoisted_any {
+            mutated_loop = true;
             let mut f_subst: HashMap<(String, String), String> = HashMap::new();
             for (obj, prop) in field_cands {
                 let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hp_");
@@ -571,45 +785,49 @@ pub(super) fn hoist_loop_field_props(
                     jsast::AssignTarget::ident(&tmp),
                     Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
                 ));
-                if state.non_null_props.contains(&(obj.clone(), prop.clone())) {
-                    analysis.loop_non_null.insert(tmp.clone());
+                if !state.non_null_props.is_empty()
+                    && state.non_null_props.contains(&(obj.clone(), prop.clone()))
+                {
+                    scanned.analysis.loop_non_null.insert(tmp.clone());
                 }
                 f_subst.insert((obj, prop), tmp);
             }
             replace_hoisted_props_stmt(loop_stmt, &f_subst);
         }
-        if let Some(lp) = loop_stmt.as_loop_mut() {
-            if loop_has_invariant_alias_def(lp.body, &analysis.assigned_in_loop) {
+        if hoisted_any || may_alias_prop_without_hoist {
+            if let Some(lp) = loop_stmt.as_loop_mut() {
                 let mut aliases = HashMap::new();
                 propagate_loop_slice_aliases_stmts(
                     lp.body,
-                    &analysis.assigned_in_loop,
+                    &scanned.analysis.assigned_in_loop,
                     cx.local_names,
                     &mut aliases,
                 );
+                mutated_loop = true;
+                ran_alias_prop = true;
                 cx.changed = true;
             }
         }
-        // Refresh per-(ident, prop) writes after Round 1 rewrites (e.g. `a.entries.len = f` ->
-        // `$hp_0.len = f`) so Round 2 observes direct writes to hoisted temps too.
+        // Refresh per-(ident, prop) writes (and next-round reads if round == 0) after Round 1
+        // rewrites (e.g. `a.entries.len = f` -> `$hp_0.len = f`).
         if hoisted_any {
-            if let Some(lp) = loop_stmt.as_loop() {
-                if let Some(c) = lp.cond {
-                    collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
-                    collect_any_prop_name_writes_expr(c, &mut analysis.any_prop_name_written);
-                }
-                collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
-                collect_any_prop_name_writes_stmts(lp.body, &mut analysis.any_prop_name_written);
-            }
+            refresh_after_field_hoist(
+                loop_stmt,
+                &mut scanned.analysis,
+                cx.local_names,
+                cx.readonly_callees,
+                round == 0,
+            );
         } else {
             break;
         }
     }
+    (mutated_loop, ran_alias_prop)
 }
 
-pub(super) type PropPairList = Vec<(String, String)>;
+type PropPairList = Vec<(String, String)>;
 
-pub(super) fn find_hoistable_props(
+fn find_hoistable_props(
     analysis: &LoopHoistAnalysis,
     prop_reads: HashMap<(String, String), usize>,
     iter0_bases: Option<&HashSet<String>>,
@@ -617,13 +835,9 @@ pub(super) fn find_hoistable_props(
 ) -> (PropPairList, PropPairList) {
     let mut uncond_cands: Vec<(String, String)> = Vec::new();
     let mut guarded_cands: Vec<(String, String)> = Vec::new();
+    let has_prop_writes = !analysis.props_written_in_loop.is_empty();
     for ((obj, prop), _count) in prop_reads {
-        if !is_slice_prop(&prop)
-            || analysis.assigned_in_loop.contains(&obj)
-            || analysis
-                .props_written_in_loop
-                .contains(&(obj.clone(), prop.clone()))
-        {
+        if !is_slice_prop(&prop) || analysis.assigned_in_loop.contains(&obj) {
             continue;
         }
         if analysis.any_prop_name_written.contains(&prop)
@@ -638,9 +852,20 @@ pub(super) fn find_hoistable_props(
         {
             continue;
         }
-        if analysis.loop_non_null.contains(&obj) {
+        let is_uncond = analysis.loop_non_null.contains(&obj);
+        if !is_uncond && !iter0_bases.is_some_and(|bases| bases.contains(&obj)) {
+            continue;
+        }
+        if has_prop_writes
+            && analysis
+                .props_written_in_loop
+                .contains(&(obj.clone(), prop.clone()))
+        {
+            continue;
+        }
+        if is_uncond {
             uncond_cands.push((obj, prop));
-        } else if iter0_bases.is_some_and(|bases| bases.contains(&obj)) {
+        } else {
             guarded_cands.push((obj, prop));
         }
     }
@@ -659,18 +884,34 @@ pub(super) fn slice_prop_prefix(prop: &str) -> &'static str {
 
 /// Round 2: hoist invariant `.buf`/`.off`/`.len` property loads (including single-use loads
 /// inside call-free hot loops).
-pub(super) fn hoist_loop_slice_props(
+fn hoist_loop_slice_props(
     loop_stmt: &mut Stmt,
     analysis: &LoopHoistAnalysis,
+    prescanned_reads: Option<HashMap<(String, String), usize>>,
     cx: &mut HoistPropsCx<'_>,
     pre_hoisted_stmts: &mut Vec<Stmt>,
 ) {
-    let mut prop_reads: HashMap<(String, String), usize> = HashMap::new();
-    let lp = loop_stmt.as_loop().expect("loop");
-    if let Some(c) = lp.cond {
-        collect_slice_prop_reads_expr(c, &mut prop_reads);
+    let prop_reads = match prescanned_reads {
+        Some(reads) => reads,
+        None => {
+            let lp = loop_stmt.as_loop().expect("loop");
+            let mut collector = SlicePropReadCollector {
+                out: HashMap::new(),
+            };
+            if let Some(c) = lp.cond {
+                collector.visit_expr(c);
+            }
+            collector.visit_stmts(lp.body);
+            collector
+                .out
+                .into_iter()
+                .map(|((o, p), n)| ((o.to_owned(), p.to_owned()), n))
+                .collect()
+        }
+    };
+    if prop_reads.is_empty() {
+        return;
     }
-    collect_slice_prop_reads_stmts(lp.body, &mut prop_reads);
 
     let iter0_guard = if !analysis.has_non_panic {
         extract_iter0_guard_and_bases(loop_stmt)
@@ -728,68 +969,102 @@ pub(super) fn hoist_loop_props(
     state: &mut LicmState,
 ) -> usize {
     let mut pre_hoisted_stmts: Vec<Stmt> = Vec::new();
-    let has_nested = stmts[i]
-        .as_loop()
-        .is_some_and(|lp| stmts_have_loop(lp.body));
-    let mut extra_inner_non_null: HashSet<String> = HashSet::new();
+    let mut initial_scan = scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state);
 
-    // For mutation-free nested loops, hoist outer-loop-invariant field chains and window-slot
-    // unpackings (`__rt.unwindow` / `raw_array_to_ref`) BEFORE recursing so they are hoisted ONCE
-    // out of the outermost invariant loop instead of inside an outer loop.
-    if has_nested {
-        let mut pre_analysis =
-            analyze_loop_hoist_candidates(stmts, i, cx.local_names, cx.readonly_callees, state);
-        if !pre_analysis.has_mutating_call {
-            let prev_nn = pre_analysis.loop_non_null.clone();
-            hoist_loop_field_props(
+    let mut scanned = if initial_scan.has_nested_loop {
+        let mut extra_inner_non_null: HashSet<String> = HashSet::new();
+        let mut pre_mutated = false;
+
+        // For mutation-free nested loops, hoist outer-loop-invariant field chains and window-slot
+        // unpackings (`__rt.unwindow` / `raw_array_to_ref`) BEFORE recursing so they are hoisted
+        // ONCE out of the outermost invariant loop instead of inside an outer loop.
+        if !initial_scan.analysis.has_mutating_call {
+            let prev_nn = initial_scan.analysis.loop_non_null.clone();
+            let (field_mut, _) = hoist_loop_field_props(
                 &mut stmts[i],
-                &mut pre_analysis,
+                &mut initial_scan,
                 cx,
                 state,
                 &mut pre_hoisted_stmts,
             );
-            for nn in &pre_analysis.loop_non_null {
+            pre_mutated |= field_mut;
+            for nn in &initial_scan.analysis.loop_non_null {
                 if !prev_nn.contains(nn) {
                     extra_inner_non_null.insert(nn.clone());
                 }
             }
-            hoist_loop_window_ops(&mut stmts[i], &pre_analysis, cx, &mut pre_hoisted_stmts);
-        }
-    }
-
-    // Recurse into nested loops to hoist inner-only invariants.
-    if has_nested {
-        if let Some(lp) = stmts[i].as_loop_mut() {
-            let mut written = HashSet::new();
-            let mut prop_w = HashSet::new();
-            if let Some(cond) = lp.cond.as_deref() {
-                collect_written_idents_expr(cond, &mut written);
-                collect_any_prop_name_writes_expr(cond, &mut prop_w);
+            if initial_scan.has_window_op {
+                let before_len = pre_hoisted_stmts.len();
+                hoist_loop_window_ops(
+                    &mut stmts[i],
+                    &initial_scan.analysis,
+                    cx,
+                    &mut pre_hoisted_stmts,
+                );
+                if pre_hoisted_stmts.len() != before_len {
+                    pre_mutated = true;
+                }
             }
-            collect_written_idents_stmts_with(lp.body, &mut written, WriteScanMode::NON_DIVERGING);
-            collect_any_prop_name_writes_stmts(lp.body, &mut prop_w);
-            let has_call =
-                lp.cond.as_deref().is_some_and(|c| {
-                    expr_has_mutating_call(c, cx.local_names, cx.readonly_callees)
-                }) || stmts_have_mutating_call(lp.body, cx.local_names, cx.readonly_callees, true);
+        }
+
+        // Recurse into nested loops to hoist inner-only invariants.
+        let (written, prop_w, has_call) = if !pre_mutated {
+            (
+                initial_scan.analysis.assigned_in_loop,
+                initial_scan.analysis.any_prop_name_written,
+                initial_scan.analysis.has_mutating_call,
+            )
+        } else {
+            let refreshed = scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state);
+            (
+                refreshed.analysis.assigned_in_loop,
+                refreshed.analysis.any_prop_name_written,
+                refreshed.analysis.has_mutating_call,
+            )
+        };
+        if let Some(lp) = stmts[i].as_loop_mut() {
             let mut inner_st = state.clone();
             inner_st.non_null.extend(extra_inner_non_null);
             inner_st.invalidate_effects(written, prop_w, has_call);
             hoist_props_in_block(lp.body, cx, &mut inner_st);
         }
-    }
 
-    let mut analysis =
-        analyze_loop_hoist_candidates(stmts, i, cx.local_names, cx.readonly_callees, state);
-    hoist_loop_field_props(
+        scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state)
+    } else {
+        // Leaf loop fast path: if the loop has a mutating call and no slice-property reads, no
+        // hoisting pass can fire.
+        if initial_scan.analysis.has_mutating_call && initial_scan.slice_prop_reads.is_empty() {
+            state.invalidate_effects(
+                initial_scan.analysis.assigned_in_loop,
+                initial_scan.analysis.any_prop_name_written,
+                initial_scan.has_mutating_call_all,
+            );
+            return 0;
+        }
+        initial_scan
+    };
+
+    let (field_mutated, ran_alias_prop) = hoist_loop_field_props(
         &mut stmts[i],
-        &mut analysis,
+        &mut scanned,
         cx,
         state,
         &mut pre_hoisted_stmts,
     );
-    hoist_loop_slice_props(&mut stmts[i], &analysis, cx, &mut pre_hoisted_stmts);
-    hoist_loop_window_ops(&mut stmts[i], &analysis, cx, &mut pre_hoisted_stmts);
+    let prescanned_slices = (!field_mutated).then(|| std::mem::take(&mut scanned.slice_prop_reads));
+    hoist_loop_slice_props(
+        &mut stmts[i],
+        &scanned.analysis,
+        prescanned_slices,
+        cx,
+        &mut pre_hoisted_stmts,
+    );
+    let mut ran_window_hoist = false;
+    if !scanned.analysis.has_mutating_call && scanned.has_window_op {
+        let before_len = pre_hoisted_stmts.len();
+        hoist_loop_window_ops(&mut stmts[i], &scanned.analysis, cx, &mut pre_hoisted_stmts);
+        ran_window_hoist = pre_hoisted_stmts.len() != before_len;
+    }
 
     let spliced = pre_hoisted_stmts.len();
     if spliced > 0 {
@@ -797,15 +1072,18 @@ pub(super) fn hoist_loop_props(
         stmts.splice(i..i, pre_hoisted_stmts);
     }
 
-    let post_has_mutating_call = analysis.has_mutating_call
-        || stmts[i + spliced].as_loop().is_some_and(|lp| {
+    let post_has_mutating_call = if ran_alias_prop || ran_window_hoist {
+        stmts[i + spliced].as_loop().is_some_and(|lp| {
             lp.cond
                 .is_some_and(|c| expr_has_mutating_call(c, cx.local_names, cx.readonly_callees))
                 || stmts_have_mutating_call(lp.body, cx.local_names, cx.readonly_callees, false)
-        });
+        })
+    } else {
+        scanned.has_mutating_call_all
+    };
     state.invalidate_effects(
-        analysis.assigned_in_loop,
-        analysis.any_prop_name_written,
+        scanned.analysis.assigned_in_loop,
+        scanned.analysis.any_prop_name_written,
         post_has_mutating_call,
     );
     spliced
@@ -860,7 +1138,8 @@ pub(super) fn is_non_null_rt_method_name(name: &str) -> bool {
 
 pub(super) fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> bool {
     if let Some((Expr::Ident(b), prop)) = static_prop_access(expr) {
-        return state.non_null_props.contains(&(b.clone(), prop.to_owned()));
+        return !state.non_null_props.is_empty()
+            && state.non_null_props.contains(&(b.clone(), prop.to_owned()));
     }
     match expr {
         Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
@@ -969,13 +1248,18 @@ pub(super) fn is_hoistable_field_prop(prop: &str) -> bool {
         && !prop.as_bytes()[0].is_ascii_digit()
 }
 
-pub(super) struct PropReadCollector<'a> {
-    pred: fn(&str) -> bool,
-    out: &'a mut HashMap<(String, String), usize>,
+struct SlicePropReadCollector<'a> {
+    out: HashMap<(&'a str, &'a str), usize>,
 }
 
-impl Visit for PropReadCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
+impl<'a> SlicePropReadCollector<'a> {
+    fn visit_stmts(&mut self, stmts: &'a [Stmt]) {
+        for stmt in stmts {
+            self.visit_stmt(stmt);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             Stmt::If(c, a, b) => {
                 self.visit_expr(c);
@@ -995,15 +1279,51 @@ impl Visit for PropReadCollector<'_> {
                 }
             }
             Stmt::FunctionDecl { .. } => {}
-            _ => jsast::walk_stmt(self, stmt),
+            Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Throw(e) => self.visit_expr(e),
+            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => self.visit_expr(e),
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        self.visit_expr(e);
+                    }
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(b) => self.visit_stmts(b),
+            Stmt::While(c, b) => {
+                self.visit_expr(c);
+                self.visit_stmts(b);
+            }
+            Stmt::Labeled(_, inner) => self.visit_stmt(inner),
+            Stmt::TryCatch { body, handler, .. } => {
+                self.visit_stmts(body);
+                self.visit_stmts(handler);
+            }
+            Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
+    fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => self.visit_expr(obj),
+            AssignTarget::Index(obj, key) => {
+                self.visit_expr(obj);
+                self.visit_expr(key);
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
         if let Some((obj, prop)) = static_prop_access(expr) {
-            if (self.pred)(prop) {
+            if is_slice_prop(prop) {
                 if let Expr::Ident(id) = obj {
-                    *self.out.entry((id.clone(), prop.to_owned())).or_default() += 1;
+                    *self.out.entry((id.as_str(), prop)).or_default() += 1;
                 }
                 self.visit_expr(obj);
                 return;
@@ -1025,59 +1345,115 @@ impl Visit for PropReadCollector<'_> {
                 }
                 self.visit_expr(rhs);
             }
-            _ => jsast::walk_expr(self, expr),
+            Expr::Member(obj, _) | Expr::Unary(_, obj) => self.visit_expr(obj),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                self.visit_expr(a);
+                self.visit_expr(b);
+            }
+            Expr::Cond(c, t, e) => {
+                self.visit_expr(c);
+                self.visit_expr(t);
+                self.visit_expr(e);
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a.expr());
+                }
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    self.visit_expr(e.expr());
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::Seq(items) => {
+                for item in items {
+                    self.visit_expr(item);
+                }
+            }
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Ident(_)
+            | Expr::Raw(_) => {}
         }
     }
 }
-
-pub(super) fn collect_field_prop_reads_expr(
-    expr: &Expr,
-    out: &mut HashMap<(String, String), usize>,
-) {
-    PropReadCollector {
-        pred: is_hoistable_field_prop,
-        out,
-    }
-    .visit_expr(expr);
-}
-
-pub(super) fn collect_field_prop_reads_stmts(
-    stmts: &[Stmt],
-    out: &mut HashMap<(String, String), usize>,
-) {
-    PropReadCollector {
-        pred: is_hoistable_field_prop,
-        out,
-    }
-    .visit_stmts(stmts);
-}
-
-pub(super) fn collect_slice_prop_reads_expr(
-    expr: &Expr,
-    out: &mut HashMap<(String, String), usize>,
-) {
-    PropReadCollector {
-        pred: is_slice_prop,
-        out,
-    }
-    .visit_expr(expr);
-}
-
-pub(super) fn collect_slice_prop_reads_stmts(
-    stmts: &[Stmt],
-    out: &mut HashMap<(String, String), usize>,
-) {
-    PropReadCollector {
-        pred: is_slice_prop,
-        out,
-    }
-    .visit_stmts(stmts);
-}
-
 #[cfg(test)]
 mod fused_scan_tests {
     use super::*;
-    use crate::lower::js::loop_opt::util::{expr_has_non_panic_call, stmts_have_non_panic_call};
+    use crate::lower::js::loop_opt::util::{
+        collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts,
+        expr_has_non_panic_call, stmts_have_non_panic_call,
+    };
+
+    struct RefFieldPropCollector<'a> {
+        out: &'a mut HashMap<(String, String), usize>,
+    }
+
+    impl Visit for RefFieldPropCollector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::If(c, a, b) => {
+                    self.visit_expr(c);
+                    if !stmts_definitely_diverge(a) {
+                        self.visit_stmts(a);
+                    }
+                    if let Some(b) = b {
+                        if !stmts_definitely_diverge(b) {
+                            self.visit_stmts(b);
+                        }
+                    }
+                }
+                Stmt::Switch(d, cases) => {
+                    self.visit_expr(d);
+                    for c in cases {
+                        self.visit_stmts(c.body());
+                    }
+                }
+                Stmt::FunctionDecl { .. } => {}
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Some((obj, prop)) = static_prop_access(expr) {
+                if is_hoistable_field_prop(prop) {
+                    if let Expr::Ident(id) = obj {
+                        *self.out.entry((id.clone(), prop.to_owned())).or_default() += 1;
+                    }
+                    self.visit_expr(obj);
+                    return;
+                }
+            }
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Cond(c, t, _)
+                    if matches!(
+                        (c.as_ref(), t.as_ref()),
+                        (Expr::Ident(hw), Expr::Ident(hb))
+                            if hw.starts_with("$hw_") && hb.starts_with("$hb_")
+                    ) => {}
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let Some((base, _)) = static_target_prop_access(lhs) {
+                        self.visit_expr(base);
+                    } else {
+                        self.visit_assign_target(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
 
     #[test]
     fn fused_loop_hoist_scan_matches_seven_individual_visitors() {
@@ -1179,13 +1555,19 @@ mod fused_scan_tests {
             collect_written_idents_expr(c, &mut ref_assigned);
             collect_prop_writes_expr(c, &mut ref_prop_writes);
             collect_any_prop_name_writes_expr(c, &mut ref_any_prop_writes);
-            collect_field_prop_reads_expr(c, &mut ref_field_reads);
+            RefFieldPropCollector {
+                out: &mut ref_field_reads,
+            }
+            .visit_expr(c);
             collect_unwindow_field_reads_expr(c, &local_names, &mut ref_unwindow_reads);
         }
         collect_written_idents_stmts_with(lp.body, &mut ref_assigned, WriteScanMode::NON_DIVERGING);
         collect_prop_writes_stmts(lp.body, &mut ref_prop_writes);
         collect_any_prop_name_writes_stmts(lp.body, &mut ref_any_prop_writes);
-        collect_field_prop_reads_stmts(lp.body, &mut ref_field_reads);
+        RefFieldPropCollector {
+            out: &mut ref_field_reads,
+        }
+        .visit_stmts(lp.body);
         collect_unwindow_field_reads_stmts(lp.body, &local_names, &mut ref_unwindow_reads);
         let ref_non_panic =
             lp.cond.is_some_and(expr_has_non_panic_call) || stmts_have_non_panic_call(lp.body);
@@ -1194,13 +1576,14 @@ mod fused_scan_tests {
             .is_some_and(|c| expr_has_mutating_call(c, &local_names, Some(&readonly_callees)))
             || stmts_have_mutating_call(lp.body, &local_names, Some(&readonly_callees), true);
 
-        let fused = analyze_loop_hoist_candidates(
+        let fused = scan_loop(
             &stmts,
             0,
             &local_names,
             Some(&readonly_callees),
             &LicmState::default(),
-        );
+        )
+        .analysis;
         assert_eq!(fused.assigned_in_loop, ref_assigned);
         assert_eq!(fused.props_written_in_loop, ref_prop_writes);
         assert_eq!(fused.any_prop_name_written, ref_any_prop_writes);

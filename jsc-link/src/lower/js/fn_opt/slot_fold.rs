@@ -1,11 +1,13 @@
 //! Post-lowering zero-offset, slot-deref, and deref-only `__rt.sfp` folding passes.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{
-    self, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArgOrElem,
-    AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
+    self, try_walk_expr, try_walk_stmt, walk_assign_target_mut, walk_expr, walk_expr_mut,
+    walk_stmt, walk_stmt_mut, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, TryVisit, UnOp, Visit,
+    VisitMut,
 };
 use mires_jsast::ptr;
 
@@ -50,11 +52,21 @@ fn is_numeric_offset_expr(expr: &Expr) -> bool {
 }
 
 fn simplify_zero_add(expr: &mut Expr) {
-    if let Expr::Binary(BinOp::Add, l, r) = expr {
-        if ast_util::is_pos_zero(l) && is_numeric_offset_expr(r) {
-            *expr = (**r).clone();
-        } else if ast_util::is_pos_zero(r) && is_numeric_offset_expr(l) {
-            *expr = (**l).clone();
+    let take_right = match expr {
+        Expr::Binary(BinOp::Add, l, r) => {
+            if ast_util::is_pos_zero(l) && is_numeric_offset_expr(r) {
+                Some(true)
+            } else if ast_util::is_pos_zero(r) && is_numeric_offset_expr(l) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(right) = take_right {
+        if let Expr::Binary(BinOp::Add, l, r) = std::mem::replace(expr, Expr::Undefined) {
+            *expr = if right { *r } else { *l };
         }
     }
 }
@@ -128,6 +140,23 @@ fn match_offset_obj(expr: &Expr) -> Option<(&Expr, BinOp, &Expr)> {
     };
     (bp == ptr::BUF && op_prop == ptr::OFF && b1 == b2 && is_base_atom(b1) && is_simple_idx(rhs))
         .then_some((b1.as_ref(), *op, rhs.as_ref()))
+}
+
+fn is_two_field_slot_obj(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Object(entries)
+            if entries.len() == 2 && entries[0].0 == ptr::BUF && entries[1].0 == ptr::OFF
+    )
+}
+
+/// Fast pre-check matching any RHS shape that could satisfy `is_slot_def` (including before
+/// `fold_zero_offset_arith` simplifies `0 + x`).
+pub(super) fn is_potential_slot_def_rhs(rhs: &Expr) -> bool {
+    match rhs {
+        Expr::Cond(_, _, else_e) => is_two_field_slot_obj(else_e),
+        other => is_two_field_slot_obj(other),
+    }
 }
 
 fn match_plain_slot_obj(expr: &Expr) -> Option<(&Expr, &Expr)> {
@@ -357,33 +386,181 @@ fn is_readonly_slot_callee(callee: &Expr) -> bool {
         )
 }
 
+struct SlotClobberFinder<'a> {
+    deps: &'a [String],
+    dep_props: &'a [String],
+    forbid_calls: bool,
+    visit_arrow_exprs: bool,
+}
+
+impl SlotClobberFinder<'_> {
+    #[inline]
+    fn is_dep(&self, name: &str) -> bool {
+        self.deps.iter().any(|r| r == name)
+    }
+
+    #[inline]
+    fn is_dep_prop(&self, prop: &str) -> bool {
+        self.dep_props.iter().any(|p| p == prop)
+    }
+
+    fn closure_expr_clobbers_prop_or_call(&self, expr: &Expr) -> bool {
+        jsast::any_expr(expr, |e| match e {
+            Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+                AssignTarget::Member(_, prop) => self.is_dep_prop(prop),
+                AssignTarget::Index(_, key) => {
+                    matches!(key.as_ref(), Expr::Str(prop) if self.is_dep_prop(prop))
+                }
+                AssignTarget::Ident(_) => false,
+            },
+            Expr::Call(c, _) => self.forbid_calls && !is_readonly_slot_callee(c),
+            Expr::New(..) => self.forbid_calls,
+            _ => false,
+        })
+    }
+}
+
+impl TryVisit for SlotClobberFinder<'_> {
+    type Break = ();
+
+    fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+        match stmt {
+            Stmt::Let(n, init) => {
+                if self.is_dep(n) {
+                    return ControlFlow::Break(());
+                }
+                if let Some(e) = init {
+                    self.visit_expr(e)?;
+                }
+                ControlFlow::Continue(())
+            }
+            Stmt::Const(n, e) => {
+                if self.is_dep(n) {
+                    return ControlFlow::Break(());
+                }
+                self.visit_expr(e)
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if self.is_dep(n) {
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(e) = init {
+                        self.visit_expr(e)?;
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                if self.is_dep(binding) {
+                    return ControlFlow::Break(());
+                }
+                self.visit_stmts(body)?;
+                self.visit_stmts(handler)
+            }
+            Stmt::FunctionDecl { name, .. } => {
+                if self.is_dep(name) {
+                    return ControlFlow::Break(());
+                }
+                let mut clobbered = false;
+                ast_util::visit_local_writes_stmts_with(
+                    std::slice::from_ref(stmt),
+                    WriteScanMode::ALL,
+                    |w, _kind, ctx| {
+                        if !clobbered && ctx.scope.targets_outer() && self.is_dep(w) {
+                            clobbered = true;
+                        }
+                    },
+                );
+                if clobbered {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            _ => try_walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Arrow(..) => {
+                let mut clobbered = false;
+                ast_util::visit_local_writes_expr_with(
+                    expr,
+                    WriteScanMode::ALL,
+                    |w, _kind, ctx| {
+                        if !clobbered && ctx.scope.targets_outer() && self.is_dep(w) {
+                            clobbered = true;
+                        }
+                    },
+                );
+                if clobbered
+                    || (self.visit_arrow_exprs && self.closure_expr_clobbers_prop_or_call(expr))
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                match lhs {
+                    AssignTarget::Ident(id) => {
+                        if self.is_dep(id) {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    AssignTarget::Member(obj, prop) => {
+                        if self.is_dep_prop(prop) {
+                            return ControlFlow::Break(());
+                        }
+                        self.visit_expr(obj)?;
+                    }
+                    AssignTarget::Index(obj, key) => {
+                        if matches!(key.as_ref(), Expr::Str(prop) if self.is_dep_prop(prop)) {
+                            return ControlFlow::Break(());
+                        }
+                        self.visit_expr(obj)?;
+                        self.visit_expr(key)?;
+                    }
+                }
+                self.visit_expr(rhs)
+            }
+            Expr::Call(c, _) => {
+                if self.forbid_calls && !is_readonly_slot_callee(c) {
+                    return ControlFlow::Break(());
+                }
+                try_walk_expr(self, expr)
+            }
+            Expr::New(..) => {
+                if self.forbid_calls {
+                    return ControlFlow::Break(());
+                }
+                try_walk_expr(self, expr)
+            }
+            _ => try_walk_expr(self, expr),
+        }
+    }
+}
+
 fn expr_clobbers_slot(
     expr: &Expr,
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
 ) -> bool {
-    let mut clobbered_dep = false;
-    ast_util::visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
-        if !clobbered_dep && ctx.scope.targets_outer() && deps.iter().any(|r| r == name) {
-            clobbered_dep = true;
-        }
-    });
-    if clobbered_dep {
-        return true;
+    SlotClobberFinder {
+        deps,
+        dep_props,
+        forbid_calls,
+        visit_arrow_exprs: true,
     }
-    jsast::any_expr(expr, |e| match e {
-        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
-            AssignTarget::Member(_, prop) => dep_props.iter().any(|p| p == prop),
-            AssignTarget::Index(_, key) => {
-                matches!(key.as_ref(), Expr::Str(prop) if dep_props.iter().any(|p| p == prop))
-            }
-            AssignTarget::Ident(_) => false,
-        },
-        Expr::Call(c, _) => forbid_calls && !is_readonly_slot_callee(c),
-        Expr::New(..) => forbid_calls,
-        _ => false,
-    })
+    .visit_expr(expr)
+    .is_break()
 }
 
 fn stmt_clobbers_slot(
@@ -392,31 +569,14 @@ fn stmt_clobbers_slot(
     dep_props: &[String],
     forbid_calls: bool,
 ) -> bool {
-    let mut clobbered_dep = false;
-    ast_util::visit_local_writes_stmts_with(
-        std::slice::from_ref(stmt),
-        WriteScanMode::ALL,
-        |name, _kind, ctx| {
-            if !clobbered_dep && ctx.scope.targets_outer() && deps.iter().any(|r| r == name) {
-                clobbered_dep = true;
-            }
-        },
-    );
-    if clobbered_dep {
-        return true;
+    SlotClobberFinder {
+        deps,
+        dep_props,
+        forbid_calls,
+        visit_arrow_exprs: false,
     }
-    ast_util::any_local_expr_in_stmts(std::slice::from_ref(stmt), |expr| match expr {
-        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
-            AssignTarget::Member(_, prop) => dep_props.iter().any(|p| p == prop),
-            AssignTarget::Index(_, key) => {
-                matches!(key.as_ref(), Expr::Str(prop) if dep_props.iter().any(|p| p == prop))
-            }
-            AssignTarget::Ident(_) => false,
-        },
-        Expr::Call(c, _) => forbid_calls && !is_readonly_slot_callee(c),
-        Expr::New(..) => forbid_calls,
-        _ => false,
-    })
+    .visit_stmt(stmt)
+    .is_break()
 }
 
 fn stmt_mentions_local(stmt: &Stmt, target: &str) -> bool {
@@ -431,16 +591,14 @@ fn stmt_mentions_local(stmt: &Stmt, target: &str) -> bool {
     })
 }
 
-fn stmts_clobber_before_last_use(
+fn stmts_clobber_before_known_last(
     stmts: &[Stmt],
+    last_idx: usize,
     target: &str,
     deps: &[String],
     dep_props: &[String],
     forbid_calls: bool,
 ) -> bool {
-    let Some(last_idx) = stmts.iter().rposition(|s| stmt_mentions_local(s, target)) else {
-        return false;
-    };
     if stmts[..last_idx]
         .iter()
         .any(|s| stmt_clobbers_slot(s, deps, dep_props, forbid_calls))
@@ -493,6 +651,19 @@ fn stmts_clobber_before_last_use(
     }
 }
 
+fn stmts_clobber_before_last_use(
+    stmts: &[Stmt],
+    target: &str,
+    deps: &[String],
+    dep_props: &[String],
+    forbid_calls: bool,
+) -> bool {
+    let Some(last_idx) = stmts.iter().rposition(|s| stmt_mentions_local(s, target)) else {
+        return false;
+    };
+    stmts_clobber_before_known_last(stmts, last_idx, target, deps, dep_props, forbid_calls)
+}
+
 fn match_slot_prop_read(expr: &Expr) -> Option<(&str, bool)> {
     if let Some(name) = ast_util::ident_member(expr, ptr::BUF) {
         Some((name, true))
@@ -514,178 +685,188 @@ fn match_slot_prop_target(target: &AssignTarget) -> Option<(&str, bool)> {
     }
 }
 
+#[derive(Default)]
+struct SlotUsage {
+    writes: usize,
+    defs: usize,
+    buf_reads: usize,
+    off_reads: usize,
+    other: usize,
+}
+
+struct SlotScan<'a> {
+    usage: HashMap<&'a str, SlotUsage>,
+    has_raw: bool,
+}
+
+impl SlotScan<'_> {
+    #[inline]
+    fn entry(&mut self, name: &str) -> Option<&mut SlotUsage> {
+        self.usage.get_mut(name)
+    }
+}
+
+impl LocalUsePolicy for SlotScan<'_> {
+    fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
+        if let Some(u) = self.entry(name) {
+            u.writes += 1;
+            if u.writes == 1 && u.other == 0 && is_slot_def(name, rhs) {
+                u.defs += 1;
+            }
+        }
+        true
+    }
+    fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
+        if in_closure || !matches!(kind, LocalWrite::LetUninit) {
+            if let Some(u) = self.entry(name) {
+                u.other += 1;
+            }
+        }
+    }
+    fn match_expr<'a>(&mut self, expr: &'a Expr, _locals: &HashSet<String>) -> LocalUseMatch<'a> {
+        if let Some((name, is_buf)) = match_slot_prop_read(expr) {
+            if let Some(u) = self.entry(name) {
+                if is_buf {
+                    u.buf_reads += 1;
+                } else {
+                    u.off_reads += 1;
+                }
+                return LocalUseMatch::Consumed;
+            }
+        }
+        LocalUseMatch::NoMatch
+    }
+    fn match_assign_lhs<'a>(
+        &mut self,
+        lhs: &'a AssignTarget,
+        _locals: &HashSet<String>,
+    ) -> LocalUseMatch<'a> {
+        if let Some((name, _)) = match_slot_prop_target(lhs) {
+            if let Some(u) = self.entry(name) {
+                u.other += 1;
+                return LocalUseMatch::Consumed;
+            }
+        }
+        LocalUseMatch::NoMatch
+    }
+    fn on_other_use(&mut self, name: &str, _in_closure: bool) {
+        if let Some(u) = self.entry(name) {
+            u.other += 1;
+        }
+    }
+    fn on_raw(&mut self) {
+        self.has_raw = true;
+    }
+}
+
+struct SlotReadCounter<'a>(&'a str, usize);
+
+impl Visit for SlotReadCounter<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            walk_stmt(self, stmt);
+        }
+    }
+    fn visit_expr(&mut self, expr: &Expr) {
+        if match_slot_prop_read(expr).is_some_and(|(n, _)| n == self.0) {
+            self.1 += 1;
+        } else if !matches!(expr, Expr::Arrow(..)) {
+            walk_expr(self, expr);
+        }
+    }
+}
+
+struct SlotReplacer<'a> {
+    name: &'a str,
+    buf: &'a Expr,
+    off: &'a Expr,
+}
+
+impl VisitMut for SlotReplacer<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            walk_stmt_mut(self, stmt);
+        }
+    }
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        walk_assign_target_mut(self, target);
+        if let AssignTarget::Index(_, idx) = target {
+            simplify_zero_add(idx);
+        }
+    }
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Expr::Cond(cond, then_e, else_e) = expr {
+            if let Some(k) = is_nonneg_num_lit(self.off) {
+                if let Expr::Binary(BinOp::StrictEq, idx, zero) = cond.as_ref() {
+                    if ast_util::is_pos_zero(zero)
+                        && is_simple_idx(idx)
+                        && ast_util::ident_member(then_e, ptr::OFF) == Some(self.name)
+                        && matches!(
+                            else_e.as_ref(),
+                            Expr::Binary(BinOp::Add, l, r)
+                                if ast_util::ident_member(l, ptr::OFF) == Some(self.name)
+                                    && r.as_ref() == idx.as_ref()
+                        )
+                    {
+                        *expr = if k == 0.0 {
+                            (**idx).clone()
+                        } else {
+                            jsast::binary(BinOp::Add, self.off.clone(), (**idx).clone())
+                        };
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some((n, is_buf)) = match_slot_prop_read(expr) {
+            if n == self.name {
+                *expr = if is_buf {
+                    self.buf.clone()
+                } else {
+                    self.off.clone()
+                };
+                return;
+            }
+        }
+        if !matches!(expr, Expr::Arrow(..)) {
+            walk_expr_mut(self, expr);
+            if let Expr::Index(_, idx) = expr {
+                simplify_zero_add(idx);
+            }
+        }
+    }
+}
+
 /// Folds single-assignment local slot objects (`{ $b, $o }`, `{ $b: p.$b, $o: p.$o + n }`, and
 /// conditional zero-offset `n === 0 ? p : { $b: p.$b, $o: p.$o + n }`) directly into their
 /// buffer/offset expressions when every use of `v` in the function is strictly a read of `v.$b`
 /// or `v.$o` within the same block and no dependency is mutated before the last use.
 pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
-    #[derive(Default)]
-    struct SlotUsage {
-        writes: usize,
-        defs: usize,
-        buf_reads: usize,
-        off_reads: usize,
-        other: usize,
+    let mut usage_map: HashMap<&str, SlotUsage> = HashMap::with_capacity(locals.len());
+    for name in locals {
+        usage_map.insert(name.as_str(), SlotUsage::default());
     }
-    struct Scan<'a> {
-        locals: &'a HashSet<String>,
-        usage: HashMap<&'a str, SlotUsage>,
-        has_raw: bool,
-    }
-    impl Scan<'_> {
-        #[inline]
-        fn entry(&mut self, name: &str) -> Option<&mut SlotUsage> {
-            let key = self.locals.get(name)?.as_str();
-            Some(self.usage.entry(key).or_default())
-        }
-    }
-    impl LocalUsePolicy for Scan<'_> {
-        fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
-            if let Some(u) = self.entry(name) {
-                u.writes += 1;
-                u.defs += usize::from(is_slot_def(name, rhs));
-            }
-            true
-        }
-        fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
-            if in_closure || !matches!(kind, LocalWrite::LetUninit) {
-                if let Some(u) = self.entry(name) {
-                    u.other += 1;
-                }
+    for round in 0..4 {
+        if round > 0 {
+            for u in usage_map.values_mut() {
+                *u = SlotUsage::default();
             }
         }
-        fn match_expr<'a>(
-            &mut self,
-            expr: &'a Expr,
-            _locals: &HashSet<String>,
-        ) -> LocalUseMatch<'a> {
-            if let Some((name, is_buf)) = match_slot_prop_read(expr) {
-                if let Some(u) = self.entry(name) {
-                    if is_buf {
-                        u.buf_reads += 1;
-                    } else {
-                        u.off_reads += 1;
-                    }
-                    return LocalUseMatch::Consumed;
-                }
-            }
-            LocalUseMatch::NoMatch
-        }
-        fn match_assign_lhs<'a>(
-            &mut self,
-            lhs: &'a AssignTarget,
-            _locals: &HashSet<String>,
-        ) -> LocalUseMatch<'a> {
-            if let Some((name, _)) = match_slot_prop_target(lhs) {
-                if let Some(u) = self.entry(name) {
-                    u.other += 1;
-                    return LocalUseMatch::Consumed;
-                }
-            }
-            LocalUseMatch::NoMatch
-        }
-        fn on_other_use(&mut self, name: &str, _in_closure: bool) {
-            if let Some(u) = self.entry(name) {
-                u.other += 1;
-            }
-        }
-        fn on_raw(&mut self) {
-            self.has_raw = true;
-        }
-    }
-
-    struct Counter<'a>(&'a str, usize);
-    impl Visit for Counter<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if match_slot_prop_read(expr).is_some_and(|(n, _)| n == self.0) {
-                self.1 += 1;
-            } else if !matches!(expr, Expr::Arrow(..)) {
-                walk_expr(self, expr);
-            }
-        }
-    }
-    struct Replacer<'a> {
-        name: &'a str,
-        buf: &'a Expr,
-        off: &'a Expr,
-    }
-    impl VisitMut for Replacer<'_> {
-        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-                walk_stmt_mut(self, stmt);
-            }
-        }
-        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
-            walk_assign_target_mut(self, target);
-            if let AssignTarget::Index(_, idx) = target {
-                simplify_zero_add(idx);
-            }
-        }
-        fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if let Expr::Cond(cond, then_e, else_e) = expr {
-                if let Some(k) = is_nonneg_num_lit(self.off) {
-                    if let Expr::Binary(BinOp::StrictEq, idx, zero) = cond.as_ref() {
-                        if ast_util::is_pos_zero(zero)
-                            && is_simple_idx(idx)
-                            && ast_util::ident_member(then_e, ptr::OFF) == Some(self.name)
-                            && matches!(
-                                else_e.as_ref(),
-                                Expr::Binary(BinOp::Add, l, r)
-                                    if ast_util::ident_member(l, ptr::OFF) == Some(self.name)
-                                        && r.as_ref() == idx.as_ref()
-                            )
-                        {
-                            *expr = if k == 0.0 {
-                                (**idx).clone()
-                            } else {
-                                jsast::binary(BinOp::Add, self.off.clone(), (**idx).clone())
-                            };
-                            return;
-                        }
-                    }
-                }
-            }
-            if let Some((n, is_buf)) = match_slot_prop_read(expr) {
-                if n == self.name {
-                    *expr = if is_buf {
-                        self.buf.clone()
-                    } else {
-                        self.off.clone()
-                    };
-                    return;
-                }
-            }
-            if !matches!(expr, Expr::Arrow(..)) {
-                walk_expr_mut(self, expr);
-                if let Expr::Index(_, idx) = expr {
-                    simplify_zero_add(idx);
-                }
-            }
-        }
-    }
-
-    for _ in 0..4 {
-        let mut scan = Scan {
-            locals,
-            usage: HashMap::new(),
+        let mut scan = SlotScan {
+            usage: usage_map,
             has_raw: false,
         };
         ast_util::scan_local_uses(body, locals, &mut scan);
+        usage_map = scan.usage;
         if scan.has_raw {
             return;
         }
-        let eligible: HashMap<&str, (usize, usize)> = scan
-            .usage
-            .into_iter()
+        let eligible: HashMap<&str, (usize, usize)> = usage_map
+            .iter()
             .filter(|(_, u)| {
                 u.writes == 1 && u.defs == 1 && (u.buf_reads + u.off_reads) >= 1 && u.other == 0
             })
-            .map(|(name, u)| (name, (u.buf_reads, u.off_reads)))
+            .map(|(&name, u)| (name, (u.buf_reads, u.off_reads)))
             .collect();
         if eligible.is_empty() {
             return;
@@ -720,24 +901,28 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
                 let total = buf_reads + off_reads;
                 let (mut last_use, mut seen) = (None, 0usize);
                 for (j, s) in stmts.iter().enumerate().skip(i + 1) {
-                    let mut c = Counter(&name, 0);
+                    let mut c = SlotReadCounter(&name, 0);
                     c.visit_stmt(s);
                     if c.1 > 0 {
                         seen += c.1;
                         last_use = Some(j);
+                        if seen == total {
+                            break;
+                        }
                     }
                 }
                 if let Some(last) = last_use {
                     if seen == total
-                        && !stmts_clobber_before_last_use(
+                        && !stmts_clobber_before_known_last(
                             &stmts[i + 1..=last],
+                            last - (i + 1),
                             &name,
                             &def.deps,
                             &def.dep_props,
                             def.forbid_calls,
                         )
                     {
-                        let mut rep = Replacer {
+                        let mut rep = SlotReplacer {
                             name: &name,
                             buf: &def.buf,
                             off: &def.off,
@@ -787,27 +972,25 @@ fn is_pure_len_expr(expr: &Expr) -> bool {
 /// element dereferences `v.$b[v.$o ...]`.
 pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
     struct SfpScan<'a> {
-        locals: &'a HashSet<String>,
         usage: HashMap<&'a str, (usize, usize, usize, usize)>,
         has_raw: bool,
     }
     impl SfpScan<'_> {
         #[inline]
         fn entry(&mut self, name: &str) -> Option<&mut (usize, usize, usize, usize)> {
-            let key = self.locals.get(name)?.as_str();
-            Some(self.usage.entry(key).or_default())
+            self.usage.get_mut(name)
         }
 
         fn match_index<'e>(&mut self, obj: &'e Expr, idx: &'e Expr) -> LocalUseMatch<'e> {
             if let Some(name) = ast_util::ident_member(obj, ptr::BUF) {
-                if self.locals.contains(name) && is_v_off_index(idx, name) {
-                    if let Some(u) = self.entry(name) {
+                if let Some(u) = self.usage.get_mut(name) {
+                    if is_v_off_index(idx, name) {
                         u.2 += 1;
+                        return match idx {
+                            Expr::Binary(_, _, r) => LocalUseMatch::ConsumedAndVisit(r),
+                            _ => LocalUseMatch::Consumed,
+                        };
                     }
-                    return match idx {
-                        Expr::Binary(_, _, r) => LocalUseMatch::ConsumedAndVisit(r),
-                        _ => LocalUseMatch::Consumed,
-                    };
                 }
             }
             LocalUseMatch::NoMatch
@@ -817,10 +1000,15 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
         fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
             if let Some(u) = self.entry(name) {
                 u.0 += 1;
-                u.1 += usize::from(matches!(
-                    ast_util::rt_shim_call(rhs),
-                    Some((ShimHelper::Sfp, [ArgOrElem::Value(_), ArgOrElem::Value(_)]))
-                ));
+                if u.0 == 1
+                    && u.3 == 0
+                    && matches!(
+                        ast_util::rt_shim_call(rhs),
+                        Some((ShimHelper::Sfp, [ArgOrElem::Value(_), ArgOrElem::Value(_)]))
+                    )
+                {
+                    u.1 += 1;
+                }
             }
             true
         }
@@ -861,9 +1049,13 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
         }
     }
 
+    let mut usage: HashMap<&str, (usize, usize, usize, usize)> =
+        HashMap::with_capacity(locals.len());
+    for name in locals {
+        usage.insert(name.as_str(), (0, 0, 0, 0));
+    }
     let mut scan = SfpScan {
-        locals,
-        usage: HashMap::new(),
+        usage,
         has_raw: false,
     };
     ast_util::scan_local_uses(body, locals, &mut scan);

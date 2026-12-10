@@ -23,7 +23,7 @@ use crate::jir::types::{
 };
 use crate::jir::Interns;
 use crate::lower::fuse::{op_purity, Purity};
-use crate::opts::{EcmaTarget, Opts};
+use crate::opts::Opts;
 
 /// Controls whether inliner sizing and Phase B2 ABI screening use the analytical JIR-R model or
 /// fall back to exact JS lowering probes.
@@ -1863,7 +1863,7 @@ impl EstimateCx<'_> {
 
     fn const_bytes(&self, root: &ConstTree, root_ty: Option<TypeId>) -> u64 {
         let table = self.table();
-        let es2018 = self.opts.link.ecma_target == EcmaTarget::Es2018;
+        let es2018 = !self.opts.link.ecma_target.supports_bigint_literals();
         let mut total: u64 = 0;
         let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, root_ty)];
 

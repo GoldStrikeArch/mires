@@ -437,7 +437,7 @@ impl RTerm {
 
     /// Invokes `f` with every outgoing [`BlockTarget`] in terminator order without allocating.
     #[inline]
-    pub fn for_each_target(&self, mut f: impl FnMut(&BlockTarget)) {
+    pub fn for_each_target<'a>(&'a self, mut f: impl FnMut(&'a BlockTarget)) {
         match self {
             Self::Goto(target) => f(target),
             Self::Switch { cases, default, .. } => {
@@ -491,6 +491,7 @@ impl RTerm {
     }
 
     /// Invokes `f` with every successor block target in terminator order without allocating.
+    #[inline]
     pub fn for_each_succ(&self, mut f: impl FnMut(RBlockId)) {
         self.for_each_target(|target| f(target.block));
     }
@@ -515,6 +516,7 @@ impl RTerm {
     /// Invokes `f` with every [`ValueId`] read by this terminator itself (scrutinee,
     /// returned/thrown value, and edge arguments), excluding any embedded [`Self::Invoke::op`]
     /// (which [`RBlock::all_ops`] visits).
+    #[inline]
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
             Self::Goto(target) => target.args.iter().copied().for_each(f),

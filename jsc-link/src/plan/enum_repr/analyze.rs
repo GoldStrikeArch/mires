@@ -256,6 +256,19 @@ pub(super) fn select_enum_reprs(
     audit: &TypeEscapeAudit,
     opts: &Opts,
 ) -> EnumReprPlan {
+    let sentinel_candidate = (!crate::link::is_chunked(opts, table))
+        .then(|| NamePool::from_table(table).alloc_suffixed("$sn"))
+        .flatten();
+    select_enum_reprs_with_sentinel(sentinel_candidate, global_types, audit)
+}
+
+/// Computes canonical bottom-up enum representation decisions over `global_types` using a
+/// caller-supplied `sentinel_candidate` (`None` when chunk splitting is active or no name is free).
+pub(super) fn select_enum_reprs_with_sentinel(
+    sentinel_candidate: Option<JsName>,
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    audit: &TypeEscapeAudit,
+) -> EnumReprPlan {
     let mut plan = EnumReprPlan::default();
 
     // Collect eligible internal `EnumRepr::Tag` enums.
@@ -405,9 +418,6 @@ pub(super) fn select_enum_reprs(
 
     // Pass B: NullNiche / SentinelNiche in ascending nesting depth so inner `Option<T>` is decided
     // before `Option<Option<T>>` / `Option<ManuallyDrop<Option<T>>>`.
-    let sentinel_candidate = (!crate::link::is_chunked(opts, table))
-        .then(|| NamePool::from_table(table).alloc_suffixed("$sn"))
-        .flatten();
     niche_candidates.sort_by_key(|c| (c.depth, c.id));
     for cand in niche_candidates {
         let is_vtable_concrete = audit.has(cand.id, TypeEscapeFlags::VTABLE_CONCRETE);
@@ -639,6 +649,26 @@ pub(super) fn single_non_zst_field(
         found = Some((idx as u32, field.ty));
     }
     found
+}
+
+/// Local-table counterpart of [`single_non_zst_field`]: returns `None` if any field descriptor is
+/// absent from `local`, or `Some(result)` when all field descriptors were resolved locally.
+pub(super) fn single_non_zst_field_local(
+    fields: &[FieldDescriptor],
+    local: &rcgjs_object::jir::types::TypeTable,
+) -> Option<Option<(u32, TypeId)>> {
+    let mut found = None;
+    for (idx, field) in fields.iter().enumerate() {
+        let desc = local.get(field.ty)?;
+        if desc.layout.is_zst() {
+            continue;
+        }
+        if found.is_some() {
+            return Some(None);
+        }
+        found = Some((idx as u32, field.ty));
+    }
+    Some(found)
 }
 
 /// Counts transparent + single-field-enum nesting depth so `Option<T>` is decided before

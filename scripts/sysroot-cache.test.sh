@@ -48,6 +48,7 @@ for link_only in \
 	'js-minify=locals' \
 	'js-minify=on' \
 	'js-ecma-target=2018' \
+	'js-ecma-target=2020' \
 	'js-ecma-target=latest' \
 	'js-lane-sidecar=on' \
 	'js-jir-dump-conflicts=/tmp/c.json' \

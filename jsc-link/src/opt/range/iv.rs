@@ -402,24 +402,36 @@ pub(super) fn unique_unsigned_switch_target(
             .unwrap_or_else(|| default.clone());
         return Some((taken, masked));
     }
+    let span = hi - lo;
+    if span >= cases.len() as u128 {
+        // `[lo, hi]` has `span + 1 > cases.len()` distinct values, so `default` is guaranteed
+        // reachable; every in-range case must share `default`'s target.
+        for case in cases {
+            let val = mask_bits(mask(case.value, raw_bytes), bits);
+            if val >= lo && val <= hi && &case.target != default {
+                return None;
+            }
+        }
+        return Some((default.clone(), mask_bits(mask(lo, raw_bytes), bits)));
+    }
     let mut seen: BTreeSet<u128> = BTreeSet::new();
     let mut covered: u128 = 0;
     let mut unique: Option<&BlockTarget> = None;
     for case in cases {
         let val = mask_bits(mask(case.value, raw_bytes), bits);
-        if !seen.insert(val) {
+        if val < lo || val > hi {
             continue;
         }
-        if val >= lo && val <= hi {
+        match unique {
+            None => unique = Some(&case.target),
+            Some(prev) if prev == &case.target => {}
+            Some(_) => return None,
+        }
+        if seen.insert(val) {
             covered += 1;
-            match unique {
-                None => unique = Some(&case.target),
-                Some(prev) if prev == &case.target => {}
-                Some(_) => return None,
-            }
         }
     }
-    let default_reachable = (hi - lo) >= covered;
+    let default_reachable = span >= covered;
     if default_reachable {
         match unique {
             None => unique = Some(default),
@@ -451,25 +463,36 @@ pub(super) fn unique_signed_switch_target(
             .unwrap_or_else(|| default.clone());
         return Some((taken, sample));
     }
+    let span = hi.abs_diff(lo);
+    if span >= cases.len() as u128 {
+        for case in cases {
+            let raw = mask(case.value, raw_bytes);
+            let sval = sign_extend(mask_bits(raw, bits), bits);
+            if sval >= lo && sval <= hi && &case.target != default {
+                return None;
+            }
+        }
+        return Some((default.clone(), mask(lo as u128, raw_bytes)));
+    }
     let mut seen: BTreeSet<u128> = BTreeSet::new();
     let mut covered: u128 = 0;
     let mut unique: Option<&BlockTarget> = None;
     for case in cases {
         let raw = mask(case.value, raw_bytes);
-        if !seen.insert(raw) {
+        let sval = sign_extend(mask_bits(raw, bits), bits);
+        if sval < lo || sval > hi {
             continue;
         }
-        let sval = sign_extend(mask_bits(raw, bits), bits);
-        if sval >= lo && sval <= hi {
+        match unique {
+            None => unique = Some(&case.target),
+            Some(prev) if prev == &case.target => {}
+            Some(_) => return None,
+        }
+        if seen.insert(raw) {
             covered += 1;
-            match unique {
-                None => unique = Some(&case.target),
-                Some(prev) if prev == &case.target => {}
-                Some(_) => return None,
-            }
         }
     }
-    let default_reachable = hi.abs_diff(lo) >= covered;
+    let default_reachable = span >= covered;
     if default_reachable {
         match unique {
             None => unique = Some(default),

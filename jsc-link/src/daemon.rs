@@ -1803,6 +1803,8 @@ mod tests {
             declined_any: false,
             witnesses_recorded: 1,
             witnesses_failed: 0,
+            spills_used: 0,
+            uses_sentinel_err: false,
         }
     }
 

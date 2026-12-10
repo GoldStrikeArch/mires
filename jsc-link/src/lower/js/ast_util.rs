@@ -1258,11 +1258,12 @@ pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) -> Wr
 }
 
 /// Collects every identifier written inside `stmts`.
+#[cfg(test)]
 pub fn collect_written_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) -> WriteScanResult {
     collect_written_idents_stmts_with(stmts, out, WriteScanMode::ALL)
 }
 
-/// Like [`collect_written_idents_stmts`], parameterized by [`WriteScanMode`].
+/// Collects every identifier written inside `stmts`, parameterized by [`WriteScanMode`].
 pub fn collect_written_idents_stmts_with(
     stmts: &[Stmt],
     out: &mut HashSet<String>,

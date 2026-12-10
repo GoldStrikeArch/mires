@@ -19,8 +19,8 @@ Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `scri
 | --- | --- | --- | --- | --- |
 | `dev` | `off` | `off` | `latest` | Fast compiles (uses `fast_dev` lowering), unoptimized readable JS |
 | `release-size` | `on` | `on` (locals + items) | `2018` | Smallest minified and compressed bundle size, all passes enabled |
-| `release-speed` (alias `release`) | `on` | `on` (locals + items) | `latest` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
-| `release-fast` (alias `fast-release`) | `on` | `locals` | `2018` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
+| `release-speed` (alias `release`) | `on` | `on` (locals + items) | `2020` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
+| `release-fast` (alias `fast-release`) | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
 Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
 
@@ -28,9 +28,9 @@ Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-lin
 | --- | --- |
 | `js-opt=off\|on` | Disable passes (`off`, default without a profile) or emit optimized code (`on`). |
 | `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `future-poller`, `native-representations`, `link-dedup`. |
-| `js-ecma-target=2018\|latest` | Syntax ceiling for the JS printer. |
+| `js-ecma-target=2018\|2020\|latest` | Syntax ceiling for the JS printer. |
 | `js-minify=off\|locals\|on` | Rename local variables only (`locals`) or both locals and internal item names (`on`). |
-| `js-thin-lto=auto\|on\|off` | Partitioned ThinLTO linking (default `auto`: enabled on `release-fast`). |
+| `js-thin-lto=auto\|on\|off` | Partitioned ThinLTO linking (default `auto`: enabled on `release-fast`, `release-speed`, and `release-size`). |
 | `js-fast-dev=on\|off` | Fast dev lowering path (default `on` when `js-opt=off`). |
 | `js-dev-modules=on\|off` | Unbundled per-partition ESM dev output (default `off`). |
 | `js-jir-flat-abi=on\|off` | Toggle flat direct-call ABI planning (default `on`; useful for bisecting). |

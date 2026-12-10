@@ -13,7 +13,7 @@ use super::super::{decline, shim_call, JsCx, Res};
 
 impl<'a> JsCx<'a> {
     pub(super) fn is_byte_view_intrinsic(&self, op: &Op) -> bool {
-        if !self.bstr_enabled() {
+        if self.byte_string_views.is_empty() || !self.bstr_enabled() {
             return false;
         }
         let OpKind::Intrinsic { name, args, .. } = &op.kind else {
@@ -248,7 +248,7 @@ impl<'a> JsCx<'a> {
     }
 
     pub(super) fn byte_view_op_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
-        if !self.bstr_enabled() {
+        if self.byte_string_views.is_empty() || !self.bstr_enabled() {
             return Ok(None);
         }
         if let Some(expr) = self.byte_view_consumer_expr(op, result)? {

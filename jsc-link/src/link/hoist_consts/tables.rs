@@ -2005,11 +2005,12 @@ fn exact_u64_bigint_lit(expr: &Expr, ecma_target: EcmaTarget) -> Option<(u64, us
     match expr {
         Expr::BigInt(digits) => {
             let val = parse_u64_str(digits)?;
-            let printed_len = match ecma_target {
-                // `BigInt("<digits>")` -> 10 + digits.len()
-                EcmaTarget::Es2018 => 10 + digits.len(),
+            let printed_len = if ecma_target.supports_bigint_literals() {
                 // `<digits>n` -> 1 + digits.len()
-                EcmaTarget::Latest => 1 + digits.len(),
+                1 + digits.len()
+            } else {
+                // `BigInt("<digits>")` -> 10 + digits.len()
+                10 + digits.len()
             };
             Some((val, printed_len))
         }

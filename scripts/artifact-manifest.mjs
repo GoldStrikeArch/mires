@@ -35,7 +35,7 @@ export function readArtifactManifest(file) {
   const manifest = JSON.parse(readFileSync(file, 'utf8'));
   fields(manifest, ['schema', 'object_format', 'jir_schema', 'semantic_policy', 'syntax_ceiling', 'entries', 'artifacts']);
   if (manifest.schema !== 2 || manifest.object_format !== 35 || manifest.jir_schema !== 32
-    || manifest.semantic_policy !== 'faithful' || !['2018', 'latest'].includes(manifest.syntax_ceiling)) {
+    || manifest.semantic_policy !== 'faithful' || !['2018', '2020', 'latest'].includes(manifest.syntax_ceiling)) {
     throw new Error(`${file}: unsupported compiler artifact contract`);
   }
   const directory = realpathSync(path.dirname(file));

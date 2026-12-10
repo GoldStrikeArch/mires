@@ -897,7 +897,7 @@ impl<W: PrintSink> Printer<W> {
     }
 
     fn bigint_expr(&mut self, digits: &str) {
-        if self.target == EcmaTarget::Es2018 {
+        if !self.target.supports_bigint_literals() {
             self.out.push_str("BigInt(");
             self.out.push_js_string(digits);
             self.out.push_char(')');
@@ -980,7 +980,9 @@ impl<W: PrintSink> Printer<W> {
     }
 
     fn compound_assign_expr(&mut self, op: CompoundOp, target: &AssignTarget, value: &Expr) {
-        if self.target == EcmaTarget::Es2018 && matches!(op, CompoundOp::And | CompoundOp::Or) {
+        if !self.target.supports_logical_assignment()
+            && matches!(op, CompoundOp::And | CompoundOp::Or)
+        {
             let lowered = lower_logical_assignment(op.to_bin_op(), target, value);
             self.expr_bare(&lowered);
             return;
@@ -1846,7 +1848,7 @@ mod print_tests {
     fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
         let assert_exact_all_modes = |stmts: &[Stmt]| {
             for style in [Style::Readable, Style::Compact] {
-                for target in [EcmaTarget::Es2018, EcmaTarget::Latest] {
+                for target in [EcmaTarget::Es2018, EcmaTarget::Es2020, EcmaTarget::Latest] {
                     let opts = PrintOptions { style, target };
                     let printed = program_to_string_with_options(stmts, opts);
                     let mut counter = Printer::new_counting(opts);

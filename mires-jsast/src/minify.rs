@@ -168,6 +168,7 @@ fn nth_name(first: &str, rest: &str, n: usize) -> String {
 }
 
 /// Hands out the shortest name not yet used and not in an exclusion set.
+#[cfg(test)]
 struct Names<'a> {
     first: &'static str,
     rest: &'static str,
@@ -177,9 +178,9 @@ struct Names<'a> {
     excluded: &'a BTreeSet<String>,
 }
 
+#[cfg(test)]
 impl<'a> Names<'a> {
     /// Names for locals and labels: `a`, `b`, ..., never starting with `$`.
-    #[cfg(test)]
     fn locals(excluded: &'a BTreeSet<String>) -> Names<'a> {
         Names {
             first: LOCAL_FIRST,
@@ -219,27 +220,290 @@ impl<'a> Names<'a> {
     }
 }
 
-/// Hands out the next available local/label name into `buf` without allocating a `String`.
-fn next_local_name<'a>(
-    next: &mut usize,
-    excluded: &BTreeSet<&str>,
-    buf: &'a mut [u8; 16],
-) -> &'a str {
+/// Fast deterministic fixed-key 64-bit string hash (zero `unsafe`, 8 bytes per multiply).
+#[inline]
+fn fast_str_hash(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h = (h ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^ (h >> 32)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ShortName {
+    buf: [u8; 16],
+    len: u8,
+}
+
+impl ShortName {
+    #[inline]
+    fn from_single(byte: u8) -> Self {
+        let mut buf = [0u8; 16];
+        buf[0] = byte;
+        Self { buf, len: 1 }
+    }
+
+    #[inline]
+    fn from_pair(b0: u8, b1: u8) -> Self {
+        let mut buf = [0u8; 16];
+        buf[0] = b0;
+        buf[1] = b1;
+        Self { buf, len: 2 }
+    }
+
+    #[inline]
+    fn from_ascii(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 16];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            buf,
+            len: bytes.len() as u8,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).expect("the alphabets are ASCII")
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ShortItemName {
+    buf: [u8; 17],
+    len: u8,
+}
+
+impl ShortItemName {
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).expect("the alphabets are ASCII")
+    }
+}
+
+#[inline]
+const fn local_first_index(b: u8) -> Option<u8> {
+    match b {
+        b'a'..=b'z' => Some(b - b'a'),
+        b'A'..=b'Z' => Some(26 + (b - b'A')),
+        b'_' => Some(52),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn rest_index(b: u8) -> Option<u8> {
+    match b {
+        b'a'..=b'z' => Some(b - b'a'),
+        b'A'..=b'Z' => Some(26 + (b - b'A')),
+        b'0'..=b'9' => Some(52 + (b - b'0')),
+        b'_' => Some(62),
+        b'$' => Some(63),
+        _ => None,
+    }
+}
+
+const LOCAL_FIRST_LEN: usize = 53;
+const REST_LEN: usize = 64;
+const LOCAL_2CHAR_END: usize = LOCAL_FIRST_LEN + LOCAL_FIRST_LEN * REST_LEN; // 3445
+const ALL_1CHAR_MASK: u64 = (1u64 << LOCAL_FIRST_LEN) - 1;
+
+/// Hands out the next available item name (`$a`, `$b`, ...) without heap allocations.
+fn next_item_name_fast(next: &mut usize, kept_dollar: &StrSet<'_>) -> ShortItemName {
+    const TWO_CHAR_END: usize = REST_LEN + REST_LEN * REST_LEN; // 4160
+    const THREE_CHAR_END: usize = TWO_CHAR_END + REST_LEN * REST_LEN * REST_LEN; // 266304
+    let rest = REST.as_bytes();
+    let has_kept = !kept_dollar.is_empty();
+    let mut buf = [0u8; 17];
+    buf[0] = b'$';
     loop {
         let n = *next;
         *next += 1;
-        let len = {
-            let candidate = nth_name_into(LOCAL_FIRST, REST, n, buf);
-            if jsast::is_reserved(candidate)
-                || candidate.starts_with(IMPORT_PREFIX)
-                || candidate.starts_with(RUNTIME_INLINE_PREFIX)
-                || excluded.contains(candidate)
+        let total_len = if n < REST_LEN {
+            buf[1] = rest[n];
+            2
+        } else if n < TWO_CHAR_END {
+            let k = n - REST_LEN;
+            buf[1] = rest[k >> 6];
+            buf[2] = rest[k & 63];
+            3
+        } else if n < THREE_CHAR_END {
+            let k = n - TWO_CHAR_END;
+            buf[1] = rest[k >> 12];
+            buf[2] = rest[(k >> 6) & 63];
+            buf[3] = rest[k & 63];
+            4
+        } else {
+            let mut suffix_buf = [0u8; 16];
+            let suffix = nth_name_into(REST, REST, n, &mut suffix_buf);
+            let len = 1 + suffix.len();
+            buf[1..len].copy_from_slice(suffix.as_bytes());
+            len
+        };
+        // `$`-prefixed names are never JS reserved words and never start with `_$`.
+        // Only `$_` (`RUNTIME_INLINE_PREFIX`) and `$`-prefixed names in `kept_dollar` are skipped.
+        if buf[1] == b'_' {
+            continue;
+        }
+        if has_kept {
+            let candidate =
+                std::str::from_utf8(&buf[..total_len]).expect("the alphabets are ASCII");
+            if kept_dollar.contains(candidate) {
+                continue;
+            }
+        }
+        return ShortItemName {
+            buf,
+            len: total_len as u8,
+        };
+    }
+}
+
+/// Fast local/label short-name allocator: bitmask for 1-char names (`a.._`), shift+mask for
+/// 2-char names (`aa.._$`), and lazy `BTreeSet` fallback only when a function exceeds 3,441 locals.
+struct LocalNameGen<'a> {
+    next: usize,
+    available_1char: u64,
+    excluded_2char: Vec<u16>,
+    excluded_3plus: Option<BTreeSet<&'a str>>,
+}
+
+impl<'a> LocalNameGen<'a> {
+    fn unrestricted() -> Self {
+        Self {
+            next: 0,
+            available_1char: ALL_1CHAR_MASK,
+            excluded_2char: Vec::new(),
+            excluded_3plus: Some(BTreeSet::new()),
+        }
+    }
+
+    fn from_collect(collect: &Collect<'a>, own: Option<&'a str>) -> Self {
+        let mut excluded_1char = 0u64;
+        let mut excluded_2char = Vec::new();
+        let mut record = |name: &str| match name.as_bytes() {
+            [b0] => {
+                if let Some(i0) = local_first_index(*b0) {
+                    excluded_1char |= 1u64 << i0;
+                }
+            }
+            [b0, b1] => {
+                if let (Some(i0), Some(i1)) = (local_first_index(*b0), rest_index(*b1)) {
+                    excluded_2char.push(u16::from(i0) * 64 + u16::from(i1));
+                }
+            }
+            _ => {}
+        };
+        if let Some(own) = own {
+            record(own);
+        }
+        for entry in &collect.idents.entries {
+            if (entry.flags & FLAG_DECLARED) == 0 || (entry.flags & FLAG_CATCH) != 0 {
+                record(entry.name);
+            }
+        }
+        if excluded_2char.len() > 1 {
+            excluded_2char.sort_unstable();
+            excluded_2char.dedup();
+        }
+        Self {
+            next: 0,
+            available_1char: (!excluded_1char) & ALL_1CHAR_MASK,
+            excluded_2char,
+            excluded_3plus: None,
+        }
+    }
+
+    #[inline]
+    fn next_name(&mut self, collect: Option<&Collect<'a>>, own: Option<&'a str>) -> ShortName {
+        let first = LOCAL_FIRST.as_bytes();
+        let rest = REST.as_bytes();
+        if self.next < LOCAL_FIRST_LEN {
+            let rem = self.available_1char >> self.next;
+            if rem != 0 {
+                let idx = self.next + rem.trailing_zeros() as usize;
+                self.next = idx + 1;
+                return ShortName::from_single(first[idx]);
+            }
+            self.next = LOCAL_FIRST_LEN;
+        }
+        while self.next < LOCAL_2CHAR_END {
+            let k = self.next - LOCAL_FIRST_LEN;
+            self.next += 1;
+            let b0 = first[k >> 6];
+            let b1 = rest[k & 63];
+            // Only 2-char strict-mode JS reserved words (`do`, `if`, `in`) and `IMPORT_PREFIX` (`_$`).
+            if matches!(
+                (b0, b1),
+                (b'd', b'o') | (b'i', b'f') | (b'i', b'n') | (b'_', b'$')
+            ) {
+                continue;
+            }
+            if !self.excluded_2char.is_empty()
+                && self.excluded_2char.binary_search(&(k as u16)).is_ok()
             {
                 continue;
             }
-            candidate.len()
-        };
-        return std::str::from_utf8(&buf[..len]).expect("the alphabets are ASCII");
+            return ShortName::from_pair(b0, b1);
+        }
+        self.next_name_3plus(collect, own)
+    }
+
+    #[cold]
+    fn next_name_3plus(
+        &mut self,
+        collect: Option<&Collect<'a>>,
+        own: Option<&'a str>,
+    ) -> ShortName {
+        let excluded_3plus = self.excluded_3plus.get_or_insert_with(|| {
+            let mut set = BTreeSet::new();
+            set.extend(GLOBALS.iter().copied());
+            if let Some(own) = own {
+                if own.len() >= 3 {
+                    set.insert(own);
+                }
+            }
+            if let Some(collect) = collect {
+                for entry in &collect.idents.entries {
+                    if entry.name.len() >= 3
+                        && ((entry.flags & FLAG_DECLARED) == 0 || (entry.flags & FLAG_CATCH) != 0)
+                    {
+                        set.insert(entry.name);
+                    }
+                }
+            }
+            set
+        });
+        let mut buf = [0u8; 16];
+        loop {
+            let n = self.next;
+            self.next += 1;
+            let candidate = nth_name_into(LOCAL_FIRST, REST, n, &mut buf);
+            if jsast::is_reserved(candidate)
+                || candidate.starts_with(IMPORT_PREFIX)
+                || candidate.starts_with(RUNTIME_INLINE_PREFIX)
+                || excluded_3plus.contains(candidate)
+            {
+                continue;
+            }
+            return ShortName::from_ascii(candidate);
+        }
     }
 }
 
@@ -253,10 +517,10 @@ pub fn shorten_locals_decl(decl: &mut Stmt, names: &mut [(String, String)], mini
     if !minify.is_enabled() {
         return;
     }
-    let renames = shorten_locals_in(decl);
-    rename_source_names(names, &renames);
+    shorten_locals_core(decl, Some(names));
 }
 
+#[cfg(test)]
 fn rename_source_names(names: &mut [(String, String)], renames: &BTreeMap<String, String>) {
     for (emitted, _) in names {
         if let Some(short) = renames.get(emitted) {
@@ -273,15 +537,16 @@ fn rename_source_names(names: &mut [(String, String)], renames: &BTreeMap<String
 /// what a build prints — a program whose locals were shortened here and nowhere else would be
 /// half-minified.
 pub fn shorten_locals_for_measurement(decl: &mut Stmt) {
-    let _ = shorten_locals_in(decl);
+    shorten_locals_core(decl, None);
 }
 
 /// Computes the exact signed compact-byte length delta that [`shorten_locals_for_measurement`]
 /// would apply to `decl`, without cloning or mutating `decl`.
 ///
-/// Returns `None` if `target == EcmaTarget::Es2018` and `decl` contains an `&&=`/`||=` compound
-/// assignment (which the ES2018 printer duplicates when lowering `a ||= b` to `a || (a = b)`),
-/// signalling the caller to fall back to the exact clone-and-rename path.
+/// Returns `None` if `!target.supports_logical_assignment()` (`Es2018` or `Es2020`) and `decl`
+/// contains an `&&=`/`||=` compound assignment (which the printer duplicates when lowering
+/// `a ||= b` to `a || (a = b)`), signalling the caller to fall back to the exact clone-and-rename
+/// path.
 pub fn shorten_locals_len_delta(decl: &Stmt, target: EcmaTarget) -> Option<isize> {
     let Some((own, collect)) = Collect::from_decl(decl) else {
         return Some(0);
@@ -289,8 +554,11 @@ pub fn shorten_locals_len_delta(decl: &Stmt, target: EcmaTarget) -> Option<isize
     if collect.has_raw {
         return Some(0);
     }
-    if target == EcmaTarget::Es2018 && collect.has_es2018_logical_assign {
+    if !target.supports_logical_assignment() && collect.has_es2018_logical_assign {
         return None;
+    }
+    if collect.declared_var_count == 0 && collect.declared_label_count == 0 {
+        return Some(0);
     }
 
     let mut delta: isize = 0;
@@ -303,71 +571,320 @@ pub fn shorten_locals_len_delta(decl: &Stmt, target: EcmaTarget) -> Option<isize
     Some(delta)
 }
 
-/// Renames the locals of one declaration.
+/// Renames the locals of one declaration in place and optionally updates its source-map names.
 ///
 /// The declaration's own name is the item's, which only the link step may touch, so it goes into
 /// the exclusion set rather than into the pool. Everything a function body declares — parameters,
 /// `let`s, `const`s, the parameters of the arrows in it — is one flat pool, which is both simpler
 /// than js_of_ocaml's per-scope bitsets and correct: renaming by name is a bijection over the
 /// function's identifiers, so whatever shadowing the input had, the output has exactly the same.
-fn shorten_locals_in(decl: &mut Stmt) -> BTreeMap<String, String> {
-    let (vars, labels) = {
+fn shorten_locals_core(decl: &mut Stmt, source_names: Option<&mut [(String, String)]>) {
+    let (vars, labels, has_uninit_let) = {
         let Some((own, collect)) = Collect::from_decl(decl) else {
-            return BTreeMap::new();
+            return;
         };
         // Verbatim JavaScript is opaque: it could mention any of these names and the walk would
         // never know. A `js!{}` block is one, so an item holding a block keeps its long local
         // names rather than being miscompiled.
         if collect.has_raw {
+            return;
+        }
+        if collect.declared_var_count == 0 && collect.declared_label_count == 0 {
+            return;
+        }
+        let mut vars = RenameMap::with_capacity(collect.declared_var_count);
+        collect.for_each_var_assignment(own, |name, _, short| {
+            if name != short.as_str() {
+                vars.insert(name, short);
+            }
+        });
+        // Labels are a namespace of their own in JavaScript: `a: for (;;) break a;` is legal
+        // beside a variable `a`, so the labels start the alphabet again.
+        let mut labels = RenameMap::with_capacity(collect.declared_label_count);
+        collect.for_each_label_assignment(|name, _, short| {
+            if name != short.as_str() {
+                labels.insert(name, short);
+            }
+        });
+        (vars, labels, collect.has_uninit_let)
+    };
+
+    if !vars.is_empty() || !labels.is_empty() || has_uninit_let {
+        let mut apply = Apply {
+            vars: &vars,
+            labels: &labels,
+            has_uninit_let,
+        };
+        match decl {
+            Stmt::FunctionDecl { params, body, .. } => {
+                if !vars.is_empty() {
+                    for param in params.iter_mut() {
+                        Apply::rename(&vars, param);
+                    }
+                }
+                jsast::VisitMut::visit_stmts_mut(&mut apply, body);
+            }
+            Stmt::Let(_, Some(init)) | Stmt::Const(_, init) => {
+                jsast::VisitMut::visit_expr_mut(&mut apply, init);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(names) = source_names {
+        if !vars.is_empty() && !names.is_empty() {
+            for (emitted, _) in names {
+                if let Some(short) = vars.get(emitted.as_str()) {
+                    emitted.clear();
+                    emitted.push_str(short);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn shorten_locals_in(decl: &mut Stmt) -> BTreeMap<String, String> {
+    let renames = {
+        let Some((own, collect)) = Collect::from_decl(decl) else {
+            return BTreeMap::new();
+        };
+        if collect.has_raw {
             return BTreeMap::new();
         }
         let mut vars = BTreeMap::new();
         collect.for_each_var_assignment(own, |name, _, short| {
-            vars.insert(name.to_owned(), short.to_owned());
+            vars.insert(name.to_owned(), short.as_str().to_owned());
         });
-        // Labels are a namespace of their own in JavaScript: `a: for (;;) break a;` is legal
-        // beside a variable `a`, so the labels start the alphabet again.
-        let mut labels = BTreeMap::new();
-        collect.for_each_label_assignment(|name, _, short| {
-            labels.insert(name.to_owned(), short.to_owned());
-        });
-        (vars, labels)
+        vars
     };
+    shorten_locals_core(decl, None);
+    renames
+}
 
-    let mut apply = Apply {
-        vars: &vars,
-        labels: &labels,
-    };
-    match decl {
-        Stmt::FunctionDecl { params, body, .. } => {
-            for param in params.iter_mut() {
-                Apply::rename(&vars, param);
+const FLAG_DECLARED: u8 = 1 << 0;
+const FLAG_PARAM: u8 = 1 << 1;
+const FLAG_CATCH: u8 = 1 << 2;
+const SMALL_LINEAR_LIMIT: usize = 8;
+
+struct IdentEntry<'a> {
+    name: &'a str,
+    hash: u64,
+    count: usize,
+    flags: u8,
+}
+
+#[derive(Default)]
+struct IdentTable<'a> {
+    entries: Vec<IdentEntry<'a>>,
+    /// Empty while `entries.len() <= SMALL_LINEAR_LIMIT`; otherwise power-of-two open-addressed
+    /// index table with `u32::MAX` as the empty sentinel.
+    slots: Vec<u32>,
+}
+
+impl<'a> IdentTable<'a> {
+    #[inline]
+    fn get_or_insert(&mut self, name: &'a str) -> usize {
+        let hash = fast_str_hash(name);
+        if self.slots.is_empty() {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.hash == hash && entry.name == name {
+                    return idx;
+                }
             }
-            jsast::VisitMut::visit_stmts_mut(&mut apply, body);
+            let idx = self.entries.len();
+            self.entries.push(IdentEntry {
+                name,
+                hash,
+                count: 0,
+                flags: 0,
+            });
+            if self.entries.len() > SMALL_LINEAR_LIMIT {
+                self.rebuild_slots(32);
+            }
+            return idx;
         }
-        Stmt::Let(_, Some(init)) | Stmt::Const(_, init) => {
-            jsast::VisitMut::visit_expr_mut(&mut apply, init);
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.rebuild_slots(self.slots.len() * 2);
         }
-        _ => {}
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                let idx = self.entries.len();
+                self.entries.push(IdentEntry {
+                    name,
+                    hash,
+                    count: 0,
+                    flags: 0,
+                });
+                self.slots[pos] = idx as u32;
+                return idx;
+            }
+            let entry = &self.entries[slot as usize];
+            if entry.hash == hash && entry.name == name {
+                return slot as usize;
+            }
+            pos = (pos + 1) & mask;
+        }
     }
-    vars
+
+    fn rebuild_slots(&mut self, new_len: usize) {
+        let mask = new_len - 1;
+        let mut slots = vec![u32::MAX; new_len];
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut pos = (entry.hash as usize) & mask;
+            while slots[pos] != u32::MAX {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = idx as u32;
+        }
+        self.slots = slots;
+    }
+}
+
+struct RenameEntry {
+    key_start: u32,
+    key_len: u32,
+    hash: u64,
+    short: ShortName,
+}
+
+#[derive(Default)]
+struct RenameMap {
+    keys: String,
+    entries: Vec<RenameEntry>,
+    slots: Vec<u32>,
+    min_key_len: usize,
+    max_key_len: usize,
+}
+
+impl RenameMap {
+    fn with_capacity(count: usize) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        let slots = if count > SMALL_LINEAR_LIMIT {
+            vec![u32::MAX; (count * 2).next_power_of_two().max(32)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            keys: String::with_capacity(count.saturating_mul(6)),
+            entries: Vec::with_capacity(count),
+            slots,
+            min_key_len: usize::MAX,
+            max_key_len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn insert(&mut self, key: &str, short: ShortName) {
+        let key_len = key.len();
+        let key_start = self.keys.len() as u32;
+        self.keys.push_str(key);
+        let hash = fast_str_hash(key);
+        let idx = self.entries.len();
+        self.entries.push(RenameEntry {
+            key_start,
+            key_len: key_len as u32,
+            hash,
+            short,
+        });
+        if key_len < self.min_key_len {
+            self.min_key_len = key_len;
+        }
+        if key_len > self.max_key_len {
+            self.max_key_len = key_len;
+        }
+        if self.slots.is_empty() {
+            if self.entries.len() > SMALL_LINEAR_LIMIT {
+                self.rebuild_slots(32);
+            }
+            return;
+        }
+        if self.entries.len() * 2 > self.slots.len() {
+            self.rebuild_slots(self.slots.len() * 2);
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        while self.slots[pos] != u32::MAX {
+            pos = (pos + 1) & mask;
+        }
+        self.slots[pos] = idx as u32;
+    }
+
+    fn rebuild_slots(&mut self, new_len: usize) {
+        let mask = new_len - 1;
+        let mut slots = vec![u32::MAX; new_len];
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut pos = (entry.hash as usize) & mask;
+            while slots[pos] != u32::MAX {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = idx as u32;
+        }
+        self.slots = slots;
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        let len = key.len();
+        if self.entries.is_empty() || len < self.min_key_len || len > self.max_key_len {
+            return None;
+        }
+        let hash = fast_str_hash(key);
+        let len32 = len as u32;
+        if self.slots.is_empty() {
+            for entry in &self.entries {
+                if entry.hash == hash && entry.key_len == len32 {
+                    let start = entry.key_start as usize;
+                    if &self.keys[start..start + len] == key {
+                        return Some(entry.short.as_str());
+                    }
+                }
+            }
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                return None;
+            }
+            let entry = &self.entries[slot as usize];
+            if entry.hash == hash && entry.key_len == len32 {
+                let start = entry.key_start as usize;
+                if &self.keys[start..start + len] == key {
+                    return Some(entry.short.as_str());
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
 }
 
 /// Every name a declaration binds, every name it mentions, and how often — borrowed directly from
 /// the AST with zero string allocations.
 #[derive(Default)]
 struct Collect<'a> {
-    declared: BTreeSet<&'a str>,
-    /// Parameters in the order they are declared, function's own first. Deduplicated: two arrows
-    /// may spell their parameter the same way.
-    params: Vec<&'a str>,
-    /// Occurrences of every identifier, bound or free. A name not in `declared` is free.
-    tally: BTreeMap<&'a str, usize>,
-    labels: BTreeSet<&'a str>,
-    label_tally: BTreeMap<&'a str, usize>,
+    idents: IdentTable<'a>,
+    /// Indices into `idents.entries` for parameters in declaration order, function's own first.
+    /// Deduplicated: two arrows may spell their parameter the same way.
+    params: Vec<u32>,
+    labels: IdentTable<'a>,
+    declared_var_count: usize,
+    declared_label_count: usize,
+    has_uninit_let: bool,
     has_raw: bool,
     has_es2018_logical_assign: bool,
-    catch_bindings: BTreeSet<&'a str>,
 }
 
 impl<'a> Collect<'a> {
@@ -379,6 +896,9 @@ impl<'a> Collect<'a> {
                     collect.add_param(param.as_str());
                 }
                 for stmt in body {
+                    if collect.has_raw {
+                        break;
+                    }
                     collect.visit_stmt(stmt);
                 }
                 Some(name.as_str())
@@ -394,49 +914,60 @@ impl<'a> Collect<'a> {
         Some((own, collect))
     }
 
+    #[inline]
     fn add_param(&mut self, name: &'a str) {
-        if self.declared.insert(name) {
-            self.params.push(name);
+        let idx = self.idents.get_or_insert(name);
+        let entry = &mut self.idents.entries[idx];
+        if (entry.flags & FLAG_DECLARED) == 0 {
+            entry.flags |= FLAG_DECLARED | FLAG_PARAM;
+            self.declared_var_count += 1;
+            self.params.push(idx as u32);
         }
-        *self.tally.entry(name).or_default() += 1;
+        entry.count += 1;
     }
 
+    #[inline]
     fn declared(&mut self, name: &'a str) {
-        self.declared.insert(name);
-        *self.tally.entry(name).or_default() += 1;
+        let idx = self.idents.get_or_insert(name);
+        let entry = &mut self.idents.entries[idx];
+        if (entry.flags & FLAG_DECLARED) == 0 {
+            entry.flags |= FLAG_DECLARED;
+            self.declared_var_count += 1;
+        }
+        entry.count += 1;
     }
 
+    #[inline]
     fn used(&mut self, name: &'a str) {
-        *self.tally.entry(name).or_default() += 1;
+        let idx = self.idents.get_or_insert(name);
+        self.idents.entries[idx].count += 1;
     }
 
+    #[inline]
     fn label_declared(&mut self, name: &'a str) {
-        self.labels.insert(name);
-        *self.label_tally.entry(name).or_default() += 1;
+        let idx = self.labels.get_or_insert(name);
+        let entry = &mut self.labels.entries[idx];
+        if (entry.flags & FLAG_DECLARED) == 0 {
+            entry.flags |= FLAG_DECLARED;
+            self.declared_label_count += 1;
+        }
+        entry.count += 1;
     }
 
+    #[inline]
     fn label_used(&mut self, name: &'a str) {
-        *self.label_tally.entry(name).or_default() += 1;
+        let idx = self.labels.get_or_insert(name);
+        self.labels.entries[idx].count += 1;
     }
 
+    #[inline]
     fn catch_binding(&mut self, name: &'a str) {
         // The flat renamer cannot distinguish a catch binding from a free identifier outside
         // that catch. Reserve its spelling throughout the function, including nested catches.
-        self.catch_bindings.insert(name);
-        self.used(name);
-    }
-
-    fn excluded(&self, own: Option<&'a str>) -> BTreeSet<&'a str> {
-        let mut excluded = BTreeSet::new();
-        excluded.extend(GLOBALS.iter().copied());
-        excluded.extend(own);
-        excluded.extend(self.catch_bindings.iter().copied());
-        for &name in self.tally.keys() {
-            if !self.declared.contains(name) {
-                excluded.insert(name);
-            }
-        }
-        excluded
+        let idx = self.idents.get_or_insert(name);
+        let entry = &mut self.idents.entries[idx];
+        entry.flags |= FLAG_CATCH;
+        entry.count += 1;
     }
 
     /// Assigns short names to variables: parameters positionally, then the rest by falling
@@ -448,62 +979,71 @@ impl<'a> Collect<'a> {
     fn for_each_var_assignment(
         &self,
         own: Option<&'a str>,
-        mut f: impl FnMut(&'a str, usize, &str),
+        mut f: impl FnMut(&'a str, usize, ShortName),
     ) {
-        let excluded = self.excluded(own);
-        let mut next = 0usize;
-        let mut buf = [0u8; 16];
-        let mut assigned_params: BTreeSet<&'a str> = BTreeSet::new();
-        for &param in &self.params {
-            if assigned_params.insert(param) {
-                let short = next_local_name(&mut next, &excluded, &mut buf);
-                if !self.catch_bindings.contains(param) {
-                    let count = self.tally.get(param).copied().unwrap_or(0);
-                    f(param, count, short);
-                }
+        if self.declared_var_count == 0 {
+            return;
+        }
+        let mut gen = LocalNameGen::from_collect(self, own);
+        for &idx in &self.params {
+            let entry = &self.idents.entries[idx as usize];
+            let short = gen.next_name(Some(self), own);
+            if (entry.flags & FLAG_CATCH) == 0 {
+                f(entry.name, entry.count, short);
             }
         }
-        let mut rest: Vec<(&'a str, usize)> = self
-            .tally
-            .iter()
-            .filter(|(&name, _)| self.declared.contains(name) && !assigned_params.contains(name))
-            .map(|(&name, &count)| (name, count))
-            .collect();
-        rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        for (name, count) in rest {
-            let short = next_local_name(&mut next, &excluded, &mut buf);
-            if !self.catch_bindings.contains(name) {
+        let rest_count = self.declared_var_count - self.params.len();
+        if rest_count == 0 {
+            return;
+        }
+        let mut rest: Vec<(&'a str, usize, bool)> = Vec::with_capacity(rest_count);
+        for entry in &self.idents.entries {
+            if (entry.flags & (FLAG_DECLARED | FLAG_PARAM)) == FLAG_DECLARED {
+                rest.push((entry.name, entry.count, (entry.flags & FLAG_CATCH) != 0));
+            }
+        }
+        if rest.len() > 1 {
+            rest.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        }
+        for (name, count, is_catch) in rest {
+            let short = gen.next_name(Some(self), own);
+            if !is_catch {
                 f(name, count, short);
             }
         }
     }
 
-    fn for_each_label_assignment(&self, mut f: impl FnMut(&'a str, usize, &str)) {
-        if self.labels.is_empty() {
+    fn for_each_label_assignment(&self, mut f: impl FnMut(&'a str, usize, ShortName)) {
+        if self.declared_label_count == 0 {
             return;
         }
-        let empty = BTreeSet::new();
-        let mut next = 0usize;
-        let mut buf = [0u8; 16];
-        let mut rest: Vec<(&'a str, usize)> = self
-            .label_tally
-            .iter()
-            .filter(|(&name, _)| self.labels.contains(name))
-            .map(|(&name, &count)| (name, count))
-            .collect();
-        rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut gen = LocalNameGen::unrestricted();
+        let mut rest: Vec<(&'a str, usize)> = Vec::with_capacity(self.declared_label_count);
+        for entry in &self.labels.entries {
+            if (entry.flags & FLAG_DECLARED) != 0 {
+                rest.push((entry.name, entry.count));
+            }
+        }
+        if rest.len() > 1 {
+            rest.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        }
         for (name, count) in rest {
-            let short = next_local_name(&mut next, &empty, &mut buf);
+            let short = gen.next_name(None, None);
             f(name, count, short);
         }
     }
 
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.has_raw {
+            return;
+        }
         match stmt {
             Stmt::Let(name, init) => {
                 self.declared(name.as_str());
                 if let Some(init) = init {
                     self.visit_expr(init);
+                } else {
+                    self.has_uninit_let = true;
                 }
             }
             Stmt::Lets(decls) => {
@@ -511,6 +1051,8 @@ impl<'a> Collect<'a> {
                     self.declared(name.as_str());
                     if let Some(init) = init {
                         self.visit_expr(init);
+                    } else {
+                        self.has_uninit_let = true;
                     }
                 }
             }
@@ -746,14 +1288,17 @@ fn sort_adjacent_uninit_let_stmts(stmts: &mut [Stmt]) {
 }
 
 struct Apply<'a> {
-    vars: &'a BTreeMap<String, String>,
-    labels: &'a BTreeMap<String, String>,
+    vars: &'a RenameMap,
+    labels: &'a RenameMap,
+    has_uninit_let: bool,
 }
 
 impl Apply<'_> {
-    fn rename(map: &BTreeMap<String, String>, name: &mut String) {
+    #[inline]
+    fn rename(map: &RenameMap, name: &mut String) {
         if let Some(short) = map.get(name.as_str()) {
-            name.clone_from(short);
+            name.clear();
+            name.push_str(short);
         }
     }
 }
@@ -763,7 +1308,9 @@ impl jsast::VisitMut for Apply<'_> {
         for stmt in stmts.iter_mut() {
             self.visit_stmt_mut(stmt);
         }
-        sort_adjacent_uninit_let_stmts(stmts);
+        if self.has_uninit_let {
+            sort_adjacent_uninit_let_stmts(stmts);
+        }
     }
 
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
@@ -781,7 +1328,9 @@ impl jsast::VisitMut for Apply<'_> {
                         self.visit_expr_mut(init);
                     }
                 }
-                sort_uninit_lets(decls);
+                if self.has_uninit_let {
+                    sort_uninit_lets(decls);
+                }
             }
             Stmt::Const(name, init) => {
                 Self::rename(self.vars, name);
@@ -838,6 +1387,380 @@ impl jsast::VisitMut for Apply<'_> {
 // Pass 2: item names, at link time
 // -------------------------------------------------------------------------------------------
 
+/// Deterministic fixed-key open-addressed borrowed string set (zero `HashSet` usage).
+#[derive(Clone, Debug, Default)]
+struct StrSet<'a> {
+    entries: Vec<(&'a str, u64)>,
+    slots: Vec<u32>,
+}
+
+impl<'a> StrSet<'a> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn contains(&self, key: &str) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.contains_with_hash(key, fast_str_hash(key))
+    }
+
+    #[inline]
+    fn contains_with_hash(&self, key: &str, hash: u64) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        if self.slots.is_empty() {
+            return self.entries.iter().any(|&(k, h)| h == hash && k == key);
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                return false;
+            }
+            let (k, h) = self.entries[slot as usize];
+            if h == hash && k == key {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &'a str) {
+        self.insert_with_hash(key, fast_str_hash(key));
+    }
+
+    #[inline]
+    fn insert_with_hash(&mut self, key: &'a str, hash: u64) {
+        if self.slots.is_empty() {
+            for &(k, h) in &self.entries {
+                if h == hash && k == key {
+                    return;
+                }
+            }
+            self.entries.push((key, hash));
+            if self.entries.len() > SMALL_LINEAR_LIMIT {
+                self.rebuild_slots(32);
+            }
+            return;
+        }
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.rebuild_slots(self.slots.len() * 2);
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                let idx = self.entries.len() as u32;
+                self.entries.push((key, hash));
+                self.slots[pos] = idx;
+                return;
+            }
+            let (k, h) = self.entries[slot as usize];
+            if h == hash && k == key {
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        if self.entries.len() < other.entries.len() {
+            std::mem::swap(self, &mut other);
+        }
+        for (key, hash) in other.entries {
+            self.insert_with_hash(key, hash);
+        }
+    }
+
+    fn rebuild_slots(&mut self, new_len: usize) {
+        let mask = new_len - 1;
+        let mut slots = vec![u32::MAX; new_len];
+        for (idx, &(_, hash)) in self.entries.iter().enumerate() {
+            let mut pos = (hash as usize) & mask;
+            while slots[pos] != u32::MAX {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = idx as u32;
+        }
+        self.slots = slots;
+    }
+}
+
+impl PartialEq for StrSet<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self
+                .entries
+                .iter()
+                .all(|&(k, h)| other.contains_with_hash(k, h))
+    }
+}
+
+impl Eq for StrSet<'_> {}
+
+/// Deterministic fixed-key open-addressed borrowed string frequency table (zero `HashMap` usage).
+#[derive(Clone, Debug, Default)]
+struct StrCountTable<'a> {
+    entries: Vec<(&'a str, u64, usize)>,
+    slots: Vec<u32>,
+}
+
+impl<'a> StrCountTable<'a> {
+    #[inline]
+    fn get(&self, key: &str) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.get_with_hash(key, fast_str_hash(key))
+    }
+
+    #[inline]
+    fn get_with_hash(&self, key: &str, hash: u64) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.slots.is_empty() {
+            for &(k, h, count) in &self.entries {
+                if h == hash && k == key {
+                    return Some(count);
+                }
+            }
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                return None;
+            }
+            let (k, h, count) = self.entries[slot as usize];
+            if h == hash && k == key {
+                return Some(count);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, key: &'a str, delta: usize) {
+        self.add_with_hash(key, fast_str_hash(key), delta);
+    }
+
+    #[inline]
+    fn add_with_hash(&mut self, key: &'a str, hash: u64, delta: usize) {
+        if self.slots.is_empty() {
+            for entry in &mut self.entries {
+                if entry.1 == hash && entry.0 == key {
+                    entry.2 += delta;
+                    return;
+                }
+            }
+            self.entries.push((key, hash, delta));
+            if self.entries.len() > SMALL_LINEAR_LIMIT {
+                self.rebuild_slots(32);
+            }
+            return;
+        }
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.rebuild_slots(self.slots.len() * 2);
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                let idx = self.entries.len() as u32;
+                self.entries.push((key, hash, delta));
+                self.slots[pos] = idx;
+                return;
+            }
+            let entry = &mut self.entries[slot as usize];
+            if entry.1 == hash && entry.0 == key {
+                entry.2 += delta;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        if self.entries.len() < other.entries.len() {
+            std::mem::swap(self, &mut other);
+        }
+        if other.entries.is_empty() {
+            return;
+        }
+        let needed = (self.entries.len() + other.entries.len()) * 2;
+        if needed > self.slots.len()
+            && self.entries.len() + other.entries.len() > SMALL_LINEAR_LIMIT
+        {
+            self.rebuild_slots(needed.next_power_of_two().max(32));
+        }
+        for (key, hash, count) in other.entries {
+            self.add_with_hash(key, hash, count);
+        }
+    }
+
+    fn rebuild_slots(&mut self, new_len: usize) {
+        let mask = new_len - 1;
+        let mut slots = vec![u32::MAX; new_len];
+        for (idx, &(_, hash, _)) in self.entries.iter().enumerate() {
+            let mut pos = (hash as usize) & mask;
+            while slots[pos] != u32::MAX {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = idx as u32;
+        }
+        self.slots = slots;
+    }
+}
+
+impl PartialEq for StrCountTable<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .all(|&(k, h, c)| other.get_with_hash(k, h) == Some(c))
+    }
+}
+
+impl Eq for StrCountTable<'_> {}
+
+/// Single-pass lexical summary collected from one or more JS fragments for [`finalize_item_renames`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ItemRenameScan<'a> {
+    properties: StrSet<'a>,
+    dollar_kept: StrSet<'a>,
+    counts: StrCountTable<'a>,
+}
+
+impl<'a> ItemRenameScan<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn scan_into(&mut self, js: &'a str, is_renamable: impl Fn(&str) -> bool) {
+        for_each_ident_kind(js, |_, ident, kind| match kind {
+            IdentKind::Property => {
+                if is_renamable(ident) {
+                    self.properties.insert(ident);
+                }
+            }
+            IdentKind::Code => {
+                if is_renamable(ident) {
+                    self.counts.add(ident, 1);
+                } else if ident.starts_with('$') {
+                    self.dollar_kept.insert(ident);
+                }
+            }
+        });
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.properties.merge(other.properties);
+        self.dollar_kept.merge(other.dollar_kept);
+        self.counts.merge(other.counts);
+    }
+}
+
+/// Scans one JS fragment in a single lexer pass, collecting property collisions, `$`-prefixed
+/// non-renamable identifiers, and renamable identifier occurrence counts.
+pub fn scan_js_for_renames<'a>(
+    js: &'a str,
+    is_renamable: impl Fn(&str) -> bool,
+) -> ItemRenameScan<'a> {
+    let mut scan = ItemRenameScan::new();
+    scan.scan_into(js, is_renamable);
+    scan
+}
+
+/// Deterministically merges per-fragment [`ItemRenameScan`]s and assigns short `$a`, `$b`, ...
+/// names to every surviving renamable item by descending occurrence count.
+pub fn finalize_item_renames<'a>(
+    mut renamable: BTreeSet<&'a str>,
+    kept: BTreeSet<&'a str>,
+    scans: impl IntoIterator<Item = ItemRenameScan<'a>>,
+) -> BTreeMap<String, String> {
+    if renamable.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut iter = scans.into_iter();
+    let Some(mut merged) = iter.next() else {
+        return BTreeMap::new();
+    };
+    for scan in iter {
+        merged.merge(scan);
+    }
+
+    // Only `$`-prefixed exclusions can collide with `$a`, `$b`, ... item names.
+    let mut kept_dollar = StrSet::default();
+    for &name in &kept {
+        if name.starts_with('$') {
+            kept_dollar.insert(name);
+        }
+    }
+
+    // An item whose name is also a property name anywhere in the program keeps its own name so
+    // object-literal keys (`{ exp: e }`) cannot be rewritten out of sync with property reads.
+    // If such an item starts with `$` and appeared in code position, reserve it in `kept_dollar`
+    // so the `$`-prefixed allocator never hands its spelling to another item.
+    for &(prop, hash) in &merged.properties.entries {
+        if renamable.remove(prop)
+            && merged.counts.get_with_hash(prop, hash).is_some()
+            && prop.starts_with('$')
+        {
+            kept_dollar.insert_with_hash(prop, hash);
+        }
+    }
+    if renamable.is_empty() {
+        return BTreeMap::new();
+    }
+
+    for &(dollar, hash) in &merged.dollar_kept.entries {
+        if !renamable.contains(dollar) {
+            kept_dollar.insert_with_hash(dollar, hash);
+        }
+    }
+
+    // Walk `renamable` linearly and probe `merged.counts` in O(1), avoiding `BTreeSet::contains`
+    // binary searches across the whole item table.
+    let mut order: Vec<(&str, usize)> = Vec::with_capacity(merged.counts.entries.len());
+    for &name in &renamable {
+        if let Some(count) = merged.counts.get(name) {
+            order.push((name, count));
+        }
+    }
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut next = 0usize;
+    let mut assigned: Vec<(&str, ShortItemName)> = order
+        .into_iter()
+        .map(|(name, _)| (name, next_item_name_fast(&mut next, &kept_dollar)))
+        .collect();
+    // Sort by original name so `BTreeMap` builds strictly along its rightmost edge.
+    assigned.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    assigned
+        .into_iter()
+        .map(|(name, short)| (name.to_owned(), short.as_str().to_owned()))
+        .collect()
+}
+
 /// The short name every item whose name is not fixed is renamed to: `$a`, `$b`, ...
 ///
 /// `items` is the printed set, which is where both the names to rename and the names that must
@@ -846,10 +1769,10 @@ impl jsast::VisitMut for Apply<'_> {
 /// the concatenation is what gives a name that crosses a file boundary the same spelling on both
 /// sides. [`apply_renames`] does the rewriting.
 pub fn item_renames(corpus: &str, items: &[&LinkItem]) -> BTreeMap<String, String> {
-    let mut renamable: BTreeSet<String> = BTreeSet::new();
-    let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut renamable: BTreeSet<&str> = BTreeSet::new();
+    let mut kept: BTreeSet<&str> = BTreeSet::new();
     for item in items {
-        let name = item.name.as_str().to_owned();
+        let name = item.name.as_str();
         // A fixed name is one something outside the program spells out: `rust_entry`,
         // `counter_clicked`, an imported binding. It is fixed whichever crate the item came from,
         // because a dependency's `#[no_mangle]` item is called by that name from outside too.
@@ -863,52 +1786,8 @@ pub fn item_renames(corpus: &str, items: &[&LinkItem]) -> BTreeMap<String, Strin
         return BTreeMap::new();
     }
 
-    // An item whose name is also a **property** name anywhere in the program keeps its own name.
-    //
-    // The two live in different JavaScript namespaces, but this pass rewrites text, and the
-    // scanner below can tell a property read (`d.exp`) from a name in code position while an
-    // object literal's *key* (`{ exp: e }`) reads exactly like one. Renaming the item would
-    // rewrite the key with it and leave the reads looking for a field that is no longer there.
-    //
-    // It is a real collision rather than a hypothetical one: `compiler_builtins` exports `exp`,
-    // and `core`'s float formatter passes a `flt2dec::Decoded` whose field is also `exp`, so any
-    // program that formats an `f64` has both. Keeping one long name costs a few bytes; the
-    // alternative is a silently wrong program.
-    let mut properties: BTreeSet<&str> = BTreeSet::new();
-    for_each_ident_kind(corpus, |_, ident, kind| {
-        if kind == IdentKind::Property {
-            properties.insert(ident);
-        }
-    });
-    renamable.retain(|name| !properties.contains(name.as_str()));
-    if renamable.is_empty() {
-        return BTreeMap::new();
-    }
-
-    // Link-time lowerers run after [`shorten_locals`] and use `$`-prefixed compiler locals. Keep
-    // those exact names out of the item allocator's `$` namespace so a shortened callee cannot be
-    // shadowed by one of them. Names of actual items remain available for renaming.
-    for_each_ident(corpus, |_, ident| {
-        if ident.starts_with('$') && !renamable.contains(ident) {
-            kept.insert(ident.to_owned());
-        }
-    });
-
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for_each_ident(corpus, |_, ident| {
-        if renamable.contains(ident) {
-            *counts.entry(ident).or_default() += 1;
-        }
-    });
-
-    let mut order: Vec<(&str, usize)> = counts.into_iter().collect();
-    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-
-    let mut names = Names::items(&kept);
-    order
-        .into_iter()
-        .map(|(name, _)| (name.to_owned(), names.take()))
-        .collect()
+    let scan = scan_js_for_renames(corpus, |ident| renamable.contains(ident));
+    finalize_item_renames(renamable, kept, std::iter::once(scan))
 }
 
 /// Rewrites every identifier [`item_renames`] gave a short name.
@@ -916,7 +1795,35 @@ pub fn item_renames(corpus: &str, items: &[&LinkItem]) -> BTreeMap<String, Strin
 /// An empty map leaves the text alone, byte for byte, which is what a program with nothing to
 /// rename gets.
 pub fn apply_renames(program: &str, renames: &BTreeMap<String, String>) -> String {
-    rewrite(program, renames).0
+    if renames.is_empty() {
+        return program.to_owned();
+    }
+    apply_renames_with(program, |id| renames.get(id).map(String::as_str))
+}
+
+/// Streams `program` through the identifier scanner, substituting any code-position identifier for
+/// which `lookup` returns `Some(short)` without tracking UTF-16 source-map positions.
+pub fn apply_renames_with<'a, F>(program: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut out = String::new();
+    let mut output_cursor = 0usize;
+    for_each_ident(program, |at, ident| {
+        if let Some(short) = lookup(ident) {
+            if output_cursor == 0 {
+                out.reserve(program.len());
+            }
+            out.push_str(&program[output_cursor..at]);
+            out.push_str(short);
+            output_cursor = at + ident.len();
+        }
+    });
+    if output_cursor == 0 {
+        return program.to_owned();
+    }
+    out.push_str(&program[output_cursor..]);
+    out
 }
 
 /// Computes `apply_renames(program, renames).len()` in one streaming pass without allocating a
@@ -945,8 +1852,27 @@ pub fn apply_renames_mapped(
     map: &ItemMap,
     renames: &BTreeMap<String, String>,
 ) -> (String, ItemMap) {
-    let (program, replacements) = rewrite(program, renames);
-    if replacements.is_empty() || map.segments.is_empty() {
+    if renames.is_empty() {
+        return (program.to_owned(), map.clone());
+    }
+    apply_renames_mapped_with(program, map, |id| renames.get(id).map(String::as_str))
+}
+
+/// Like [`apply_renames_mapped`], taking a custom lookup closure (e.g. a borrowed O(1) map) and
+/// taking a zero-source-map streaming fast path when `map.segments.is_empty()`.
+pub fn apply_renames_mapped_with<'a, F>(
+    program: &str,
+    map: &ItemMap,
+    lookup: F,
+) -> (String, ItemMap)
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    if map.segments.is_empty() {
+        return (apply_renames_with(program, lookup), map.clone());
+    }
+    let (program, replacements) = rewrite_with(program, lookup);
+    if replacements.is_empty() {
         return (program, map.clone());
     }
     let mut map = map.clone();
@@ -964,22 +1890,25 @@ struct Replacement {
     replacement_len: u32,
 }
 
-fn rewrite(program: &str, renames: &BTreeMap<String, String>) -> (String, Vec<Replacement>) {
-    if renames.is_empty() {
-        return (program.to_owned(), Vec::new());
-    }
-    let mut out = String::with_capacity(program.len());
-    let mut output_cursor = 0;
-    let mut scan_cursor = 0;
-    let mut line = 0;
-    let mut col = 0;
+fn rewrite_with<'a, F>(program: &str, lookup: F) -> (String, Vec<Replacement>)
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut out = String::new();
+    let mut output_cursor = 0usize;
+    let mut scan_cursor = 0usize;
+    let mut line = 0u32;
+    let mut col = 0u32;
     let mut replacements = Vec::new();
     for_each_ident(program, |at, ident| {
-        advance_position(&program[scan_cursor..at], &mut line, &mut col);
-        let start = col;
-        advance_position(ident, &mut line, &mut col);
-        scan_cursor = at + ident.len();
-        if let Some(short) = renames.get(ident) {
+        if let Some(short) = lookup(ident) {
+            if output_cursor == 0 {
+                out.reserve(program.len());
+            }
+            advance_position(&program[scan_cursor..at], &mut line, &mut col);
+            let start = col;
+            advance_position(ident, &mut line, &mut col);
+            scan_cursor = at + ident.len();
             out.push_str(&program[output_cursor..at]);
             out.push_str(short);
             output_cursor = at + ident.len();
@@ -991,11 +1920,27 @@ fn rewrite(program: &str, renames: &BTreeMap<String, String>) -> (String, Vec<Re
             });
         }
     });
+    if output_cursor == 0 {
+        return (program.to_owned(), replacements);
+    }
     out.push_str(&program[output_cursor..]);
     (out, replacements)
 }
 
 fn advance_position(text: &str, line: &mut u32, col: &mut u32) {
+    if text.is_ascii() {
+        if let Some(last_nl) = text.as_bytes().iter().rposition(|&b| b == b'\n') {
+            let newlines = text.as_bytes()[..=last_nl]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32;
+            *line += newlines;
+            *col = (text.len() - last_nl - 1) as u32;
+        } else {
+            *col += text.len() as u32;
+        }
+        return;
+    }
     for character in text.chars() {
         if character == '\n' {
             *line += 1;
@@ -1007,11 +1952,12 @@ fn advance_position(text: &str, line: &mut u32, col: &mut u32) {
 }
 
 fn renamed_column(line: u32, original: u32, replacements: &[Replacement]) -> u32 {
+    let first = replacements.partition_point(|replacement| replacement.line < line);
     let mut delta = 0i64;
-    for replacement in replacements
-        .iter()
-        .filter(|replacement| replacement.line == line)
-    {
+    for replacement in &replacements[first..] {
+        if replacement.line != line {
+            break;
+        }
         let start = i64::from(replacement.start);
         let end = i64::from(replacement.end);
         let replacement_len = i64::from(replacement.replacement_len);
@@ -1052,6 +1998,805 @@ enum IdentKind {
     Property,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevPunct {
+    Other,
+    Dot,
+    BraceOrComma,
+}
+
+const ASCII_IDENT_START: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = (b >= b'a' as usize && b <= b'z' as usize)
+            || (b >= b'A' as usize && b <= b'Z' as usize)
+            || b == b'_' as usize
+            || b == b'$' as usize;
+        b += 1;
+    }
+    table
+};
+
+const ASCII_IDENT_CONT: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = (b >= b'a' as usize && b <= b'z' as usize)
+            || (b >= b'A' as usize && b <= b'Z' as usize)
+            || (b >= b'0' as usize && b <= b'9' as usize)
+            || b == b'_' as usize
+            || b == b'$' as usize;
+        b += 1;
+    }
+    table
+};
+
+#[inline]
+const fn is_ascii_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn is_unicode_line_terminator(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&0xe2)
+        && bytes.get(i + 1) == Some(&0x80)
+        && matches!(bytes.get(i + 2), Some(0xa8 | 0xa9))
+}
+
+#[inline]
+fn is_unicode_hspace(ch: char) -> bool {
+    !matches!(ch, '\u{2028}' | '\u{2029}') && (ch.is_whitespace() || ch == '\u{feff}')
+}
+
+#[inline]
+fn try_consume_unicode_ident_escape(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\\') || bytes.get(i + 1) != Some(&b'u') {
+        return None;
+    }
+    if bytes.get(i + 2) == Some(&b'{') {
+        let mut end = i + 3;
+        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        if end > i + 3 && bytes.get(end) == Some(&b'}') {
+            return Some(end + 1);
+        }
+        return None;
+    }
+    if i + 6 <= bytes.len() && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) {
+        return Some(i + 6);
+    }
+    None
+}
+
+#[inline]
+fn scan_ident_end(text: &str, bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len && ASCII_IDENT_CONT[bytes[i] as usize] {
+        i += 1;
+    }
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if ASCII_IDENT_CONT[b as usize] {
+                i += 1;
+            } else if b == b'\\' {
+                if let Some(next_i) = try_consume_unicode_ident_escape(bytes, i) {
+                    i = next_i;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("valid UTF-8");
+            if jslex::is_ident_continue(ch) {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+
+#[inline]
+fn scan_string_lit(text: &str, bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    let len = bytes.len();
+    i += 1;
+    while i < len {
+        let b = bytes[i];
+        if b == quote {
+            return i + 1;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < len {
+                if bytes[i] < 0x80 {
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().expect("valid UTF-8");
+                    i += ch.len_utf8();
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+#[inline]
+fn scan_number_lit(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    if bytes[i] == b'0'
+        && matches!(
+            bytes.get(i + 1),
+            Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+        )
+    {
+        let radix = bytes[i + 1];
+        i += 2;
+        match radix {
+            b'x' | b'X' => {
+                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            b'b' | b'B' => {
+                while i < len && matches!(bytes[i], b'0' | b'1' | b'_') {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < len && matches!(bytes[i], b'0'..=b'7' | b'_') {
+                    i += 1;
+                }
+            }
+        }
+        if bytes.get(i) == Some(&b'n') {
+            i += 1;
+        }
+        return i;
+    }
+
+    let started_with_dot = bytes[i] == b'.';
+    let mut has_dot = started_with_dot;
+    let mut has_exp = false;
+    if started_with_dot {
+        i += 1;
+    }
+    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if !has_dot && bytes.get(i) == Some(&b'.') {
+        has_dot = true;
+        i += 1;
+        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut exp_i = i + 1;
+        if matches!(bytes.get(exp_i), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        if bytes.get(exp_i).is_some_and(u8::is_ascii_digit) {
+            has_exp = true;
+            i = exp_i + 1;
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+    }
+    if !has_dot && !has_exp && bytes.get(i) == Some(&b'n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_regex_lit(text: &str, bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    i += 1;
+    let mut in_class = false;
+    let mut closed = false;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' || is_unicode_line_terminator(bytes, i) {
+            break;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < len {
+                let next = bytes[i];
+                if next != b'\n' && next != b'\r' && !is_unicode_line_terminator(bytes, i) {
+                    if next < 0x80 {
+                        i += 1;
+                    } else {
+                        i += text[i..].chars().next().expect("valid UTF-8").len_utf8();
+                    }
+                }
+            }
+        } else if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            if b < 0x80 {
+                i += 1;
+            } else {
+                i += text[i..].chars().next().expect("valid UTF-8").len_utf8();
+            }
+        } else if b == b'[' {
+            in_class = true;
+            i += 1;
+        } else if b == b'/' {
+            i += 1;
+            closed = true;
+            break;
+        } else if b < 0x80 {
+            i += 1;
+        } else {
+            i += text[i..].chars().next().expect("valid UTF-8").len_utf8();
+        }
+    }
+    if closed {
+        while i < len && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Skips leading ASCII whitespace and ASCII-only `//...` header comment lines so commented items
+/// without inline slashes can still take the slash-free fast scanner.
+#[inline]
+fn skip_leading_ascii_line_comments(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0usize;
+    loop {
+        while i < len && is_ascii_space(bytes[i]) {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < len && bytes[j] < 0x80 && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                j += 1;
+            }
+            if j < len && bytes[j] >= 0x80 {
+                return i;
+            }
+            i = j;
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Inline 64-deep boolean stack for tracking control-header parentheses without heap allocation.
+#[derive(Default)]
+struct ParenBitStack {
+    bits: u64,
+    depth: usize,
+    spill: Vec<bool>,
+}
+
+impl ParenBitStack {
+    #[inline]
+    fn push(&mut self, is_control: bool) {
+        if self.depth < 64 {
+            if is_control {
+                self.bits |= 1u64 << self.depth;
+            } else {
+                self.bits &= !(1u64 << self.depth);
+            }
+            self.depth += 1;
+        } else {
+            self.spill.push(is_control);
+            self.depth += 1;
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        self.depth -= 1;
+        if self.depth < 64 {
+            ((self.bits >> self.depth) & 1) != 0
+        } else {
+            self.spill.pop().unwrap_or(false)
+        }
+    }
+}
+
+/// Ultra-fast zero-allocation identifier scanner for inputs containing neither `/` nor `` ` ``.
+/// Produces the exact same `(offset, ident, IdentKind)` stream as `jslex::Lexer`.
+fn for_each_ident_kind_no_slash<'a>(
+    text: &'a str,
+    mut i: usize,
+    f: &mut impl FnMut(usize, &'a str, IdentKind),
+) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut prev_punct = PrevPunct::Other;
+
+    while i < len {
+        let b = bytes[i];
+        if ASCII_IDENT_START[b as usize] {
+            let start = i;
+            i = scan_ident_end(text, bytes, i + 1);
+            let ident = &text[start..i];
+            match prev_punct {
+                PrevPunct::Dot => f(start, ident, IdentKind::Property),
+                PrevPunct::BraceOrComma => {
+                    let kind = if next_non_ws_is_single_colon(text, bytes, i) {
+                        IdentKind::Property
+                    } else {
+                        IdentKind::Code
+                    };
+                    f(start, ident, kind);
+                }
+                PrevPunct::Other => f(start, ident, IdentKind::Code),
+            }
+            prev_punct = PrevPunct::Other;
+            continue;
+        }
+        if is_ascii_space(b) {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                i = scan_string_lit(text, bytes, i, b);
+                prev_punct = PrevPunct::Other;
+            }
+            b'0'..=b'9' => {
+                i = scan_number_lit(bytes, i);
+                prev_punct = PrevPunct::Other;
+            }
+            b'.' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    i = scan_number_lit(bytes, i);
+                    prev_punct = PrevPunct::Other;
+                } else if bytes.get(i + 1) == Some(&b'.') && bytes.get(i + 2) == Some(&b'.') {
+                    i += 3;
+                    prev_punct = PrevPunct::Other;
+                } else {
+                    i += 1;
+                    prev_punct = PrevPunct::Dot;
+                }
+            }
+            b'?' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    i += if bytes.get(i + 2) == Some(&b'=') {
+                        3
+                    } else {
+                        2
+                    };
+                    prev_punct = PrevPunct::Other;
+                } else if bytes.get(i + 1) == Some(&b'.')
+                    && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+                {
+                    i += 2;
+                    prev_punct = PrevPunct::Dot;
+                } else {
+                    i += 1;
+                    prev_punct = PrevPunct::Other;
+                }
+            }
+            b'{' | b',' => {
+                i += 1;
+                prev_punct = PrevPunct::BraceOrComma;
+            }
+            b'\\' => {
+                if let Some(after_esc) = try_consume_unicode_ident_escape(bytes, i) {
+                    let start = i;
+                    i = scan_ident_end(text, bytes, after_esc);
+                    let ident = &text[start..i];
+                    let kind = match prev_punct {
+                        PrevPunct::Dot => IdentKind::Property,
+                        PrevPunct::BraceOrComma if next_non_ws_is_single_colon(text, bytes, i) => {
+                            IdentKind::Property
+                        }
+                        _ => IdentKind::Code,
+                    };
+                    f(start, ident, kind);
+                } else {
+                    i += 1;
+                }
+                prev_punct = PrevPunct::Other;
+            }
+            _ if b < 0x80 => {
+                i += 1;
+                prev_punct = PrevPunct::Other;
+            }
+            _ => {
+                if is_unicode_line_terminator(bytes, i) {
+                    i += 3;
+                } else {
+                    let ch = text[i..].chars().next().expect("valid UTF-8");
+                    if is_unicode_hspace(ch) {
+                        i += ch.len_utf8();
+                    } else if jslex::is_ident_start(ch) {
+                        let start = i;
+                        i = scan_ident_end(text, bytes, i + ch.len_utf8());
+                        let ident = &text[start..i];
+                        let kind = match prev_punct {
+                            PrevPunct::Dot => IdentKind::Property,
+                            PrevPunct::BraceOrComma
+                                if next_non_ws_is_single_colon(text, bytes, i) =>
+                            {
+                                IdentKind::Property
+                            }
+                            _ => IdentKind::Code,
+                        };
+                        f(start, ident, kind);
+                        prev_punct = PrevPunct::Other;
+                    } else {
+                        i += ch.len_utf8();
+                        prev_punct = PrevPunct::Other;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn next_non_ws_is_single_colon(text: &str, bytes: &[u8], mut j: usize) -> bool {
+    let len = bytes.len();
+    while j < len {
+        let b = bytes[j];
+        if is_ascii_space(b) {
+            j += 1;
+        } else if b >= 0x80 {
+            if is_unicode_line_terminator(bytes, j) {
+                j += 3;
+            } else {
+                let ch = text[j..].chars().next().expect("valid UTF-8");
+                if is_unicode_hspace(ch) {
+                    j += ch.len_utf8();
+                } else {
+                    return false;
+                }
+            }
+        } else {
+            return b == b':' && bytes.get(j + 1) != Some(&b':');
+        }
+    }
+    false
+}
+
+#[inline]
+fn skip_slash_trivia(text: &str, bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if is_ascii_space(b) {
+            i += 1;
+        } else if b == b'/' {
+            match bytes.get(i + 1) {
+                Some(&b'/') => {
+                    i += 2;
+                    while i < len
+                        && bytes[i] != b'\n'
+                        && bytes[i] != b'\r'
+                        && !is_unicode_line_terminator(bytes, i)
+                    {
+                        i += 1;
+                    }
+                }
+                Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = if i + 1 < len { i + 2 } else { len };
+                }
+                _ => break,
+            }
+        } else if b >= 0x80 {
+            if is_unicode_line_terminator(bytes, i) {
+                i += 3;
+            } else {
+                let ch = text[i..].chars().next().expect("valid UTF-8");
+                if is_unicode_hspace(ch) {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+struct SlashScanState {
+    prev_punct: PrevPunct,
+    allow_regex: bool,
+    prev_was_dot: bool,
+    prev_was_control_kw: bool,
+    parens: ParenBitStack,
+}
+
+impl SlashScanState {
+    fn new() -> Self {
+        Self {
+            prev_punct: PrevPunct::Other,
+            allow_regex: true,
+            prev_was_dot: false,
+            prev_was_control_kw: false,
+            parens: ParenBitStack::default(),
+        }
+    }
+
+    #[inline]
+    fn on_ident(&mut self, ident: &str) {
+        self.prev_punct = PrevPunct::Other;
+        let ilen = ident.len();
+        self.allow_regex = !self.prev_was_dot
+            && (2..=10).contains(&ilen)
+            && jslex::is_regex_preceding_keyword(ident);
+        self.prev_was_control_kw = !self.prev_was_dot
+            && (2..=5).contains(&ilen)
+            && matches!(ident, "if" | "while" | "for" | "with");
+        self.prev_was_dot = false;
+    }
+
+    #[inline]
+    fn on_value_lit(&mut self) {
+        self.prev_punct = PrevPunct::Other;
+        self.allow_regex = false;
+        self.prev_was_dot = false;
+        self.prev_was_control_kw = false;
+    }
+
+    #[inline]
+    fn advance_ascii_non_ident(&mut self, text: &str, bytes: &[u8], i: usize, b: u8) -> usize {
+        self.prev_punct = PrevPunct::Other;
+        self.prev_was_dot = false;
+        let was_control_kw = self.prev_was_control_kw;
+        self.prev_was_control_kw = false;
+        match b {
+            b'"' | b'\'' => {
+                self.allow_regex = false;
+                scan_string_lit(text, bytes, i, b)
+            }
+            b'0'..=b'9' => {
+                self.allow_regex = false;
+                scan_number_lit(bytes, i)
+            }
+            b'/' => {
+                if self.allow_regex {
+                    self.allow_regex = false;
+                    scan_regex_lit(text, bytes, i)
+                } else {
+                    self.allow_regex = true;
+                    i + if bytes.get(i + 1) == Some(&b'=') {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+            b'.' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    self.allow_regex = false;
+                    scan_number_lit(bytes, i)
+                } else if bytes.get(i + 1) == Some(&b'.') && bytes.get(i + 2) == Some(&b'.') {
+                    self.allow_regex = true;
+                    i + 3
+                } else {
+                    self.prev_punct = PrevPunct::Dot;
+                    self.allow_regex = false;
+                    self.prev_was_dot = true;
+                    i + 1
+                }
+            }
+            b'?' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    self.allow_regex = true;
+                    i + if bytes.get(i + 2) == Some(&b'=') {
+                        3
+                    } else {
+                        2
+                    }
+                } else if bytes.get(i + 1) == Some(&b'.')
+                    && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+                {
+                    self.prev_punct = PrevPunct::Dot;
+                    self.allow_regex = false;
+                    self.prev_was_dot = true;
+                    i + 2
+                } else {
+                    self.allow_regex = true;
+                    i + 1
+                }
+            }
+            b'{' | b',' => {
+                self.prev_punct = PrevPunct::BraceOrComma;
+                self.allow_regex = true;
+                i + 1
+            }
+            b'(' => {
+                self.parens.push(was_control_kw);
+                self.allow_regex = true;
+                i + 1
+            }
+            b')' => {
+                self.allow_regex = self.parens.pop();
+                i + 1
+            }
+            b']' => {
+                self.allow_regex = false;
+                i + 1
+            }
+            b'#' => {
+                self.allow_regex = true;
+                self.prev_was_dot = true;
+                i + 1
+            }
+            b'+' | b'-' => {
+                if bytes.get(i + 1) == Some(&b) {
+                    self.allow_regex = false;
+                    i + 2
+                } else {
+                    self.allow_regex = true;
+                    i + if bytes.get(i + 1) == Some(&b'=') {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+            _ => {
+                self.allow_regex = true;
+                i + 1
+            }
+        }
+    }
+}
+
+/// Zero-allocation identifier scanner for inputs containing `/` (comments, division, or regexes)
+/// without template literals (`` ` ``).
+fn for_each_ident_kind_with_slash<'a>(
+    text: &'a str,
+    mut i: usize,
+    f: &mut impl FnMut(usize, &'a str, IdentKind),
+) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut state = SlashScanState::new();
+    let mut pending_key: Option<(usize, usize)> = None;
+
+    while i < len {
+        i = skip_slash_trivia(text, bytes, i);
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if let Some((p_start, p_end)) = pending_key.take() {
+            let is_key = b == b':' && bytes.get(i + 1) != Some(&b':');
+            let kind = if is_key {
+                IdentKind::Property
+            } else {
+                IdentKind::Code
+            };
+            f(p_start, &text[p_start..p_end], kind);
+        }
+
+        if ASCII_IDENT_START[b as usize] {
+            let start = i;
+            i = scan_ident_end(text, bytes, i + 1);
+            let ident = &text[start..i];
+            match state.prev_punct {
+                PrevPunct::Dot => f(start, ident, IdentKind::Property),
+                PrevPunct::BraceOrComma => pending_key = Some((start, i)),
+                PrevPunct::Other => f(start, ident, IdentKind::Code),
+            }
+            state.on_ident(ident);
+            continue;
+        }
+        if b == b'\\' {
+            if let Some(after_esc) = try_consume_unicode_ident_escape(bytes, i) {
+                let start = i;
+                i = scan_ident_end(text, bytes, after_esc);
+                let ident = &text[start..i];
+                match state.prev_punct {
+                    PrevPunct::Dot => f(start, ident, IdentKind::Property),
+                    PrevPunct::BraceOrComma => pending_key = Some((start, i)),
+                    PrevPunct::Other => f(start, ident, IdentKind::Code),
+                }
+                state.on_ident(ident);
+            } else {
+                i += 1;
+                state.prev_punct = PrevPunct::Other;
+                state.allow_regex = true;
+                state.prev_was_dot = false;
+                state.prev_was_control_kw = false;
+            }
+            continue;
+        }
+        if b < 0x80 {
+            i = state.advance_ascii_non_ident(text, bytes, i, b);
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("valid UTF-8");
+        if jslex::is_ident_start(ch) {
+            let start = i;
+            i = scan_ident_end(text, bytes, i + ch.len_utf8());
+            let ident = &text[start..i];
+            match state.prev_punct {
+                PrevPunct::Dot => f(start, ident, IdentKind::Property),
+                PrevPunct::BraceOrComma => pending_key = Some((start, i)),
+                PrevPunct::Other => f(start, ident, IdentKind::Code),
+            }
+            state.on_value_lit();
+        } else {
+            i += ch.len_utf8();
+            state.prev_punct = PrevPunct::Other;
+            state.allow_regex = true;
+            state.prev_was_dot = false;
+            state.prev_was_control_kw = false;
+        }
+    }
+
+    if let Some((p_start, p_end)) = pending_key {
+        f(p_start, &text[p_start..p_end], IdentKind::Code);
+    }
+}
+
+/// Full [`jslex::Lexer`] fallback used when template literals (`` ` ``) are present.
+fn for_each_ident_kind_lexer<'a>(text: &'a str, f: &mut impl FnMut(usize, &'a str, IdentKind)) {
+    let bytes = text.as_bytes();
+    let mut prev_punct = PrevPunct::Other;
+    let mut pending_key_ident: Option<jslex::Token> = None;
+    for tok in jslex::Lexer::new(text) {
+        if tok.is_trivia() {
+            continue;
+        }
+        if let Some(pending) = pending_key_ident.take() {
+            let is_key = tok.kind == jslex::TokenKind::Punct
+                && tok.text(text) == ":"
+                && bytes.get(tok.end) != Some(&b':');
+            let kind = if is_key {
+                IdentKind::Property
+            } else {
+                IdentKind::Code
+            };
+            f(pending.start, pending.text(text), kind);
+        }
+        match tok.kind {
+            jslex::TokenKind::Ident => {
+                match prev_punct {
+                    PrevPunct::Dot => f(tok.start, tok.text(text), IdentKind::Property),
+                    PrevPunct::BraceOrComma => pending_key_ident = Some(tok),
+                    PrevPunct::Other => f(tok.start, tok.text(text), IdentKind::Code),
+                }
+                prev_punct = PrevPunct::Other;
+            }
+            jslex::TokenKind::Punct => {
+                prev_punct = match tok.text(text).as_bytes() {
+                    b"." | b"?." => PrevPunct::Dot,
+                    b"{" | b"," => PrevPunct::BraceOrComma,
+                    _ => PrevPunct::Other,
+                };
+            }
+            _ => {
+                prev_punct = PrevPunct::Other;
+            }
+        }
+    }
+    if let Some(pending) = pending_key_ident {
+        f(pending.start, pending.text(text), IdentKind::Code);
+    }
+}
+
 /// Calls `f` with the byte offset, the text and the [kind](IdentKind) of every identifier.
 ///
 /// An object literal's key is reported as a property, which is what it is. It is recognised by the
@@ -1060,31 +2805,22 @@ enum IdentKind {
 /// only ever costs a name its rename, never its meaning, so the ambiguity is resolved towards
 /// calling it a property.
 fn for_each_ident_kind<'a>(text: &'a str, mut f: impl FnMut(usize, &'a str, IdentKind)) {
-    let mut prev: Option<jslex::Token> = None;
-    let mut tokens = jslex::Lexer::new(text)
-        .filter(|tok| !tok.is_trivia())
-        .peekable();
-    while let Some(tok) = tokens.next() {
-        if tok.kind == jslex::TokenKind::Ident {
-            let prev_is_punct = prev.is_some_and(|p| p.kind == jslex::TokenKind::Punct);
-            let prev_text = prev.map(|p| p.text(text));
-            let next = tokens.peek().copied();
-            let is_read = prev_is_punct && matches!(prev_text, Some("." | "?."));
-            let is_key = prev_is_punct
-                && matches!(prev_text, Some("{" | ","))
-                && next.is_some_and(|n| {
-                    n.kind == jslex::TokenKind::Punct
-                        && n.text(text) == ":"
-                        && text.as_bytes().get(n.end) != Some(&b':')
-                });
-            let kind = if is_read || is_key {
-                IdentKind::Property
-            } else {
-                IdentKind::Code
-            };
-            f(tok.start, tok.text(text), kind);
+    let bytes = text.as_bytes();
+    let start = skip_leading_ascii_line_comments(bytes);
+    let mut has_slash = false;
+    for &b in &bytes[start..] {
+        if b == b'`' {
+            for_each_ident_kind_lexer(text, &mut f);
+            return;
         }
-        prev = Some(tok);
+        if b == b'/' {
+            has_slash = true;
+        }
+    }
+    if has_slash {
+        for_each_ident_kind_with_slash(text, start, &mut f);
+    } else {
+        for_each_ident_kind_no_slash(text, start, &mut f);
     }
 }
 
@@ -1763,5 +3499,449 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             "unexpected canonical let ordering:\n{compact}"
         );
         assert_eq!(raw_len + delta, compact.len() as isize);
+    }
+
+    #[test]
+    fn es2020_emits_bigint_literals_and_lowers_logical_assignments() {
+        let decl = jsast::function(
+            "es2020_case$h0",
+            vec!["flag_input".into()],
+            vec![
+                jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Or,
+                    jsast::AssignTarget::ident("flag_input"),
+                    jsast::bigint(0u32),
+                )),
+                jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::And,
+                    jsast::AssignTarget::ident("flag_input"),
+                    jsast::bigint(42u32),
+                )),
+                jsast::ret(jsast::id("flag_input")),
+            ],
+        );
+
+        let es2018 = jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Es2018,
+        );
+        let es2020 = jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Es2020,
+        );
+        let latest = jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Latest,
+        );
+
+        assert!(
+            es2018.contains("BigInt(\"0\")") && !es2018.contains("0n"),
+            "{es2018}"
+        );
+        assert!(
+            !es2018.contains("||=") && !es2018.contains("&&="),
+            "{es2018}"
+        );
+
+        assert!(es2020.contains("0n") && es2020.contains("42n"), "{es2020}");
+        assert!(!es2020.contains("BigInt("), "{es2020}");
+        assert!(
+            !es2020.contains("||=") && !es2020.contains("&&="),
+            "{es2020}"
+        );
+
+        assert!(
+            latest.contains("||=0n") && latest.contains("&&=42n"),
+            "{latest}"
+        );
+
+        // Both ES2018 and ES2020 lower `&&=`/`||=` (duplicating the LHS), so
+        // `shorten_locals_len_delta` must bail out to `None` while `Latest` returns `Some`.
+        assert_eq!(shorten_locals_len_delta(&decl, EcmaTarget::Es2018), None);
+        assert_eq!(shorten_locals_len_delta(&decl, EcmaTarget::Es2020), None);
+        assert!(shorten_locals_len_delta(&decl, EcmaTarget::Latest).is_some());
+
+        // Without logical assignments, `Es2020` computes the exact delta directly.
+        let pure_bigint = jsast::function(
+            "pure_bi$h0",
+            vec!["long_param_name".into()],
+            vec![jsast::ret(jsast::binary(
+                jsast::BinOp::Add,
+                jsast::id("long_param_name"),
+                jsast::bigint(0u32),
+            ))],
+        );
+        let raw_len = jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&pure_bigint),
+            jsast::Style::Compact,
+            EcmaTarget::Es2020,
+        )
+        .len() as isize;
+        let delta = shorten_locals_len_delta(&pure_bigint, EcmaTarget::Es2020).expect("delta");
+        let mut cloned = pure_bigint;
+        shorten_locals_for_measurement(&mut cloned);
+        let exact = jsast::program_to_string_styled_for_target(
+            std::slice::from_ref(&cloned),
+            jsast::Style::Compact,
+            EcmaTarget::Es2020,
+        )
+        .len() as isize;
+        assert_eq!(raw_len + delta, exact);
+    }
+
+    #[test]
+    fn single_pass_fragment_scan_matches_three_pass_reference_on_collisions() {
+        // Reference 3-pass implementation mirroring the pre-optimization algorithm verbatim.
+        fn reference_item_renames(corpus: &str, items: &[&LinkItem]) -> BTreeMap<String, String> {
+            let mut renamable: BTreeSet<String> = BTreeSet::new();
+            let mut kept: BTreeSet<String> = BTreeSet::new();
+            for item in items {
+                let name = item.name.as_str().to_owned();
+                if item.linkage.fixed_name().is_some() {
+                    kept.insert(name);
+                } else {
+                    renamable.insert(name);
+                }
+            }
+            if renamable.is_empty() {
+                return BTreeMap::new();
+            }
+            let mut properties: BTreeSet<&str> = BTreeSet::new();
+            for_each_ident_kind(corpus, |_, ident, kind| {
+                if kind == IdentKind::Property {
+                    properties.insert(ident);
+                }
+            });
+            renamable.retain(|name| !properties.contains(name.as_str()));
+            if renamable.is_empty() {
+                return BTreeMap::new();
+            }
+            for_each_ident(corpus, |_, ident| {
+                if ident.starts_with('$') && !renamable.contains(ident) {
+                    kept.insert(ident.to_owned());
+                }
+            });
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for_each_ident(corpus, |_, ident| {
+                if renamable.contains(ident) {
+                    *counts.entry(ident).or_default() += 1;
+                }
+            });
+            let mut order: Vec<(&str, usize)> = counts.into_iter().collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let mut names = Names::items(&kept);
+            order
+                .into_iter()
+                .map(|(name, _)| (name.to_owned(), names.take()))
+                .collect()
+        }
+
+        let mk_item = |name: &str, js: &str, fixed: bool| LinkItem {
+            name: rcgjs_object::item::JsName::new(name.to_owned()),
+            kind: rcgjs_object::item::ItemKind::Fn,
+            js: js.to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: if fixed {
+                rcgjs_object::item::Linkage::exported(rcgjs_object::item::JsName::new(
+                    name.to_owned(),
+                ))
+            } else {
+                rcgjs_object::item::Linkage::internal()
+            },
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: rcgjs_object::item::ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        // Exercises:
+        // - ordinary property collision (`exp` in `{ exp: exp }` and `d.exp`);
+        // - `$`-prefixed item colliding with a property (`$a` is declared in item 0 and read as
+        //   `obj.$a` in item 3 -> excluded from renamable AND reserved in `kept` so no other item
+        //   receives `$a`!);
+        // - `$`-prefixed non-item local (`$b`) reserving `$b`;
+        // - `$`-prefixed item (`$only_prop`) that appears ONLY as a property (never in code);
+        // - fixed-name export (`entry`);
+        // - zero-occurrence item (`ghost$h9`).
+        let items = [
+            mk_item("$a", "function $a(x) { return x + 1; }\n", false),
+            mk_item("exp", "function exp(x) { return x; }\n", false),
+            mk_item("hot$h1", "function hot$h1(x) { return exp(x) + $a(x); }\n", false),
+            mk_item(
+                "warm$h2",
+                "function warm$h2(obj) { let $b = 1; return hot$h1(obj.$a) + hot$h1(obj?.$only_prop) + { exp: exp, k: obj.exp }.exp + $b; }\n",
+                false,
+            ),
+            mk_item("$only_prop", "", false),
+            mk_item("ghost$h9", "", false),
+            mk_item(
+                "entry",
+                "function entry(x) { return warm$h2(x) + hot$h1(x) + \"hot$h1\"; }\n",
+                true,
+            ),
+        ];
+        let refs: Vec<&LinkItem> = items.iter().collect();
+        let corpus: String = items.iter().map(|it| it.js.as_str()).collect();
+
+        let expected = reference_item_renames(&corpus, &refs);
+        let single_corpus = item_renames(&corpus, &refs);
+        assert_eq!(single_corpus, expected);
+
+        let renamable: BTreeSet<&str> = items
+            .iter()
+            .filter(|it| it.linkage.fixed_name().is_none())
+            .map(|it| it.name.as_str())
+            .collect();
+        let kept: BTreeSet<&str> = items
+            .iter()
+            .filter(|it| it.linkage.fixed_name().is_some())
+            .map(|it| it.name.as_str())
+            .collect();
+        let scans: Vec<ItemRenameScan<'_>> = items
+            .iter()
+            .map(|it| scan_js_for_renames(&it.js, |id| renamable.contains(id)))
+            .collect();
+        let split_result = finalize_item_renames(renamable, kept, scans);
+        assert_eq!(split_result, expected);
+        assert!(!split_result.contains_key("exp"));
+        assert!(!split_result.contains_key("$a"));
+        assert!(!split_result.contains_key("$only_prop"));
+        assert!(!split_result.contains_key("ghost$h9"));
+        assert_eq!(split_result["hot$h1"], "$c");
+        assert_eq!(split_result["warm$h2"], "$d");
+    }
+
+    #[test]
+    fn apply_renames_mapped_with_matches_empty_and_multiline_utf16_maps() {
+        let program = "function alpha$h0(x){\n  const s=\"😀\";\n  return alpha$h0(x)+beta$h1(s)+obj.alpha$h0;\n}\n";
+        let renames = BTreeMap::from([
+            ("alpha$h0".to_owned(), "$a".to_owned()),
+            ("beta$h1".to_owned(), "$b".to_owned()),
+        ]);
+
+        // Empty source map takes the byte-slice fast path without UTF-16 position scanning.
+        let empty_map = ItemMap::default();
+        let (fast_js, fast_map) = apply_renames_mapped_with(program, &empty_map, |id| {
+            renames.get(id).map(String::as_str)
+        });
+        assert_eq!(fast_js, apply_renames(program, &renames));
+        assert_eq!(fast_map, empty_map);
+
+        // Non-empty multi-line + emoji source map matches exact UTF-16 rebased columns.
+        let line2 = program.lines().nth(2).unwrap();
+        let col_alpha = line2.find("alpha$h0").unwrap() as u32;
+        let col_beta = line2.find("beta$h1").unwrap() as u32;
+        let col_prop = line2.find("obj.alpha$h0").unwrap() as u32;
+        let seg = |line, col| rcgjs_object::item::MapSegment {
+            line,
+            col,
+            source: 0,
+            src_line: line,
+            src_col: col,
+            name: Some(0),
+        };
+        let map = ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: vec!["alpha".to_owned()],
+            segments: vec![
+                seg(0, 9),
+                seg(1, 8),
+                seg(2, col_alpha),
+                seg(2, col_beta),
+                seg(2, col_prop),
+            ],
+        };
+        let (mapped_js, mapped) = apply_renames_mapped(program, &map, &renames);
+        let (mapped_with_js, mapped_with) =
+            apply_renames_mapped_with(program, &map, |id| renames.get(id).map(String::as_str));
+        assert_eq!(mapped_js, fast_js);
+        assert_eq!(mapped_with_js, mapped_js);
+        assert_eq!(mapped_with, mapped);
+
+        let out_line2 = mapped_js.lines().nth(2).unwrap();
+        assert!(out_line2[mapped.segments[2].col as usize..].starts_with("$a(x)"));
+        assert!(out_line2[mapped.segments[3].col as usize..].starts_with("$b(s)"));
+        assert!(out_line2[mapped.segments[4].col as usize..].starts_with("obj.alpha$h0"));
+    }
+
+    #[test]
+    fn fast_ident_scanners_match_jslex_lexer_exhaustively() {
+        let deep_parens = format!(
+            "{}x{}/y + if ({}c{}) /re/g.test(z)",
+            "(".repeat(70),
+            ")".repeat(70),
+            "(".repeat(68),
+            ")".repeat(68)
+        );
+        let cases = [
+            // No-slash cases (plus leading ASCII `//` comments)
+            "function f$h0(a,b){let c=a?.b+a?.5+a??.5+a??.foo+0x1f+0b101n+0o77+1e-5+1..toString()+...xs;return{k:c,m : 1,n::2,o};}",
+            "\n// crate::mod::item\n// second header\nfunction g$h1(x){return \"hello\\n\\\"😀\\\"\" + 'it\\'s' + π + \\u0061 + \\u{62};}\n",
+            "{ trailing_key",
+            "let x = { a\u{00a0}: 1, b\u{2028}: 2 };",
+            // Slash cases: comments, division, regexes, control headers, `#`, `++`/`--`
+            "function s$h0(a,b){/* block */let c=a/b;c/=2;return /abc[\\/]/gi.test(s)+a++/b+a+++b;}",
+            "if (cond) /re/u.exec(x); while ((a + b) / c) /re2/g; obj.return / x; this.#return / y;",
+            "function c$h0(){return { a /* mid */ : a, b // eol\n : b, c :: c };}",
+            "// unicode sep\u{2028}after_sep(x);",
+            "a = \"x\\\"b\" / c; d = \"e/f\"; // f",
+            &deep_parens,
+            // Template literal fallback
+            "function t$h0(x){return `a ${x + /re/g} ${ { k: x } }`; }",
+        ];
+        for case in cases {
+            let mut fast = Vec::new();
+            for_each_ident_kind(case, |at, ident, kind| fast.push((at, ident, kind)));
+            let mut reference = Vec::new();
+            for_each_ident_kind_lexer(case, &mut |at, ident, kind| {
+                reference.push((at, ident, kind))
+            });
+            assert_eq!(fast, reference, "scanner mismatch on:\n{case}");
+        }
+    }
+
+    #[test]
+    fn local_and_item_name_generators_match_reference_across_3char_boundary() {
+        // Locals across 1-, 2-, and 3-char boundaries (4,000 names).
+        let excluded_list = ["a", "_", "aa", "ab", "_a", "aaa", "aab", "Math", "__rt"];
+        let excluded: BTreeSet<String> = excluded_list.iter().map(|s| (*s).to_owned()).collect();
+        let mut ref_locals = Names::locals(&excluded);
+        let mut collect = Collect::default();
+        for &name in &excluded_list {
+            collect.used(name);
+        }
+        let mut fast_locals = LocalNameGen::from_collect(&collect, Some("own_fn"));
+        for idx in 0..4_000 {
+            let expected = ref_locals.take();
+            let got = fast_locals
+                .next_name(Some(&collect), Some("own_fn"))
+                .as_str()
+                .to_owned();
+            assert_eq!(got, expected, "local name mismatch at index {idx}");
+        }
+
+        // Items across 1-, 2-, and 3-char boundaries (10,000 names).
+        let kept_list = ["$a", "$b", "$aa", "$ab", "$aaa", "$_a", "plain_export"];
+        let kept: BTreeSet<String> = kept_list.iter().map(|s| (*s).to_owned()).collect();
+        let mut ref_items = Names::items(&kept);
+        let mut kept_dollar = StrSet::default();
+        for &name in &kept_list {
+            if name.starts_with('$') {
+                kept_dollar.insert(name);
+            }
+        }
+        let mut next = 0usize;
+        for idx in 0..10_000 {
+            let expected = ref_items.take();
+            let got = next_item_name_fast(&mut next, &kept_dollar)
+                .as_str()
+                .to_owned();
+            assert_eq!(got, expected, "item name mismatch at index {idx}");
+        }
+    }
+
+    #[test]
+    fn shorten_locals_handles_zero_locals_catch_collision_and_let_before_arrow_param() {
+        // 1. Zero declared locals / module const without arrows is a clean no-op.
+        let mut no_locals = jsast::function(
+            "empty$h0",
+            vec![],
+            vec![jsast::ret(jsast::call(jsast::id("other$h1"), vec![]))],
+        );
+        let before = jsast::stmt_to_string(&no_locals);
+        shorten_locals_for_measurement(&mut no_locals);
+        assert_eq!(jsast::stmt_to_string(&no_locals), before);
+        assert_eq!(
+            shorten_locals_len_delta(&no_locals, EcmaTarget::Latest),
+            Some(0)
+        );
+
+        // 2. `let x = 1; const f = (x) => x;` keeps `x` out of `params` (first declared as `let`).
+        let mut let_then_arrow = jsast::function(
+            "lta$h0",
+            vec!["p0".into()],
+            vec![
+                jsast::let_("x", jsast::num(1.0)),
+                jsast::const_(
+                    "cb",
+                    Expr::Arrow(
+                        vec!["x".into()],
+                        jsast::ArrowBody::Expr(Box::new(jsast::id("x"))),
+                    ),
+                ),
+                jsast::ret(jsast::call(jsast::id("cb"), vec![jsast::id("p0")])),
+            ],
+        );
+        shorten_locals_for_measurement(&mut let_then_arrow);
+        // `p0` -> `a` (param), `x` (count 3) -> `b`, `cb` (count 2) -> `c`.
+        assert_eq!(
+            jsast::stmt_to_string(&let_then_arrow),
+            "function lta$h0(a) {\n  let b = 1;\n  const c = (b) => b;\n  return c(a);\n}\n"
+        );
+
+        // 3. Catch binding colliding with a parameter leaves `err` unrenamed while consuming a slot.
+        let mut catch_param = jsast::function(
+            "cp$h0",
+            vec!["err".into(), "other".into()],
+            vec![Stmt::TryCatch {
+                body: vec![jsast::ret(jsast::id("other"))],
+                binding: "err".into(),
+                handler: vec![Stmt::Throw(jsast::id("err"))],
+            }],
+        );
+        shorten_locals_for_measurement(&mut catch_param);
+        // `err` consumes slot 0 (`a`), skipped because catch binding; `other` gets slot 1 (`b`).
+        assert!(
+            jsast::stmt_to_string(&catch_param).contains("function cp$h0(err, b)"),
+            "{}",
+            jsast::stmt_to_string(&catch_param)
+        );
+
+        // 4. Already-canonical uninitialized `let`s still sort canonically.
+        let mut canonical_uninit = jsast::function(
+            "cu$h0",
+            vec![],
+            vec![
+                Stmt::Let("b".into(), None),
+                Stmt::Let("a".into(), None),
+                jsast::ret(jsast::binary(
+                    jsast::BinOp::Add,
+                    jsast::id("a"),
+                    jsast::id("a"),
+                )),
+            ],
+        );
+        shorten_locals_for_measurement(&mut canonical_uninit);
+        assert_eq!(
+            jsast::stmt_to_string(&canonical_uninit),
+            "function cu$h0() {\n  let a;\n  let b;\n  return a + a;\n}\n"
+        );
+    }
+
+    #[test]
+    fn item_rename_scan_merge_and_eq_are_order_independent() {
+        let names: Vec<String> = (0..40).map(|i| format!("sym_{i:02}$h{i:016x}")).collect();
+        let js_a: String = names[..25]
+            .iter()
+            .map(|n| format!("function {n}(){{return {n}();}}\n"))
+            .collect();
+        let js_b: String = names[15..]
+            .iter()
+            .map(|n| format!("function {n}(){{return {n}();}}\n"))
+            .collect();
+        let set: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut ab = scan_js_for_renames(&js_a, |id| set.contains(id));
+        ab.merge(scan_js_for_renames(&js_b, |id| set.contains(id)));
+        let mut ba = scan_js_for_renames(&js_b, |id| set.contains(id));
+        ba.merge(scan_js_for_renames(&js_a, |id| set.contains(id)));
+        assert_eq!(ab, ba);
     }
 }

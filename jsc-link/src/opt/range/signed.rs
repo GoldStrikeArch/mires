@@ -1,6 +1,7 @@
 //! Signed interval and comparison-fact analysis ([`SignedAnalysis`]) for folding signed branches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -51,6 +52,11 @@ pub(super) struct SignedAnalysis {
 }
 
 impl SignedAnalysis {
+    #[inline]
+    pub(super) fn width(&self, v: ValueId) -> Option<u32> {
+        self.widths[v]
+    }
+
     pub(super) fn of(
         func: &Func,
         table: &TypeTable,
@@ -59,14 +65,28 @@ impl SignedAnalysis {
     ) -> Self {
         let n = func.values.len();
         let n_blocks = func.blocks.len();
-        let widths: IndexVec<ValueId, Option<u32>> = func
-            .values
-            .iter()
-            .map(|def| match table.int_info(def.ty) {
-                Some((true, bits)) => Some(bits),
-                _ => None,
-            })
-            .collect();
+        let mut has_signed = false;
+        let mut widths: IndexVec<ValueId, Option<u32>> = IndexVec::with_capacity(n);
+        let mut last_ty: Option<(TypeId, Option<u32>)> = None;
+        for (v, def) in func.values.iter_enumerated() {
+            let bits = if unsigned.widths[v].is_some() {
+                None
+            } else {
+                match last_ty {
+                    Some((prev_ty, prev_bits)) if prev_ty == def.ty => prev_bits,
+                    _ => {
+                        let res = match table.int_info(def.ty) {
+                            Some((true, b)) => Some(b),
+                            _ => None,
+                        };
+                        last_ty = Some((def.ty, res));
+                        res
+                    }
+                }
+            };
+            has_signed |= bits.is_some();
+            widths.push(bits);
+        }
         let mut sa = Self {
             intervals: IndexVec::from_elem(None, n),
             widths,
@@ -77,9 +97,11 @@ impl SignedAnalysis {
             entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             block_assert_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
         };
-        sa.collect_facts(func, table, unsigned, excluded_asserts);
-        sa.scope_facts(unsigned);
-        sa.compute_intervals(func, table, unsigned);
+        if has_signed {
+            sa.collect_facts(func, table, unsigned, excluded_asserts);
+            sa.scope_facts(unsigned);
+            sa.compute_intervals(func, table, unsigned);
+        }
         sa
     }
 
@@ -115,9 +137,7 @@ impl SignedAnalysis {
             let Some((true, bits)) = table.int_info(*ty) else {
                 return;
             };
-            if table.int_info(func.values[*l].ty) != Some((true, bits))
-                || table.int_info(func.values[*r].ty) != Some((true, bits))
-            {
+            if self.widths[*l] != Some(bits) || self.widths[*r] != Some(bits) {
                 return;
             }
             let mut push = |x: ValueId, rel: Rel, y: ValueId| {
@@ -154,10 +174,12 @@ impl SignedAnalysis {
 
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (index, op) in block.all_ops().enumerate() {
-                if excluded_asserts.contains(&OpSite {
-                    block: block_id,
-                    index,
-                }) {
+                if !excluded_asserts.is_empty()
+                    && excluded_asserts.contains(&OpSite {
+                        block: block_id,
+                        index,
+                    })
+                {
                     continue;
                 }
                 if let OpKind::Assert { cond, expected, .. } = &op.kind {
@@ -177,7 +199,7 @@ impl SignedAnalysis {
         }
 
         for (block_id, _block) in func.blocks.iter_enumerated().skip(1) {
-            let [pred] = unsigned.preds[block_id].as_slice() else {
+            let [pred] = unsigned.doms.preds[block_id].as_slice() else {
                 continue;
             };
             let RTerm::Switch {
@@ -189,23 +211,36 @@ impl SignedAnalysis {
             else {
                 continue;
             };
-            let mut entering: Vec<Option<u128>> = cases
-                .iter()
-                .filter(|case| case.target.block == block_id)
-                .map(|case| Some(case.value))
-                .collect();
-            if default.block == block_id {
-                entering.push(None);
+            let mut single: Option<Option<u128>> = None;
+            let mut many = false;
+            for case in cases {
+                if case.target.block == block_id {
+                    if single.is_some() {
+                        many = true;
+                        break;
+                    }
+                    single = Some(Some(case.value));
+                }
             }
+            if !many && default.block == block_id {
+                if single.is_some() {
+                    many = true;
+                } else {
+                    single = Some(None);
+                }
+            }
+            let Some(only_edge) = (!many).then_some(single).flatten() else {
+                continue;
+            };
             let site = Site::Edge {
                 target: block_id,
                 cond: *scrut,
             };
-            if let Some((true, bits)) = table.int_info(*scrut_ty) {
-                if table.int_info(func.values[*scrut].ty) == Some((true, bits)) {
-                    match entering.as_slice() {
-                        [Some(c)] => {
-                            let sval = sign_extend(mask_bits(*c, bits), bits);
+            if let Some(bits) = self.widths[*scrut] {
+                if table.int_info(*scrut_ty) == Some((true, bits)) {
+                    match only_edge {
+                        Some(c) => {
+                            let sval = sign_extend(mask_bits(c, bits), bits);
                             facts.push(SFact {
                                 x: SBound::Const(sval),
                                 rel: Rel::Le,
@@ -219,7 +254,7 @@ impl SignedAnalysis {
                                 site,
                             });
                         }
-                        [None] => {
+                        None => {
                             for case in cases {
                                 let sval = sign_extend(mask_bits(case.value, bits), bits);
                                 ne_facts.push(SNeFact {
@@ -229,17 +264,16 @@ impl SignedAnalysis {
                                 });
                             }
                         }
-                        _ => {}
                     }
                 }
             }
             if !is_bool_ty(table, *scrut_ty) {
                 continue;
             }
-            let positive = match entering.as_slice() {
-                [Some(0)] => false,
-                [Some(1)] => true,
-                [None] if cases.iter().all(|case| case.value == 0) => true,
+            let positive = match only_edge {
+                Some(0) => false,
+                Some(1) => true,
+                None if cases.iter().all(|case| case.value == 0) => true,
                 _ => continue,
             };
             normalize(*scrut, positive, site, &mut facts, &mut ne_facts);
@@ -250,112 +284,178 @@ impl SignedAnalysis {
     }
 
     pub(super) fn scope_facts(&mut self, unsigned: &Analysis) {
+        let has_facts = !self.facts.is_empty();
+        let has_ne_facts = !self.ne_facts.is_empty();
+        if !has_facts && !has_ne_facts {
+            return;
+        }
         let n_blocks = self.entry_facts.len();
-        let mut by_edge: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
-        for (i, fact) in self.facts.iter().enumerate() {
-            match fact.site {
-                Site::Edge { target, .. } => by_edge[target].push(i),
-                Site::Assert { block, .. } => self.block_assert_facts[block].push(i),
+        let by_edge = if has_facts {
+            let mut map: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
+            for (i, fact) in self.facts.iter().enumerate() {
+                match fact.site {
+                    Site::Edge { target, .. } => map[target].push(i),
+                    Site::Assert { block, .. } => self.block_assert_facts[block].push(i),
+                }
             }
-        }
-        let mut ne_by_edge: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_elem(Vec::new(), n_blocks);
-        for (i, fact) in self.ne_facts.iter().enumerate() {
-            match fact.site {
-                Site::Edge { target, .. } => ne_by_edge[target].push(i),
-                Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(i),
+            Some(map)
+        } else {
+            None
+        };
+        let ne_by_edge = if has_ne_facts {
+            let mut map: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
+            for (i, fact) in self.ne_facts.iter().enumerate() {
+                match fact.site {
+                    Site::Edge { target, .. } => map[target].push(i),
+                    Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(i),
+                }
             }
-        }
+            Some(map)
+        } else {
+            None
+        };
         for &block in &unsigned.doms.rpo {
-            let mut list = match unsigned.doms.idom[block] {
-                Some(idom) if idom != block => {
-                    let mut inherited = Vec::with_capacity(
-                        self.entry_facts[idom].len()
-                            + self.block_assert_facts[idom].len()
-                            + by_edge[block].len(),
-                    );
-                    inherited.extend_from_slice(&self.entry_facts[idom]);
-                    inherited.extend_from_slice(&self.block_assert_facts[idom]);
-                    inherited
-                }
-                _ => Vec::with_capacity(by_edge[block].len()),
-            };
-            list.extend_from_slice(&by_edge[block]);
-            self.entry_facts[block] = list;
-
-            let mut ne_list = match unsigned.doms.idom[block] {
-                Some(idom) if idom != block => {
-                    let mut inherited = Vec::with_capacity(
-                        self.entry_ne_facts[idom].len()
-                            + self.block_assert_ne_facts[idom].len()
-                            + ne_by_edge[block].len(),
-                    );
-                    inherited.extend_from_slice(&self.entry_ne_facts[idom]);
-                    inherited.extend_from_slice(&self.block_assert_ne_facts[idom]);
-                    inherited
-                }
-                _ => Vec::with_capacity(ne_by_edge[block].len()),
-            };
-            ne_list.extend_from_slice(&ne_by_edge[block]);
-            self.entry_ne_facts[block] = ne_list;
+            let idom = unsigned.doms.idom[block].filter(|&i| i != block);
+            if let Some(ref by_edge) = by_edge {
+                let edges = &by_edge[block];
+                let mut list = match idom {
+                    Some(idom) => {
+                        let mut inherited = Vec::with_capacity(
+                            self.entry_facts[idom].len()
+                                + self.block_assert_facts[idom].len()
+                                + edges.len(),
+                        );
+                        inherited.extend_from_slice(&self.entry_facts[idom]);
+                        inherited.extend_from_slice(&self.block_assert_facts[idom]);
+                        inherited
+                    }
+                    None => Vec::with_capacity(edges.len()),
+                };
+                list.extend_from_slice(edges);
+                self.entry_facts[block] = list;
+            }
+            if let Some(ref ne_by_edge) = ne_by_edge {
+                let edges = &ne_by_edge[block];
+                let mut ne_list = match idom {
+                    Some(idom) => {
+                        let mut inherited = Vec::with_capacity(
+                            self.entry_ne_facts[idom].len()
+                                + self.block_assert_ne_facts[idom].len()
+                                + edges.len(),
+                        );
+                        inherited.extend_from_slice(&self.entry_ne_facts[idom]);
+                        inherited.extend_from_slice(&self.block_assert_ne_facts[idom]);
+                        inherited
+                    }
+                    None => Vec::with_capacity(edges.len()),
+                };
+                ne_list.extend_from_slice(edges);
+                self.entry_ne_facts[block] = ne_list;
+            }
         }
     }
 
-    pub(super) fn active_facts_at(
-        &self,
+    pub(super) fn active_facts_at<'a>(
+        &'a self,
         block: RBlockId,
         op_index: usize,
         deleted: &BTreeSet<OpSite>,
-    ) -> (Vec<usize>, Vec<usize>) {
-        let active_facts: Vec<usize> = self.entry_facts[block]
-            .iter()
-            .copied()
-            .filter(|&i| match self.facts[i].site {
-                Site::Assert {
-                    block: fb,
-                    index: fi,
-                    ..
-                } => !deleted.contains(&OpSite {
-                    block: fb,
-                    index: fi,
-                }),
-                Site::Edge { .. } => true,
-            })
-            .chain(self.block_assert_facts[block].iter().copied().filter(|&i| {
-                matches!(
-                    self.facts[i].site,
-                    Site::Assert { block: fb, index: fi, .. }
-                        if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
-                )
-            }))
-            .collect();
-        let active_ne: Vec<usize> = self.entry_ne_facts[block]
-            .iter()
-            .copied()
-            .filter(|&i| match self.ne_facts[i].site {
-                Site::Assert {
-                    block: fb,
-                    index: fi,
-                    ..
-                } => !deleted.contains(&OpSite {
-                    block: fb,
-                    index: fi,
-                }),
-                Site::Edge { .. } => true,
-            })
-            .chain(
-                self.block_assert_ne_facts[block]
-                    .iter()
-                    .copied()
-                    .filter(|&i| {
-                        matches!(
-                            self.ne_facts[i].site,
-                            Site::Assert { block: fb, index: fi, .. }
-                                if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
-                        )
-                    }),
+    ) -> (Cow<'a, [usize]>, Cow<'a, [usize]>) {
+        let no_deleted = deleted.is_empty();
+        let entry = &self.entry_facts[block];
+        let local = &self.block_assert_facts[block];
+        let has_local = local.iter().any(|&i| {
+            matches!(
+                self.facts[i].site,
+                Site::Assert { block: fb, index: fi, .. }
+                    if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
             )
-            .collect();
+        });
+        let active_facts = if no_deleted && !has_local {
+            Cow::Borrowed(entry.as_slice())
+        } else {
+            let mut out = Vec::with_capacity(entry.len() + usize::from(has_local) * local.len());
+            if no_deleted {
+                out.extend_from_slice(entry);
+            } else {
+                for &i in entry {
+                    let keep = match self.facts[i].site {
+                        Site::Assert {
+                            block: fb,
+                            index: fi,
+                            ..
+                        } => !deleted.contains(&OpSite {
+                            block: fb,
+                            index: fi,
+                        }),
+                        Site::Edge { .. } => true,
+                    };
+                    if keep {
+                        out.push(i);
+                    }
+                }
+            }
+            if has_local {
+                for &i in local {
+                    if matches!(
+                        self.facts[i].site,
+                        Site::Assert { block: fb, index: fi, .. }
+                            if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
+                    ) {
+                        out.push(i);
+                    }
+                }
+            }
+            Cow::Owned(out)
+        };
+
+        let entry_ne = &self.entry_ne_facts[block];
+        let local_ne = &self.block_assert_ne_facts[block];
+        let has_local_ne = local_ne.iter().any(|&i| {
+            matches!(
+                self.ne_facts[i].site,
+                Site::Assert { block: fb, index: fi, .. }
+                    if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
+            )
+        });
+        let active_ne = if no_deleted && !has_local_ne {
+            Cow::Borrowed(entry_ne.as_slice())
+        } else {
+            let mut out =
+                Vec::with_capacity(entry_ne.len() + usize::from(has_local_ne) * local_ne.len());
+            if no_deleted {
+                out.extend_from_slice(entry_ne);
+            } else {
+                for &i in entry_ne {
+                    let keep = match self.ne_facts[i].site {
+                        Site::Assert {
+                            block: fb,
+                            index: fi,
+                            ..
+                        } => !deleted.contains(&OpSite {
+                            block: fb,
+                            index: fi,
+                        }),
+                        Site::Edge { .. } => true,
+                    };
+                    if keep {
+                        out.push(i);
+                    }
+                }
+            }
+            if has_local_ne {
+                for &i in local_ne {
+                    if matches!(
+                        self.ne_facts[i].site,
+                        Site::Assert { block: fb, index: fi, .. }
+                            if fi < op_index && (no_deleted || !deleted.contains(&OpSite { block: fb, index: fi }))
+                    ) {
+                        out.push(i);
+                    }
+                }
+            }
+            Cow::Owned(out)
+        };
         (active_facts, active_ne)
     }
 
@@ -480,51 +580,99 @@ impl SignedAnalysis {
                 self.intervals[param] = Some(SIv::full(smin, smax));
             }
         }
-        let empty = BTreeSet::new();
-        let term_facts: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_fn(func.blocks.len(), |b| {
-                self.active_facts_at(b, usize::MAX, &empty).0
-            });
-        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
-            IndexVec::from_fn(func.blocks.len(), |b| {
-                self.active_facts_at(b, usize::MAX, &empty).1
-            });
 
-        let mut stable = false;
-        for round in 0..CAP {
-            let mut changed = false;
-
-            let mut pending: BTreeMap<ValueId, SIv> = BTreeMap::new();
+        let mut param_edges: Vec<(RBlockId, ValueId, ValueId)> = Vec::new();
+        if func.blocks.len() > 1 {
             for &block in &unsigned.doms.rpo {
                 for (target, args) in func.blocks[block].term.edges() {
                     if target.0 == 0 {
                         continue;
                     }
                     let params = &func.blocks[target].params;
-                    for (position, arg) in args.iter().enumerate() {
-                        let Some(&param) = params.get(position) else {
-                            continue;
-                        };
-                        if self.widths[param].is_none() {
-                            continue;
+                    for (&arg, &param) in args.iter().zip(params.iter()) {
+                        if self.widths[param].is_some() {
+                            param_edges.push((block, param, arg));
                         }
-                        let Some(contribution) = self.interval_under_in(
-                            unsigned,
-                            *arg,
-                            block,
-                            &term_facts[block],
-                            &term_ne_facts[block],
-                        ) else {
-                            continue;
-                        };
-                        pending
-                            .entry(param)
-                            .and_modify(|iv| *iv = iv.join(contribution))
-                            .or_insert(contribution);
                     }
                 }
             }
-            for (param, joined) in pending {
+        }
+
+        if param_edges.is_empty() {
+            for &block in &unsigned.doms.rpo {
+                for op in func.blocks[block].all_ops() {
+                    let Some(result) = op.result else {
+                        continue;
+                    };
+                    let Some(bits) = self.widths[result] else {
+                        continue;
+                    };
+                    self.intervals[result] =
+                        self.transfer(func, table, unsigned, block, &op.kind, bits);
+                }
+            }
+            return;
+        }
+
+        let mut src_needed: IndexVec<RBlockId, bool> =
+            IndexVec::from_elem(false, func.blocks.len());
+        for &(src, _, _) in &param_edges {
+            src_needed[src] = true;
+        }
+        let term_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                if !src_needed[b] {
+                    return Vec::new();
+                }
+                let entry = &self.entry_facts[b];
+                let local = &self.block_assert_facts[b];
+                let mut list = Vec::with_capacity(entry.len() + local.len());
+                list.extend_from_slice(entry);
+                list.extend_from_slice(local);
+                list
+            });
+        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                if !src_needed[b] {
+                    return Vec::new();
+                }
+                let entry = &self.entry_ne_facts[b];
+                let local = &self.block_assert_ne_facts[b];
+                let mut list = Vec::with_capacity(entry.len() + local.len());
+                list.extend_from_slice(entry);
+                list.extend_from_slice(local);
+                list
+            });
+
+        let mut pending_slots: Vec<Option<SIv>> = vec![None; func.values.len()];
+        let mut pending_keys: Vec<ValueId> = Vec::new();
+        let mut stable = false;
+        for round in 0..CAP {
+            let mut changed = false;
+
+            for &(block, param, arg) in &param_edges {
+                let Some(contribution) = self.interval_under_in(
+                    unsigned,
+                    arg,
+                    block,
+                    &term_facts[block],
+                    &term_ne_facts[block],
+                ) else {
+                    continue;
+                };
+                let slot = &mut pending_slots[param.0 as usize];
+                match slot {
+                    Some(iv) => *iv = iv.join(contribution),
+                    None => {
+                        *slot = Some(contribution);
+                        pending_keys.push(param);
+                    }
+                }
+            }
+            for param in pending_keys.drain(..) {
+                let joined = pending_slots[param.0 as usize]
+                    .take()
+                    .expect("invariant: pending_keys tracks populated pending_slots");
                 let slot = &mut self.intervals[param];
                 let mut next = match *slot {
                     Some(old) => old.join(joined),

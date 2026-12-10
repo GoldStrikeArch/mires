@@ -24,7 +24,7 @@
 //! `Func::verify` preservation.
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
 use crate::jir::interns::Interns;
@@ -35,13 +35,204 @@ use crate::jir::repr::{
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::{AdtKind, TypeKind};
+use crate::jir::types::{AdtKind, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
 use crate::lower::semantic_ops;
 use rcgjs_object::index_vec::IndexVec;
 
-use super::cfg::{mask, mask_bits, Cfg, DefUse};
+use super::cfg::{mask, mask_bits, Cfg};
 use super::witness::{IntBytes, Witness};
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+const FLAG_EXCLUDED: u8 = 1 << 0;
+const FLAG_MUTATED: u8 = 1 << 1;
+const FLAG_WRITTEN: u8 = 1 << 2;
+
+#[inline]
+fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescriptor> {
+    let desc = table.get(ty)?;
+    if desc.js.peeled == ty {
+        Some(desc)
+    } else {
+        table.get(desc.js.peeled)
+    }
+}
+
+/// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
+/// any GVN expression deduplication, pure-load CSE, direct identity substitution, or dominated
+/// switch fold.
+fn has_gvn_work(func: &Func) -> bool {
+    let entry_params = func.params();
+    let mut bin_ops = 0u8;
+    let mut un_ops = 0u8;
+    let mut cast_ops = 0u8;
+    let mut place_loads = 0u8;
+    let mut discr_ops = 0u8;
+    let mut std_reads = 0u8;
+    let mut has_slice_view = false;
+    let mut has_ptr_metadata = false;
+    let mut switches = 0u8;
+    let mut asserts = 0u8;
+
+    for block in &func.blocks {
+        if matches!(block.term, RTerm::Switch { .. }) {
+            switches = switches.saturating_add(1);
+            if switches >= 2 || asserts >= 1 {
+                return true;
+            }
+        }
+        for op in &block.plain_ops {
+            match &op.kind {
+                OpKind::Assert { .. } => {
+                    asserts = 1;
+                    if switches >= 1 {
+                        return true;
+                    }
+                }
+                OpKind::SliceView { .. } => {
+                    has_slice_view = true;
+                    if has_ptr_metadata {
+                        return true;
+                    }
+                }
+                OpKind::Copy(src) if op.result.is_some() && !entry_params.contains(src) => {
+                    return true;
+                }
+                OpKind::Binary { op: bin, .. }
+                    if op.result.is_some() && PureBinOp::from_binary(*bin).is_some() =>
+                {
+                    bin_ops += 1;
+                    if bin_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Unary { op: un, .. } if op.result.is_some() => {
+                    if *un == UnaryOp::PtrMetadata {
+                        has_ptr_metadata = true;
+                        if has_slice_view {
+                            return true;
+                        }
+                    }
+                    un_ops += 1;
+                    if un_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. }
+                    if op.result.is_some() && PureCastKind::from_cast(*kind).is_some() =>
+                {
+                    if matches!(kind, CastKind::IntToInt | CastKind::Subtype) && from == to {
+                        return true;
+                    }
+                    cast_ops += 1;
+                    if cast_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Deref(_) | OpKind::Field { .. } | OpKind::CellLoad(_)
+                    if op.result.is_some() =>
+                {
+                    place_loads += 1;
+                    if place_loads >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Discriminant(_) if op.result.is_some() => {
+                    discr_ops += 1;
+                    if discr_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    args,
+                    ..
+                } if op.result.is_some()
+                    && args.len() == 1
+                    && StdReadOp::from_standard(*std_op).is_some() =>
+                {
+                    std_reads += 1;
+                    if std_reads >= 2 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
 
 /// Runs GVN, pure-load CSE, and dominated-guard propagation without interned names or witness
 /// output. Production callers use [`run_with_interns_and_effects`].
@@ -63,14 +254,34 @@ pub fn run_with_interns_and_effects(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
-    if func.blocks.is_empty() {
+    if func.blocks.is_empty() || !has_gvn_work(func) {
         return false;
     }
 
-    let cfg = Cfg::of(func);
-    let def_use = DefUse::of(func);
-    let (excluded, mutated, written_value) = scan_excluded_values(func);
+    let multi_block = func.blocks.len() > 1;
+    let (defs, val_flags) = scan_defs_and_flags(func);
+    let n_values = func.values.len();
 
+    let mut state = GvnState {
+        table,
+        interns,
+        effects,
+        defs,
+        val_flags,
+        exprs: ScopedMap::new(multi_block),
+        loads: ScopedMap::new(multi_block),
+        deref_alias: ScopedMap::new(multi_block),
+        known_val: ScopedDenseMap::new(n_values, multi_block),
+        subst: ScopedDenseMap::new(n_values, multi_block),
+        changed: false,
+    };
+
+    if !multi_block {
+        state.process_block(func, RBlockId(0), witnesses);
+        return state.changed;
+    }
+
+    let cfg = Cfg::of(func);
     let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
         IndexVec::from_elem(Vec::new(), func.blocks.len());
     for &bb in &cfg.doms.rpo {
@@ -78,22 +289,6 @@ pub fn run_with_interns_and_effects(
             dom_children[idom].push(bb);
         }
     }
-
-    let mut state = GvnState {
-        table,
-        interns,
-        effects,
-        def_use,
-        excluded,
-        mutated,
-        written_value,
-        exprs: ScopedMap::new(),
-        loads: ScopedMap::new(),
-        deref_alias: ScopedMap::new(),
-        known_val: ScopedMap::new(),
-        subst: ScopedMap::new(),
-        changed: false,
-    };
 
     enum Frame {
         Enter {
@@ -162,34 +357,46 @@ pub fn run_with_interns_and_effects(
 
 /// Undo-logged scoped hash map with O(1) `clear` and exact LIFO rollback.
 struct ScopedMap<K, V> {
-    map: HashMap<K, V>,
+    map: FastMap<K, V>,
     undo: Vec<Undo<K, V>>,
+    record_undo: bool,
 }
 
 enum Undo<K, V> {
     Insert(K),
     Replace(K, V),
     Remove(K, V),
-    Clear(HashMap<K, V>),
+    Clear(FastMap<K, V>),
 }
 
 impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
-    fn new() -> Self {
+    fn new(record_undo: bool) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FastMap::with_hasher(FastBuildHasher),
             undo: Vec::new(),
+            record_undo,
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     fn mark(&self) -> usize {
         self.undo.len()
     }
 
+    #[inline]
     fn get(&self, key: &K) -> Option<&V> {
         self.map.get(key)
     }
 
     fn insert(&mut self, key: K, value: V) {
+        if !self.record_undo {
+            self.map.insert(key, value);
+            return;
+        }
         match self.map.insert(key.clone(), value) {
             None => self.undo.push(Undo::Insert(key)),
             Some(prev) => self.undo.push(Undo::Replace(key, prev)),
@@ -198,6 +405,10 @@ impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
 
     fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
         if self.map.is_empty() {
+            return;
+        }
+        if !self.record_undo {
+            self.map.retain(|k, v| keep(k, v));
             return;
         }
         let to_remove: Vec<K> = self
@@ -215,7 +426,11 @@ impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
 
     fn clear(&mut self) {
         if !self.map.is_empty() {
-            let saved = std::mem::take(&mut self.map);
+            if !self.record_undo {
+                self.map.clear();
+                return;
+            }
+            let saved = std::mem::replace(&mut self.map, FastMap::with_hasher(FastBuildHasher));
             self.undo.push(Undo::Clear(saved));
         }
     }
@@ -233,6 +448,75 @@ impl<K: Eq + Hash + Clone, V> ScopedMap<K, V> {
                     self.map = saved;
                 }
             }
+        }
+    }
+}
+
+/// Lazily allocated dense `ValueId`-indexed scoped map with O(1) lookup, O(1) empty check, and
+/// LIFO rollback. Avoids hashing on every operand in `resolve_subst` and `known_val`.
+struct ScopedDenseMap<V: Copy> {
+    len: usize,
+    slots: Vec<Option<V>>,
+    undo: Vec<(ValueId, Option<V>)>,
+    active: usize,
+    record_undo: bool,
+}
+
+impl<V: Copy> ScopedDenseMap<V> {
+    fn new(len: usize, record_undo: bool) -> Self {
+        Self {
+            len,
+            slots: Vec::new(),
+            undo: Vec::new(),
+            active: 0,
+            record_undo,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+
+    #[inline]
+    fn mark(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[inline]
+    fn get(&self, key: ValueId) -> Option<V> {
+        if self.active == 0 {
+            return None;
+        }
+        self.slots.get(key.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: ValueId, value: V) {
+        if self.slots.is_empty() {
+            self.slots.resize(self.len, None);
+        }
+        let slot = &mut self.slots[key.0 as usize];
+        let prev = *slot;
+        if prev.is_none() {
+            self.active += 1;
+        }
+        *slot = Some(value);
+        if self.record_undo {
+            self.undo.push((key, prev));
+        }
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let (key, prev) = self.undo.pop().expect("undo len > mark");
+            let slot = &mut self.slots[key.0 as usize];
+            if slot.is_some() && prev.is_none() {
+                self.active -= 1;
+            } else if slot.is_none() && prev.is_some() {
+                self.active += 1;
+            }
+            *slot = prev;
         }
     }
 }
@@ -507,23 +791,35 @@ struct GvnState<'a> {
     table: &'a TypeTable,
     interns: Option<&'a Interns>,
     effects: Option<&'a EffectsSummaries>,
-    def_use: DefUse,
-    excluded: IndexVec<ValueId, bool>,
-    mutated: IndexVec<ValueId, bool>,
-    /// Values that may be written in place (excluding immutable `BorrowView` reads), used to
-    /// validate snapshot aliases from whole-aggregate `Deref` / `CellLoad` reads.
-    written_value: IndexVec<ValueId, bool>,
+    defs: IndexVec<ValueId, Option<(RBlockId, u32)>>,
+    /// Packed `FLAG_EXCLUDED` / `FLAG_MUTATED` / `FLAG_WRITTEN` bits per value.
+    val_flags: IndexVec<ValueId, u8>,
     exprs: ScopedMap<ExprKey, ValueId>,
     loads: ScopedMap<LoadKey, ValueId>,
     /// Live snapshot aliases `val -> (root, path)` for unmutated `val = Deref(ptr)` / `CellLoad(c)`
     /// aggregates while `(root, path)` has not been mutated since the snapshot.
     deref_alias: ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
-    known_val: ScopedMap<ValueId, (u128, IntBytes)>,
-    subst: ScopedMap<ValueId, ValueId>,
+    known_val: ScopedDenseMap<(u128, IntBytes)>,
+    subst: ScopedDenseMap<ValueId>,
     changed: bool,
 }
 
 impl GvnState<'_> {
+    #[inline]
+    fn is_excluded(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_EXCLUDED) != 0
+    }
+
+    #[inline]
+    fn is_mutated(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_MUTATED) != 0
+    }
+
+    #[inline]
+    fn is_written(&self, v: ValueId) -> bool {
+        (self.val_flags[v] & FLAG_WRITTEN) != 0
+    }
+
     fn mark(&self) -> GvnScopeMark {
         GvnScopeMark {
             exprs: self.exprs.mark(),
@@ -547,13 +843,19 @@ impl GvnState<'_> {
         self.deref_alias.clear();
     }
 
+    #[inline]
     fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
-        self.def_use.def_kind(func, v)
+        let (block, idx) = self.defs.get(v).copied().flatten()?;
+        func.blocks.get(block)?.op(idx as usize).map(|op| &op.kind)
     }
 
+    #[inline]
     fn resolve_subst(&self, mut v: ValueId) -> ValueId {
+        if self.subst.is_empty() {
+            return v;
+        }
         for _ in 0..16 {
-            let Some(&next) = self.subst.get(&v) else {
+            let Some(next) = self.subst.get(v) else {
                 break;
             };
             if next == v {
@@ -578,8 +880,8 @@ impl GvnState<'_> {
                 || src_def.carrier != Carrier::Baseline
                 || cur_def.ty != src_def.ty
                 || !is_cse_result_ty(self.table, cur_def)
-                || self.mutated[cur]
-                || self.mutated[*src]
+                || self.is_mutated(cur)
+                || self.is_mutated(*src)
             {
                 break;
             }
@@ -692,7 +994,7 @@ impl GvnState<'_> {
             return None;
         }
         if matches!(
-            self.table.get(self.table.peeled(ptr_ty)).map(|d| &d.kind),
+            peeled_desc(self.table, ptr_ty).map(|d| &d.kind),
             Some(TypeKind::Reference { pointee, .. })
                 if !self.table.crosses_transparent_union(*pointee)
         ) {
@@ -729,6 +1031,9 @@ impl GvnState<'_> {
     /// Expands a direct element/field load on an unmutated snapshot value (`arr = Deref(state)`)
     /// into its equivalent live place key under `state` while `state` has not been mutated.
     fn alias_place_load_key(&self, func: &Func, key: &LoadKey) -> Option<LoadKey> {
+        if self.deref_alias.is_empty() {
+            return None;
+        }
         let LoadKey::Place {
             root: PlaceRoot::Value(base),
             path,
@@ -850,49 +1155,59 @@ impl GvnState<'_> {
     fn process_block(&mut self, func: &mut Func, bb: RBlockId, witnesses: &mut Vec<Witness>) {
         let plain_len = func.blocks[bb].plain_ops.len();
         for idx in 0..plain_len {
-            let mut op_changed = false;
-            func.blocks[bb].plain_ops[idx].kind.visit_values_mut(|v| {
-                let r = self.resolve_subst(*v);
-                if r != *v {
-                    *v = r;
-                    op_changed = true;
-                }
-            });
-            self.changed |= op_changed;
+            if !self.subst.is_empty() {
+                let mut op_changed = false;
+                func.blocks[bb].plain_ops[idx].kind.visit_values_mut(|v| {
+                    let r = self.resolve_subst(*v);
+                    if r != *v {
+                        *v = r;
+                        op_changed = true;
+                    }
+                });
+                self.changed |= op_changed;
+            }
             self.analyze_plain_op(func, bb, idx);
         }
 
-        if let Some(invoke_op) = func.blocks[bb].invoke_op_mut() {
-            let mut op_changed = false;
-            invoke_op.visit_values_mut(|v| {
-                let r = self.resolve_subst(*v);
-                if r != *v {
-                    *v = r;
-                    op_changed = true;
-                }
-            });
-            self.changed |= op_changed;
+        if !self.subst.is_empty() {
+            if let Some(invoke_op) = func.blocks[bb].invoke_op_mut() {
+                let mut op_changed = false;
+                invoke_op.visit_values_mut(|v| {
+                    let r = self.resolve_subst(*v);
+                    if r != *v {
+                        *v = r;
+                        op_changed = true;
+                    }
+                });
+                self.changed |= op_changed;
+            }
         }
         if let Some(invoke_op) = func.blocks[bb].invoke_op() {
-            if may_mutate_memory(invoke_op, func, self.table, self.interns, self.effects) {
+            if (!self.loads.is_empty() || !self.deref_alias.is_empty())
+                && may_mutate_memory(invoke_op, func, self.table, self.interns, self.effects)
+            {
                 self.clear_loads();
             }
         }
 
-        let mut term_changed = false;
-        func.blocks[bb].term.visit_values_mut(|v| {
-            let r = self.resolve_subst(*v);
-            if r != *v {
-                *v = r;
-                term_changed = true;
-            }
-        });
-        self.changed |= term_changed;
+        if !self.subst.is_empty() {
+            let mut term_changed = false;
+            func.blocks[bb].term.visit_values_mut(|v| {
+                let r = self.resolve_subst(*v);
+                if r != *v {
+                    *v = r;
+                    term_changed = true;
+                }
+            });
+            self.changed |= term_changed;
+        }
 
-        if let Some((target, args, witness)) = self.try_fold_switch(func, bb) {
-            witnesses.push(witness);
-            func.blocks[bb].term = RTerm::Goto(BlockTarget::new(target, args));
-            self.changed = true;
+        if !self.known_val.is_empty() {
+            if let Some((target, args, witness)) = self.try_fold_switch(func, bb) {
+                witnesses.push(witness);
+                func.blocks[bb].term = RTerm::Goto(BlockTarget::new(target, args));
+                self.changed = true;
+            }
         }
     }
 
@@ -910,11 +1225,14 @@ impl GvnState<'_> {
         }
 
         if let OpKind::StoreThrough { ptr, .. } = &op.kind {
-            self.invalidate_store_through(func, *ptr);
+            if !self.loads.is_empty() || !self.deref_alias.is_empty() {
+                self.invalidate_store_through(func, *ptr);
+            }
             return;
         }
 
-        if may_mutate_memory(op, func, self.table, self.interns, self.effects) {
+        let has_cached_loads = !self.loads.is_empty() || !self.deref_alias.is_empty();
+        if has_cached_loads && may_mutate_memory(op, func, self.table, self.interns, self.effects) {
             self.clear_loads();
             return;
         }
@@ -926,7 +1244,7 @@ impl GvnState<'_> {
         // Record whole-aggregate snapshot aliases before `is_cse_result_ty` skips indirect types
         // (such as `[u64; 8]` or structs) so entry `arr = Deref(state); arr[k]` shares the load
         // cache key `(state, [Deref, ConstIndex(k)])` until `state` is mutated.
-        if res_def.carrier == Carrier::Baseline && !self.written_value[res] {
+        if res_def.carrier == Carrier::Baseline && !self.is_written(res) {
             match &op.kind {
                 OpKind::Deref(ptr) => {
                     if let Some(place) = self.resolve_safe_deref_place(func, *ptr) {
@@ -937,7 +1255,9 @@ impl GvnState<'_> {
                     self.deref_alias
                         .insert(res, (PlaceRoot::Cell(*cell), Vec::new()));
                 }
-                OpKind::Copy(src) | OpKind::Move(src) if func.values[*src].ty == res_def.ty => {
+                OpKind::Copy(src) | OpKind::Move(src)
+                    if !self.deref_alias.is_empty() && func.values[*src].ty == res_def.ty =>
+                {
                     let src_k = self.resolve_subst(*src);
                     if let Some(place) = self
                         .deref_alias
@@ -951,10 +1271,29 @@ impl GvnState<'_> {
                 _ => {}
             }
         }
-        if self.excluded[res] {
-            return;
-        }
-        if !is_cse_result_ty(self.table, res_def) {
+        // Fast filter: skip `is_cse_result_ty` (`TypeTable::get` SipHash lookup) for op kinds
+        // that GVN/CSE never records (`Const`, `Move`, `Aggregate`, `BorrowView`, ordinary calls).
+        let is_cse_op = match &op.kind {
+            OpKind::Copy(_)
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Deref(_)
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::CellLoad(_) => true,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(std_op),
+                args,
+                ..
+            } if args.len() == 1 && StdReadOp::from_standard(*std_op).is_some() => {
+                // If `has_cached_loads` was false above, verify this standard read does not mutate.
+                has_cached_loads
+                    || !may_mutate_memory(op, func, self.table, self.interns, self.effects)
+            }
+            _ => false,
+        };
+        if !is_cse_op || self.is_excluded(res) || !is_cse_result_ty(self.table, res_def) {
             return;
         }
 
@@ -964,7 +1303,7 @@ impl GvnState<'_> {
             // `fuse.rs`/`emit.rs` from treating mutated unboxed parameter cells as read-only
             // `param_cells` (`key_val` still peels them for GVN/CSE matching).
             OpKind::Copy(src) => {
-                if !self.excluded[*src]
+                if !self.is_excluded(*src)
                     && !func.params().contains(src)
                     && func.values[*src].ty == res_def.ty
                 {
@@ -1077,7 +1416,10 @@ impl GvnState<'_> {
         }
         // Complementary integer comparison propagation: if `!(a < b)` is already known in Table 3
         // via `a >= b` (or vice versa), propagate the negated boolean value.
-        if is_bool_ty(self.table, res_ty) && self.table.int_info(op_ty).is_some() {
+        if !self.known_val.is_empty()
+            && is_bool_ty(self.table, res_ty)
+            && self.table.int_info(op_ty).is_some()
+        {
             if let Some(neg_op) = pure_op.negated_int_cmp() {
                 let (nlk, nrk) = canonical_pair(neg_op);
                 let neg_key = ExprKey::Binary {
@@ -1089,7 +1431,7 @@ impl GvnState<'_> {
                 };
                 if let Some(&other) = self.exprs.get(&neg_key) {
                     let other_k = self.key_val(func, other);
-                    if let Some(&(bits, IntBytes::B1)) = self.known_val.get(&other_k) {
+                    if let Some((bits, IntBytes::B1)) = self.known_val.get(other_k) {
                         self.known_val
                             .insert(res, (u128::from(bits == 0), IntBytes::B1));
                     }
@@ -1111,7 +1453,7 @@ impl GvnState<'_> {
             let vk = self.key_val(func, v);
             if let Some(OpKind::SliceView { len, .. }) = self.def_kind(func, vk) {
                 let len_def = func.values[*len];
-                if !self.excluded[*len]
+                if !self.is_excluded(*len)
                     && len_def.ty == res_def.ty
                     && len_def.carrier == res_def.carrier
                 {
@@ -1132,9 +1474,9 @@ impl GvnState<'_> {
         if self.record_or_subst_expr(key, res) {
             return;
         }
-        if un == UnaryOp::Not && is_bool_ty(self.table, op_ty) {
+        if un == UnaryOp::Not && !self.known_val.is_empty() && is_bool_ty(self.table, op_ty) {
             let vk = self.key_val(func, v);
-            if let Some(&(bits, IntBytes::B1)) = self.known_val.get(&vk) {
+            if let Some((bits, IntBytes::B1)) = self.known_val.get(vk) {
                 self.known_val
                     .insert(res, (u128::from(bits == 0), IntBytes::B1));
             }
@@ -1150,7 +1492,7 @@ impl GvnState<'_> {
         };
         if matches!(pure_kind, PureCastKind::IntToInt | PureCastKind::Subtype)
             && from == to
-            && !self.excluded[v]
+            && !self.is_excluded(v)
             && func.values[v].ty == res_def.ty
             && func.values[v].carrier == res_def.carrier
         {
@@ -1185,7 +1527,7 @@ impl GvnState<'_> {
         };
         let expected_bytes = scrut_byte_width(self.table, *scrut_ty)?;
         let scrut_key = self.key_val(func, *scrut);
-        let &(bits, bytes) = self.known_val.get(&scrut_key)?;
+        let (bits, bytes) = self.known_val.get(scrut_key)?;
         if bytes != expected_bytes {
             return None;
         }
@@ -1269,38 +1611,36 @@ impl GvnState<'_> {
     }
 }
 
-/// Pre-scans `func` for values that are moved or mutated in place (disqualified from GVN
-/// substitution so `UseAfterMove` and aliasing of mutated locals remain impossible), plus
-/// `written_value` tracking values that may actually be written (excluding immutable `BorrowView`).
-fn scan_excluded_values(
-    func: &Func,
-) -> (
-    IndexVec<ValueId, bool>,
-    IndexVec<ValueId, bool>,
-    IndexVec<ValueId, bool>,
-) {
+type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
+
+/// Pre-scans `func` in a single pass to index op definitions and pack moved/mutated/written
+/// flags per value (avoiding `DefUse::of`'s full use-count walk and 3 separate bool tables).
+fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<ValueId, u8>) {
     let n = func.values.len();
-    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
-    let mut mutated: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
-    let mut written: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
-    for block in &func.blocks {
-        for op in block.all_ops() {
+    let mut defs: IndexVec<ValueId, Option<(RBlockId, u32)>> = IndexVec::from_elem(None, n);
+    let mut flags: IndexVec<ValueId, u8> = IndexVec::from_elem(0, n);
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                if let Some(slot) = defs.get_mut(res) {
+                    *slot = Some((block_id, oi as u32));
+                }
+            }
             if let Some(m) = op.kind.moved() {
-                moved[m] = true;
+                flags[m] |= FLAG_EXCLUDED;
             }
             match &op.kind {
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    mutated[*base] = true;
-                    written[*base] = true;
+                    flags[*base] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
                 }
                 OpKind::BorrowView {
                     root: Root::Value(v),
                     path,
                     mutable,
                 } if !matches!(path.first(), Some(Proj::Deref)) => {
-                    mutated[*v] = true;
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED;
                     if *mutable {
-                        written[*v] = true;
+                        flags[*v] |= FLAG_WRITTEN;
                     }
                 }
                 OpKind::RawView {
@@ -1308,27 +1648,20 @@ fn scan_excluded_values(
                     path,
                     ..
                 } if !matches!(path.first(), Some(Proj::Deref)) => {
-                    mutated[*v] = true;
-                    written[*v] = true;
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     glue,
                     ..
                 } if !matches!(glue, DropGlue::None) => {
-                    mutated[*v] = true;
-                    written[*v] = true;
+                    flags[*v] |= FLAG_EXCLUDED | FLAG_MUTATED | FLAG_WRITTEN;
                 }
                 _ => {}
             }
         }
     }
-    let excluded = moved
-        .iter()
-        .zip(mutated.iter())
-        .map(|(&mv, &mt)| mv || mt)
-        .collect();
-    (excluded, mutated, written)
+    (defs, flags)
 }
 
 fn place_root_ty(func: &Func, root: PlaceRoot) -> TypeId {
@@ -1354,8 +1687,7 @@ fn step_safe_place_ty(
             if pending_variant.is_some() {
                 return None;
             }
-            let peeled = table.peeled(cur_ty);
-            match table.get(peeled).map(|d| &d.kind) {
+            match peeled_desc(table, cur_ty).map(|d| &d.kind) {
                 Some(TypeKind::Reference { pointee, .. }) => Some((*pointee, None)),
                 _ => None,
             }
@@ -1398,8 +1730,7 @@ fn step_safe_place_ty(
             if pending_variant.is_some() {
                 return None;
             }
-            let peeled = table.peeled(cur_ty);
-            match table.get(peeled).map(|d| &d.kind) {
+            match peeled_desc(table, cur_ty).map(|d| &d.kind) {
                 Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
                     Some((*element, None))
                 }
@@ -1424,7 +1755,7 @@ fn normalize_place_path(func: &Func, table: &TypeTable, root: PlaceRoot, path: &
         {
             if pending_variant.is_none() && !table.crosses_transparent_union(cur_ty) {
                 if let Some(TypeKind::Array { length, .. }) =
-                    table.get(table.peeled(cur_ty)).map(|d| &d.kind)
+                    peeled_desc(table, cur_ty).map(|d| &d.kind)
                 {
                     if offset >= 1 && offset <= *length {
                         *step = ProjKey::ConstIndex {
@@ -1529,7 +1860,7 @@ fn places_provably_disjoint(
             ) if fa == fb && oa != ob => {
                 pending_variant.is_none()
                     && matches!(
-                        table.get(table.peeled(cur_ty)).map(|d| &d.kind),
+                        peeled_desc(table, cur_ty).map(|d| &d.kind),
                         Some(TypeKind::Array { .. } | TypeKind::Slice(_))
                     )
             }
@@ -1541,22 +1872,25 @@ fn places_provably_disjoint(
 
 /// Whether a value of `def` is a direct, non-cloned, non-ZST `Baseline` value safe to share across
 /// dominated uses without introducing JS object-identity aliasing.
+#[inline]
 fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool {
     def.carrier == Carrier::Baseline
-        && !table.is_indirect(def.ty)
-        && !table.needs_clone(def.ty)
-        && !table.is_zst(def.ty)
+        && table
+            .get(def.ty)
+            .is_none_or(|d| !d.js.is_indirect && !d.js.needs_clone && !d.layout.is_zst())
 }
 
+#[inline]
 fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
+        peeled_desc(table, ty).map(|d| &d.kind),
         Some(TypeKind::Bool)
     )
 }
 
+#[inline]
 fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
-    match table.get(table.peeled(ty)).map(|d| &d.kind)? {
+    match peeled_desc(table, ty).map(|d| &d.kind)? {
         TypeKind::Bool => Some(IntBytes::B1),
         TypeKind::Char => Some(IntBytes::B4),
         TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
@@ -1564,12 +1898,15 @@ fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
     }
 }
 
+#[inline]
 fn canonical_scalar_bits(table: &TypeTable, ty: TypeId, bits: u128, bytes: u8) -> u128 {
     let masked = mask(bits, bytes);
-    let peeled = table.peeled(ty);
-    if let Some((_, width)) = table.int_info(peeled) {
-        mask_bits(masked, width)
-    } else if matches!(table.get(peeled).map(|d| &d.kind), Some(TypeKind::Bool)) {
+    let Some(desc) = peeled_desc(table, ty) else {
+        return masked;
+    };
+    if let Some(int) = desc.js.int {
+        mask_bits(masked, int.bits())
+    } else if matches!(desc.kind, TypeKind::Bool) {
         u128::from(masked != 0)
     } else {
         masked

@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 use rcgjs_object::opts::{
-    is_chunk_name, MinifyMode, Modules, OptimizerMode, Opts, Profile, RawOpts, RuntimeMode,
+    is_chunk_name, EcmaTarget, MinifyMode, Modules, OptimizerMode, Opts, Profile, RawOpts,
+    RuntimeMode,
 };
 
 use crate::item::{read_object, ItemKind};
@@ -399,6 +400,7 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
     let mut profile: Option<Profile> = None;
     let mut opt_override: Option<OptimizerMode> = None;
     let mut minify_override: Option<MinifyMode> = None;
+    let mut ecma_target_override: Option<EcmaTarget> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -448,7 +450,7 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
                 let parsed = Profile::parse(&value).ok_or_else(|| {
                     format!(
                         "invalid value `{value}` for `--profile` \
-                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
+                         (expected `dev`, `release`, `release-fast`, `release-speed`, or `release-size`)"
                     )
                 })?;
                 profile = Some(parsed);
@@ -473,6 +475,15 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
                     }
                 };
                 minify_override = Some(parsed);
+            }
+            "--ecma-target" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = EcmaTarget::parse(&value).ok_or_else(|| {
+                    format!(
+                        "invalid value `{value}` for `--ecma-target` (expected `2018`, `2020`, or `latest`)"
+                    )
+                })?;
+                ecma_target_override = Some(parsed);
             }
             "--modules" => {
                 let value = take_value(args, &mut i, flag, inline)?;
@@ -534,6 +545,9 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
     }
     if let Some(minify) = minify_override {
         raw.minify = minify;
+    }
+    if let Some(ecma_target) = ecma_target_override {
+        raw.ecma_target = ecma_target;
     }
     plan.opts = raw.validate().map_err(|errs| errs.join("; "))?;
     validate_link_plan_args(&plan)?;
@@ -896,6 +910,8 @@ mod tests {
             "--opt",
             "off",
             "--minify=locals",
+            "--ecma-target",
+            "2020",
             "--profile",
             "release-size",
             "--modules",
@@ -921,10 +937,11 @@ mod tests {
             plan.opts.esm().map(|e| e.shared_chunk.as_str()),
             Some("common")
         );
-        // Explicit `--opt off` and `--minify locals` override `--profile release-size`.
+        // Explicit `--opt off`, `--minify locals`, and `--ecma-target 2020` override `--profile release-size`.
         assert_eq!(plan.opts.link.profile, Some(Profile::ReleaseSize));
         assert_eq!(plan.opts.optimizer_mode(), OptimizerMode::Off);
         assert_eq!(plan.opts.link.minify, MinifyMode::Locals);
+        assert_eq!(plan.opts.link.ecma_target, EcmaTarget::Es2020);
         assert!(!plan.opts.link.comments);
         assert_eq!(plan.opts.modules(), Modules::Esm);
         assert_eq!(plan.opts.runtime_mode(), RuntimeMode::External);
@@ -985,6 +1002,15 @@ mod tests {
             "app:boot",
             "--chunk",
             "app:other"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&[
+            "--out",
+            "a.mjs",
+            "--obj",
+            "a.o",
+            "--ecma-target",
+            "2021"
         ]))
         .is_err());
         assert!(parse_link_args(&strs(&["--out", "a.mjs", "--obj", "a.o", "--bogus"])).is_err());

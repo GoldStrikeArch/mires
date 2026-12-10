@@ -499,6 +499,26 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             .map_err(|_| EncodeDecline::ConstantNoLayout { ty: type_name(ty) })?;
 
         if let Some((index, field_ty)) = crate::value::transparent_field_indexed(tcx, ty) {
+            // An all-uninitialized transparent union (`MaybeUninit::<T>::uninit()` folded into
+            // `ConstValue::Indirect` by MIR const-prop under `-O`) must not peel into `T` and
+            // read uninitialized bytes as raw pointers/vtables/enum tags; encode it as
+            // `ConstTree::Unit`, which lowers through `uninit_value(T)` identically to runtime
+            // `MaybeUninit::uninit()`.
+            if matches!(
+                crate::value::peel_pattern(ty).kind(),
+                ty::Adt(def, _) if def.is_union()
+            ) {
+                if layout.is_zst() {
+                    return Ok(ConstTree::Unit);
+                }
+                let size = layout.size.bytes();
+                let start = offset.bytes();
+                let init_mask = allocation.init_mask();
+                let any_init = (0..size).any(|i| init_mask.get(Size::from_bytes(start + i)));
+                if !any_init {
+                    return Ok(ConstTree::Unit);
+                }
+            }
             return self.const_tree(
                 allocation,
                 offset + layout.fields.offset(index.as_usize()),

@@ -1,6 +1,5 @@
 //! Global value numbering and exact `Vec`/slice length unification for [`Analysis`].
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::index_vec::IndexVec;
@@ -14,108 +13,11 @@ use crate::jir::semantic::{
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
-use super::{is_slice_pointer, is_vec_len_preserving_call, Analysis, RangeInputs, VecRootKey};
-
-/// Exhaustive discriminant order for [`CastKind`] inside [`GvnKey`].
-const fn cast_kind_rank(kind: CastKind) -> (u8, Option<u32>) {
-    match kind {
-        CastKind::PointerExposeProvenance => (0, None),
-        CastKind::PointerWithExposedProvenance => (1, None),
-        CastKind::PointerCoercion => (2, None),
-        CastKind::IntToInt => (3, None),
-        CastKind::FloatToInt => (4, None),
-        CastKind::FloatToFloat => (5, None),
-        CastKind::IntToFloat => (6, None),
-        CastKind::PtrToPtr => (7, None),
-        CastKind::FnPtrToPtr => (8, None),
-        CastKind::Transmute => (9, None),
-        CastKind::Subtype => (10, None),
-        CastKind::DynUpcast { slot } => (11, slot),
-    }
-}
-
-/// Exhaustive discriminant order for [`BinaryOp`] inside [`GvnKey`].
-const fn binary_op_rank(op: BinaryOp) -> u8 {
-    match op {
-        BinaryOp::Add => 0,
-        BinaryOp::AddUnchecked => 1,
-        BinaryOp::AddWithOverflow => 2,
-        BinaryOp::Sub => 3,
-        BinaryOp::SubUnchecked => 4,
-        BinaryOp::SubWithOverflow => 5,
-        BinaryOp::Mul => 6,
-        BinaryOp::MulUnchecked => 7,
-        BinaryOp::MulWithOverflow => 8,
-        BinaryOp::Div => 9,
-        BinaryOp::Rem => 10,
-        BinaryOp::BitXor => 11,
-        BinaryOp::BitAnd => 12,
-        BinaryOp::BitOr => 13,
-        BinaryOp::Shl => 14,
-        BinaryOp::ShlUnchecked => 15,
-        BinaryOp::Shr => 16,
-        BinaryOp::ShrUnchecked => 17,
-        BinaryOp::Eq => 18,
-        BinaryOp::Lt => 19,
-        BinaryOp::Le => 20,
-        BinaryOp::Ne => 21,
-        BinaryOp::Ge => 22,
-        BinaryOp::Gt => 23,
-        BinaryOp::Cmp => 24,
-        BinaryOp::Offset => 25,
-    }
-}
-
-/// Exhaustive discriminant order for [`UnaryOp`] inside [`GvnKey`].
-const fn unary_op_rank(op: UnaryOp) -> u8 {
-    match op {
-        UnaryOp::Not => 0,
-        UnaryOp::Neg => 1,
-        UnaryOp::PtrMetadata => 2,
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum GvnKey {
-    Scalar(u128, u8, TypeId),
-    Binary(BinaryOp, ValueId, ValueId, TypeId),
-    Unary(UnaryOp, ValueId, TypeId),
-    Cast(CastKind, ValueId, TypeId, TypeId),
-}
-
-impl Ord for GvnKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let variant = |k: &Self| match k {
-            Self::Scalar(..) => 0u8,
-            Self::Binary(..) => 1,
-            Self::Unary(..) => 2,
-            Self::Cast(..) => 3,
-        };
-        variant(self)
-            .cmp(&variant(other))
-            .then_with(|| match (*self, *other) {
-                (Self::Scalar(ab, aw, at), Self::Scalar(bb, bw, bt)) => {
-                    (ab, aw, at).cmp(&(bb, bw, bt))
-                }
-                (Self::Binary(ao, al, ar, at), Self::Binary(bo, bl, br, bt)) => {
-                    (binary_op_rank(ao), al, ar, at).cmp(&(binary_op_rank(bo), bl, br, bt))
-                }
-                (Self::Unary(ao, av, at), Self::Unary(bo, bv, bt)) => {
-                    (unary_op_rank(ao), av, at).cmp(&(unary_op_rank(bo), bv, bt))
-                }
-                (Self::Cast(ak, av, af, at), Self::Cast(bk, bv, bf, bt)) => {
-                    (cast_kind_rank(ak), av, af, at).cmp(&(cast_kind_rank(bk), bv, bf, bt))
-                }
-                _ => Ordering::Equal,
-            })
-    }
-}
-
-impl PartialOrd for GvnKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+use super::facts::{simple_binop_tag, simple_cast_tag, simple_unop_tag, SimpleGvnKey};
+use super::{
+    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, FastMap, RangeInputs,
+    VecRootKey,
+};
 
 /// Exact length provenance for a `Vec`, slice, or length SSA value / cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,7 +46,7 @@ struct VecLenTracker {
 
 fn is_immut_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
+        peeled_desc(table, ty).map(|d| &d.kind),
         Some(TypeKind::Reference { mutable: false, .. })
     )
 }
@@ -242,6 +144,9 @@ impl VecLenTracker {
                     _ => {}
                 }
             }
+        }
+        if cell_borrows.is_empty() {
+            return (cell_borrows, cell_len_mutated);
         }
         // Propagate `cell_borrows` through `Copy`/`Move`/whole-ref reborrows so copying `&v` or
         // `&mut v` doesn't falsely taint `v` as length-mutated.
@@ -396,6 +301,9 @@ impl VecLenTracker {
             .copied()
             .map(VecRootKey::Cell)
             .collect();
+        if val_vec_root.is_empty() {
+            return root_len_mutated;
+        }
         let mut edge_transfers: Vec<(VecRootKey, VecRootKey)> = Vec::new();
         let mut cell_transfers: Vec<(VecRootKey, CellId)> = Vec::new();
         for block in &func.blocks {
@@ -415,7 +323,7 @@ impl VecLenTracker {
                                 for &a in args {
                                     let aty = func.values[a].ty;
                                     if matches!(
-                                        table.get(table.peeled(aty)).map(|d| &d.kind),
+                                        peeled_desc(table, aty).map(|d| &d.kind),
                                         Some(TypeKind::Reference { mutable: true, .. })
                                     ) {
                                         if let Some(pi) = func.params().iter().position(|&p| p == a)
@@ -698,68 +606,94 @@ impl Analysis {
     /// is equality of representatives. Assigned in reverse postorder, which is a dominance
     /// order, so an op's operands are numbered before it.
     pub(super) fn number_values(&mut self, ctx: RangeInputs<'_>) {
-        let mut incoming: IndexVec<RBlockId, Vec<Vec<ValueId>>> =
-            IndexVec::from_elem(Vec::new(), ctx.func.blocks.len());
-        for block in &ctx.func.blocks {
-            for (target, args) in block.term.edges() {
-                incoming[target].push(args.to_vec());
-            }
-        }
+        let has_non_entry_params = ctx.func.blocks.len() > 1
+            && ctx.func.blocks.iter().skip(1).any(|b| !b.params.is_empty());
+        let incoming: Option<IndexVec<RBlockId, Vec<&[ValueId]>>> =
+            has_non_entry_params.then(|| {
+                let mut inc: IndexVec<RBlockId, Vec<&[ValueId]>> =
+                    IndexVec::from_elem(Vec::new(), ctx.func.blocks.len());
+                for block in &ctx.func.blocks {
+                    for (target, args) in block.term.edges() {
+                        if !ctx.func.blocks[target].params.is_empty() {
+                            inc[target].push(args);
+                        }
+                    }
+                }
+                inc
+            });
 
         let mut tracker = VecLenTracker::scan_vec_roots(&self.doms, ctx);
-        self.number_rpo(ctx, &incoming, &mut tracker);
-        self.unify_lockstep_slice_params(ctx.func, ctx.table, &incoming, &mut tracker);
-        self.len_origins = tracker.vec_len;
+        self.number_rpo(ctx, incoming.as_ref(), &mut tracker);
+        if let Some(ref incoming) = incoming {
+            if !tracker.vec_len.is_empty() {
+                self.unify_lockstep_slice_params(ctx.func, ctx.table, incoming, &mut tracker);
+            }
+        }
+        if tracker.vec_len.is_empty() {
+            self.len_origins = None;
+        } else {
+            let mut dense: IndexVec<ValueId, Option<LenOrigin>> =
+                IndexVec::from_elem(None, ctx.func.values.len());
+            for (v, orig) in tracker.vec_len {
+                dense[v] = Some(orig);
+            }
+            self.len_origins = Some(dense);
+        }
     }
 
     fn number_rpo(
         &mut self,
         ctx: RangeInputs<'_>,
-        incoming: &IndexVec<RBlockId, Vec<Vec<ValueId>>>,
+        incoming: Option<&IndexVec<RBlockId, Vec<&[ValueId]>>>,
         tracker: &mut VecLenTracker,
     ) {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
-        let mut classes: BTreeMap<GvnKey, ValueId> = BTreeMap::new();
-        // Precompute `defs` as `(RBlockId, usize)` pairs for `find_counted_push_loop_len`.
-        let rdefs: Vec<Option<(RBlockId, usize)>> = self
-            .defs
-            .iter()
-            .map(|d| d.map(|site| (site.block, site.index)))
-            .collect();
+        let mut classes: FastMap<SimpleGvnKey, ValueId> = FastMap::default();
+        // Lazily precompute `defs` as `(RBlockId, usize)` pairs only if any Vec cell is mutated.
+        let rdefs: Option<Vec<Option<(RBlockId, usize)>>> = (!tracker.cell_len_mutated.is_empty())
+            .then(|| {
+                self.defs
+                    .iter()
+                    .map(|d| d.map(|site| (site.block, site.index)))
+                    .collect()
+            });
 
-        for &block in &self.doms.rpo.clone() {
+        for rpo_idx in 0..self.doms.rpo.len() {
+            let block = self.doms.rpo[rpo_idx];
             tracker.block_root_len.clear();
             // A block parameter whose every incoming edge carries the same numbered value is
             // that value for analysis purposes. DCE may deliberately keep the parameter named
             // to prevent expression duplication in the printer; range proofs still need to see
             // through it (notably a `SliceView` handed to a bounds-check block).
             if block.0 != 0 {
-                for (position, param) in func.blocks[block].params.iter().enumerate() {
-                    let mut representative: Option<ValueId> = None;
-                    let mut equal = true;
-                    for args in &incoming[block] {
-                        let Some(arg) = args.get(position).copied() else {
-                            equal = false;
-                            break;
-                        };
-                        if arg == *param {
-                            continue;
-                        }
-                        let arg = self.canon(arg);
-                        match representative {
-                            None => representative = Some(arg),
-                            Some(known) if known == arg => {}
-                            Some(_) => {
+                if let Some(incoming) = incoming {
+                    for (position, param) in func.blocks[block].params.iter().enumerate() {
+                        let mut representative: Option<ValueId> = None;
+                        let mut equal = true;
+                        for args in &incoming[block] {
+                            let Some(arg) = args.get(position).copied() else {
                                 equal = false;
                                 break;
+                            };
+                            if arg == *param {
+                                continue;
+                            }
+                            let arg = self.canon(arg);
+                            match representative {
+                                None => representative = Some(arg),
+                                Some(known) if known == arg => {}
+                                Some(_) => {
+                                    equal = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if equal {
-                        if let Some(representative) = representative {
-                            self.canon[*param] = representative;
+                        if equal {
+                            if let Some(representative) = representative {
+                                self.canon[*param] = representative;
+                            }
                         }
                     }
                 }
@@ -914,28 +848,38 @@ impl Analysis {
                         v,
                         ty: operand_ty,
                     } => {
-                        let Some(base) = self.number_ptr_metadata(ctx, tracker, &rdefs, result, *v)
+                        let Some(base) =
+                            self.number_ptr_metadata(ctx, tracker, rdefs.as_deref(), result, *v)
                         else {
                             continue;
                         };
-                        GvnKey::Unary(UnaryOp::PtrMetadata, base, *operand_ty)
+                        SimpleGvnKey::Unary(
+                            simple_unop_tag(UnaryOp::PtrMetadata),
+                            base.0,
+                            *operand_ty,
+                        )
                     }
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        GvnKey::Scalar(*bits, *bytes, ty)
+                        SimpleGvnKey::Scalar(*bits, *bytes, ty)
                     }
                     OpKind::Binary {
                         op: binary,
                         l,
                         r,
                         ty: operand_ty,
-                    } if *binary != BinaryOp::Offset => {
-                        GvnKey::Binary(*binary, self.canon(*l), self.canon(*r), *operand_ty)
-                    }
+                    } if *binary != BinaryOp::Offset => SimpleGvnKey::Binary(
+                        simple_binop_tag(*binary),
+                        self.canon(*l).0,
+                        self.canon(*r).0,
+                        *operand_ty,
+                    ),
                     OpKind::Unary {
                         op: unary,
                         v,
                         ty: operand_ty,
-                    } => GvnKey::Unary(*unary, self.canon(*v), *operand_ty),
+                    } => {
+                        SimpleGvnKey::Unary(simple_unop_tag(*unary), self.canon(*v).0, *operand_ty)
+                    }
                     OpKind::Cast {
                         kind:
                             kind @ (CastKind::IntToInt
@@ -945,7 +889,7 @@ impl Analysis {
                         v,
                         from,
                         to,
-                    } => GvnKey::Cast(*kind, self.canon(*v), *from, *to),
+                    } => SimpleGvnKey::Cast(simple_cast_tag(*kind), self.canon(*v).0, *from, *to),
                     _ => continue,
                 };
                 let entry = classes.entry(key).or_insert(result);
@@ -1000,8 +944,9 @@ impl Analysis {
             CallSemantic::Standard(StandardOperation::NativeVecFromArray)
                 if !args.is_empty() && !result_mutated =>
             {
-                let aty = table.peeled(func.values[args[0]].ty);
-                if let Some(TypeKind::Array { length, .. }) = table.get(aty).map(|d| &d.kind) {
+                if let Some(TypeKind::Array { length, .. }) =
+                    peeled_desc(table, func.values[args[0]].ty).map(|d| &d.kind)
+                {
                     tracker
                         .vec_len
                         .insert(result, LenOrigin::Const(u128::from(*length)));
@@ -1090,7 +1035,7 @@ impl Analysis {
         &mut self,
         ctx: RangeInputs<'_>,
         tracker: &mut VecLenTracker,
-        rdefs: &[Option<(RBlockId, usize)>],
+        rdefs: Option<&[Option<(RBlockId, usize)>]>,
         result: ValueId,
         v: ValueId,
     ) -> Option<ValueId> {
@@ -1115,7 +1060,7 @@ impl Analysis {
             .or_else(|| tracker.val_vec_root.get(&cv))
         {
             if let VecRootKey::Cell(c) = rk {
-                if tracker.cell_len_mutated.contains(&c) {
+                if let Some(rdefs) = rdefs.filter(|_| tracker.cell_len_mutated.contains(&c)) {
                     if let Some(loop_n) = find_counted_push_loop_len(
                         ctx.func,
                         ctx.table,
@@ -1167,7 +1112,7 @@ impl Analysis {
         &mut self,
         func: &Func,
         table: &TypeTable,
-        incoming: &IndexVec<RBlockId, Vec<Vec<ValueId>>>,
+        incoming: &IndexVec<RBlockId, Vec<&[ValueId]>>,
         tracker: &mut VecLenTracker,
     ) {
         let mut changed_lockstep = true;
@@ -1229,7 +1174,8 @@ impl Analysis {
             if changed_lockstep {
                 // Propagate newly discovered lockstep slice lengths to copies, reborrows, and
                 // `PtrMetadata` ops in RPO.
-                for &block in &self.doms.rpo.clone() {
+                for rpo_idx in 0..self.doms.rpo.len() {
+                    let block = self.doms.rpo[rpo_idx];
                     for op in func.blocks[block].all_ops() {
                         let Some(res) = op.result else { continue };
                         match &op.kind {

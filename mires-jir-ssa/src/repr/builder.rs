@@ -177,6 +177,38 @@ impl Dominators {
     /// Cooper, Harvey and Kennedy's iterative algorithm over reverse postorder.
     pub fn of(func: &Func) -> Self {
         let n = func.blocks.len();
+        if n == 0 {
+            return Self {
+                rpo: Vec::new(),
+                idom: IndexVec::new(),
+                order: IndexVec::new(),
+                preds: IndexVec::new(),
+                succs: IndexVec::new(),
+            };
+        }
+        if n == 1 {
+            let mut has_self_loop = false;
+            func.blocks[FuncBuilder::ENTRY]
+                .term
+                .for_each_succ(|target| {
+                    if target == FuncBuilder::ENTRY {
+                        has_self_loop = true;
+                    }
+                });
+            let edge = if has_self_loop {
+                vec![FuncBuilder::ENTRY]
+            } else {
+                Vec::new()
+            };
+            return Self {
+                rpo: vec![FuncBuilder::ENTRY],
+                idom: IndexVec::from(vec![None]),
+                order: IndexVec::from(vec![Some(0)]),
+                preds: IndexVec::from(vec![edge.clone()]),
+                succs: IndexVec::from(vec![edge]),
+            };
+        }
+
         let mut succs: IndexVec<RBlockId, Vec<RBlockId>> = IndexVec::from_elem(Vec::new(), n);
         let mut preds: IndexVec<RBlockId, Vec<RBlockId>> = IndexVec::from_elem(Vec::new(), n);
         for (from, block) in func.blocks.iter_enumerated() {
@@ -190,69 +222,68 @@ impl Dominators {
 
         let mut order: IndexVec<RBlockId, Option<u32>> = IndexVec::from_elem(None, n);
         let mut rpo = Vec::with_capacity(n);
-        if n > 0 {
-            // Iterative postorder walk over the prebuilt successor lists (zero per-frame allocs).
-            let mut visited: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n);
-            let mut stack: Vec<(RBlockId, usize)> = Vec::new();
-            visited[FuncBuilder::ENTRY] = true;
-            stack.push((FuncBuilder::ENTRY, 0));
-            while let Some((block, next)) = stack.last_mut() {
-                let b = *block;
-                if *next < succs[b].len() {
-                    let successor = succs[b][*next];
-                    *next += 1;
-                    if !visited[successor] {
-                        visited[successor] = true;
-                        stack.push((successor, 0));
-                    }
-                } else {
-                    rpo.push(b);
-                    stack.pop();
+        // Iterative postorder walk over the prebuilt successor lists (zero per-frame allocs).
+        let mut visited: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n);
+        let mut stack: Vec<(RBlockId, usize)> = Vec::with_capacity(n.min(64));
+        visited[FuncBuilder::ENTRY] = true;
+        stack.push((FuncBuilder::ENTRY, 0));
+        while let Some((block, next)) = stack.last_mut() {
+            let b = *block;
+            if *next < succs[b].len() {
+                let successor = succs[b][*next];
+                *next += 1;
+                if !visited[successor] {
+                    visited[successor] = true;
+                    stack.push((successor, 0));
                 }
-            }
-            rpo.reverse();
-            for (position, &block) in rpo.iter().enumerate() {
-                order[block] = Some(position as u32);
+            } else {
+                rpo.push(b);
+                stack.pop();
             }
         }
-        // idom in rpo-position space.
-        let mut idom: Vec<Option<u32>> = vec![None; rpo.len()];
-        if !rpo.is_empty() {
-            idom[0] = Some(0);
-            let mut passes = 0usize;
-            loop {
-                let mut changed = false;
-                for (position, &block) in rpo.iter().enumerate().skip(1) {
-                    let mut new_idom: Option<u32> = None;
-                    for &predecessor in &preds[block] {
-                        let Some(p) = order[predecessor] else {
-                            continue;
-                        };
-                        if idom[p as usize].is_none() {
-                            continue;
-                        }
-                        new_idom = Some(match new_idom {
-                            None => p,
-                            Some(current) => Self::intersect(&idom, p, current),
-                        });
+        rpo.reverse();
+        for (position, &block) in rpo.iter().enumerate() {
+            order[block] = Some(position as u32);
+        }
+
+        // idom in rpo-position space (`u32::MAX` = undefined).
+        const UNDEF: u32 = u32::MAX;
+        let mut idom: Vec<u32> = vec![UNDEF; rpo.len()];
+        idom[0] = 0;
+        let mut passes = 0usize;
+        loop {
+            let mut changed = false;
+            for (position, &block) in rpo.iter().enumerate().skip(1) {
+                let mut new_idom = UNDEF;
+                for &predecessor in &preds[block] {
+                    let Some(p) = order[predecessor] else {
+                        continue;
+                    };
+                    if idom[p as usize] == UNDEF {
+                        continue;
                     }
-                    if new_idom.is_some() && idom[position] != new_idom {
-                        idom[position] = new_idom;
-                        changed = true;
-                    }
+                    new_idom = if new_idom == UNDEF {
+                        p
+                    } else {
+                        Self::intersect_raw(&idom, p, new_idom)
+                    };
                 }
-                passes += 1;
-                if !changed || passes >= Self::MAX_PASSES {
-                    break;
+                if new_idom != UNDEF && idom[position] != new_idom {
+                    idom[position] = new_idom;
+                    changed = true;
                 }
+            }
+            passes += 1;
+            if !changed || passes >= Self::MAX_PASSES {
+                break;
             }
         }
         let mut by_block: IndexVec<RBlockId, Option<RBlockId>> = IndexVec::from_elem(None, n);
-        for (position, &block) in rpo.iter().enumerate() {
-            if position == 0 {
-                continue;
+        for (position, &block) in rpo.iter().enumerate().skip(1) {
+            let p = idom[position];
+            if p != UNDEF {
+                by_block[block] = Some(rpo[p as usize]);
             }
-            by_block[block] = idom[position].map(|p| rpo[p as usize]);
         }
         Self {
             rpo,
@@ -263,6 +294,33 @@ impl Dominators {
         }
     }
 
+    #[inline]
+    fn intersect_raw(idom: &[u32], mut a: u32, mut b: u32) -> u32 {
+        let max_steps = 4 * idom.len() + 8;
+        let mut steps = 0usize;
+        while a != b {
+            if steps >= max_steps {
+                return 0;
+            }
+            steps += 1;
+            if a > b {
+                let next = idom[a as usize];
+                a = if next == u32::MAX { 0 } else { next };
+            } else {
+                let next = idom[b as usize];
+                b = if next == u32::MAX { 0 } else { next };
+            }
+        }
+        a
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for unit tests exercising corrupt idom guard"
+        )
+    )]
     pub(super) fn intersect(idom: &[Option<u32>], mut a: u32, mut b: u32) -> u32 {
         let max_steps = 4 * idom.len() + 8;
         let mut steps = 0usize;
@@ -282,6 +340,7 @@ impl Dominators {
 
     /// Whether `a` dominates `b` (reflexively). Unreachable blocks dominate nothing and are
     /// dominated by nothing.
+    #[inline]
     pub fn dominates(&self, a: RBlockId, b: RBlockId) -> bool {
         let (Some(oa), Some(mut ob)) = (
             self.order.get(a).copied().flatten(),
@@ -289,6 +348,9 @@ impl Dominators {
         ) else {
             return false;
         };
+        if oa == ob || oa == 0 {
+            return true;
+        }
         let mut current = b;
         // Immediate dominators always strictly precede their children in RPO.
         while ob > oa {
@@ -306,6 +368,7 @@ impl Dominators {
         current == a
     }
 
+    #[inline]
     pub fn is_reachable(&self, block: RBlockId) -> bool {
         self.order.get(block).copied().flatten().is_some()
     }

@@ -778,7 +778,14 @@ pub(super) fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<
         || item
             .jir
             .body()
-            .is_some_and(|b| std_crate_ids.contains(&b.item().definition.crate_id));
+            .map(|b| b.item().definition.crate_id)
+            .or_else(|| {
+                item.jir
+                    .summary()
+                    .and_then(|s| s.key.item)
+                    .map(|id| id.definition.crate_id)
+            })
+            .is_some_and(|cid| std_crate_ids.contains(&cid));
     if !is_std_def {
         return false;
     }

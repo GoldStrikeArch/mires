@@ -3,7 +3,6 @@
 //! This pass only uses facts visible in the backend's own AST. Raw JavaScript, calls, property
 //! reads, allocation, and mutation are opaque and effectful.
 
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::jsast::{
@@ -13,72 +12,122 @@ use crate::jsast::{
 use rcgjs_object::opts::OptimizerMode;
 
 struct SimplifyCtx {
-    changed: bool,
+    structural_changed: bool,
+    decls_changed: bool,
+    saw_kept_tail_after_terminal: bool,
+}
+
+impl SimplifyCtx {
+    fn new() -> Self {
+        Self {
+            structural_changed: false,
+            decls_changed: false,
+            saw_kept_tail_after_terminal: false,
+        }
+    }
+
+    #[inline]
+    fn any_changed(&self) -> bool {
+        self.structural_changed || self.decls_changed
+    }
 }
 
 /// Simplifies `decl` when optimization is enabled and reports whether any rule fired, without
 /// cloning the AST.
-pub fn optimize_tracked(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
+pub fn optimize_tracked(mut decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     if mode == OptimizerMode::Off {
         return (decl, false);
     }
 
-    let mut optimized = decl;
     let mut any_changed = false;
     loop {
-        let mut ctx = SimplifyCtx { changed: false };
-        optimized =
-            simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
-        if !ctx.changed {
-            return (optimized, any_changed);
+        let mut ctx = SimplifyCtx::new();
+        if !simplify_stmt_in_place(&mut decl, false, &mut ctx) {
+            decl = Stmt::Block(Vec::new());
+            ctx.structural_changed = true;
+        }
+        if !ctx.any_changed() {
+            return (decl, any_changed);
         }
         any_changed = true;
+        // `remove_unused_decls` only deletes declarations with zero-identifier droppable
+        // initializers. When no structural simplification fired and no terminal statement kept a
+        // trailing scope-binding tail, a second full-AST pass cannot unlock any further change.
+        if !ctx.structural_changed && !ctx.saw_kept_tail_after_terminal {
+            return (decl, true);
+        }
     }
 }
 
-fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
+#[inline]
+fn stmt_has_droppable_decl(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let(_, None) => true,
+        Stmt::Let(_, Some(init)) | Stmt::Const(_, init) => strictly_droppable(init),
+        Stmt::Lets(decls) => decls
+            .iter()
+            .any(|(_, init)| init.as_ref().is_none_or(strictly_droppable)),
+        _ => false,
+    }
+}
+
+fn simplify_stmts_in_place(stmts: &mut Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx) {
     // Declarations after a terminal statement can still be observed. Functions are hoisted, and
     // `let`/`const` establish a temporal dead zone for earlier reads. Keep walking such a tail;
     // unused-declaration cleanup may remove a binding only after seeing every use in the scope.
-    let mut out = Vec::with_capacity(stmts.len());
+    let len = stmts.len();
+    let mut write = 0usize;
     let mut pending_loc = None;
-    let mut has_decl = false;
-    let mut iter = stmts.into_iter();
-    while let Some(stmt) = iter.next() {
-        if let Stmt::Loc(loc) = stmt {
+    let mut has_droppable_decl = false;
+    let mut read = 0usize;
+    while read < len {
+        if matches!(stmts[read], Stmt::Loc(_)) {
+            let Stmt::Loc(loc) = std::mem::replace(&mut stmts[read], Stmt::Block(Vec::new()))
+            else {
+                unreachable!()
+            };
             if pending_loc.replace(loc).is_some() {
-                ctx.changed = true;
+                ctx.structural_changed = true;
             }
+            read += 1;
             continue;
         }
-        let Some(stmt) = simplify_stmt(stmt, locals, ctx) else {
-            ctx.changed = true;
+        if !simplify_stmt_in_place(&mut stmts[read], locals, ctx) {
+            ctx.structural_changed = true;
             pending_loc = None;
+            read += 1;
             continue;
-        };
+        }
         if let Some(loc) = pending_loc.take() {
-            out.push(Stmt::Loc(loc));
+            // `write < read` is guaranteed because at least one `Stmt::Loc` was consumed before
+            // `read`.
+            stmts[write] = Stmt::Loc(loc);
+            write += 1;
         }
-        let terminal = terminates(&stmt);
-        if matches!(stmt, Stmt::Let(..) | Stmt::Lets(..) | Stmt::Const(..)) {
-            has_decl = true;
+        if read != write {
+            stmts.swap(write, read);
         }
-        out.push(stmt);
-        if terminal
-            && !iter.as_slice().is_empty()
-            && !iter.as_slice().iter().any(contains_scope_binding)
-        {
-            ctx.changed = true;
-            break;
+        let terminal = terminates(&stmts[write]);
+        if locals && !has_droppable_decl && stmt_has_droppable_decl(&stmts[write]) {
+            has_droppable_decl = true;
+        }
+        write += 1;
+        read += 1;
+        if terminal && read < len {
+            if stmts[read..].iter().any(contains_scope_binding) {
+                ctx.saw_kept_tail_after_terminal = true;
+            } else {
+                ctx.structural_changed = true;
+                break;
+            }
         }
     }
     if pending_loc.is_some() {
-        ctx.changed = true;
+        ctx.structural_changed = true;
     }
-    if locals && has_decl {
-        remove_unused_decls(out, ctx)
-    } else {
-        out
+    stmts.truncate(write);
+    if locals && has_droppable_decl {
+        remove_unused_decls_in_place(stmts, ctx);
     }
 }
 
@@ -146,122 +195,116 @@ fn contains_scope_binding(stmt: &Stmt) -> bool {
     )
 }
 
-fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx) -> Option<Stmt> {
-    let one = match stmt {
+/// Simplifies `stmt` in place. Returns `false` if the statement should be deleted.
+fn simplify_stmt_in_place(stmt: &mut Stmt, locals: bool, ctx: &mut SimplifyCtx) -> bool {
+    match stmt {
         Stmt::ExprStmt(expr) => {
-            let expr = simplify_expr(expr, ctx);
-            if matches!(expr, Expr::Array(_) | Expr::Object(_)) && strictly_droppable(&expr) {
-                ctx.changed = true;
-                return None;
+            simplify_expr_in_place(expr, ctx);
+            if matches!(expr, Expr::Array(_) | Expr::Object(_)) && strictly_droppable(expr) {
+                ctx.structural_changed = true;
+                return false;
             }
-            Stmt::ExprStmt(expr)
         }
-        Stmt::Let(name, init) => Stmt::Let(name, init.map(|expr| simplify_expr(expr, ctx))),
-        Stmt::Lets(decls) => Stmt::Lets(
-            decls
-                .into_iter()
-                .map(|(name, init)| (name, init.map(|expr| simplify_expr(expr, ctx))))
-                .collect(),
-        ),
-        Stmt::Const(name, init) => Stmt::Const(name, simplify_expr(init, ctx)),
-        Stmt::Return(value) => Stmt::Return(value.map(|expr| simplify_expr(expr, ctx))),
+        Stmt::Let(_, Some(init)) | Stmt::Const(_, init) | Stmt::Throw(init) => {
+            simplify_expr_in_place(init, ctx);
+        }
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(expr) = init {
+                    simplify_expr_in_place(expr, ctx);
+                }
+            }
+        }
+        Stmt::Return(Some(value)) => simplify_expr_in_place(value, ctx),
         Stmt::If(test, then, els) => {
-            let test = simplify_expr(test, ctx);
-            // In a classic script, Annex B gives a block-level function declaration an
-            // enclosing var-like binding even when its branch never executes. Removing the
-            // surrounding control flow can therefore turn `undefined` into a ReferenceError.
-            // Raw syntax is equally opaque, so keep the statement whenever either branch may
-            // carry such a binding.
-            let annex_b = then.iter().any(contains_annex_b_binding)
-                || els.iter().flatten().any(contains_annex_b_binding);
-            if !annex_b {
-                if let Some(taken) = literal_truthiness(&test) {
-                    ctx.changed = true;
-                    return match (taken, els) {
+            simplify_expr_in_place(test, ctx);
+            // Check `literal_truthiness` first so non-literal `if` chains never walk subtrees
+            // checking Annex B bindings.
+            if let Some(taken) = literal_truthiness(test) {
+                // In a classic script, Annex B gives a block-level function declaration an
+                // enclosing var-like binding even when its branch never executes. Removing the
+                // surrounding control flow can therefore turn `undefined` into a ReferenceError.
+                // Raw syntax is equally opaque, so keep the statement whenever either branch may
+                // carry such a binding.
+                let annex_b = then.iter().any(contains_annex_b_binding)
+                    || els.iter().flatten().any(contains_annex_b_binding);
+                if !annex_b {
+                    ctx.structural_changed = true;
+                    return match (taken, els.take()) {
                         // Keep the branch's lexical scope: flattening a `let` into its parent can
                         // collide with a declaration that was valid outside the original block.
-                        (true, _) => Some(Stmt::Block(simplify_stmts(then, true, ctx))),
-                        (false, Some(els)) => Some(Stmt::Block(simplify_stmts(els, true, ctx))),
-                        (false, None) => None,
+                        (true, _) => {
+                            let mut taken_then = std::mem::take(then);
+                            simplify_stmts_in_place(&mut taken_then, true, ctx);
+                            *stmt = Stmt::Block(taken_then);
+                            true
+                        }
+                        (false, Some(mut taken_els)) => {
+                            simplify_stmts_in_place(&mut taken_els, true, ctx);
+                            *stmt = Stmt::Block(taken_els);
+                            true
+                        }
+                        (false, None) => false,
                     };
                 }
             }
-            Stmt::If(
-                test,
-                simplify_stmts(then, true, ctx),
-                els.map(|els| simplify_stmts(els, true, ctx)),
-            )
+            simplify_stmts_in_place(then, true, ctx);
+            if let Some(els) = els {
+                simplify_stmts_in_place(els, true, ctx);
+            }
         }
         Stmt::Switch(disc, cases) => {
-            let disc = simplify_expr(disc, ctx);
-            let cases: Vec<SwitchCase> = cases
-                .into_iter()
-                .map(|case| match case {
-                    SwitchCase::Cases { first, rest, body } => SwitchCase::Cases {
-                        first: simplify_expr(first, ctx),
-                        rest: rest
-                            .into_iter()
-                            .map(|test| simplify_expr(test, ctx))
-                            .collect(),
-                        body: simplify_stmts(body, true, ctx),
-                    },
-                    SwitchCase::Default { body } => SwitchCase::Default {
-                        body: simplify_stmts(body, true, ctx),
-                    },
-                })
-                .collect();
-            match select_switch(&disc, &cases) {
-                Some(body) => {
-                    ctx.changed = true;
-                    return Some(body);
+            simplify_expr_in_place(disc, ctx);
+            for case in cases.iter_mut() {
+                match case {
+                    SwitchCase::Cases { first, rest, body } => {
+                        simplify_expr_in_place(first, ctx);
+                        for test in rest.iter_mut() {
+                            simplify_expr_in_place(test, ctx);
+                        }
+                        simplify_stmts_in_place(body, true, ctx);
+                    }
+                    SwitchCase::Default { body } => {
+                        simplify_stmts_in_place(body, true, ctx);
+                    }
                 }
-                None => Stmt::Switch(disc, cases),
+            }
+            if let Some(selected) = select_switch(disc, cases) {
+                ctx.structural_changed = true;
+                *stmt = selected;
             }
         }
-        Stmt::Labeled(label, inner) => {
-            let inner = match simplify_stmt(*inner, locals, ctx) {
-                Some(inner) => inner,
-                None => {
-                    ctx.changed = true;
-                    Stmt::Block(Vec::new())
-                }
-            };
-            Stmt::Labeled(label, Box::new(inner))
+        Stmt::Labeled(_, inner) => {
+            if !simplify_stmt_in_place(inner, locals, ctx) {
+                ctx.structural_changed = true;
+                **inner = Stmt::Block(Vec::new());
+            }
         }
-        Stmt::LoopForever(body) => Stmt::LoopForever(simplify_stmts(body, true, ctx)),
+        Stmt::LoopForever(body) => simplify_stmts_in_place(body, true, ctx),
         Stmt::While(test, body) => {
-            let test = simplify_expr(test, ctx);
-            if literal_truthiness(&test) == Some(false)
-                && !body.iter().any(contains_annex_b_binding)
+            simplify_expr_in_place(test, ctx);
+            if literal_truthiness(test) == Some(false) && !body.iter().any(contains_annex_b_binding)
             {
-                ctx.changed = true;
-                return None;
+                ctx.structural_changed = true;
+                return false;
             }
-            Stmt::While(test, simplify_stmts(body, true, ctx))
+            simplify_stmts_in_place(body, true, ctx);
         }
-        Stmt::Throw(expr) => Stmt::Throw(simplify_expr(expr, ctx)),
-        Stmt::FunctionDecl { name, params, body } => Stmt::FunctionDecl {
-            name,
-            params,
-            body: simplify_stmts(body, true, ctx),
-        },
-        Stmt::TryCatch {
-            body,
-            binding,
-            handler,
-        } => Stmt::TryCatch {
-            body: simplify_stmts(body, locals, ctx),
-            binding,
-            handler: simplify_stmts(handler, locals, ctx),
-        },
-        Stmt::Block(body) => Stmt::Block(simplify_stmts(body, locals, ctx)),
-        Stmt::Continue(_)
+        Stmt::FunctionDecl { body, .. } => simplify_stmts_in_place(body, true, ctx),
+        Stmt::TryCatch { body, handler, .. } => {
+            simplify_stmts_in_place(body, locals, ctx);
+            simplify_stmts_in_place(handler, locals, ctx);
+        }
+        Stmt::Block(body) => simplify_stmts_in_place(body, locals, ctx),
+        Stmt::Let(_, None)
+        | Stmt::Return(None)
+        | Stmt::Continue(_)
         | Stmt::Break(_)
         | Stmt::Import { .. }
         | Stmt::Comment(_)
-        | Stmt::Loc(_) => stmt,
-    };
-    Some(one)
+        | Stmt::Loc(_) => {}
+    }
+    true
 }
 
 /// Whether removing this syntax could remove a classic-script Annex-B binding.
@@ -269,73 +312,77 @@ fn contains_annex_b_binding(stmt: &Stmt) -> bool {
     any_stmt_shallow(stmt, |s| matches!(s, Stmt::FunctionDecl { .. }), true)
 }
 
-fn simplify_expr(mut expr: Expr, ctx: &mut SimplifyCtx) -> Expr {
+fn simplify_expr_in_place(expr: &mut Expr, ctx: &mut SimplifyCtx) {
     struct ExprSimplifier<'a>(&'a mut SimplifyCtx);
     impl VisitMut for ExprSimplifier<'_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if let Expr::Arrow(_, ArrowBody::Block(body)) = expr {
-                let taken = std::mem::take(body);
-                *body = simplify_stmts(taken, true, self.0);
+                simplify_stmts_in_place(body, true, self.0);
                 return;
             }
             walk_expr_mut(self, expr);
-            let cur = std::mem::replace(expr, Expr::Undefined);
-            *expr = match cur {
-                Expr::Unary(UnOp::Not, operand) => match literal_truthiness(&operand) {
-                    Some(value) => {
-                        self.0.changed = true;
-                        Expr::Bool(!value)
-                    }
-                    None => Expr::Unary(UnOp::Not, operand),
-                },
-                Expr::Unary(op @ (UnOp::Neg | UnOp::Pos), operand) => match (&*operand, op) {
-                    (Expr::Num(value), UnOp::Neg) if value.is_finite() => {
-                        self.0.changed = true;
-                        Expr::Num(-value)
-                    }
-                    (Expr::Num(value), UnOp::Pos) if value.is_finite() => {
-                        self.0.changed = true;
-                        Expr::Num(*value)
-                    }
-                    _ => Expr::Unary(op, operand),
-                },
-                Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
-                    match (op, literal_truthiness(&lhs)) {
-                        (BinOp::And, Some(true)) | (BinOp::Or, Some(false)) => {
-                            self.0.changed = true;
-                            *rhs
-                        }
-                        (BinOp::And, Some(false)) | (BinOp::Or, Some(true)) => {
-                            self.0.changed = true;
-                            *lhs
-                        }
-                        _ => Expr::Binary(op, lhs, rhs),
+            match expr {
+                Expr::Unary(UnOp::Not, operand) => {
+                    if let Some(value) = literal_truthiness(operand) {
+                        self.0.structural_changed = true;
+                        *expr = Expr::Bool(!value);
                     }
                 }
-                Expr::Binary(op, lhs, rhs) => match fold_binary_literals(op, &lhs, &rhs) {
-                    Some(folded) => {
-                        self.0.changed = true;
-                        folded
+                Expr::Unary(UnOp::Neg, operand) => {
+                    if let Expr::Num(value) = &**operand {
+                        if value.is_finite() {
+                            let folded = -*value;
+                            self.0.structural_changed = true;
+                            *expr = Expr::Num(folded);
+                        }
                     }
-                    None => Expr::Binary(op, lhs, rhs),
-                },
-                Expr::Cond(test, consequent, alternate) => match literal_truthiness(&test) {
-                    Some(true) => {
-                        self.0.changed = true;
-                        *consequent
+                }
+                Expr::Unary(UnOp::Pos, operand) => {
+                    if let Expr::Num(value) = &**operand {
+                        if value.is_finite() {
+                            let folded = *value;
+                            self.0.structural_changed = true;
+                            *expr = Expr::Num(folded);
+                        }
                     }
-                    Some(false) => {
-                        self.0.changed = true;
-                        *alternate
+                }
+                Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, _) => {
+                    let take_rhs = match (*op, literal_truthiness(lhs)) {
+                        (BinOp::And, Some(true)) | (BinOp::Or, Some(false)) => Some(true),
+                        (BinOp::And, Some(false)) | (BinOp::Or, Some(true)) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(take_rhs) = take_rhs {
+                        let Expr::Binary(_, lhs, rhs) = std::mem::replace(expr, Expr::Undefined)
+                        else {
+                            unreachable!()
+                        };
+                        self.0.structural_changed = true;
+                        *expr = if take_rhs { *rhs } else { *lhs };
                     }
-                    None => Expr::Cond(test, consequent, alternate),
-                },
-                other => other,
-            };
+                }
+                Expr::Binary(op, lhs, rhs) => {
+                    if let Some(folded) = fold_binary_literals(*op, lhs, rhs) {
+                        self.0.structural_changed = true;
+                        *expr = folded;
+                    }
+                }
+                Expr::Cond(test, _, _) => {
+                    if let Some(taken) = literal_truthiness(test) {
+                        let Expr::Cond(_, consequent, alternate) =
+                            std::mem::replace(expr, Expr::Undefined)
+                        else {
+                            unreachable!()
+                        };
+                        self.0.structural_changed = true;
+                        *expr = if taken { *consequent } else { *alternate };
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    ExprSimplifier(ctx).visit_expr_mut(&mut expr);
-    expr
+    ExprSimplifier(ctx).visit_expr_mut(expr);
 }
 
 /// Folds operations whose JavaScript result follows directly from two primitive literals.
@@ -369,14 +416,16 @@ fn fold_binary_literals(op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<Expr> {
 
     match (op, lhs, rhs) {
         (BinOp::Add, Expr::Str(lhs), Expr::Str(rhs)) => {
-            let mut value = lhs.clone();
+            let mut value = String::with_capacity(lhs.len() + rhs.len());
+            value.push_str(lhs);
             value.push_str(rhs);
             Some(Expr::Str(value))
         }
-        (BinOp::StrictEq, lhs, rhs) | (BinOp::StrictNe, lhs, rhs)
-            if literal_value(lhs).is_some() && literal_value(rhs).is_some() =>
-        {
-            let equal = literal_value(lhs) == literal_value(rhs);
+        (BinOp::StrictEq | BinOp::StrictNe, lhs, rhs) => {
+            let (Some(lv), Some(rv)) = (literal_value(lhs), literal_value(rhs)) else {
+                return None;
+            };
+            let equal = lv == rv;
             Some(Expr::Bool(if op == BinOp::StrictEq {
                 equal
             } else {
@@ -496,19 +545,19 @@ fn switch_body(case: &SwitchCase) -> Option<Stmt> {
     Some(Stmt::Block(body))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Literal {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Literal<'a> {
     Number(f64),
-    String(String),
+    String(&'a str),
     Bool(bool),
     Null,
     Undefined,
 }
 
-fn literal_value(expr: &Expr) -> Option<Literal> {
+fn literal_value(expr: &Expr) -> Option<Literal<'_>> {
     match expr {
         Expr::Num(value) if !value.is_nan() => Some(Literal::Number(*value)),
-        Expr::Str(value) => Some(Literal::String(value.clone())),
+        Expr::Str(value) => Some(Literal::String(value.as_str())),
         Expr::Bool(value) => Some(Literal::Bool(*value)),
         Expr::Null => Some(Literal::Null),
         Expr::Undefined => Some(Literal::Undefined),
@@ -516,37 +565,114 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
     }
 }
 
+#[inline]
+fn hash_str(s: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h ^ (h >> 32) ^ (h >> 16)) as usize
+}
+
+/// Zero-clone O(1) borrowed candidate-use tracker for `remove_unused_decls_in_place`.
+struct UnusedCandTracker<'a> {
+    names: Vec<&'a str>,
+    slots: Vec<u32>,
+    mask: usize,
+    used: Vec<bool>,
+    remaining: usize,
+}
+
+impl<'a> UnusedCandTracker<'a> {
+    fn from_unsorted(mut names: Vec<&'a str>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        let n = names.len();
+        let (slots, mask) = if n <= 8 {
+            (Vec::new(), 0)
+        } else {
+            let cap = (n * 2).next_power_of_two();
+            let mask = cap - 1;
+            let mut slots = vec![0u32; cap];
+            for (idx, &name) in names.iter().enumerate() {
+                let mut pos = hash_str(name) & mask;
+                while slots[pos] != 0 {
+                    pos = (pos + 1) & mask;
+                }
+                slots[pos] = (idx as u32) + 1;
+            }
+            (slots, mask)
+        };
+        Self {
+            names,
+            slots,
+            mask,
+            used: vec![false; n],
+            remaining: n,
+        }
+    }
+
+    #[inline]
+    fn mark_used(&mut self, s: &str) -> bool {
+        let id = if self.slots.is_empty() {
+            let Some(i) = self.names.iter().position(|&n| n == s) else {
+                return false;
+            };
+            i
+        } else {
+            let mut pos = hash_str(s) & self.mask;
+            loop {
+                let entry = self.slots[pos];
+                if entry == 0 {
+                    return false;
+                }
+                let i = (entry - 1) as usize;
+                if self.names[i] == s {
+                    break i;
+                }
+                pos = (pos + 1) & self.mask;
+            }
+        };
+        if !self.used[id] {
+            self.used[id] = true;
+            self.remaining -= 1;
+        }
+        self.remaining == 0
+    }
+}
+
 /// Removes unused declarations from one lexical block when evaluating the initializer is inert.
-fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
-    let unused: BTreeSet<String> = {
-        let mut candidates: BTreeSet<&str> = BTreeSet::new();
-        for stmt in &stmts {
+fn remove_unused_decls_in_place(stmts: &mut Vec<Stmt>, ctx: &mut SimplifyCtx) {
+    let unused: Vec<String> = {
+        let mut raw_names: Vec<&str> = Vec::new();
+        for stmt in stmts.iter() {
             match stmt {
                 Stmt::Let(name, None) => {
-                    candidates.insert(name.as_str());
+                    raw_names.push(name.as_str());
                 }
                 Stmt::Let(name, Some(init)) | Stmt::Const(name, init)
                     if strictly_droppable(init) =>
                 {
-                    candidates.insert(name.as_str());
+                    raw_names.push(name.as_str());
                 }
                 Stmt::Lets(decls) => {
                     for (name, init) in decls {
                         if init.as_ref().is_none_or(strictly_droppable) {
-                            candidates.insert(name.as_str());
+                            raw_names.push(name.as_str());
                         }
                     }
                 }
                 _ => {}
             }
         }
-        if candidates.is_empty() {
-            return stmts;
+        if raw_names.is_empty() {
+            return;
         }
         // Single fused walk: abort immediately on either an opaque scope construct (`raw`,
         // `try`/`catch`, direct `eval`) or once every candidate binding has been observed as used.
         struct UnusedScan<'a> {
-            candidates: BTreeSet<&'a str>,
+            tracker: UnusedCandTracker<'a>,
         }
         impl TryVisit for UnusedScan<'_> {
             type Break = ();
@@ -565,8 +691,7 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
                         ControlFlow::Break(())
                     }
                     Expr::Ident(name) => {
-                        self.candidates.remove(name.as_str());
-                        if self.candidates.is_empty() {
+                        if self.tracker.mark_used(name.as_str()) {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -578,8 +703,7 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
 
             fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
                 if let AssignTarget::Ident(name) = target {
-                    self.candidates.remove(name.as_str());
-                    if self.candidates.is_empty() {
+                    if self.tracker.mark_used(name.as_str()) {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
@@ -589,48 +713,66 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx) -> Vec<Stmt> {
                 }
             }
         }
-        let mut scan = UnusedScan { candidates };
-        if scan.visit_stmts(&stmts).is_break() {
-            return stmts;
+        let mut scan = UnusedScan {
+            tracker: UnusedCandTracker::from_unsorted(raw_names),
+        };
+        if scan.visit_stmts(stmts).is_break() {
+            return;
         }
-        scan.candidates.into_iter().map(str::to_owned).collect()
+        scan.tracker
+            .names
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !scan.tracker.used[i])
+            .map(|(_, &name)| name.to_owned())
+            .collect()
     };
-    ctx.changed = true;
-    let mut out = Vec::with_capacity(stmts.len());
+    ctx.decls_changed = true;
+    let is_unused = |name: &str| {
+        if unused.len() <= 8 {
+            unused.iter().any(|u| u == name)
+        } else {
+            unused.binary_search_by(|u| u.as_str().cmp(name)).is_ok()
+        }
+    };
+    let len = stmts.len();
+    let mut write = 0usize;
     let mut pending_loc = None;
-    for stmt in stmts {
-        if let Stmt::Loc(loc) = stmt {
+    for read in 0..len {
+        if matches!(stmts[read], Stmt::Loc(_)) {
+            let Stmt::Loc(loc) = std::mem::replace(&mut stmts[read], Stmt::Block(Vec::new()))
+            else {
+                unreachable!()
+            };
             pending_loc = Some(loc);
             continue;
         }
-        let stmt = match stmt {
-            Stmt::Let(name, Some(init)) if unused.contains(&name) && strictly_droppable(&init) => {
-                None
-            }
-            Stmt::Let(name, None) if unused.contains(&name) => None,
-            Stmt::Const(name, init) if unused.contains(&name) && strictly_droppable(&init) => None,
+        let drop_stmt = match &mut stmts[read] {
+            Stmt::Let(name, Some(init)) => is_unused(name) && strictly_droppable(init),
+            Stmt::Let(name, None) => is_unused(name),
+            Stmt::Const(name, init) => is_unused(name) && strictly_droppable(init),
             Stmt::Lets(decls) => {
-                let decls: Vec<_> = decls
-                    .into_iter()
-                    .filter(|(name, init)| {
-                        !unused.contains(name)
-                            || init.as_ref().is_some_and(|init| !strictly_droppable(init))
-                    })
-                    .collect();
-                (!decls.is_empty()).then_some(Stmt::Lets(decls))
+                decls.retain(|(name, init)| {
+                    !is_unused(name) || init.as_ref().is_some_and(|init| !strictly_droppable(init))
+                });
+                decls.is_empty()
             }
-            stmt => Some(stmt),
+            _ => false,
         };
-        let Some(stmt) = stmt else {
+        if drop_stmt {
             pending_loc = None;
             continue;
-        };
-        if let Some(loc) = pending_loc.take() {
-            out.push(Stmt::Loc(loc));
         }
-        out.push(stmt);
+        if let Some(loc) = pending_loc.take() {
+            stmts[write] = Stmt::Loc(loc);
+            write += 1;
+        }
+        if read != write {
+            stmts.swap(write, read);
+        }
+        write += 1;
     }
-    out
+    stmts.truncate(write);
 }
 
 /// Expressions whose evaluation cannot call user code, trigger a getter, throw, or mutate.
