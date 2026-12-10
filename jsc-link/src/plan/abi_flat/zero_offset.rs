@@ -168,9 +168,7 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
     let excluded = ctx.excluded;
     let scan_one = |&(name, func): &(&JsName, &Func)| {
         let link_item = table.get(name);
-        let semantic = link_item
-            .and_then(|it| it.jir.body())
-            .and_then(|b| b.semantic());
+        let semantic = link_item.and_then(|it| it.jir.semantic());
         let is_special_runtime = matches!(
             semantic,
             Some(
@@ -343,9 +341,7 @@ fn collect_one_body<'a>(
             let entry_targeted_item =
                 (entry_targeted && plan.target_name(func.item) == Some(name)).then_some(func.item);
             let link_item = table.get(name);
-            let semantic = link_item
-                .and_then(|it| it.jir.body())
-                .and_then(|b| b.semantic());
+            let semantic = link_item.and_then(|it| it.jir.semantic());
             let in_place_flat = plan.flat_map().contains_key(&func.item)
                 && plan.target_name(func.item) == Some(name);
             let internal_non_flat = !plan.flat_map().contains_key(&func.item)
@@ -414,10 +410,7 @@ fn collect_one_body<'a>(
             let entry_targeted_item = entry_targeted.then_some(clone_item);
             let trust_own_params =
                 !entry_targeted && plan.target_name(clone_item) == Some(clone_name);
-            let source_semantic = table
-                .get(source_name)
-                .and_then(|it| it.jir.body())
-                .and_then(|b| b.semantic());
+            let source_semantic = table.get(source_name).and_then(|it| it.jir.semantic());
             let clone_ret_mode = if excluded.contains(&clone_item)
                 || excluded.contains(&func.item)
                 || plan.target_name(clone_item) != Some(clone_name)

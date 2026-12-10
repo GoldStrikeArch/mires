@@ -360,6 +360,7 @@ impl<'a> JsCx<'a> {
     /// The statements of one block payload: its ops in order, each behind its source marker,
     /// then the edge copies of the edge it carries.
     pub fn payload(&mut self, payload: &BlockPayload) -> Res<Vec<Stmt>> {
+        self.state.mul_u16_halves.clear();
         let mut out = Vec::new();
         let mut last: Option<Loc> = None;
         if let BlockPayload::Block { id, op_count, .. } = *payload {

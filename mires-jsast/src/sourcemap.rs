@@ -26,6 +26,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rcgjs_object::ident::fnv1a64;
 #[cfg(test)]
@@ -44,10 +45,10 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
         names: Vec::new(),
         segments: Vec::with_capacity(mappings.len()),
     };
-    let mut source_index: BTreeMap<String, u32> = BTreeMap::new();
+    let mut source_index: BTreeMap<Arc<str>, u32> = BTreeMap::new();
     let mut name_index: BTreeMap<String, u32> = BTreeMap::new();
     for mapping in mappings {
-        let source = intern_table(&mut map.sources, &mut source_index, mapping.loc.file);
+        let source = intern_source(&mut map.sources, &mut source_index, mapping.loc.file);
         let name = mapping
             .name
             .map(|name| intern_table(&mut map.names, &mut name_index, name));
@@ -61,6 +62,20 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
         });
     }
     map
+}
+
+fn intern_source(
+    list: &mut Vec<String>,
+    index: &mut BTreeMap<Arc<str>, u32>,
+    value: Arc<str>,
+) -> u32 {
+    if let Some(&id) = index.get(&value) {
+        return id;
+    }
+    let id = list.len() as u32;
+    list.push(value.as_ref().to_owned());
+    index.insert(value, id);
+    id
 }
 
 fn intern_table(list: &mut Vec<String>, index: &mut BTreeMap<String, u32>, value: String) -> u32 {
@@ -1183,7 +1198,7 @@ mod tests {
                 gen_line: 0,
                 gen_col: 0,
                 loc: Loc {
-                    file: "b.rs".to_owned(),
+                    file: "b.rs".into(),
                     line: 1,
                     col: 2,
                 },
@@ -1193,7 +1208,7 @@ mod tests {
                 gen_line: 1,
                 gen_col: 4,
                 loc: Loc {
-                    file: "a.rs".to_owned(),
+                    file: "a.rs".into(),
                     line: 3,
                     col: 0,
                 },
@@ -1203,7 +1218,7 @@ mod tests {
                 gen_line: 2,
                 gen_col: 2,
                 loc: Loc {
-                    file: "b.rs".to_owned(),
+                    file: "b.rs".into(),
                     line: 5,
                     col: 1,
                 },
@@ -1213,7 +1228,7 @@ mod tests {
                 gen_line: 3,
                 gen_col: 0,
                 loc: Loc {
-                    file: "a.rs".to_owned(),
+                    file: "a.rs".into(),
                     line: 6,
                     col: 2,
                 },

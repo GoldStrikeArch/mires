@@ -288,6 +288,16 @@ globalThis.__rt.write_array = (p, values, indirect, plain) => {
     for (let i = 0; i < values.length; i++) put(buf, p.$o + i, values[i], heap);
     return;
   }
+  if (
+    ArrayBuffer.isView(buf) &&
+    !(buf instanceof DataView) &&
+    typeof p.$o === "number" &&
+    p.$o >= 0 &&
+    p.$o + values.length <= buf.length
+  ) {
+    buf.set(values, p.$o);
+    return;
+  }
   for (let i = 0; i < values.length; i++) buf[p.$o + i] = values[i];
 };
 

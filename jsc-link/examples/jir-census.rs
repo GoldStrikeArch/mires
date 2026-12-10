@@ -67,7 +67,7 @@ fn identity(item: ItemId) -> String {
 }
 
 fn location(interns: &Interns, source: Option<SourceFactId>) -> Value {
-    source.and_then(|id| interns.source_facts.get(id.0 as usize)).map_or(Value::Null, |source| {
+    source.and_then(|id| interns.source_fact(id)).map_or(Value::Null, |source| {
         json!({"file": interns.str(source.file), "line": source.line, "column": source.col})
     })
 }
@@ -173,7 +173,7 @@ fn emit(
         json!({"record": "object", "path": path, "member": member, "archiveSha256": archive_hash,
         "crate": object.header.crate_name, "emitArgs": object.header.emit_args, "header": format!("{:?}", object.header),
         "scope": "Object inventory before final linking. Reachability and selected carriers require the matching linker report; null is not a baseline selection.", "items": rows,
-        "types": interns.types.descriptors().iter().map(|descriptor| type_info(interns, descriptor.id)).collect::<Result<Vec<_>, _>>()?})
+        "types": interns.types.iter().map(|descriptor| type_info(interns, descriptor.id)).collect::<Result<Vec<_>, _>>()?})
     );
     Ok(())
 }

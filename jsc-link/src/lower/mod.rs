@@ -53,7 +53,7 @@ use crate::item::{FlatZombie, JsName};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{PreAbi, VerifiedFunc};
 use crate::jir::summary::ItemSummary;
-use crate::jir::{Body, Interns, ItemId, OriginTable, TypeTable};
+use crate::jir::{Interns, ItemId, OriginTable, TypeTable};
 use crate::jsast;
 use crate::opts::Opts;
 
@@ -255,8 +255,8 @@ pub struct LowerInput<'a> {
     pub name: &'a JsName,
     /// The summary index entry: the ABI signature, the class, the linkage, the kind.
     pub summary: &'a ItemSummary,
-    /// The decoded, verified JIR-S body.
-    pub body: &'a Body,
+    /// The decoded JIR-S body or evicted function header.
+    pub body: crate::item::BodyRef<'a>,
     /// The body's origin table, positional with its statements. `None` when the object carried
     /// none, which is what a body encoded with origins disabled looks like.
     pub origins: Option<&'a OriginTable>,
@@ -338,27 +338,45 @@ pub struct LoweredItem {
     )
 )]
 pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    lower_item_with_pod_flat(input, None)
+    lower_item_with_plans(input, None, None).map(|out| out.item)
 }
 
-/// [`lower_item`] carrying an optional whole-program [`crate::plan::pod_flat::PodFlatPlan`].
-pub fn lower_item_with_pod_flat(
+/// Lowers one non-function (`static` or vtable) or function item carrying both
+/// [`crate::plan::pod_flat::PodFlatPlan`] and [`crate::plan::flat_i64_array::FlatI64ArrayPlan`],
+/// returning [`js::function::LoweredOutput`] with `ast_verified` for Track 4 B2.
+pub(crate) fn lower_item_with_plans(
     input: &LowerInput<'_>,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-) -> Result<LoweredItem, Decline> {
+    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+) -> Result<js::function::LoweredOutput, Decline> {
     match input.body {
-        crate::jir::Body::Static(_) => {
-            js::function::lower_static(input, &plan::Plan::default(), pod_flat)
-        }
-        crate::jir::Body::Vtable(_) => js::function::lower_vtable(input),
-        crate::jir::Body::Function(_) => lower_func_with_pass_plans(
-            input,
-            &build_func(input)?,
-            LowerPassPlans {
+        crate::item::BodyRef::Decoded(crate::jir::Body::Static(_)) => {
+            js::function::lower_static_with_plans(
+                input,
+                &plan::Plan::default(),
                 pod_flat,
-                ..LowerPassPlans::default()
-            },
-        ),
+                flat_i64_array,
+            )
+        }
+        crate::item::BodyRef::Decoded(crate::jir::Body::Vtable(_)) => {
+            js::function::lower_vtable_verified(input)
+        }
+        crate::item::BodyRef::Decoded(crate::jir::Body::Function(_)) => {
+            js::function::lower_func_with_flat_and_erased_facts(
+                input,
+                &build_func(input)?,
+                LowerPassPlans {
+                    pod_flat,
+                    ..LowerPassPlans::default()
+                },
+                flat_i64_array,
+                None,
+            )
+        }
+        crate::item::BodyRef::EvictedFn(_) => Err(js::decline(
+            crate::jir::decline::OpClass::Other,
+            "cannot lower evicted function without pre-built VerifiedFunc",
+        )),
     }
 }
 
@@ -369,9 +387,15 @@ pub fn lower_item_with_pod_flat(
 /// is what a whole-program pass (`plan::abi_flat`) and a per-function one (`opt::optimize`) run
 /// between the two halves. `lower_item` still runs both back to back.
 pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Decline> {
+    let Some(body) = input.body.as_decoded() else {
+        return Err(js::decline(
+            crate::jir::decline::OpClass::Other,
+            "cannot build SSA Func from evicted function header",
+        ));
+    };
     let fold_runtime_checks = input.opts.applies(crate::opts::OptimizerPass::AstDce);
     ssa::build_with(
-        input.body,
+        body,
         input.origins,
         input.table,
         input.interns,

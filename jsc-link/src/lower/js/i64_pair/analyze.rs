@@ -7,8 +7,9 @@ use mires_jir_ssa::repr::{
     Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue};
-use rcgjs_object::jir::types::{TypeKind, TypeTable};
+use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 
 use crate::lower::plan::Plan;
 
@@ -33,6 +34,30 @@ pub(in super::super) enum FusedDivRemRole {
     Second { assigned_eagerly: bool },
 }
 
+/// Same-block `bswap`/`transmute` byte-array fusion role for 64-bit and 32-bit BE conversions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) enum FusedBeBytesRole {
+    Skip,
+    FromBe64 {
+        src_bytes: ValueId,
+        from_ty: TypeId,
+    },
+    ToBe64 {
+        src_val: ValueId,
+        from_ty: TypeId,
+        to_ty: TypeId,
+    },
+    FromBe32 {
+        src_bytes: ValueId,
+        from_ty: TypeId,
+        signed: bool,
+    },
+    ToBe32 {
+        src_val: ValueId,
+        to_ty: TypeId,
+    },
+}
+
 /// Consolidated per-function `i64`/`u64` SSA analyses built once when constructing [`super::super::JsCx`].
 #[derive(Clone, Debug, Default)]
 pub(in super::super) struct I64FuncAnalysis {
@@ -40,6 +65,7 @@ pub(in super::super) struct I64FuncAnalysis {
     pub null_niche_i64: NullNicheI64Analysis,
     pub bigint_native: IndexVec<ValueId, bool>,
     pub fused_divrem: BTreeMap<ValueId, FusedDivRemRole>,
+    pub fused_be_bytes: BTreeMap<ValueId, FusedBeBytesRole>,
     pub setfield_bases: BTreeSet<ValueId>,
 }
 
@@ -120,52 +146,77 @@ fn ty_needs_i64_analysis(table: &TypeTable, ty: rcgjs_object::jir::types::TypeId
     )
 }
 
-/// Runs the four typed `i64`/`u64` SSA analyses in dependency order:
-/// 1. Non-escaping `[u64; N]` / `[i64; N]` array scalarization,
-/// 2. 64-bit `NullNiche` enum `(lo, hi)` pair scalarization (`Option<NonZero<u64|i64>>`),
-/// 3. BigInt-native passthrough `ValueId` detection (respecting scalarized arrays & niche pairs),
-/// 4. Same-block `Div` + `Rem` fusion.
+/// Runs the typed `i64`/`u64` SSA analyses (and same-block BE byte-swap fusion) in dependency order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "top-level per-function i64 analysis receives all lowering inputs explicitly without ambient state"
+)]
 pub(in super::super) fn analyze_i64_function(
     func: &Func,
     plan: &Plan,
     table: &TypeTable,
+    interns: &Interns,
     defs: &IndexVec<ValueId, Option<(u32, u32)>>,
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
 ) -> I64FuncAnalysis {
-    if carried_pairs.is_empty()
-        && !func
+    let has_i64 = !carried_pairs.is_empty()
+        || func
             .values
             .iter()
             .any(|v| ty_needs_i64_analysis(table, v.ty))
-        && !func
+        || func
             .cells
             .iter()
-            .any(|c| ty_needs_i64_analysis(table, c.ty))
-    {
+            .any(|c| ty_needs_i64_analysis(table, c.ty));
+    let has_bswap = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Intrinsic { name, .. } if interns.str(*name) == Some("bswap")
+            )
+        })
+    });
+    if !has_i64 && !has_bswap {
         return I64FuncAnalysis::default();
     }
     let uses = FuncUseIndex::build(func);
-    let pair_arrays = analyze_pair_arrays(func, plan, table, defs, &uses);
-    let null_niche_i64 = compute_null_niche_i64(func, plan, table, defs, &uses, &pair_arrays);
-    let bigint_native = compute_bigint_native(&BigIntNativeCx {
-        func,
-        table,
-        defs,
-        carried_pairs,
-        abi,
-        target_abi,
-        uses: &uses,
-        pair_arrays: &pair_arrays,
-        null_niche_i64: &null_niche_i64,
-    });
-    let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
+    let (pair_arrays, null_niche_i64, bigint_native, fused_divrem) = if has_i64 {
+        let pair_arrays = analyze_pair_arrays(func, plan, table, interns, defs, &uses);
+        let null_niche_i64 = compute_null_niche_i64(func, plan, table, defs, &uses, &pair_arrays);
+        let bigint_native = compute_bigint_native(&BigIntNativeCx {
+            func,
+            table,
+            defs,
+            carried_pairs,
+            abi,
+            target_abi,
+            uses: &uses,
+            pair_arrays: &pair_arrays,
+            null_niche_i64: &null_niche_i64,
+        });
+        let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
+        (pair_arrays, null_niche_i64, bigint_native, fused_divrem)
+    } else {
+        (
+            PairArrayAnalysis::default(),
+            NullNicheI64Analysis::default(),
+            IndexVec::new(),
+            BTreeMap::new(),
+        )
+    };
+    let fused_be_bytes = if has_bswap {
+        compute_fused_be_bytes(func, table, interns, defs, &uses, &bigint_native)
+    } else {
+        BTreeMap::new()
+    };
     I64FuncAnalysis {
         pair_arrays,
         null_niche_i64,
         bigint_native,
         fused_divrem,
+        fused_be_bytes,
         setfield_bases: uses.setfield_bases,
     }
 }
@@ -754,6 +805,290 @@ fn compute_fused_divrem(
             }
             if op_clobbers_divrem_fusion(op, table) {
                 active.clear();
+            }
+        }
+    }
+    out
+}
+
+fn is_u8_byte_array_ty(table: &TypeTable, ty: TypeId, expected_len: u64) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Array { element, length })
+            if *length == expected_len && table.int_info(*element) == Some((false, 8))
+    )
+}
+
+fn transmute_src_and_tys(
+    func: &Func,
+    interns: &Interns,
+    op: &Op,
+) -> Option<(ValueId, TypeId, TypeId)> {
+    let res = op.result?;
+    let to_ty = func.values[res].ty;
+    match &op.kind {
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v,
+            from,
+            to,
+        } => Some((*v, *from, *to)),
+        OpKind::Intrinsic { name, args, .. }
+            if args.len() == 1
+                && matches!(
+                    interns.str(*name),
+                    Some("transmute" | "transmute_unchecked")
+                ) =>
+        {
+            let v = args[0];
+            Some((v, func.values[v].ty, to_ty))
+        }
+        _ => None,
+    }
+}
+
+fn bswap_src(interns: &Interns, op: &Op) -> Option<ValueId> {
+    match &op.kind {
+        OpKind::Intrinsic { name, args, .. }
+            if args.len() == 1 && interns.str(*name) == Some("bswap") =>
+        {
+            Some(args[0])
+        }
+        _ => None,
+    }
+}
+
+fn op_clobbers_be_bytes_fusion(op: &Op) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Deref(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => false,
+        OpKind::Binary { op: bin, .. } => matches!(bin, BinaryOp::Div | BinaryOp::Rem),
+        _ => true,
+    }
+}
+
+fn only_non_noop_use_is(
+    func: &Func,
+    uses: &FuncUseIndex,
+    v: ValueId,
+    bi: RBlockId,
+    target_oi: usize,
+) -> bool {
+    if uses.term_used.get(v.0 as usize).copied().unwrap_or(true) {
+        return false;
+    }
+    let Some(list) = uses.val_uses.get(v.0 as usize) else {
+        return false;
+    };
+    let mut saw_target = false;
+    for &(ubi, uoi) in list {
+        if (ubi, uoi) == (bi, target_oi) {
+            saw_target = true;
+            continue;
+        }
+        let is_noop_drop = func.blocks[ubi].op(uoi).is_some_and(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == v && path.is_empty()
+            )
+        });
+        if !is_noop_drop {
+            return false;
+        }
+    }
+    saw_target
+}
+
+fn compute_fused_be_bytes(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    uses: &FuncUseIndex,
+    bigint_native: &IndexVec<ValueId, bool>,
+) -> BTreeMap<ValueId, FusedBeBytesRole> {
+    let mut out: BTreeMap<ValueId, FusedBeBytesRole> = BTreeMap::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        let ops: Vec<&Op> = block.all_ops().collect();
+        for (oi, &op) in ops.iter().enumerate() {
+            let Some(res) = op.result else { continue };
+            if out.contains_key(&res) {
+                continue;
+            }
+            if let Some(arg) = bswap_src(interns, op) {
+                let res_ty = func.values[res].ty;
+                let is_64 =
+                    is_i64(table, res_ty) && !bigint_native.get(res).copied().unwrap_or(false);
+                let signed_32 = if !is_64 {
+                    match table.int_info(res_ty) {
+                        Some((signed, 32)) => Some(signed),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if !is_64 && signed_32.is_none() {
+                    continue;
+                }
+                let mut cur = arg;
+                let mut cur_oi = oi;
+                let mut skipped = Vec::new();
+                for _ in 0..5 {
+                    if out.contains_key(&cur)
+                        || uses.setfield_bases.contains(&cur)
+                        || !only_non_noop_use_is(func, uses, cur, bi, cur_oi)
+                    {
+                        break;
+                    }
+                    let Some((def_bi, def_oi)) = defs.get(cur).copied().flatten() else {
+                        break;
+                    };
+                    let def_oi = def_oi as usize;
+                    if RBlockId(def_bi) != bi || def_oi >= cur_oi {
+                        break;
+                    }
+                    if ops[def_oi + 1..cur_oi]
+                        .iter()
+                        .any(|mid| op_clobbers_be_bytes_fusion(mid))
+                    {
+                        break;
+                    }
+                    let def_op = ops[def_oi];
+                    match &def_op.kind {
+                        OpKind::Copy(next) | OpKind::Move(next) => {
+                            skipped.push(cur);
+                            cur = *next;
+                            cur_oi = def_oi;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let Some((src_bytes, from_ty, to_ty)) =
+                        transmute_src_and_tys(func, interns, def_op)
+                    else {
+                        break;
+                    };
+                    if matches!(out.get(&src_bytes), Some(FusedBeBytesRole::Skip)) {
+                        break;
+                    }
+                    let role = if is_64
+                        && is_i64(table, to_ty)
+                        && is_u8_byte_array_ty(table, from_ty, 8)
+                    {
+                        Some(FusedBeBytesRole::FromBe64 { src_bytes, from_ty })
+                    } else if let Some(signed) = signed_32 {
+                        (matches!(table.int_info(to_ty), Some((_, 32)))
+                            && is_u8_byte_array_ty(table, from_ty, 4))
+                        .then_some(FusedBeBytesRole::FromBe32 {
+                            src_bytes,
+                            from_ty,
+                            signed,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(role) = role {
+                        skipped.push(cur);
+                        for sv in skipped {
+                            out.insert(sv, FusedBeBytesRole::Skip);
+                        }
+                        out.insert(res, role);
+                    }
+                    break;
+                }
+                continue;
+            }
+            if let Some((arg, from_ty, to_ty)) = transmute_src_and_tys(func, interns, op) {
+                let is_64 = is_i64(table, from_ty) && is_u8_byte_array_ty(table, to_ty, 8);
+                let is_32 = !is_64
+                    && matches!(table.int_info(from_ty), Some((_, 32)))
+                    && is_u8_byte_array_ty(table, to_ty, 4);
+                if !is_64 && !is_32 {
+                    continue;
+                }
+                let mut cur = arg;
+                let mut cur_oi = oi;
+                let mut skipped = Vec::new();
+                for _ in 0..5 {
+                    if out.contains_key(&cur)
+                        || uses.setfield_bases.contains(&cur)
+                        || !only_non_noop_use_is(func, uses, cur, bi, cur_oi)
+                    {
+                        break;
+                    }
+                    let Some((def_bi, def_oi)) = defs.get(cur).copied().flatten() else {
+                        break;
+                    };
+                    let def_oi = def_oi as usize;
+                    if RBlockId(def_bi) != bi || def_oi >= cur_oi {
+                        break;
+                    }
+                    if ops[def_oi + 1..cur_oi]
+                        .iter()
+                        .any(|mid| op_clobbers_be_bytes_fusion(mid))
+                    {
+                        break;
+                    }
+                    let def_op = ops[def_oi];
+                    match &def_op.kind {
+                        OpKind::Copy(next) | OpKind::Move(next) => {
+                            skipped.push(cur);
+                            cur = *next;
+                            cur_oi = def_oi;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let Some(src_val) = bswap_src(interns, def_op) else {
+                        break;
+                    };
+                    if matches!(out.get(&src_val), Some(FusedBeBytesRole::Skip)) {
+                        break;
+                    }
+                    let src_ty = func.values[src_val].ty;
+                    let role = if is_64
+                        && is_i64(table, src_ty)
+                        && !bigint_native.get(src_val).copied().unwrap_or(false)
+                    {
+                        Some(FusedBeBytesRole::ToBe64 {
+                            src_val,
+                            from_ty: src_ty,
+                            to_ty,
+                        })
+                    } else if is_32 && matches!(table.int_info(src_ty), Some((_, 32))) {
+                        Some(FusedBeBytesRole::ToBe32 { src_val, to_ty })
+                    } else {
+                        None
+                    };
+                    if let Some(role) = role {
+                        skipped.push(cur);
+                        for sv in skipped {
+                            out.insert(sv, FusedBeBytesRole::Skip);
+                        }
+                        out.insert(res, role);
+                    }
+                    break;
+                }
             }
         }
     }

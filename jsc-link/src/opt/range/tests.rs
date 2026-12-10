@@ -1981,7 +1981,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
     };
 
     let mut interns = Interns::new();
-    for desc in table().descriptors() {
+    for desc in table().iter() {
         interns.intern_type(desc.clone());
     }
     let mk_js = |peeled, pf| JsFacts {
@@ -2396,7 +2396,7 @@ fn table_with_bool_and_signed() -> (Interns, TypeId, TypeId, TypeId) {
     const I8_TY: TypeId = TypeId(11);
     const I32_TY: TypeId = TypeId(12);
     let mut interns = Interns::new();
-    for desc in table().descriptors() {
+    for desc in table().iter() {
         interns.intern_type(desc.clone());
     }
     let mk_js = |int: Option<IntFacts>, id: TypeId| JsFacts {
@@ -3491,4 +3491,358 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
         "same-block dominating assert!(h < 16) must prove MulUnchecked(h, 8) < 128"
     );
     super::super::witness::check_all(&sb_w, &sb_func, &tbl).expect("same-block witness checks");
+}
+
+#[test]
+fn range_folds_from_fn_scaled_slice_bounds_checks() {
+    let tbl = table();
+    let mut interns = crate::jir::interns::Interns::new();
+    let unchecked_add = interns.intern_str("unchecked_add");
+    let wrapping_add = interns.intern_str("wrapping_add");
+
+    // 1. Positive: `for i in 0..16` with `unchecked_add(i, 1)` backedge + scaled slice access
+    //    `off = i * 8`, `wrapping_add(off, 7) < 128` and `unchecked_add(off, 7) < 128`.
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let hdr = b.block();
+    let body = b.block();
+    let exit = b.block();
+
+    let zero = constant(&mut b, entry, 0);
+    let one = constant(&mut b, entry, 1);
+    let seven = constant(&mut b, entry, 7);
+    let eight = constant(&mut b, entry, 8);
+    let n16 = constant(&mut b, entry, 16);
+    let len128 = constant(&mut b, entry, 128);
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![zero])));
+
+    let i = b.block_param(hdr, U32, NO_ORIGIN);
+    let cond = compare(&mut b, hdr, BinaryOp::Lt, i, n16);
+    b.terminate(
+        hdr,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+
+    let off = compare(&mut b, body, BinaryOp::Mul, i, eight);
+    let idx_wrap = b.op(
+        body,
+        OpKind::Intrinsic {
+            name: wrapping_add,
+            types: vec![U32],
+            fallback: None,
+            args: vec![off, seven],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let idx_unchk = b.op(
+        body,
+        OpKind::Intrinsic {
+            name: unchecked_add,
+            types: vec![U32],
+            fallback: None,
+            args: vec![off, seven],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    bounds_assert(&mut b, body, idx_wrap, len128);
+    bounds_assert(&mut b, body, idx_unchk, len128);
+    let next_i = b.op(
+        body,
+        OpKind::Intrinsic {
+            name: unchecked_add,
+            types: vec![U32],
+            fallback: None,
+            args: vec![i, one],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next_i])));
+    let ret = constant(&mut b, exit, 0);
+    b.terminate(exit, RTerm::Return(Some(ret)));
+
+    let mut func = finished(b);
+    let mut witnesses = Vec::new();
+    let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
+    assert_eq!(
+        stats.asserts_removed, 2,
+        "both wrapping_add(8*i, 7) < 128 and unchecked_add(8*i, 7) < 128 must fold"
+    );
+    assert_eq!(asserts(&func), 0);
+    super::super::witness::check_all(&witnesses, &func, &tbl)
+        .expect("from_fn scaled bounds witnesses must replay cleanly");
+
+    // 2. Negative: `wrapping_add` that CAN wrap (`x < u32::MAX`, `wrapping_add(x, 2) < 10`)
+    //    MUST NOT eliminate the bounds check!
+    let mut ovf = builder();
+    let oe = FuncBuilder::ENTRY;
+    let ob = ovf.block();
+    let ox = ovf.block();
+    let x = ovf.param(U32, NO_ORIGIN);
+    let lim = constant(&mut ovf, oe, u32::MAX as u128);
+    let two = constant(&mut ovf, oe, 2);
+    let ten = constant(&mut ovf, oe, 10);
+    let guard = compare(&mut ovf, oe, BinaryOp::Lt, x, lim);
+    ovf.terminate(
+        oe,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, ox)],
+            default: BlockTarget::bare(ob),
+        },
+    );
+    let wrapped = ovf.op(
+        ob,
+        OpKind::Intrinsic {
+            name: wrapping_add,
+            types: vec![U32],
+            fallback: None,
+            args: vec![x, two],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    bounds_assert(&mut ovf, ob, wrapped, ten);
+    let oz = constant(&mut ovf, ob, 0);
+    ovf.terminate(ob, RTerm::Return(Some(oz)));
+    let o1 = constant(&mut ovf, ox, 1);
+    ovf.terminate(ox, RTerm::Return(Some(o1)));
+    let mut ovf_func = finished(ovf);
+    let mut ovf_w = Vec::new();
+    let ovf_stats = run_with_interns_and_facts(&mut ovf_func, &tbl, &interns, None, &mut ovf_w);
+    assert_eq!(
+        ovf_stats.asserts_removed, 0,
+        "potentially wrapping wrapping_add MUST NOT eliminate bounds check"
+    );
+    assert_eq!(asserts(&ovf_func), 1);
+}
+
+#[test]
+fn metadata_param_interval_skips_invariant_backedge_and_sibling_field_mut() {
+    use crate::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey};
+
+    const ARR8: TypeId = TypeId(60);
+    const REF_ARR8: TypeId = TypeId(61);
+    const GUARD_TY: TypeId = TypeId(62);
+    const MUT_U32: TypeId = TypeId(63);
+
+    let mut tbl = table();
+    let mk_js = |peeled, pf, fields| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: pf,
+        byte_element: false,
+        fields,
+    };
+    tbl.insert(TypeDescriptor {
+        id: ARR8,
+        name: None,
+        kind: TypeKind::Array {
+            element: U8,
+            length: 8,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
+        js: mk_js(ARR8, None, Vec::new()),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_ARR8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ARR8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(REF_ARR8, Some(PointerForm::Thin), Vec::new()),
+    });
+    let guard_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: REF_SLICE,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: U32,
+            offset: 8,
+        },
+    ];
+    tbl.insert(TypeDescriptor {
+        id: GUARD_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 99,
+                local_hash: 62,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: guard_fields.clone(),
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(GUARD_TY, None, guard_fields),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(MUT_U32, Some(PointerForm::Slot), Vec::new()),
+    });
+
+    // Helper building the loop: `guard = Guard { slice: &[u8; 8], init: 0 }`, `loop_slice` is a
+    // self-looping header param initialized from `guard.slice`, and inside the loop body we
+    // either mutate sibling field `guard.init` (field 1) OR mutate `guard.slice` (field 0).
+    let build_case = |mutate_slice_field: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+
+        let arr_ref = b.param(REF_ARR8, NO_ORIGIN);
+        let other_slice = b.param(REF_SLICE, NO_ORIGIN);
+        let slice8 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR8,
+                to: REF_SLICE,
+            },
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        let zero = constant(&mut b, entry, 0);
+        let one = constant(&mut b, entry, 1);
+        let lim8 = constant(&mut b, entry, 8);
+        let guard = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: GUARD_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![slice8, zero],
+            },
+            GUARD_TY,
+            NO_ORIGIN,
+        );
+        let g_slice = b.op(
+            entry,
+            OpKind::Field {
+                base: guard,
+                variant: None,
+                field: 0,
+            },
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(hdr, vec![zero, g_slice])),
+        );
+
+        let i = b.block_param(hdr, U32, NO_ORIGIN);
+        let loop_slice = b.block_param(hdr, REF_SLICE, NO_ORIGIN);
+        let cond = compare(&mut b, hdr, BinaryOp::Lt, i, lim8);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let len = metadata(&mut b, body, loop_slice);
+        bounds_assert(&mut b, body, i, len);
+        let next_i = compare(&mut b, body, BinaryOp::Add, i, one);
+        if mutate_slice_field {
+            b.effect(
+                body,
+                OpKind::SetField {
+                    base: guard,
+                    variant: None,
+                    field: 0,
+                    v: other_slice,
+                },
+                NO_ORIGIN,
+            );
+        } else {
+            // Mutate sibling field 1 (both via SetField and via sibling-field `&mut guard.1`).
+            b.effect(
+                body,
+                OpKind::SetField {
+                    base: guard,
+                    variant: None,
+                    field: 1,
+                    v: next_i,
+                },
+                NO_ORIGIN,
+            );
+            let _sib_ref = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Value(guard),
+                    path: vec![Proj::Field { field: 1, ty: U32 }],
+                    mutable: true,
+                },
+                MUT_U32,
+                NO_ORIGIN,
+            );
+        }
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget::new(hdr, vec![next_i, loop_slice])),
+        );
+        let ret = constant(&mut b, exit, 0);
+        b.terminate(exit, RTerm::Return(Some(ret)));
+        finished(b)
+    };
+
+    // 1. Positive: sibling-field mutation + self-looping slice param proves `len == 8`, removing assert!
+    let mut f_ok = build_case(false);
+    let mut w_ok = Vec::new();
+    let res_ok = run(&mut f_ok, &tbl, &mut w_ok);
+    assert_eq!(
+        res_ok.asserts_removed, 1,
+        "sibling field mutation and self-looping slice param must still prove i < len == 8"
+    );
+    assert_eq!(asserts(&f_ok), 0);
+    super::super::witness::check_all(&w_ok, &f_ok, &tbl)
+        .expect("metadata_param_interval witnesses must verify cleanly");
+
+    // 2. Negative: mutating field 0 (`guard.slice`) invalidates peeling -> assert MUST stay!
+    let mut f_bad = build_case(true);
+    let mut w_bad = Vec::new();
+    let res_bad = run(&mut f_bad, &tbl, &mut w_bad);
+    assert_eq!(
+        res_bad.asserts_removed, 0,
+        "mutating field 0 (guard.slice) MUST NOT peel back to initial [u8; 8] slice"
+    );
+    assert_eq!(asserts(&f_bad), 1);
 }

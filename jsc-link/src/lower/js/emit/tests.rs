@@ -2004,7 +2004,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     let input = crate::lower::LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,

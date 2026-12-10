@@ -6,8 +6,11 @@ use mires_jsast::ptr::{self, BUF, LEN, OFF};
 use rcgjs_object::jir::types::{TypeId, TypeTable};
 
 use super::super::value;
-use super::super::{shim_call, JsCx};
-use super::{sequenced, slot_element_read, slot_element_target_parts, slot_element_unwrapped};
+use super::super::{match_shim_member, shim_call, JsCx};
+use super::{
+    peel_seq, sequenced, sequenced_vec, slot_element_read, slot_element_target_parts,
+    slot_element_unwrapped,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Zero-cost typed pointer-representation carriers (LW1 Step 3)
@@ -399,7 +402,16 @@ impl FatSliceExpr {
 
     /// Extracts `{ $b, $o }` from this fat slice without re-evaluating non-duplicable inputs.
     pub(in super::super) fn into_data_slot(self, cx: &mut JsCx<'_>) -> SlotExpr {
-        let (setup, sb) = cx.reread(self.0, &[BUF, OFF]);
+        let (pre, tail) = peel_seq(self.0);
+        if let Expr::Call(ref callee, ref args) = tail {
+            if matches!(args.as_slice(), [jsast::ArgOrElem::Value(Expr::Str(_))])
+                && match_shim_member(callee) == Some(ShimHelper::BstrBytesConst)
+            {
+                let slot = SlotExpr::new(ptr::slot_buf(tail), jsast::num(0)).into_expr();
+                return SlotExpr(sequenced_vec(pre, slot));
+            }
+        }
+        let (setup, sb) = cx.reread(sequenced_vec(pre, tail), &[BUF, OFF]);
         SlotExpr(sequenced(
             setup,
             SlotExpr::new(ptr::slot_buf(sb.clone()), ptr::slot_off(sb)).into_expr(),

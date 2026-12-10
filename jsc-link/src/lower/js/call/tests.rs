@@ -73,7 +73,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns,
         table: &interns.types,
@@ -590,7 +590,7 @@ fn lower_func_bstr(
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns,
         table: &interns.types,

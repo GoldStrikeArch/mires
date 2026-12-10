@@ -7,14 +7,16 @@
 //! `Body::verify` the body's.
 
 use std::collections::BTreeSet;
+use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::index_vec::{Idx, IndexVec};
 
-use super::interns::{InternPool, SigId, StrId};
+use super::interns::{InternPool, InternPoolIter, SigId, StrId};
 use super::semantic::DefinitionId;
 use super::verify::VerifyError;
 
@@ -1567,6 +1569,7 @@ pub struct SigTable {
 }
 
 impl SigTable {
+    #[inline]
     pub fn get(&self, id: SigId) -> Option<&SigDescriptor> {
         self.descriptors.get_id(id)
     }
@@ -1586,50 +1589,279 @@ impl SigTable {
         self.descriptors.is_empty()
     }
 
+    pub fn iter(&self) -> InternPoolIter<'_, SigDescriptor> {
+        self.descriptors.iter()
+    }
+
+    pub fn iter_from(&self, start: usize) -> InternPoolIter<'_, SigDescriptor> {
+        self.descriptors.iter_from(start)
+    }
+
     /// Truncates the signature table to `len` entries, keeping its lookup index in sync.
     pub fn truncate(&mut self, len: usize) {
         self.descriptors.truncate(len);
     }
 }
 
+/// Zero-cost `BuildHasher` for pre-hashed [`TypeId`] (`u128`) keys and dense `usize` indices.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildIdentityHasher;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut acc = self.0;
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            acc ^= u64::from_le_bytes(buf);
+        }
+        self.0 = acc;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.0 ^= (i as u64) ^ ((i >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        // Mix dense base indices so SwissTable's top-7-bit h2 tag stays distributed.
+        self.0 ^= (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for BuildIdentityHasher {
+    type Hasher = IdentityHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "private O(1) TypeId lookup/overlay map inside TypeTable; never serialized or iterated for emission"
+)]
+type TypeIdMap<V> = std::collections::HashMap<TypeId, V, BuildIdentityHasher>;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "private O(1) base-index override map inside TypeTable; never serialized or iterated for emission"
+)]
+type OverrideMap = std::collections::HashMap<usize, TypeDescriptor, BuildIdentityHasher>;
+
+#[expect(clippy::disallowed_types, reason = "constructs private O(1) TypeIdMap")]
+#[inline]
+fn new_type_id_map<V>() -> TypeIdMap<V> {
+    std::collections::HashMap::with_hasher(BuildIdentityHasher)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "constructs private O(1) TypeIdMap with capacity"
+)]
+#[inline]
+fn type_id_map_with_capacity<V>(capacity: usize) -> TypeIdMap<V> {
+    std::collections::HashMap::with_capacity_and_hasher(capacity, BuildIdentityHasher)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "constructs private O(1) OverrideMap"
+)]
+#[inline]
+fn new_override_map() -> OverrideMap {
+    std::collections::HashMap::with_hasher(BuildIdentityHasher)
+}
+
+fn remove_specialized_enum_repr(
+    slot: &mut Option<Arc<TypeIdMap<SpecializedEnumRepr>>>,
+    id: TypeId,
+) {
+    if let Some(specs) = slot.as_mut() {
+        if specs.contains_key(&id) {
+            let map = Arc::make_mut(specs);
+            map.remove(&id);
+            if map.is_empty() {
+                *slot = None;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TypeTableBase {
+    entries: Vec<TypeDescriptor>,
+    by_id: TypeIdMap<usize>,
+}
+
+/// Deterministic insertion-order iterator over a [`TypeTable`]'s base (with sparse overrides
+/// applied) and appended delta entries.
+#[derive(Clone, Debug)]
+pub struct TypeTableIter<'a> {
+    base: &'a [TypeDescriptor],
+    base_front: usize,
+    base_back: usize,
+    extra: std::slice::Iter<'a, TypeDescriptor>,
+    override_bits: &'a [u64],
+    overrides: Option<&'a OverrideMap>,
+}
+
+impl<'a> Iterator for TypeTableIter<'a> {
+    type Item = &'a TypeDescriptor;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.base_front < self.base_back {
+            let idx = self.base_front;
+            self.base_front += 1;
+            if !self.override_bits.is_empty()
+                && (self.override_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+            {
+                if let Some(overridden) = self.overrides.and_then(|map| map.get(&idx)) {
+                    return Some(overridden);
+                }
+            }
+            return Some(&self.base[idx]);
+        }
+        self.extra.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = (self.base_back - self.base_front) + self.extra.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a> DoubleEndedIterator for TypeTableIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if let Some(desc) = self.extra.next_back() {
+            return Some(desc);
+        }
+        if self.base_front < self.base_back {
+            self.base_back -= 1;
+            let idx = self.base_back;
+            if !self.override_bits.is_empty()
+                && (self.override_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+            {
+                if let Some(overridden) = self.overrides.and_then(|map| map.get(&idx)) {
+                    return Some(overridden);
+                }
+            }
+            return Some(&self.base[idx]);
+        }
+        None
+    }
+}
+
+impl ExactSizeIterator for TypeTableIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        (self.base_back - self.base_front) + self.extra.len()
+    }
+}
+
+impl std::iter::FusedIterator for TypeTableIter<'_> {}
+
 /// The type table: every descriptor of one object, keyed by [`TypeId`].
 ///
-/// Entries are stored append-only in memory with an O(1) hash lookup (`by_id`) and sorted by
-/// [`TypeId`] on serialization so object files remain canonical without paying O(N) shifts per
-/// insert/remove or cloning descriptors during serialization.
+/// Entries live in a shared [`Arc`] base with O(1) lookup (`by_id`) and are sorted by [`TypeId`] on
+/// serialization so object files remain canonical. Cloning shares the base and overlays in O(1);
+/// mutations on a shared clone record appended types in `extra` and mutated base descriptors in
+/// `overrides` (guarded by `override_bits`) without copying the base table.
 ///
 /// Link-time enum representation specializations (`specialized_enum_reprs` and `sentinel_none`)
 /// live in non-serialized overlay fields populated by `jsc-link`'s `enum_repr` pass.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct TypeTable {
-    entries: Vec<TypeDescriptor>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "private O(1) TypeId lookup index into entries; never serialized and Serialize sorts entries by TypeId"
-    )]
-    by_id: std::collections::HashMap<TypeId, usize>,
+    base: Arc<TypeTableBase>,
+    extra: Vec<TypeDescriptor>,
+    extra_by_id: TypeIdMap<usize>,
+    /// Dense bitset (1 bit per `base.entries` index) flagging overridden base entries.
+    /// Empty iff `overrides` is `None`; `base.entries` never grows while non-empty.
+    override_bits: Vec<u64>,
+    /// Sparse overrides for `get_mut`/`replace` on base entries when `base` is shared,
+    /// keyed by `base.entries` index and wrapped in `Arc` for O(1) cloning.
+    overrides: Option<Arc<OverrideMap>>,
     /// Link-time specialized enum representations (`NullNiche`, `IntTag`, `SentinelNiche`),
-    /// never serialized in `.o` files.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "non-serialized link-time overlay queried by TypeId; verify() reduces deterministically via min()"
-    )]
-    specialized_enum_reprs: std::collections::HashMap<TypeId, SpecializedEnumRepr>,
+    /// never serialized in `.o` files; wrapped in `Arc` for O(1) cloning.
+    specialized_enum_reprs: Option<Arc<TypeIdMap<SpecializedEnumRepr>>>,
     /// Link-time private module-scope sentinel binding (`const $sn = {};`) used by
     /// [`SpecializedEnumRepr::SentinelNiche`], never serialized in `.o` files.
     sentinel_none: Option<String>,
 }
 
+impl Default for TypeTable {
+    fn default() -> Self {
+        Self {
+            base: Arc::new(TypeTableBase::default()),
+            extra: Vec::new(),
+            extra_by_id: new_type_id_map(),
+            override_bits: Vec::new(),
+            overrides: None,
+            specialized_enum_reprs: None,
+            sentinel_none: None,
+        }
+    }
+}
+
+impl Clone for TypeTable {
+    fn clone(&self) -> Self {
+        let (extra, extra_by_id) = if self.extra.is_empty() {
+            (Vec::new(), new_type_id_map())
+        } else {
+            (self.extra.clone(), self.extra_by_id.clone())
+        };
+        Self {
+            base: Arc::clone(&self.base),
+            extra,
+            extra_by_id,
+            override_bits: self.override_bits.clone(),
+            overrides: self.overrides.clone(),
+            specialized_enum_reprs: self.specialized_enum_reprs.clone(),
+            sentinel_none: self.sentinel_none.clone(),
+        }
+    }
+}
+
 impl PartialEq for TypeTable {
     fn eq(&self, other: &Self) -> bool {
-        self.entries.len() == other.entries.len()
-            && self.by_id.len() == other.by_id.len()
-            && self.specialized_enum_reprs == other.specialized_enum_reprs
-            && self.sentinel_none == other.sentinel_none
-            && self
-                .by_id
-                .iter()
-                .all(|(id, &idx)| other.get(*id) == Some(&self.entries[idx]))
+        if self.len() != other.len()
+            || !self.specialized_enum_reprs_eq(other)
+            || self.sentinel_none != other.sentinel_none
+        {
+            return false;
+        }
+        let same_overrides = match (&self.overrides, &other.overrides) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if Arc::ptr_eq(&self.base, &other.base)
+            && self.extra.is_empty()
+            && other.extra.is_empty()
+            && same_overrides
+        {
+            return true;
+        }
+        self.iter().all(|desc| other.get(desc.id) == Some(desc))
     }
 }
 
@@ -1637,7 +1869,7 @@ impl Eq for TypeTable {}
 
 impl Serialize for TypeTable {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut refs: Vec<&TypeDescriptor> = self.entries.iter().collect();
+        let mut refs: Vec<&TypeDescriptor> = self.iter().collect();
         refs.sort_by_key(|descriptor| descriptor.id);
         let mut seq = serializer.serialize_seq(Some(refs.len()))?;
         for descriptor in refs {
@@ -1662,8 +1894,12 @@ impl From<Vec<TypeDescriptor>> for TypeTable {
 
 impl From<TypeTable> for Vec<TypeDescriptor> {
     fn from(mut table: TypeTable) -> Self {
-        table.entries.sort_by_key(|descriptor| descriptor.id);
-        table.entries
+        table.materialize_unique();
+        let mut entries = Arc::try_unwrap(table.base)
+            .expect("invariant: materialize_unique leaves base uniquely owned")
+            .entries;
+        entries.sort_by_key(|descriptor| descriptor.id);
+        entries
     }
 }
 
@@ -1688,11 +1924,7 @@ impl TypeTable {
     /// Preserves the input order of unique entries, so deserializing a canonically sorted table
     /// keeps its sorted order without re-sorting.
     pub fn from_vec(mut entries: Vec<TypeDescriptor>) -> Self {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "private O(1) TypeId lookup index into entries"
-        )]
-        let mut by_id = std::collections::HashMap::with_capacity(entries.len());
+        let mut by_id = type_id_map_with_capacity(entries.len());
         let mut write = 0usize;
         for read in 0..entries.len() {
             let id = entries[read].id;
@@ -1705,28 +1937,106 @@ impl TypeTable {
             }
         }
         entries.truncate(write);
-        #[expect(
-            clippy::disallowed_types,
-            reason = "non-serialized link-time overlay queried by TypeId"
-        )]
-        let specialized_enum_reprs = std::collections::HashMap::new();
         Self {
-            entries,
-            by_id,
-            specialized_enum_reprs,
+            base: Arc::new(TypeTableBase { entries, by_id }),
+            extra: Vec::new(),
+            extra_by_id: new_type_id_map(),
+            override_bits: Vec::new(),
+            overrides: None,
+            specialized_enum_reprs: None,
             sentinel_none: None,
+        }
+    }
+
+    fn specialized_enum_reprs_eq(&self, other: &Self) -> bool {
+        match (&self.specialized_enum_reprs, &other.specialized_enum_reprs) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn has_override(&self, base_idx: usize) -> bool {
+        !self.override_bits.is_empty()
+            && (self.override_bits[base_idx >> 6] & (1u64 << (base_idx & 63))) != 0
+    }
+
+    fn set_override(&mut self, base_idx: usize, descriptor: TypeDescriptor) -> &mut TypeDescriptor {
+        if self.override_bits.is_empty() {
+            self.override_bits
+                .resize(self.base.entries.len().div_ceil(64), 0);
+        }
+        self.override_bits[base_idx >> 6] |= 1u64 << (base_idx & 63);
+        let overrides = Arc::make_mut(
+            self.overrides
+                .get_or_insert_with(|| Arc::new(new_override_map())),
+        );
+        overrides.insert(base_idx, descriptor);
+        overrides
+            .get_mut(&base_idx)
+            .expect("invariant: override just inserted")
+    }
+
+    fn materialize_unique(&mut self) {
+        let base = Arc::make_mut(&mut self.base);
+        if let Some(overrides_arc) = self.overrides.take() {
+            match Arc::try_unwrap(overrides_arc) {
+                Ok(overrides) => {
+                    for (idx, desc) in overrides {
+                        if let Some(slot) = base.entries.get_mut(idx) {
+                            *slot = desc;
+                        }
+                    }
+                }
+                Err(shared) => {
+                    for (&idx, desc) in shared.iter() {
+                        if let Some(slot) = base.entries.get_mut(idx) {
+                            *slot = desc.clone();
+                        }
+                    }
+                }
+            }
+        }
+        self.override_bits = Vec::new();
+        if !self.extra.is_empty() {
+            let extra = std::mem::take(&mut self.extra);
+            base.entries.reserve(extra.len());
+            base.by_id.reserve(extra.len());
+            for desc in extra {
+                let idx = base.entries.len();
+                base.by_id.insert(desc.id, idx);
+                base.entries.push(desc);
+            }
+            self.extra_by_id = new_type_id_map();
+        }
+    }
+
+    /// Merges any pending overrides and delta entries into `base` so subsequent lookups hit a
+    /// single table with zero overlay overhead. No-op when no overlay entries exist.
+    pub fn compact_base(&mut self) {
+        if self.overrides.is_some() || !self.extra.is_empty() {
+            self.materialize_unique();
         }
     }
 
     /// Inserts `descriptor` unless its id is present. Returns whether it was inserted.
     pub fn insert(&mut self, descriptor: TypeDescriptor) -> bool {
-        let std::collections::hash_map::Entry::Vacant(slot) = self.by_id.entry(descriptor.id)
-        else {
+        let id = descriptor.id;
+        if self.contains(id) {
             return false;
-        };
-        let index = self.entries.len();
-        self.entries.push(descriptor);
-        slot.insert(index);
+        }
+        if self.extra.is_empty() && self.overrides.is_none() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                let index = base.entries.len();
+                base.entries.push(descriptor);
+                base.by_id.insert(id, index);
+                return true;
+            }
+        }
+        let index = self.extra.len();
+        self.extra.push(descriptor);
+        self.extra_by_id.insert(id, index);
         true
     }
 
@@ -1735,14 +2045,25 @@ impl TypeTable {
     /// The encoder inserts an opaque placeholder before walking a recursive type and replaces it
     /// with the finished descriptor afterwards.
     pub fn replace(&mut self, descriptor: TypeDescriptor) {
-        match self.by_id.get(&descriptor.id) {
-            Some(&index) => self.entries[index] = descriptor,
-            None => {
-                let index = self.entries.len();
-                self.by_id.insert(descriptor.id, index);
-                self.entries.push(descriptor);
+        let id = descriptor.id;
+        if let Some(&base_idx) = self.base.by_id.get(&id) {
+            if !self.has_override(base_idx) {
+                if let Some(base) = Arc::get_mut(&mut self.base) {
+                    base.entries[base_idx] = descriptor;
+                    return;
+                }
+            }
+            self.set_override(base_idx, descriptor);
+            return;
+        }
+        if !self.extra_by_id.is_empty() {
+            if let Some(&index) = self.extra_by_id.get(&id) {
+                self.extra[index] = descriptor;
+                return;
             }
         }
+        let inserted = self.insert(descriptor);
+        debug_assert!(inserted);
     }
 
     /// Removes the descriptor stored under `id`. Returns whether one was there.
@@ -1750,25 +2071,43 @@ impl TypeTable {
     /// The encoder rolls back the descriptors one failed item inserted, so a placeholder it left
     /// behind never masquerades as a finished descriptor for the next item.
     pub fn remove(&mut self, id: TypeId) -> bool {
-        let Some(index) = self.by_id.remove(&id) else {
+        if !self.contains(id) {
+            return false;
+        }
+        self.materialize_unique();
+        let base = Arc::get_mut(&mut self.base)
+            .expect("invariant: materialize_unique leaves base uniquely owned");
+        let Some(index) = base.by_id.remove(&id) else {
             return false;
         };
-        self.specialized_enum_reprs.remove(&id);
-        self.entries.swap_remove(index);
-        if let Some(moved) = self.entries.get(index) {
-            self.by_id.insert(moved.id, index);
+        base.entries.swap_remove(index);
+        if let Some(moved) = base.entries.get(index) {
+            base.by_id.insert(moved.id, index);
         }
+        remove_specialized_enum_repr(&mut self.specialized_enum_reprs, id);
         true
     }
 
-    /// Truncates the type table to `len` entries, removing popped descriptors from the `by_id`
+    /// Truncates the type table to `len` entries, removing popped descriptors from the lookup
     /// index and `specialized_enum_reprs` overlay, and clearing `sentinel_none` when
     /// `clear_sentinel` is set.
     pub fn truncate(&mut self, len: usize, clear_sentinel: bool) {
-        if len < self.entries.len() {
-            for descriptor in self.entries.drain(len..) {
-                self.by_id.remove(&descriptor.id);
-                self.specialized_enum_reprs.remove(&descriptor.id);
+        let base_len = self.base.entries.len();
+        if len >= base_len {
+            let new_extra_len = len - base_len;
+            if new_extra_len < self.extra.len() {
+                for descriptor in self.extra.drain(new_extra_len..) {
+                    self.extra_by_id.remove(&descriptor.id);
+                    remove_specialized_enum_repr(&mut self.specialized_enum_reprs, descriptor.id);
+                }
+            }
+        } else {
+            self.materialize_unique();
+            let base = Arc::get_mut(&mut self.base)
+                .expect("invariant: materialize_unique leaves base uniquely owned");
+            for descriptor in base.entries.drain(len..) {
+                base.by_id.remove(&descriptor.id);
+                remove_specialized_enum_repr(&mut self.specialized_enum_reprs, descriptor.id);
             }
         }
         if clear_sentinel {
@@ -1776,43 +2115,134 @@ impl TypeTable {
         }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.base.entries.len() + self.extra.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.base.entries.is_empty() && self.extra.is_empty()
     }
 
-    /// The stored descriptors (sorted by id when read back from a serialized object).
-    pub fn descriptors(&self) -> &[TypeDescriptor] {
-        &self.entries
+    /// Iterates over all stored descriptors in deterministic insertion order (with any sparse
+    /// overrides applied).
+    pub fn iter(&self) -> TypeTableIter<'_> {
+        TypeTableIter {
+            base: &self.base.entries,
+            base_front: 0,
+            base_back: self.base.entries.len(),
+            extra: self.extra.iter(),
+            override_bits: &self.override_bits,
+            overrides: self.overrides.as_deref(),
+        }
+    }
+
+    /// Iterates over stored descriptors starting from position `start`.
+    pub fn iter_from(&self, start: usize) -> TypeTableIter<'_> {
+        let base_len = self.base.entries.len();
+        if start <= base_len {
+            TypeTableIter {
+                base: &self.base.entries,
+                base_front: start,
+                base_back: base_len,
+                extra: self.extra.iter(),
+                override_bits: &self.override_bits,
+                overrides: self.overrides.as_deref(),
+            }
+        } else {
+            let extra_start = (start - base_len).min(self.extra.len());
+            TypeTableIter {
+                base: &[],
+                base_front: 0,
+                base_back: 0,
+                extra: self.extra[extra_start..].iter(),
+                override_bits: &[],
+                overrides: None,
+            }
+        }
+    }
+
+    /// Returns the descriptor at insertion position `index`, if in bounds.
+    #[inline]
+    pub fn get_at(&self, index: usize) -> Option<&TypeDescriptor> {
+        let base_len = self.base.entries.len();
+        if index < base_len {
+            if self.has_override(index) {
+                if let Some(overridden) = self.overrides.as_deref().and_then(|map| map.get(&index))
+                {
+                    return Some(overridden);
+                }
+            }
+            Some(&self.base.entries[index])
+        } else {
+            self.extra.get(index - base_len)
+        }
     }
 
     /// Mutable access to descriptors for link-time representation specialization.
     pub fn descriptors_mut(&mut self) -> &mut [TypeDescriptor] {
-        &mut self.entries
+        self.materialize_unique();
+        &mut Arc::get_mut(&mut self.base)
+            .expect("invariant: materialize_unique leaves base uniquely owned")
+            .entries
     }
 
-    pub fn ids(&self) -> impl Iterator<Item = TypeId> + '_ {
-        self.entries.iter().map(|descriptor| descriptor.id)
+    pub fn ids(&self) -> impl DoubleEndedIterator<Item = TypeId> + ExactSizeIterator + '_ {
+        self.iter().map(|descriptor| descriptor.id)
     }
 
+    #[inline]
     pub fn contains(&self, id: TypeId) -> bool {
-        self.by_id.contains_key(&id)
+        self.base.by_id.contains_key(&id)
+            || (!self.extra_by_id.is_empty() && self.extra_by_id.contains_key(&id))
     }
 
+    #[inline]
     pub fn get(&self, id: TypeId) -> Option<&TypeDescriptor> {
-        self.by_id.get(&id).map(|&index| &self.entries[index])
+        if let Some(&idx) = self.base.by_id.get(&id) {
+            if !self.override_bits.is_empty()
+                && (self.override_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+            {
+                return self.overrides.as_deref().and_then(|map| map.get(&idx));
+            }
+            return Some(&self.base.entries[idx]);
+        }
+        if !self.extra_by_id.is_empty() {
+            return self.extra_by_id.get(&id).map(|&i| &self.extra[i]);
+        }
+        None
     }
 
     /// Mutable lookup by type id for link-time representation specialization.
     pub fn get_mut(&mut self, id: TypeId) -> Option<&mut TypeDescriptor> {
-        let index = *self.by_id.get(&id)?;
-        Some(&mut self.entries[index])
+        if let Some(&base_idx) = self.base.by_id.get(&id) {
+            if self.has_override(base_idx) {
+                let overrides = Arc::make_mut(
+                    self.overrides
+                        .as_mut()
+                        .expect("invariant: override bit set implies overrides map exists"),
+                );
+                return overrides.get_mut(&base_idx);
+            }
+            if Arc::get_mut(&mut self.base).is_some() {
+                let base = Arc::get_mut(&mut self.base)
+                    .expect("invariant: base just verified uniquely owned");
+                return Some(&mut base.entries[base_idx]);
+            }
+            let cloned = self.base.entries[base_idx].clone();
+            return Some(self.set_override(base_idx, cloned));
+        }
+        if !self.extra_by_id.is_empty() {
+            if let Some(&index) = self.extra_by_id.get(&id) {
+                return Some(&mut self.extra[index]);
+            }
+        }
+        None
     }
 
     /// The descriptor of `id`, or a verify error naming `context`.
+    #[inline]
     pub fn require(&self, id: TypeId, context: &str) -> Result<&TypeDescriptor, VerifyError> {
         self.get(id)
             .ok_or_else(|| VerifyError::missing_type(id, context))
@@ -1824,35 +2254,41 @@ impl TypeTable {
 
     /// Whether a reference to a place of this type is the place's own JS value. See
     /// [`JsFacts::is_indirect`].
+    #[inline]
     pub fn is_indirect(&self, id: TypeId) -> bool {
         self.get(id)
             .is_some_and(|descriptor| descriptor.js.is_indirect)
     }
 
     /// Whether `Operand::Copy` has to clone. See [`JsFacts::needs_clone`].
+    #[inline]
     pub fn needs_clone(&self, id: TypeId) -> bool {
         self.get(id)
             .is_some_and(|descriptor| descriptor.js.needs_clone)
     }
 
     /// Whether the type occupies no space (`undefined` in JavaScript).
+    #[inline]
     pub fn is_zst(&self, id: TypeId) -> bool {
         self.get(id)
             .is_some_and(|descriptor| descriptor.layout.is_zst())
     }
 
     /// The type with every transparent wrapper peeled off. See [`JsFacts::peeled`].
+    #[inline]
     pub fn peeled(&self, id: TypeId) -> TypeId {
         self.get(id).map_or(id, |descriptor| descriptor.js.peeled)
     }
 
     /// The transparent field of the type, if it has one.
+    #[inline]
     pub fn transparent_field(&self, id: TypeId) -> Option<TransparentField> {
         self.get(id)
             .and_then(|descriptor| descriptor.js.transparent)
     }
 
     /// Whether a union is among the transparent wrappers of the type.
+    #[inline]
     pub fn crosses_transparent_union(&self, id: TypeId) -> bool {
         self.get(id)
             .is_some_and(|descriptor| descriptor.js.crosses_transparent_union)
@@ -1860,9 +2296,12 @@ impl TypeTable {
 
     /// Effective link-time enum representation for `id` (checking the link-time specialization
     /// overlay first, then falling back to the wire representation), or `None` for a non-enum.
+    #[inline]
     pub fn enum_repr(&self, id: TypeId) -> Option<EnumRepr> {
-        if let Some(&spec) = self.specialized_enum_reprs.get(&id) {
-            return Some(spec.into());
+        if let Some(specs) = self.specialized_enum_reprs.as_deref() {
+            if let Some(&spec) = specs.get(&id) {
+                return Some(spec.into());
+            }
         }
         self.get(id)
             .and_then(|descriptor| descriptor.js.enum_repr)
@@ -1870,19 +2309,31 @@ impl TypeTable {
     }
 
     /// Returns the link-time specialized enum representation installed for `id`, if any.
+    #[inline]
     pub fn specialized_enum_repr(&self, id: TypeId) -> Option<SpecializedEnumRepr> {
-        self.specialized_enum_reprs.get(&id).copied()
+        self.specialized_enum_reprs
+            .as_deref()
+            .and_then(|specs| specs.get(&id).copied())
     }
 
     /// Installs a link-time specialized enum representation for `id` in the non-serialized
     /// overlay.
     pub fn set_specialized_enum_repr(&mut self, id: TypeId, repr: SpecializedEnumRepr) {
-        self.specialized_enum_reprs.insert(id, repr);
+        if let Some(specs) = self.specialized_enum_reprs.as_deref() {
+            if specs.get(&id) == Some(&repr) {
+                return;
+            }
+        }
+        Arc::make_mut(
+            self.specialized_enum_reprs
+                .get_or_insert_with(|| Arc::new(new_type_id_map())),
+        )
+        .insert(id, repr);
     }
 
     /// Clears any link-time specialized enum representation for `id`.
     pub fn clear_specialized_enum_repr(&mut self, id: TypeId) {
-        self.specialized_enum_reprs.remove(&id);
+        remove_specialized_enum_repr(&mut self.specialized_enum_reprs, id);
     }
 
     /// Link-time module-scope sentinel identifier for [`SpecializedEnumRepr::SentinelNiche`], if
@@ -1899,42 +2350,57 @@ impl TypeTable {
 
     /// Whether the type is an enum whose JavaScript value is a primitive (a number or a string),
     /// derived from [`Self::enum_repr`] and `!layout.is_zst()`.
+    #[inline]
     pub fn is_primitive_enum(&self, id: TypeId) -> bool {
         let Some(descriptor) = self.get(id) else {
             return false;
         };
-        !descriptor.layout.is_zst() && self.enum_repr(id).is_some_and(EnumRepr::is_primitive)
+        if descriptor.layout.is_zst() {
+            return false;
+        }
+        let repr = self
+            .specialized_enum_reprs
+            .as_deref()
+            .and_then(|specs| specs.get(&id).copied().map(EnumRepr::from))
+            .or_else(|| descriptor.js.enum_repr.map(EnumRepr::from));
+        repr.is_some_and(EnumRepr::is_primitive)
     }
 
     /// The integer facts (`signed`, `width`) of an integer type, or `None`.
+    #[inline]
     pub fn int_facts(&self, id: TypeId) -> Option<IntFacts> {
         self.get(id).and_then(|descriptor| descriptor.js.int)
     }
 
     /// The signedness and bit width of an integer type (`(signed, bits)`), or `None`.
+    #[inline]
     pub fn int_info(&self, id: TypeId) -> Option<(bool, u32)> {
         self.int_facts(id).map(|int| (int.signed, int.bits()))
     }
 
     /// The JavaScript representation of an integer type. Non-integers report
     /// [`IntRepr::Number`], which is what `bool`, `char` and the floats all are.
+    #[inline]
     pub fn int_repr(&self, id: TypeId) -> IntRepr {
         self.int_facts(id).map_or(IntRepr::Number, IntFacts::repr)
     }
 
     /// The unsized tail of a struct that has one.
+    #[inline]
     pub fn unsized_tail(&self, id: TypeId) -> Option<TransparentField> {
         self.get(id)
             .and_then(|descriptor| descriptor.js.unsized_tail)
     }
 
     /// Whether the type is a one-byte element.
+    #[inline]
     pub fn byte_element(&self, id: TypeId) -> bool {
         self.get(id)
             .is_some_and(|descriptor| descriptor.js.byte_element)
     }
 
     /// The JavaScript shape of a pointer type.
+    #[inline]
     pub fn pointer_form(&self, id: TypeId) -> Option<PointerForm> {
         self.get(id)
             .and_then(|descriptor| descriptor.js.pointer_form)
@@ -2113,8 +2579,9 @@ impl TypeTable {
                 }
                 AdtKind::Enum { variants, .. } => {
                     let index = variant.unwrap_or(0);
-                    if let Some((_, some_variant, some_field)) =
-                        self.enum_repr(id).and_then(EnumRepr::niche_variants)
+                    if let Some((_, some_variant, some_field)) = self
+                        .specialized_enum_repr(id)
+                        .and_then(SpecializedEnumRepr::niche_variants)
                     {
                         if index == some_variant && field == some_field {
                             let ty = variants.get(index as usize)?.fields.get(field as usize)?.ty;
@@ -2218,31 +2685,98 @@ impl TypeTable {
     /// referenced type present, coroutine state saved-local indices in range, and ADT metadata
     /// matching struct vs enum kind.
     pub fn verify(&self) -> Result<(), VerifyError> {
-        if self.by_id.len() != self.entries.len() {
+        if self.base.by_id.len() != self.base.entries.len()
+            || self.extra_by_id.len() != self.extra.len()
+        {
             return Err(VerifyError::new(
                 "type table index length does not match descriptor count",
             ));
         }
-        for (position, descriptor) in self.entries.iter().enumerate() {
-            if self.by_id.get(&descriptor.id) != Some(&position) {
+        let overrides = self.overrides.as_deref();
+        match overrides {
+            None => {
+                if !self.override_bits.is_empty() {
+                    return Err(VerifyError::new(
+                        "type table override bitset is non-empty without overrides map",
+                    ));
+                }
+            }
+            Some(map) => {
+                if map.is_empty() {
+                    return Err(VerifyError::new(
+                        "type table overrides map is empty but still allocated",
+                    ));
+                }
+                if self.override_bits.len() != self.base.entries.len().div_ceil(64) {
+                    return Err(VerifyError::new(
+                        "type table override bitset length does not match base size",
+                    ));
+                }
+            }
+        }
+        for (position, descriptor) in self.base.entries.iter().enumerate() {
+            if self.base.by_id.get(&descriptor.id) != Some(&position) {
                 return Err(VerifyError::new(format!(
                     "type table index for {:032x} does not match its position",
                     descriptor.id.0
                 )));
             }
+            if self.extra_by_id.contains_key(&descriptor.id) {
+                return Err(VerifyError::new(format!(
+                    "type table id {:032x} appears in both base and delta",
+                    descriptor.id.0
+                )));
+            }
+            let bit_set = self.has_override(position);
+            let override_entry = overrides.and_then(|map| map.get(&position));
+            if bit_set != override_entry.is_some() {
+                return Err(VerifyError::new(format!(
+                    "type table override bitset disagrees with overrides map at position {position}"
+                )));
+            }
+            let effective = override_entry.unwrap_or(descriptor);
+            if effective.id != descriptor.id {
+                return Err(VerifyError::new(format!(
+                    "type table override for {:032x} carries mismatched id {:032x}",
+                    descriptor.id.0, effective.id.0
+                )));
+            }
+            self.verify_descriptor(effective)?;
+        }
+        for (position, descriptor) in self.extra.iter().enumerate() {
+            if self.extra_by_id.get(&descriptor.id) != Some(&position) {
+                return Err(VerifyError::new(format!(
+                    "type table delta index for {:032x} does not match its position",
+                    descriptor.id.0
+                )));
+            }
+            if self.base.by_id.contains_key(&descriptor.id) {
+                return Err(VerifyError::new(format!(
+                    "type table id {:032x} appears in both base and delta",
+                    descriptor.id.0
+                )));
+            }
             self.verify_descriptor(descriptor)?;
         }
-        if let Some(id) = self
-            .specialized_enum_reprs
-            .keys()
-            .copied()
-            .filter(|id| !self.by_id.contains_key(id))
-            .min()
-        {
-            return Err(VerifyError::missing_type(
-                id,
-                "specialized enum representation",
-            ));
+        if let Some(map) = overrides {
+            if let Some(idx) = map
+                .keys()
+                .copied()
+                .filter(|&idx| idx >= self.base.entries.len())
+                .min()
+            {
+                return Err(VerifyError::new(format!(
+                    "type table override index {idx} is out of range"
+                )));
+            }
+        }
+        if let Some(specs) = self.specialized_enum_reprs.as_deref() {
+            if let Some(id) = specs.keys().copied().filter(|id| !self.contains(*id)).min() {
+                return Err(VerifyError::missing_type(
+                    id,
+                    "specialized enum representation",
+                ));
+            }
         }
         Ok(())
     }
@@ -2878,5 +3412,271 @@ mod tests {
         table
             .verify()
             .expect("truncated type table with preserved sentinel verifies");
+    }
+
+    #[test]
+    fn type_table_cow_clone_overrides_and_delta_truncate() {
+        let mut base = TypeTable::new();
+        base.insert(descriptor(1, TypeKind::Bool, 1));
+        base.insert(descriptor(2, TypeKind::Char, 2));
+        base.insert(descriptor(3, TypeKind::Never, 3));
+
+        // Cloning shares the same Arc<TypeTableBase> in O(1).
+        let mut overlay = base.clone();
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+        assert!(overlay.extra.is_empty());
+        assert!(overlay.overrides.is_none());
+        assert!(overlay.override_bits.is_empty());
+
+        // Inserting into a shared clone appends to `extra` without detaching `base`.
+        assert!(!overlay.insert(descriptor(2, TypeKind::Str, 2)));
+        assert!(overlay.insert(descriptor(4, TypeKind::Str, 4)));
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+        assert_eq!(base.len(), 3);
+        assert_eq!(base.get(TypeId(4)), None);
+        assert_eq!(overlay.len(), 4);
+        assert_eq!(overlay.extra.len(), 1);
+        assert_eq!(
+            overlay.iter_from(2).map(|d| d.id).collect::<Vec<_>>(),
+            vec![TypeId(3), TypeId(4)]
+        );
+        assert_eq!(
+            overlay.iter_from(3).map(|d| d.id).collect::<Vec<_>>(),
+            vec![TypeId(4)]
+        );
+
+        // Mutating a shared base entry via `get_mut` writes into `overrides` without touching `base`.
+        let d2 = overlay.get_mut(TypeId(2)).expect("base entry exists");
+        d2.js.is_indirect = true;
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+        assert!(!base.get(TypeId(2)).unwrap().js.is_indirect);
+        assert!(overlay.get(TypeId(2)).unwrap().js.is_indirect);
+        assert_eq!(overlay.overrides.as_ref().map(|m| m.len()), Some(1));
+        assert!(overlay.has_override(1));
+        assert!(!overlay.has_override(0));
+
+        // `iter()` and `get_at()` yield overridden descriptors at their deterministic base positions.
+        let iterated: Vec<(TypeId, bool)> =
+            overlay.iter().map(|d| (d.id, d.js.is_indirect)).collect();
+        assert_eq!(
+            iterated,
+            vec![
+                (TypeId(1), false),
+                (TypeId(2), true),
+                (TypeId(3), false),
+                (TypeId(4), false),
+            ]
+        );
+        let reversed_iter: Vec<(TypeId, bool)> = overlay
+            .iter()
+            .rev()
+            .map(|d| (d.id, d.js.is_indirect))
+            .collect();
+        assert_eq!(
+            reversed_iter,
+            vec![
+                (TypeId(4), false),
+                (TypeId(3), false),
+                (TypeId(2), true),
+                (TypeId(1), false),
+            ]
+        );
+        assert!(overlay.get_at(1).unwrap().js.is_indirect);
+        assert_eq!(overlay.get_at(3).unwrap().id, TypeId(4));
+        overlay
+            .verify()
+            .expect("overlay with overrides and extra verifies");
+
+        // Postcard Serialize/Deserialize roundtrips identically and flattens overrides + extra.
+        let wire = postcard::to_allocvec(&overlay).expect("serialize overlay TypeTable");
+        let decoded: TypeTable =
+            postcard::from_bytes(&wire).expect("deserialize overlay TypeTable");
+        assert_eq!(decoded, overlay);
+        assert!(decoded.get(TypeId(2)).unwrap().js.is_indirect);
+        assert_eq!(decoded.len(), 4);
+        assert!(decoded.overrides.is_none());
+        assert!(decoded.override_bits.is_empty());
+        assert!(decoded.extra.is_empty());
+        decoded.verify().expect("decoded verifies");
+
+        // Delta truncation drops only `extra` without detaching `base` or disturbing `overrides`.
+        overlay
+            .set_specialized_enum_repr(TypeId(4), SpecializedEnumRepr::IntTag { fieldless: true });
+        overlay.truncate(3, false);
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+        assert!(overlay.extra.is_empty());
+        assert_eq!(overlay.len(), 3);
+        assert_eq!(overlay.get(TypeId(4)), None);
+        assert_eq!(overlay.specialized_enum_repr(TypeId(4)), None);
+        assert!(overlay.get(TypeId(2)).unwrap().js.is_indirect);
+        assert!(!base.get(TypeId(2)).unwrap().js.is_indirect);
+        overlay
+            .verify()
+            .expect("overlay after delta truncate verifies");
+    }
+
+    #[test]
+    fn type_table_override_bits_multilimb_compact_base_and_o1_arc_cloning() {
+        let mut base = TypeTable::new();
+        // > 128 entries to exercise 3 64-bit bitset words (indices 0, 63, 64, 129).
+        for i in 1u128..=135 {
+            let high_entropy = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15_u128) << 64) ^ i;
+            assert!(base.insert(descriptor(high_entropy, TypeKind::Bool, high_entropy)));
+        }
+        let id_at = |idx: usize| base.get_at(idx).expect("in bounds").id;
+
+        // Clean compact_base on shared table is a no-op (keeps Arc shared).
+        let mut overlay = base.clone();
+        overlay.compact_base();
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+
+        // Override entries spanning word boundaries (0, 63, 64, 129) via get_mut & replace.
+        let mutated_indices = [0usize, 63, 64, 129];
+        overlay.get_mut(id_at(0)).unwrap().js.is_indirect = true;
+        overlay.get_mut(id_at(63)).unwrap().js.is_indirect = true;
+        let mut replaced_64 = overlay.get(id_at(64)).unwrap().clone();
+        replaced_64.js.is_indirect = true;
+        overlay.replace(replaced_64);
+        overlay.get_mut(id_at(129)).unwrap().js.is_indirect = true;
+        assert_eq!(overlay.override_bits.len(), 135usize.div_ceil(64));
+        assert!(Arc::ptr_eq(&base.base, &overlay.base));
+
+        // Also append extra entries and attach specialized enum repr + sentinel.
+        let extra_id = TypeId(0xdead_beef_cafe_babe_1234_5678_9abc_def0);
+        assert!(overlay.insert(descriptor(extra_id.0, TypeKind::Char, extra_id.0)));
+        overlay
+            .set_specialized_enum_repr(id_at(64), SpecializedEnumRepr::IntTag { fieldless: true });
+        overlay.set_sentinel_none(Some("$sn".to_owned()));
+
+        // Cloning shares base, overrides, and specialized_enum_reprs Arcs in O(1).
+        let shared_clone = overlay.clone();
+        assert!(Arc::ptr_eq(&overlay.base, &shared_clone.base));
+        assert!(Arc::ptr_eq(
+            overlay.overrides.as_ref().unwrap(),
+            shared_clone.overrides.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            overlay.specialized_enum_reprs.as_ref().unwrap(),
+            shared_clone.specialized_enum_reprs.as_ref().unwrap()
+        ));
+        assert_eq!(overlay, shared_clone);
+
+        // Verify override_bits hit/miss on get(), get_at(), iter(), iter().rev(), and iter_from().
+        for idx in 0..135 {
+            let expected = mutated_indices.contains(&idx);
+            let id = id_at(idx);
+            assert_eq!(overlay.get(id).unwrap().js.is_indirect, expected);
+            assert_eq!(overlay.get_at(idx).unwrap().js.is_indirect, expected);
+            assert!(!base.get(id).unwrap().js.is_indirect);
+        }
+        assert_eq!(overlay.get(extra_id).unwrap().kind, TypeKind::Char);
+        assert_eq!(
+            overlay.iter().map(|d| d.js.is_indirect).collect::<Vec<_>>(),
+            overlay
+                .iter()
+                .rev()
+                .map(|d| d.js.is_indirect)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+        );
+        assert!(overlay.iter_from(63).next().unwrap().js.is_indirect);
+        assert!(overlay.iter_from(64).next().unwrap().js.is_indirect);
+        assert!(!overlay.iter_from(65).next().unwrap().js.is_indirect);
+        overlay.verify().expect("multi-limb overlay verifies");
+
+        // compact_base flattens overrides + extra into a fresh clean base while preserving
+        // specialized_enum_reprs, sentinel_none, and leaving both `base` and `shared_clone` intact.
+        overlay.compact_base();
+        assert!(!Arc::ptr_eq(&base.base, &overlay.base));
+        assert!(overlay.overrides.is_none());
+        assert!(overlay.override_bits.is_empty());
+        assert!(overlay.extra.is_empty());
+        assert!(overlay.extra_by_id.is_empty());
+        assert_eq!(overlay.len(), 136);
+        assert_eq!(overlay, shared_clone);
+        assert_eq!(
+            overlay.specialized_enum_repr(id_at(64)),
+            Some(SpecializedEnumRepr::IntTag { fieldless: true })
+        );
+        assert_eq!(overlay.sentinel_none(), Some("$sn"));
+        for idx in 0..135 {
+            let expected = mutated_indices.contains(&idx);
+            assert_eq!(overlay.get(id_at(idx)).unwrap().js.is_indirect, expected);
+            assert!(!base.get(id_at(idx)).unwrap().js.is_indirect);
+        }
+        assert_eq!(overlay.get(extra_id).unwrap().kind, TypeKind::Char);
+        overlay.verify().expect("compacted table verifies");
+        shared_clone.verify().expect("shared clone still verifies");
+    }
+
+    #[test]
+    fn is_primitive_enum_handles_baseline_zst_and_specialized_reprs_in_one_lookup() {
+        let mut table = TypeTable::new();
+        let make_enum = |id: u128, layout: LayoutFacts, repr: Option<WireEnumRepr>| {
+            let mut d = descriptor(id, TypeKind::Opaque, id);
+            d.layout = layout;
+            d.js.enum_repr = repr;
+            d
+        };
+        let sized = LayoutFacts::sized(1, NonZeroU64::MIN);
+        table.insert(make_enum(
+            1,
+            sized,
+            Some(WireEnumRepr::Number {
+                width: IntWidth::W8,
+                signed: false,
+            }),
+        ));
+        table.insert(make_enum(
+            2,
+            sized,
+            Some(WireEnumRepr::Tag { fieldless: true }),
+        ));
+        table.insert(make_enum(
+            3,
+            sized,
+            Some(WireEnumRepr::Tag { fieldless: false }),
+        ));
+        table.insert(make_enum(
+            4,
+            LayoutFacts::zst(),
+            Some(WireEnumRepr::Tag { fieldless: true }),
+        ));
+        table.insert(make_enum(5, sized, None));
+
+        assert!(table.is_primitive_enum(TypeId(1)));
+        assert!(table.is_primitive_enum(TypeId(2)));
+        assert!(!table.is_primitive_enum(TypeId(3)));
+        assert!(!table.is_primitive_enum(TypeId(4)));
+        assert!(!table.is_primitive_enum(TypeId(5)));
+        assert!(!table.is_primitive_enum(TypeId(999)));
+
+        // Specializing a non-primitive enum to fieldless IntTag flips it to primitive;
+        // specializing a primitive enum to NullNiche flips it to non-primitive; ZST stays false.
+        table.set_specialized_enum_repr(TypeId(3), SpecializedEnumRepr::IntTag { fieldless: true });
+        table.set_specialized_enum_repr(
+            TypeId(2),
+            SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
+        table.set_specialized_enum_repr(TypeId(4), SpecializedEnumRepr::IntTag { fieldless: true });
+
+        assert!(table.is_primitive_enum(TypeId(1)));
+        assert!(!table.is_primitive_enum(TypeId(2)));
+        assert!(table.is_primitive_enum(TypeId(3)));
+        assert!(!table.is_primitive_enum(TypeId(4)));
+        assert!(!table.is_primitive_enum(TypeId(5)));
+
+        // Clearing specialization restores baseline behavior and frees the overlay map when empty.
+        table.clear_specialized_enum_repr(TypeId(3));
+        table.clear_specialized_enum_repr(TypeId(2));
+        table.clear_specialized_enum_repr(TypeId(4));
+        assert!(table.specialized_enum_reprs.is_none());
+        assert!(table.is_primitive_enum(TypeId(2)));
+        assert!(!table.is_primitive_enum(TypeId(3)));
     }
 }

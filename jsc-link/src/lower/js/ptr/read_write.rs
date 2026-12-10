@@ -23,6 +23,85 @@ impl<'a> JsCx<'a> {
         self.deref_read_raw(pointee, RawPtrExpr::from_expr(pointer))
     }
 
+    /// Copy-reading fast path for `read_via_copy` / `volatile_load` on `PodFlat` pointees:
+    /// - Proven window slots emit a single `buf.slice(off, off + N)` without a redundant outer
+    ///   `clone_value`.
+    /// - Runtime-polymorphic `*const PodFlat` pointers emit a guarded TypedArray window
+    ///   `p.$b.slice(p.$o, p.$o + N)` fast path with `__rt.read_array` + clone fallback.
+    /// - Owned struct/tuple field slots (`{ $b, $o, $f: 1 }`) return `None` so callers keep the
+    ///   direct `obj.field.slice()` path without a runtime window check.
+    pub(in super::super) fn deref_read_copy_pod_flat(
+        &mut self,
+        pointee: TypeId,
+        pointer: Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        if !self.opts.is_optimized()
+            || self.byte_views.raw_byte_derefs()
+            || !is_slot_pointee(table, pointee)
+        {
+            return None;
+        }
+        let layout = self.pod_flat_layout(pointee)?;
+        let length = layout.len;
+        if length == 0 {
+            return None;
+        }
+        let pf_elem = layout.elem;
+        if match_owned_field_array_expr(&pointer).is_some() {
+            return None;
+        }
+        if let Expr::Ident(name) = &pointer {
+            if self
+                .flat_array_shape(pointee)
+                .is_some_and(|(elem, _)| self.is_proven_window_slot_ident(name, elem))
+            {
+                return Some(self.emit_pod_flat_slice(
+                    Vec::new(),
+                    ptr::slot_buf(pointer.clone()),
+                    ptr::slot_off(pointer),
+                    length,
+                    pf_elem,
+                ));
+            }
+        }
+        if let Some((prefix, buf, off)) = match_window_slot_parts(&pointer) {
+            return Some(self.emit_pod_flat_slice(
+                prefix.to_vec(),
+                buf.clone(),
+                off.clone(),
+                length,
+                pf_elem,
+            ));
+        }
+        let mut seq = Vec::new();
+        let p = if matches!(pointer, Expr::Ident(_)) {
+            pointer
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(name.clone()),
+                pointer,
+            ));
+            jsast::id(name)
+        };
+        let buf = ptr::slot_buf(p.clone());
+        let off = ptr::slot_off(p.clone());
+        let end = add_const_offset(&off, length);
+        let guard = pod_flat_window_ta_guard(&p, &buf, &off, &end, pf_elem.ta_ctor(), None);
+        let fast = jsast::method_call(buf, "slice", vec![off, end]);
+        let raw_read = RawPtrExpr::from_expr(p)
+            .into_window_unchecked()
+            .read_array(length);
+        let coerced = self.coerce_pod_flat_typed_array(raw_read, pf_elem);
+        let slow = if self.table.needs_clone(pointee) {
+            self.clone_value(pointee, coerced)
+        } else {
+            coerced
+        };
+        Some(sequenced_vec(seq, jsast::cond(guard, fast, slow)))
+    }
+
     fn deref_read_raw(&mut self, pointee: TypeId, pointer: RawPtrExpr) -> Expr {
         let table = self.table;
         if table.is_zst(pointee) {
@@ -184,6 +263,18 @@ impl<'a> JsCx<'a> {
             return self.write_indirect(pointee, pointer.into_expr(), value);
         }
         if let Some((element, _)) = self.flat_array_shape(pointee) {
+            if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() {
+                if let Some(layout) = self.pod_flat_layout(pointee) {
+                    if layout.len > 0 {
+                        return Ok(self.emit_pod_flat_deref_write(
+                            pointer.into_expr(),
+                            value,
+                            layout.len,
+                            layout.elem,
+                        ));
+                    }
+                }
+            }
             let indirect = table.is_indirect(element);
             let direct_plain = indirect && self.can_direct_plain_store(element);
             return Ok(vec![jsast::expr_stmt(
@@ -854,6 +945,65 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn emit_pod_flat_slice(
+        &mut self,
+        mut seq: Vec<Expr>,
+        buf: Expr,
+        off: Expr,
+        length: u64,
+        pf_elem: crate::plan::pod_flat::PodFlatElem,
+    ) -> Expr {
+        let buf_expr = if matches!(&buf, Expr::Ident(_))
+            && !super::super::ast_util::expr_has_side_effect(&off)
+        {
+            buf
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
+            jsast::id(name)
+        };
+        let off_expr = if matches!(&off, Expr::Ident(_) | Expr::Num(_)) {
+            off
+        } else {
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), off));
+            jsast::id(name)
+        };
+        let end = add_const_offset(&off_expr, length);
+        let sliced = jsast::method_call(buf_expr.clone(), "slice", vec![off_expr, end]);
+        let is_ta = is_typed_array_of(&buf_expr, pf_elem.ta_ctor());
+        let wrapped = jsast::new(jsast::id(pf_elem.ta_ctor()), vec![sliced.clone()]);
+        sequenced_vec(seq, jsast::cond(is_ta, sliced, wrapped))
+    }
+
+    fn emit_pod_flat_deref_write(
+        &mut self,
+        pointer: Expr,
+        value: Expr,
+        length: u64,
+        pf_elem: crate::plan::pod_flat::PodFlatElem,
+    ) -> Vec<Stmt> {
+        let mut stmts = Vec::new();
+        let p = self.bind_temp_if_needed(pointer, &mut stmts);
+        let v = self.bind_temp_if_needed(value, &mut stmts);
+        let buf = ptr::slot_buf(p.clone());
+        let off = ptr::slot_off(p.clone());
+        let end = add_const_offset(&off, length);
+        let guard = pod_flat_window_ta_guard(&p, &buf, &off, &end, pf_elem.ta_ctor(), Some(&v));
+        let fast = vec![jsast::expr_stmt(jsast::method_call(
+            buf,
+            "set",
+            vec![v.clone(), off],
+        ))];
+        let slow = vec![jsast::expr_stmt(
+            RawPtrExpr::from_expr(p)
+                .into_window_unchecked()
+                .write_array(v, false, false),
+        )];
+        stmts.push(jsast::if_else(guard, fast, slow));
+        stmts
+    }
+
     /// Inlines `__rt.read_array(pointer, N)` without a runtime helper call:
     /// - For owned struct/tuple/enum `[E; N]` field slots (`{ $b: obj, $o: key, $f: 1 }`), `$w` is
     ///   always `undefined` and `obj[key]` is already the owned array (`shim.js::read_array`
@@ -904,46 +1054,24 @@ impl<'a> JsCx<'a> {
             if self.byte_views.raw_byte_derefs() || length == 0 {
                 return None;
             }
-            let emit_pod_flat_slice =
-                |this: &mut Self, mut seq: Vec<Expr>, buf: Expr, off: Expr| -> Expr {
-                    let buf_expr = if matches!(&buf, Expr::Ident(_))
-                        && !super::super::ast_util::expr_has_side_effect(&off)
-                    {
-                        buf
-                    } else {
-                        let name = this.alloc_temp();
-                        seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
-                        jsast::id(name)
-                    };
-                    let off_expr = if matches!(&off, Expr::Ident(_) | Expr::Num(_)) {
-                        off
-                    } else {
-                        let name = this.alloc_temp();
-                        seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), off));
-                        jsast::id(name)
-                    };
-                    let end = add_const_offset(&off_expr, length);
-                    let sliced = jsast::method_call(buf_expr.clone(), "slice", vec![off_expr, end]);
-                    let is_ta = is_typed_array_of(&buf_expr, pf_elem.ta_ctor());
-                    let wrapped = jsast::new(jsast::id(pf_elem.ta_ctor()), vec![sliced.clone()]);
-                    sequenced_vec(seq, jsast::cond(is_ta, sliced, wrapped))
-                };
             if let Expr::Ident(name) = pointer {
                 if self.is_proven_window_slot_ident(name, element) {
-                    return Some(emit_pod_flat_slice(
-                        self,
+                    return Some(self.emit_pod_flat_slice(
                         Vec::new(),
                         ptr::slot_buf(pointer.clone()),
                         ptr::slot_off(pointer.clone()),
+                        length,
+                        pf_elem,
                     ));
                 }
             }
             let (prefix, buf, off) = match_window_slot_parts(pointer)?;
-            return Some(emit_pod_flat_slice(
-                self,
+            return Some(self.emit_pod_flat_slice(
                 prefix.to_vec(),
                 buf.clone(),
                 off.clone(),
+                length,
+                pf_elem,
             ));
         }
         if self.byte_views.raw_byte_derefs()
@@ -1569,6 +1697,60 @@ pub(super) fn is_typed_array_of(buf: &Expr, ctor: &str) -> Expr {
             jsast::id(ctor),
         ),
     )
+}
+
+fn pod_flat_window_ta_guard(
+    p: &Expr,
+    buf: &Expr,
+    off: &Expr,
+    end: &Expr,
+    ta_ctor: &str,
+    write_val: Option<&Expr>,
+) -> Expr {
+    let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+    let mut guard = and(
+        jsast::binary(BinOp::StrictNe, p.clone(), jsast::null()),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, p.clone()),
+            jsast::string("object"),
+        ),
+    );
+    guard = and(
+        guard,
+        jsast::binary(
+            BinOp::StrictNe,
+            ptr::slot_window(p.clone()),
+            jsast::undefined(),
+        ),
+    );
+    if write_val.is_some() {
+        guard = and(
+            guard,
+            jsast::binary(BinOp::StrictNe, ptr::slot_window(p.clone()), jsast::num(0)),
+        );
+    }
+    guard = and(guard, is_typed_array_of(buf, ta_ctor));
+    guard = and(
+        guard,
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, off.clone()),
+            jsast::string("number"),
+        ),
+    );
+    guard = and(guard, jsast::binary(BinOp::Ge, off.clone(), jsast::num(0)));
+    guard = and(
+        guard,
+        jsast::binary(BinOp::Le, end.clone(), jsast::member(buf.clone(), "length")),
+    );
+    if let Some(v) = write_val {
+        guard = and(
+            guard,
+            jsast::binary(BinOp::StrictNe, v.clone(), jsast::undefined()),
+        );
+    }
+    guard
 }
 
 /// Short-circuiting runtime guard proving `ptr_id` names a flat, non-Proxy, non-freed,

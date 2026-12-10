@@ -814,6 +814,8 @@ struct DecodedProgram<'a> {
     /// Index into `reachable` of the item that first discovered each entry (`NO_PARENT` for roots).
     parent_idx: Vec<u32>,
     initial_count: usize,
+    pruned_dropped_items: usize,
+    pruned_dropped_bytes: usize,
 }
 
 /// Phase 3: JIR lane lowered, witness checked, ready for atomic facade installation and
@@ -827,6 +829,8 @@ struct LoweredProgram<'a> {
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     lane_run: lane::LaneRun,
+    pruned_dropped_items: usize,
+    pruned_dropped_bytes: usize,
 }
 
 /// One step in the finalized main-unit print order, avoiding self-referential borrows against
@@ -850,6 +854,9 @@ struct FinalizedProgram<'a> {
     lane_run: lane::LaneRun,
     layout: Vec<FinalizedStep>,
     stubs: Vec<LinkItem>,
+    precomputed_box_sym: Option<crate::runtime_emit::BoxSymMode>,
+    pruned_dropped_items: usize,
+    pruned_dropped_bytes: usize,
 }
 
 impl<'a> DedupedTable<'a> {
@@ -902,6 +909,16 @@ impl<'a> DedupedTable<'a> {
             &self.config.opts,
         );
         parent_idx.resize(reachable.len(), NO_PARENT);
+        let (pruned_dropped_items, pruned_dropped_bytes) =
+            prune_unreachable_table(&mut self.table, &reachable, self.test_main);
+        // Source texts were already extracted during `read_all_inputs`; release S1 (`interns_section`
+        // when cached) and S6 (`sources`) immediately while keeping compressed S3 (`bodies`) and
+        // any S5 (`origins`) required by `origin_policy` for rare Phase C retry.
+        release_table_object_sections(
+            &self.table,
+            true,
+            partition::origin_policy(&self.config.opts),
+        );
         DecodedProgram {
             table: self.table,
             cgu_map: self.cgu_map,
@@ -911,6 +928,8 @@ impl<'a> DedupedTable<'a> {
             reachable,
             parent_idx,
             initial_count,
+            pruned_dropped_items,
+            pruned_dropped_bytes,
         }
     }
 
@@ -932,7 +951,7 @@ impl<'a> DedupedTable<'a> {
         // dependencies enter `reachable` and `link/facades.rs` has their decoded bodies/interns.
         // Run in waves so we never clone the full `reachable` vector into a `BTreeSet` just to
         // test membership while mutating `self.table`.
-        let load_origins = partition::needs_origins(&self.config.opts);
+        let origin_policy = partition::origin_policy(&self.config.opts);
         let mut cursor = 0usize;
         while cursor < reachable.len() {
             let wave_end = reachable.len();
@@ -945,6 +964,7 @@ impl<'a> DedupedTable<'a> {
                 if should_decode {
                     let name = &reachable[cursor];
                     if let Some(item) = self.table.get_mut(name) {
+                        let load_origins = origin_policy.needs_for_jir(&item.jir);
                         match item.jir.decode_with_origins(load_origins) {
                             Ok(_) => {
                                 let deps = collect_jir_link_dependencies(&item.jir);
@@ -1002,6 +1022,15 @@ impl<'a> DedupedTable<'a> {
                 parent_idx.push(NO_PARENT);
             }
         }
+        // Avoid calling `may_have_workspace_sources` on non-exported `.rlib` objects here so
+        // warm cache-hit partitioned links never decompress S1 interns eagerly.
+        let keep_origins = match origin_policy {
+            partition::OriginPolicy::None => partition::OriginPolicy::None,
+            partition::OriginPolicy::WorkspaceOnly(_) | partition::OriginPolicy::All => {
+                partition::OriginPolicy::All
+            }
+        };
+        release_table_object_sections(&self.table, true, keep_origins);
         DecodedProgram {
             table: self.table,
             cgu_map: self.cgu_map,
@@ -1011,6 +1040,8 @@ impl<'a> DedupedTable<'a> {
             reachable,
             parent_idx,
             initial_count,
+            pruned_dropped_items: 0,
+            pruned_dropped_bytes: 0,
         }
     }
 }
@@ -1025,6 +1056,9 @@ impl<'a> DecodedProgram<'a> {
             &self.config.opts,
             &self.cgu_map,
         );
+        // No Phase C retry is possible after `lane::run_with_cgu`; release compressed S3 (`bodies`)
+        // and S5 (`origins`) buffers on all backing `Object`s immediately.
+        release_table_object_sections(&self.table, false, partition::OriginPolicy::None);
         if crate::opt::witness::strict_zero_failures() {
             eprintln!(
                 "[witness] recorded={} failed={}",
@@ -1057,6 +1091,8 @@ impl<'a> DecodedProgram<'a> {
             reachable: self.reachable,
             parent_idx: self.parent_idx,
             lane_run,
+            pruned_dropped_items: self.pruned_dropped_items,
+            pruned_dropped_bytes: self.pruned_dropped_bytes,
         }
     }
 }
@@ -1238,14 +1274,15 @@ impl<'a> LoweredProgram<'a> {
             if !item.linkage.is_exported() {
                 continue;
             }
-            let (Some(fn_body), Some(interns)) = (
-                item.jir.body().and_then(crate::jir::Body::as_fn),
+            let (Some(fn_semantic), Some(sig), Some(interns)) = (
+                item.jir.semantic(),
+                item.jir.fn_signature(),
                 item.jir.interns(),
             ) else {
                 continue;
             };
             if !has_js_export_candidate
-                && fn_body.semantic == crate::jir::semantic::BodySemantic::JsExport
+                && fn_semantic == crate::jir::semantic::BodySemantic::JsExport
             {
                 has_js_export_candidate = true;
             }
@@ -1253,7 +1290,6 @@ impl<'a> LoweredProgram<'a> {
                 let s = name.as_str();
                 if s != "rust_begin_unwind" && !s.ends_with("17rust_begin_unwind") {
                     let types = &interns.types;
-                    let sig = &fn_body.signature;
                     if sig.abi.caller_location
                         || sig
                             .arguments
@@ -1303,6 +1339,49 @@ impl<'a> LoweredProgram<'a> {
         let _finalize_scope = crate::profile::scope("link.finalize");
         let facades_changed =
             crate::profile::time("link.finalize.facades", || self.install_facades(dcx));
+        if facades_changed {
+            let _prof = crate::profile::scope("link.finalize.rereach");
+            (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
+        }
+        let unit_test_main = match &self.config.target {
+            LinkTarget::Single { .. } => self.test_main.filter(|sym| self.table.contains_key(*sym)),
+            LinkTarget::Split { .. } => None,
+        };
+        let precomputed_box_sym =
+            if !self.config.is_split() && self.config.opts.link.optimization_report.is_none() {
+                if self.config.opts.use_thin_lto() {
+                    Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
+                } else {
+                    let items: Vec<&LinkItem> = self
+                        .reachable
+                        .iter()
+                        .filter_map(|name| self.table.get(name))
+                        .collect();
+                    let probe_unit = Unit {
+                        label: String::new(),
+                        dest: self.config.target.unit_dest(),
+                        items,
+                        exports: BTreeSet::new(),
+                        entry: None,
+                        test_main: unit_test_main,
+                    };
+                    Some(select_box_sym_mode(&self.config.opts, 1, &probe_unit))
+                }
+            } else if !self.config.is_split() && self.config.opts.use_thin_lto() {
+                Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
+            } else {
+                None
+            };
+        // Strip remaining decoded JIR bodies, evicted headers, origin tables, backing `Object`s,
+        // and `Interns` right after facade installation and `box_sym` probing (before
+        // `link_dedup::merge_duplicates`, `layout`, and printing allocate peak buffers).
+        if !self.config.is_split()
+            && self.config.opts.link.optimization_report.is_none()
+            && self.conflicts.is_none()
+        {
+            let _prof = crate::profile::scope("link.strip_jir");
+            strip_table_jir_bodies(&mut self.table, &mut []);
+        }
         let mut dedup = crate::profile::time("link.dedup", || {
             crate::link_dedup::merge_duplicates(
                 &mut self.table,
@@ -1312,11 +1391,9 @@ impl<'a> LoweredProgram<'a> {
                 self.conflicts.as_mut(),
             )
         });
-        if facades_changed || dedup.references_changed() {
+        if dedup.references_changed() {
             let _prof = crate::profile::scope("link.finalize.rereach");
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
-        }
-        if dedup.references_changed() {
             dedup.retain_reachable(&self.reachable);
         }
         if self.config.opts.link.optimization_report.is_some()
@@ -1374,7 +1451,108 @@ impl<'a> LoweredProgram<'a> {
             lane_run: self.lane_run,
             layout,
             stubs,
+            precomputed_box_sym,
+            pruned_dropped_items: self.pruned_dropped_items,
+            pruned_dropped_bytes: self.pruned_dropped_bytes,
         }
+    }
+}
+
+fn prune_unreachable_table(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    test_main: Option<&str>,
+) -> (usize, usize) {
+    let mut keep: HashSet<&str> = HashSet::with_capacity(reachable.len() + 2);
+    for name in reachable {
+        keep.insert(name.as_str());
+    }
+    if let Some(sym) = test_main {
+        keep.insert(sym);
+    }
+    keep.insert(SHIM_NAMESPACE);
+    if table.len() <= keep.len() && table.keys().all(|name| keep.contains(name.as_str())) {
+        return (0, 0);
+    }
+    let mut dropped_items = 0usize;
+    let mut dropped_bytes = 0usize;
+    let mut pruned: Vec<LinkItem> = Vec::with_capacity(table.len().saturating_sub(reachable.len()));
+    let mut kept = BTreeMap::new();
+    for (name, item) in std::mem::take(table) {
+        if keep.contains(name.as_str()) {
+            kept.insert(name, item);
+        } else {
+            dropped_items += 1;
+            dropped_bytes += item.js.len();
+            pruned.push(item);
+        }
+    }
+    *table = kept;
+    if pruned.len() > 2048 && crate::par::num_threads() > 1 {
+        drop(crate::par::map_owned(pruned, drop));
+    } else {
+        drop(pruned);
+    }
+    (dropped_items, dropped_bytes)
+}
+
+fn release_table_object_sections(
+    table: &BTreeMap<JsName, LinkItem>,
+    keep_bodies: bool,
+    origin_policy: partition::OriginPolicy<'_>,
+) {
+    // Daemon mode caches `Arc<Object>` across links in `ObjectFileCache`; never hollow shared
+    // section buffers while a daemon cache is active.
+    if crate::daemon::active_caches().is_some() {
+        return;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    for item in table.values() {
+        if let Some(obj) = item.jir.object() {
+            let key = std::sync::Arc::as_ptr(obj) as usize;
+            if seen.insert(key) {
+                let keep_origins = origin_policy.needs_for_object(obj);
+                obj.release_decoded_sections(keep_bodies, keep_origins);
+            }
+        }
+    }
+}
+
+#[expect(dead_code, reason = "fields retained solely to drop in parallel")]
+struct DroppedSummaryPayload {
+    link_name: JsName,
+    deps: Vec<JsName>,
+    linkage: crate::item::Linkage,
+    abi: Option<crate::jir::semantic::AbiSignature>,
+    physical: Option<rcgjs_object::jir::summary::PhysicalSummary>,
+    thin: Option<rcgjs_object::jir::summary::ThinSummary>,
+}
+
+/// Releases heap-allocated fields inside `summary` (`deps`, `link_name`, `linkage`, `abi`,
+/// `physical`, `thin`) while retaining inline `key.item` (`emit::root_identity`), `semantic_hash`,
+/// and `class` (`link_dedup::choose_alias_body`).
+fn hollow_summary_for_emit(
+    summary: &mut rcgjs_object::jir::summary::ItemSummary,
+) -> DroppedSummaryPayload {
+    let link_name = std::mem::replace(&mut summary.key.link_name, JsName::new(String::new()));
+    let deps = std::mem::take(&mut summary.deps);
+    let linkage = std::mem::replace(&mut summary.linkage, crate::item::Linkage::internal());
+    let (abi, physical, thin) = match &mut summary.payload {
+        rcgjs_object::jir::summary::SummaryPayload::Available {
+            abi,
+            physical,
+            thin,
+            ..
+        } => (abi.take(), physical.take(), thin.take()),
+        rcgjs_object::jir::summary::SummaryPayload::Unavailable { .. } => (None, None, None),
+    };
+    DroppedSummaryPayload {
+        link_name,
+        deps,
+        linkage,
+        abi,
+        physical,
+        thin,
     }
 }
 
@@ -1393,19 +1571,25 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
         return;
     }
 
+    #[expect(dead_code, reason = "fields retained solely to drop in parallel")]
+    struct DroppedJirPayload {
+        body: Option<Box<crate::jir::Body>>,
+        header: Option<Box<crate::item::FnBodyHeader>>,
+        origins: Option<Box<crate::jir::origin::OriginTable>>,
+        summary: DroppedSummaryPayload,
+    }
+
     let mut objects: Vec<rcgjs_object::object::Object> = Vec::new();
     let mut interns: Vec<crate::jir::interns::Interns> = Vec::new();
-    let mut decoded: Vec<(
-        Box<crate::jir::Body>,
-        Option<Box<crate::jir::origin::OriginTable>>,
-    )> = Vec::new();
+    let mut decoded: Vec<DroppedJirPayload> = Vec::new();
 
     let mut strip_one = |item: &mut LinkItem| match std::mem::take(&mut item.jir) {
         crate::item::LinkJir::Encoded {
-            summary,
+            mut summary,
             object,
             linked_interns,
         } => {
+            let dropped_summary = hollow_summary_for_emit(&mut summary);
             item.jir = crate::item::LinkJir::SummaryOnly {
                 summary,
                 linked_interns: None,
@@ -1417,14 +1601,21 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
             {
                 interns.push(owned);
             }
+            decoded.push(DroppedJirPayload {
+                body: None,
+                header: None,
+                origins: None,
+                summary: dropped_summary,
+            });
         }
         crate::item::LinkJir::Decoded {
-            summary,
+            mut summary,
             object,
             linked_interns,
             body,
             origins,
         } => {
+            let dropped_summary = hollow_summary_for_emit(&mut summary);
             item.jir = crate::item::LinkJir::SummaryOnly {
                 summary,
                 linked_interns: None,
@@ -1436,12 +1627,44 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
             {
                 interns.push(owned);
             }
-            decoded.push((body, origins));
+            decoded.push(DroppedJirPayload {
+                body: Some(body),
+                header: None,
+                origins,
+                summary: dropped_summary,
+            });
+        }
+        crate::item::LinkJir::EvictedFn {
+            mut summary,
+            object,
+            linked_interns,
+            header,
+            origins,
+        } => {
+            let dropped_summary = hollow_summary_for_emit(&mut summary);
+            item.jir = crate::item::LinkJir::SummaryOnly {
+                summary,
+                linked_interns: None,
+            };
+            if let Ok(owned) = std::sync::Arc::try_unwrap(object) {
+                objects.push(owned);
+            }
+            if let Some(owned) = linked_interns.and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            {
+                interns.push(owned);
+            }
+            decoded.push(DroppedJirPayload {
+                body: None,
+                header: Some(header),
+                origins,
+                summary: dropped_summary,
+            });
         }
         crate::item::LinkJir::SummaryOnly {
-            summary,
+            mut summary,
             linked_interns,
         } => {
+            let dropped_summary = hollow_summary_for_emit(&mut summary);
             item.jir = crate::item::LinkJir::SummaryOnly {
                 summary,
                 linked_interns: None,
@@ -1450,6 +1673,12 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
             {
                 interns.push(owned);
             }
+            decoded.push(DroppedJirPayload {
+                body: None,
+                header: None,
+                origins: None,
+                summary: dropped_summary,
+            });
         }
         crate::item::LinkJir::Synthesized => {}
     };
@@ -1478,9 +1707,11 @@ fn strip_table_jir_bodies(table: &mut BTreeMap<JsName, LinkItem>, layout: &mut [
 
 fn strip_item_jir_bodies(item: &mut LinkItem) {
     match std::mem::take(&mut item.jir) {
-        crate::item::LinkJir::Decoded { summary, .. }
-        | crate::item::LinkJir::Encoded { summary, .. }
-        | crate::item::LinkJir::SummaryOnly { summary, .. } => {
+        crate::item::LinkJir::Decoded { mut summary, .. }
+        | crate::item::LinkJir::EvictedFn { mut summary, .. }
+        | crate::item::LinkJir::Encoded { mut summary, .. }
+        | crate::item::LinkJir::SummaryOnly { mut summary, .. } => {
+            drop(hollow_summary_for_emit(&mut summary));
             item.jir = crate::item::LinkJir::SummaryOnly {
                 summary,
                 linked_interns: None,
@@ -1563,34 +1794,16 @@ impl FinalizedProgram<'_> {
                 return out.entry_js;
             }
         }
-        let precomputed_box_sym =
-            if !self.config.is_split() && self.config.opts.link.optimization_report.is_none() {
-                let mode = if self.config.opts.use_thin_lto() {
-                    crate::runtime_emit::BoxSymMode::NonEnumerable
-                } else {
-                    let unit = Unit {
-                        label: label.to_owned(),
-                        dest: self.config.target.unit_dest(),
-                        items: self.ordered_items(),
-                        exports: BTreeSet::new(),
-                        entry: None,
-                        test_main: unit_test_main,
-                    };
-                    select_box_sym_mode(&self.config.opts, 1, &unit)
-                };
-                // Free decoded JIR bodies, origin tables, backing `Object`s, and `Interns` before
-                // unit printing allocates the renamed corpus and final JS text, retaining only
-                // each item's `ItemSummary` for `.d.ts`/class/manifest/lane-report metadata.
-                {
-                    let _prof = crate::profile::scope("link.strip_jir");
-                    strip_table_jir_bodies(&mut self.table, &mut self.layout);
-                }
-                Some(mode)
-            } else if !self.config.is_split() && self.config.opts.use_thin_lto() {
-                Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
-            } else {
-                None
-            };
+        // When `--jir-dump-conflicts` deferred JIR stripping until after `link_dedup`, finish
+        // stripping before unit printing allocates the renamed corpus and final JS text.
+        if !self.config.is_split()
+            && self.config.opts.link.optimization_report.is_none()
+            && self.conflicts.is_some()
+        {
+            let _prof = crate::profile::scope("link.strip_jir");
+            strip_table_jir_bodies(&mut self.table, &mut self.layout);
+        }
+        let precomputed_box_sym = self.precomputed_box_sym;
         let unit = Unit {
             label: label.to_owned(),
             dest: self.config.target.unit_dest(),
@@ -1738,6 +1951,8 @@ fn write_reports_and_sidecars(
                 parents: &parents,
                 dedup: &program_state.dedup,
                 lane: Some(&program_state.lane_run),
+                pruned_dropped_items: program_state.pruned_dropped_items,
+                pruned_dropped_bytes: program_state.pruned_dropped_bytes,
             });
         }
     }
@@ -1822,7 +2037,7 @@ fn decode_reachable_bodies(
     let mut with_body = 0usize;
     let mut prepared: BTreeSet<_> = reachable.iter().cloned().collect();
     let mut cursor = 0;
-    let load_origins = partition::needs_origins(opts);
+    let origin_policy = partition::origin_policy(opts);
     let parallel = crate::par::num_threads() > 1;
     while cursor < reachable.len() {
         let wave_end = reachable.len();
@@ -1837,8 +2052,9 @@ fn decode_reachable_bodies(
                 let needs_decode = match &item.jir {
                     crate::item::LinkJir::Encoded { summary, .. } => summary.has_body(),
                     crate::item::LinkJir::Decoded { origins, .. } => {
-                        load_origins && origins.is_none()
+                        origin_policy.needs_for_jir(&item.jir) && origins.is_none()
                     }
+                    crate::item::LinkJir::EvictedFn { .. } => true,
                     crate::item::LinkJir::Synthesized
                     | crate::item::LinkJir::SummaryOnly { .. } => false,
                 };
@@ -1855,6 +2071,7 @@ fn decode_reachable_bodies(
                     })
                     .collect();
                 let decoded_wave = crate::par::map_owned(to_decode, |(name, mut jir)| {
+                    let load_origins = origin_policy.needs_for_jir(&jir);
                     let res = jir.decode_with_origins(load_origins);
                     let jir_deps = semantic.then(|| collect_jir_link_dependencies(&jir));
                     (name, jir, DecodedWaveEntry { res, jir_deps })
@@ -1878,7 +2095,10 @@ fn decode_reachable_bodies(
             }
             let (decode_res, cached_jir_deps) = match wave_results.remove(&name) {
                 Some(entry) => (entry.res, entry.jir_deps),
-                None => (item.jir.decode_with_origins(load_origins), None),
+                None => {
+                    let load_origins = origin_policy.needs_for_jir(&item.jir);
+                    (item.jir.decode_with_origins(load_origins), None)
+                }
             };
             match decode_res {
                 Ok(true) => decoded += 1,
@@ -4648,5 +4868,243 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(serial_dcx.errors(), 2);
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn workspace_only_origins_skips_external_s5_while_preserving_workspace_warnings() {
+        use crate::item::{JirItem, ObjectIdentity, OptimizationMiss};
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
+        use crate::jir::semantic::*;
+        use crate::opts::{MinifyMode, Profile};
+        use rcgjs_object::index_vec::IndexVec;
+
+        let make_fn_obj =
+            |name: &str, local_hash: u64, source_file: &str, callee: Option<&str>| -> LinkItem {
+                let mut interns = Interns::new();
+                let item_path = interns.intern_str(name);
+                let file_str = interns.intern_str(source_file);
+                let fact = interns.intern_source_fact(SourceFact {
+                    file: file_str,
+                    line: 12,
+                    col: 4,
+                });
+                let unit_ty = TypeId(1);
+                interns.intern_type(unit_type_desc(unit_ty));
+                let mut refs = BTreeSet::new();
+                let blocks = if let Some(callee_name) = callee {
+                    refs.insert(JsName::new(callee_name.to_owned()));
+                    let callee_str = interns.intern_str(callee_name);
+                    IndexVec::from(vec![
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Call(Call {
+                                callee: Callee::Direct(DirectItemRef {
+                                    item: ItemId {
+                                        definition: DefinitionId {
+                                            crate_id: 2,
+                                            local_hash: 200,
+                                        },
+                                        instantiation: 0,
+                                    },
+                                    link_name: callee_str,
+                                }),
+                                semantic: CallSemantic::Ordinary,
+                                arguments: Vec::new(),
+                                destination: Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: unit_ty,
+                                },
+                                target: Some(BlockId(1)),
+                                unwind: Unwind::Continue,
+                                track_caller: crate::jir::CallerLocation::None,
+                            }),
+                        },
+                        BasicBlock {
+                            cleanup: false,
+                            statements: Vec::new(),
+                            terminator: Terminator::Return,
+                        },
+                    ])
+                } else {
+                    IndexVec::from(vec![BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    }])
+                };
+                let block_count = blocks.len();
+                let body = Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: if callee.is_some() { 1 } else { 2 },
+                            local_hash,
+                        },
+                        instantiation: 0,
+                    },
+                    locals: IndexVec::from(vec![Local {
+                        ty: unit_ty,
+                        role: LocalRole::Return,
+                    }]),
+                    blocks,
+                    semantic: BodySemantic::Ordinary,
+                    signature: Signature {
+                        arguments: Vec::new(),
+                        result: unit_ty,
+                        abi: Default::default(),
+                    },
+                });
+                let origins = OriginTable {
+                    origins: IndexVec::from(vec![Origin {
+                        kind: OriginKind::Generated(item_path),
+                        source: Some(fact),
+                        local_name: None,
+                        inline_stack: Vec::new(),
+                    }]),
+                    statements: Vec::new(),
+                    terminators: IndexVec::from(vec![OriginId(0); block_count]),
+                    locals: IndexVec::from(vec![OriginId(0)]),
+                    item_path,
+                    root: Some(fact),
+                };
+                let item = crate::item::JsItem::new_jir(
+                    JsName::new(name.to_owned()),
+                    ItemKind::Fn,
+                    refs,
+                    Vec::new(),
+                    if callee.is_some() {
+                        Linkage::exported(JsName::new(name.to_owned()))
+                    } else {
+                        Linkage::internal()
+                    },
+                    name.to_owned(),
+                    crate::item::JsItemPayload::encoded(JirItem { body, origins }),
+                );
+                let bytes = crate::item::write_object(
+                    &[item],
+                    name,
+                    &ObjectIdentity::default(),
+                    interns,
+                    &BTreeMap::new(),
+                );
+                crate::item::read_object(&bytes)
+                    .expect("read object")
+                    .expect("valid object")
+                    .items
+                    .pop()
+                    .expect("one item")
+            };
+
+        let make_table = || -> BTreeMap<JsName, LinkItem> {
+            let mut ws = make_fn_obj("ws_entry", 100, "/ws/app/src/lib.rs", Some("ext_dep"));
+            ws.optimization.misses.push(
+                OptimizationMiss::new("test-pass", "workspace miss")
+                    .at_source("/ws/app/src/lib.rs", "/ws/app/src/lib.rs:12:5"),
+            );
+            let mut ext = make_fn_obj(
+                "ext_dep",
+                200,
+                "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs",
+                None,
+            );
+            ext.optimization.misses.push(
+                OptimizationMiss::new("test-pass", "external miss").at_source(
+                    "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs",
+                    "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs:12:5",
+                ),
+            );
+            BTreeMap::from([(ws.name.clone(), ws), (ext.name.clone(), ext)])
+        };
+
+        // 1. Minified optimized build with `optimization_warnings = true`, `workspace_root = Some`,
+        //    and `source_map = false`: external object skips S5 decoding and releases S5 bytes;
+        //    workspace object decodes S5, retains S5 for retry, and still emits warnings.
+        let mut ws_opts = Opts::for_profile(Profile::ReleaseSpeed);
+        ws_opts.link.minify = MinifyMode::Locals;
+        ws_opts.link.source_map = false;
+        ws_opts.link.lane_sidecar = false;
+        ws_opts.link.optimization_report = None;
+        ws_opts.link.workspace_root = Some(PathBuf::from("/ws/app"));
+        assert!(ws_opts.optimization_warnings());
+        assert_eq!(
+            partition::origin_policy(&ws_opts),
+            partition::OriginPolicy::WorkspaceOnly("/ws/app")
+        );
+
+        let dcx = Sink::new();
+        let mut table = make_table();
+        let (mut reachable, _) = reach_indexed(&dcx, &table, &ws_opts);
+        decode_reachable_bodies(&dcx, &mut table, &mut reachable, true, &ws_opts);
+        assert_eq!(dcx.errors(), 0);
+
+        let ws_name = JsName::new("ws_entry".to_owned());
+        let ext_name = JsName::new("ext_dep".to_owned());
+        assert!(table[&ws_name].jir.body().is_some());
+        assert!(table[&ext_name].jir.body().is_some());
+        assert!(
+            table[&ws_name].jir.origins().is_some(),
+            "workspace object must decode S5 origins"
+        );
+        assert!(
+            table[&ext_name].jir.origins().is_none(),
+            "external object must skip S5 origins under WorkspaceOnly policy"
+        );
+
+        // Releasing sections under `WorkspaceOnly` retains S5 on workspace objects and frees it
+        // on external objects.
+        release_table_object_sections(&table, true, partition::origin_policy(&ws_opts));
+        assert!(
+            table
+                .get_mut(&ws_name)
+                .unwrap()
+                .jir
+                .redecode_origins_from_object()
+                .is_ok(),
+            "workspace object must retain compressed S5 bytes for retry"
+        );
+        assert!(
+            table
+                .get_mut(&ext_name)
+                .unwrap()
+                .jir
+                .redecode_origins_from_object()
+                .is_err(),
+            "external object must release compressed S5 bytes immediately"
+        );
+
+        // Workspace optimization warnings remain intact while external warnings stay filtered.
+        crate::report::warn_misses(&dcx, &table, &reachable, &ws_opts);
+        assert_eq!(dcx.errors(), 0);
+        assert!(crate::opts::is_workspace_source(
+            &ws_opts,
+            table[&ws_name].optimization.misses[0]
+                .source
+                .as_deref()
+                .expect("workspace miss source")
+        ));
+        assert!(!crate::opts::is_workspace_source(
+            &ws_opts,
+            table[&ext_name].optimization.misses[0]
+                .source
+                .as_deref()
+                .expect("external miss source")
+        ));
+
+        // 2. Enabling `source_map` promotes policy to `OriginPolicy::All` and decodes S5 for both.
+        let mut sm_opts = ws_opts;
+        sm_opts.link.source_map = true;
+        assert_eq!(
+            partition::origin_policy(&sm_opts),
+            partition::OriginPolicy::All
+        );
+        let sm_dcx = Sink::new();
+        let mut sm_table = make_table();
+        let (mut sm_reachable, _) = reach_indexed(&sm_dcx, &sm_table, &sm_opts);
+        decode_reachable_bodies(&sm_dcx, &mut sm_table, &mut sm_reachable, true, &sm_opts);
+        assert_eq!(sm_dcx.errors(), 0);
+        assert!(sm_table[&ws_name].jir.origins().is_some());
+        assert!(sm_table[&ext_name].jir.origins().is_some());
     }
 }

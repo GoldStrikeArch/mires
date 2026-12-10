@@ -104,16 +104,16 @@ impl<'a> DropPruner<'a> {
         {
             return false;
         }
-        let Some(func) = item.jir.body().and_then(|b| b.as_fn()) else {
-            return false;
-        };
-        if func.semantic != BodySemantic::StdContainerDrop {
+        if item.jir.semantic() != Some(BodySemantic::StdContainerDrop) {
             return false;
         }
+        let Some(sig) = item.jir.fn_signature() else {
+            return false;
+        };
         let Some(interns) = item.jir.interns() else {
             return false;
         };
-        interns.types.is_zst(func.signature.result)
+        interns.types.is_zst(sig.result)
     }
 
     /// Pass 1: empty directly known no-op String / POD-Vec `DropGlue`s and strip
@@ -282,10 +282,7 @@ impl<'a> DropPruner<'a> {
                     return None;
                 }
                 let item = self.table.get(name)?;
-                let is_dg = matches!(
-                    item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic),
-                    Some(BodySemantic::DropGlue { .. })
-                );
+                let is_dg = matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
                 if !is_dg && !self.is_stdlib_container_drop_impl(item) {
                     return None;
                 }
@@ -307,7 +304,7 @@ impl<'a> DropPruner<'a> {
     ) -> Option<Vec<JsName>> {
         let item = &self.table[name];
         let interns = item.jir.interns()?;
-        let drop_info = match item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic) {
+        let drop_info = match item.jir.semantic() {
             Some(BodySemantic::DropGlue { ty, loop_bound }) => Some((ty, loop_bound)),
             Some(BodySemantic::StdContainerDrop) if self.is_stdlib_container_drop_impl(item) => {
                 None
@@ -398,9 +395,7 @@ impl<'a> DropPruner<'a> {
             let Some(item) = self.table.get(target) else {
                 return false;
             };
-            if let Some(BodySemantic::Standard(op)) =
-                item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic)
-            {
+            if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
                 if self.is_pure_std_op(op) {
                     return true;
                 }

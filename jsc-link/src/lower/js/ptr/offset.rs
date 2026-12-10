@@ -6,8 +6,10 @@ use mires_jir_ssa::repr::{OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, LEN, META, OFF, PTR};
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::semantic::{CallSemantic, CastKind, StandardOperation};
-use rcgjs_object::jir::types::{IntWidth, TypeId, TypeKind};
+use rcgjs_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, StandardOperation};
+use rcgjs_object::jir::types::{
+    AdtKind, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind,
+};
 
 use super::super::ast_util::is_zero_num;
 use super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
@@ -34,8 +36,36 @@ impl<'a> JsCx<'a> {
         if size == Some(0) {
             return pointer;
         }
-        let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
         let is_array = self.flat_array_shape(pointee).is_some();
+        let mut ptr_expr = pointer.into_expr();
+        // A plain `{ $b, $o }` or fat-slice `{ $b, $o, $l }` literal with a numeric `$o` and no
+        // `$w`/`$s`/`$f`/`$pr`/`$es` provenance fields is never dangling, so emit a monomorphic
+        // `{ $b, $o }` slot directly instead of `count === 0 ? pointer : slot` (which mixes a
+        // 3-property slice hidden class with a 2-property slot hidden class in hot loops).
+        if !is_array {
+            let (prefix, tail) = peel_seq(ptr_expr);
+            if let Some(lit) = parse_slot_literal(&tail) {
+                let plain_or_slice = matches!(
+                    lit.kind,
+                    SlotLiteralKind::Plain | SlotLiteralKind::Slice { .. }
+                );
+                if plain_or_slice
+                    && lit.extras_droppable
+                    && jsast::is_droppable(lit.off)
+                    && self.is_definitely_number_expr(lit.off)
+                {
+                    let buf = lit.buf.clone();
+                    let off = if is_zero_num(lit.off) {
+                        count
+                    } else {
+                        jsast::binary(BinOp::Add, lit.off.clone(), count)
+                    };
+                    return RawPtrExpr::from_expr(sequenced_vec(prefix, ptr::slot(buf, off)));
+                }
+            }
+            ptr_expr = sequenced_vec(prefix, tail);
+        }
+        let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
         let keep_scale = size == Some(1) && !self.byte_views.elide_scale_scalar();
         let reads: &[&str] = if is_array {
             &[BUF, OFF, ptr::WINDOW]
@@ -44,7 +74,7 @@ impl<'a> JsCx<'a> {
         } else {
             &[BUF, OFF]
         };
-        let (p_setup, pointer) = self.reread(pointer.into_expr(), reads);
+        let (p_setup, pointer) = self.reread(ptr_expr, reads);
         let (c_setup, count) = if count_nonzero_const {
             (None, count)
         } else {
@@ -579,7 +609,6 @@ impl<'a> JsCx<'a> {
         let data_is_mut_str = data_ty.is_some_and(|dt| self.is_fat_str_ptr(dt));
         let (from_pointee, data) = if data_is_mut_str {
             let u8_ty = table
-                .descriptors()
                 .iter()
                 .find(|d| {
                     matches!(
@@ -899,9 +928,240 @@ impl<'a> JsCx<'a> {
         SlotExpr::from_expr(shim_call(ShimHelper::Unwindow, args))
     }
 
+    fn unique_ident_raw_ty(&self, name: &str) -> Option<TypeId> {
+        if let Some(v) = self.unique_ssa_ident_value(name) {
+            return Some(self.func.values[v].ty);
+        }
+        if self.plan.names.values().any(|n| n == name)
+            || self.plan.copy_temps.iter().any(|n| n == name)
+        {
+            return None;
+        }
+        let mut found = None;
+        for (&cell, cname) in &self.plan.cell_names {
+            if cname == name {
+                if found.is_some() || self.func.cells[cell].boxed {
+                    return None;
+                }
+                found = Some(self.func.cells[cell].ty);
+            }
+        }
+        found
+    }
+
+    /// True iff `raw_ty` (never crossing a transparent union) is an owned `[E; N]` / `PodFlat`
+    /// buffer or a safe `&[E; N]` / `&mut [E; N]` / `&PodFlat` / `&mut PodFlat` reference (never
+    /// a raw `*const`/`*mut` pointer).
+    fn is_flat_buf_or_safe_ref_ty(&self, raw_ty: TypeId) -> bool {
+        let table = self.table;
+        if table.crosses_transparent_union(raw_ty) {
+            return false;
+        }
+        if self.flat_array_shape(raw_ty).is_some() {
+            return true;
+        }
+        matches!(
+            value::kind(table, table.peeled(raw_ty)),
+            Some(TypeKind::Reference { pointee, .. })
+                if !table.crosses_transparent_union(*pointee)
+                    && self.flat_array_shape(*pointee).is_some()
+        )
+    }
+
+    fn is_standalone_flat_buf_ident(&self, name: &str) -> bool {
+        !self.heap().any_boxed
+            && self
+                .unique_ident_raw_ty(name)
+                .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty))
+    }
+
+    /// Matches an SSA value defined by an owned-field `OpKind::RawView` projecting a non-union,
+    /// non-`PodFlat` struct/tuple field of `flat_array_shape` (`len > 0`) that `raw_view` lowers
+    /// to `{ $b: obj, $o: key, $f: 1 }` (never `pod_elem_view`, `field_ptr`, `FlatSub`, or SoA).
+    fn match_owned_field_raw_view_val(&self, mut v: ValueId) -> Option<OwnedFieldRawViewInfo> {
+        let table = self.table;
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    v = *src;
+                    continue;
+                }
+                OpKind::RawView { root, path, .. } => {
+                    if self.byte_view(v).is_some() {
+                        return None;
+                    }
+                    if let Root::Value(rv) = root {
+                        if self.byte_view(*rv).is_some() {
+                            return None;
+                        }
+                        if self.soa.is_some_and(|s| !s.is_empty())
+                            && (self.state.has_soa_elem_or_sub(*rv) || self.is_inline(*rv))
+                        {
+                            return None;
+                        }
+                    }
+                    let mut cur_ty = self.func.root_ty(*root)?;
+                    if table.crosses_transparent_union(cur_ty) {
+                        return None;
+                    }
+                    let field_projs = if matches!(path.first(), Some(Proj::Deref)) {
+                        let Some(TypeKind::Reference { pointee, .. }) =
+                            value::kind(table, table.peeled(cur_ty))
+                        else {
+                            return None;
+                        };
+                        if table.crosses_transparent_union(*pointee) {
+                            return None;
+                        }
+                        cur_ty = *pointee;
+                        &path[1..]
+                    } else {
+                        path.as_slice()
+                    };
+                    if field_projs.is_empty() {
+                        return None;
+                    }
+                    let mut agg_tys = Vec::with_capacity(field_projs.len());
+                    let mut last_key = None;
+                    for proj in field_projs {
+                        let Proj::Field {
+                            field,
+                            ty: field_ty,
+                        } = *proj
+                        else {
+                            return None;
+                        };
+                        if table.crosses_transparent_union(cur_ty) || !table.is_indirect(cur_ty) {
+                            return None;
+                        }
+                        let peeled_cur = table.peeled(cur_ty);
+                        if self.pod_flat_layout(peeled_cur).is_some()
+                            || self.soa_layout(peeled_cur).is_some()
+                            || table.unsized_tail(peeled_cur).is_some()
+                        {
+                            return None;
+                        }
+                        let desc = table.get(peeled_cur)?;
+                        if desc.candidate() != RepresentationCandidate::None
+                            || !matches!(
+                                desc.kind,
+                                TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                } | TypeKind::Tuple(_)
+                            )
+                        {
+                            return None;
+                        }
+                        let field_desc = table.field(cur_ty, None, field)?;
+                        if matches!(field_desc.key, FieldKey::Transparent)
+                            || table.is_zst(field_ty)
+                            || table.crosses_transparent_union(field_ty)
+                        {
+                            return None;
+                        }
+                        agg_tys.push(cur_ty);
+                        last_key = Some(field_desc.key);
+                        cur_ty = field_ty;
+                    }
+                    let leaf_ty = cur_ty;
+                    if !table.is_indirect(leaf_ty)
+                        || !is_slot_pointee(table, leaf_ty)
+                        || self.soa_layout(leaf_ty).is_some()
+                        || !self
+                            .flat_array_shape(leaf_ty)
+                            .is_some_and(|(_, len)| len > 0)
+                    {
+                        return None;
+                    }
+                    if agg_tys.iter().any(|&agg_ty| {
+                        self.classify_pod_elem_dag(agg_ty, leaf_ty, true)
+                            .is_some_and(|(count, _)| count >= 2)
+                    }) {
+                        return None;
+                    }
+                    let key = last_key?;
+                    match key {
+                        FieldKey::Name(id) => {
+                            let prop = self.interns.str(id)?;
+                            if prop.is_empty() || prop == "__proto__" {
+                                return None;
+                            }
+                        }
+                        FieldKey::Index(_) => {}
+                        FieldKey::Transparent => return None,
+                    }
+                    let direct_root_ident = if field_projs.len() == 1 {
+                        if let Root::Value(rv) = *root {
+                            self.plan
+                                .names
+                                .get(&rv)
+                                .filter(|n| self.unique_ssa_ident_value(n) == Some(rv))
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    return Some(OwnedFieldRawViewInfo {
+                        direct_root_ident,
+                        key,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn fold_unfused_owned_field_ident(&self, name: &str) -> Option<Expr> {
+        let v = self.unique_ssa_ident_value(name)?;
+        let info = self.match_owned_field_raw_view_val(v)?;
+        let base = match info.direct_root_ident {
+            Some(root_name) => jsast::id(root_name),
+            None => ptr::slot_buf(jsast::id(name)),
+        };
+        match info.key {
+            FieldKey::Name(id) => Some(prop_access(base, self.interns.str(id)?)),
+            FieldKey::Index(idx) => Some(jsast::index(base, jsast::num(f64::from(idx)))),
+            FieldKey::Transparent => None,
+        }
+    }
+
+    fn is_proven_owned_field_raw_view_access(
+        &self,
+        obj: &Expr,
+        prop: Option<&str>,
+        index: Option<u32>,
+    ) -> bool {
+        let Expr::Member(inner, member) = obj else {
+            return false;
+        };
+        if member != BUF {
+            return false;
+        }
+        let Expr::Ident(name) = inner.as_ref() else {
+            return false;
+        };
+        let Some(v) = self.unique_ssa_ident_value(name) else {
+            return false;
+        };
+        let Some(info) = self.match_owned_field_raw_view_val(v) else {
+            return false;
+        };
+        match (info.key, prop, index) {
+            (FieldKey::Name(id), Some(p), None) => self.interns.str(id) == Some(p),
+            (FieldKey::Index(i), None, Some(idx)) => i == idx,
+            _ => false,
+        }
+    }
+
     /// Context-aware [`Self::lower_unwindow`] that additionally folds bare standalone arrays /
-    /// `PodFlat` buffers and `__rt.box(inner)` on provably non-`_element_view` / non-`_boxes`
-    /// standalone buffers directly to `{ $b: inner, $o: 0 }`.
+    /// `PodFlat` buffers, safe `&[E; N]` / `&PodFlat` refs, unfused owned-field `RawView` idents,
+    /// and `__rt.box(inner)` on provably non-`_element_view` / non-`_boxes` standalone buffers
+    /// directly to `{ $b: inner, $o: 0 }`.
     pub(in super::super) fn lower_unwindow_cx(
         &self,
         value: WindowSlotExpr,
@@ -911,18 +1171,7 @@ impl<'a> JsCx<'a> {
         let is_standalone_flat_buf = |expr: &Expr| -> bool {
             match expr {
                 Expr::Array(_) | Expr::New(..) => true,
-                Expr::Ident(name) if !self.heap().any_boxed => {
-                    let mut found = None;
-                    for (&cell, cname) in &self.plan.cell_names {
-                        if cname == name {
-                            if found.is_some() || self.func.cells[cell].boxed {
-                                return false;
-                            }
-                            found = Some(self.func.cells[cell].ty);
-                        }
-                    }
-                    found.is_some_and(|ty| self.flat_array_shape(ty).is_some())
-                }
+                Expr::Ident(name) => self.is_standalone_flat_buf_ident(name),
                 Expr::Member(obj, prop) if !self.heap().any_boxed => {
                     self.is_proven_array_struct_field_expr(obj, prop, 0)
                 }
@@ -934,6 +1183,14 @@ impl<'a> JsCx<'a> {
                 prefix,
                 SlotExpr::new(tail, jsast::num(0.0)).into_expr(),
             ));
+        }
+        if let Expr::Ident(name) = &tail {
+            if let Some(arr_expr) = self.fold_unfused_owned_field_ident(name) {
+                return SlotExpr::from_expr(sequenced_vec(
+                    prefix,
+                    SlotExpr::new(arr_expr, jsast::num(0.0)).into_expr(),
+                ));
+            }
         }
         let orig = sequenced_vec(prefix, tail);
         match unwrap_rt_box(orig) {
@@ -1050,6 +1307,13 @@ impl<'a> JsCx<'a> {
             Expr::Ident(name) => self
                 .unique_ssa_ident_value(name)
                 .is_some_and(|v| self.is_definitely_number_value(v)),
+            Expr::Member(obj, prop) if prop == OFF => {
+                let Expr::Ident(name) = obj.as_ref() else {
+                    return false;
+                };
+                self.unique_ssa_ident_value(name)
+                    .is_some_and(|v| self.is_proven_numeric_off_slot_val(v))
+            }
             Expr::Binary(BinOp::Add, l, r) => {
                 self.is_definitely_number_expr(l) && self.is_definitely_number_expr(r)
             }
@@ -1065,8 +1329,8 @@ impl<'a> JsCx<'a> {
             Expr::Array(_) | Expr::New(..) => true,
             Expr::Member(obj, prop) if prop == "buf" => !is_non_object_literal(obj),
             Expr::Ident(name) => self
-                .unique_ssa_ident_value(name)
-                .is_some_and(|v| self.flat_array_shape(self.func.values[v].ty).is_some()),
+                .unique_ident_raw_ty(name)
+                .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty)),
             Expr::Member(obj, prop) if prop == BUF => {
                 let Expr::Ident(name) = obj.as_ref() else {
                     return false;
@@ -1074,7 +1338,21 @@ impl<'a> JsCx<'a> {
                 self.unique_ssa_ident_value(name)
                     .is_some_and(|v| self.is_proven_object_slice_val(v))
             }
-            Expr::Member(obj, prop) => self.is_proven_array_struct_field_expr(obj, prop, 0),
+            Expr::Member(obj, prop) => {
+                self.is_proven_array_struct_field_expr(obj, prop, 0)
+                    || self.is_proven_owned_field_raw_view_access(obj, Some(prop), None)
+            }
+            Expr::Index(obj, idx) => {
+                matches!(idx.as_ref(), Expr::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX))
+                    && self.is_proven_owned_field_raw_view_access(
+                        obj,
+                        None,
+                        match idx.as_ref() {
+                            Expr::Num(n) => Some(*n as u32),
+                            _ => None,
+                        },
+                    )
+            }
             _ => false,
         }
     }
@@ -1088,20 +1366,7 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         match expr {
             Expr::Ident(name) => {
-                let raw_ty = if let Some(v) = self.unique_ssa_ident_value(name) {
-                    self.func.values[v].ty
-                } else {
-                    let mut found = None;
-                    for (&cell, cname) in &self.plan.cell_names {
-                        if cname == name {
-                            if found.is_some() || self.func.cells[cell].boxed {
-                                return None;
-                            }
-                            found = Some(self.func.cells[cell].ty);
-                        }
-                    }
-                    found?
-                };
+                let raw_ty = self.unique_ident_raw_ty(name)?;
                 if table.crosses_transparent_union(raw_ty) {
                     return None;
                 }
@@ -1160,11 +1425,189 @@ impl<'a> JsCx<'a> {
         self.flat_array_shape(field.ty).is_some()
     }
 
+    fn ptr_cast_elem(&self, ty: TypeId) -> Option<TypeId> {
+        let table = self.table;
+        if table.crosses_transparent_union(ty) {
+            return None;
+        }
+        let pt = value::pointee_of(table, ty)?;
+        if table.crosses_transparent_union(pt) {
+            return None;
+        }
+        let peeled = table.peeled(pt);
+        if let Some((elem, _)) = self.flat_array_shape(peeled) {
+            return Some(table.peeled(elem));
+        }
+        match value::kind(table, peeled) {
+            Some(TypeKind::Slice(elem)) => Some(table.peeled(*elem)),
+            _ => Some(peeled),
+        }
+    }
+
+    /// True iff casting `from -> to` preserves element width/compatibility without emitting
+    /// `__rt.unscale*` (which can produce an `_unscale_refuse_of` buffer).
+    fn is_non_unscaling_ptr_cast(&self, from: TypeId, to: TypeId) -> bool {
+        let (Some(fe), Some(te)) = (self.ptr_cast_elem(from), self.ptr_cast_elem(to)) else {
+            return false;
+        };
+        if fe == te {
+            return true;
+        }
+        matches!(
+            (value::kind(self.table, fe), value::kind(self.table, te)),
+            (
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }),
+            )
+        )
+    }
+
+    /// True iff `v` evaluates to a `{ $b, $o, ... }` slot/slice record whose `$o` is statically
+    /// guaranteed to be a JS number (never a bare array, string-keyed field slot, or byte-view
+    /// string).
+    fn is_proven_numeric_off_slot_val(&self, mut v: ValueId) -> bool {
+        let table = self.table;
+        let is_non_zst_slice_ptr = |ty: TypeId| -> bool {
+            value::pointee_of(table, ty).is_some_and(|pt| {
+                matches!(
+                    value::kind(table, table.peeled(pt)),
+                    Some(TypeKind::Slice(el)) if !table.is_zst(*el)
+                )
+            })
+        };
+        for _ in 0..8 {
+            if self.byte_view(v).is_some() {
+                return false;
+            }
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                OpKind::Const(_) => return is_non_zst_slice_ptr(self.func.values[v].ty),
+                OpKind::SliceView { .. } => return is_non_zst_slice_ptr(self.func.values[v].ty),
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::NativeVecAsSlice
+                            | StandardOperation::NativeVecAsMutSlice
+                            | StandardOperation::NativeVecAsPtr
+                            | StandardOperation::NativeVecAsMutPtr,
+                        ),
+                    ..
+                } => {
+                    return value::pointee_of(table, self.func.values[v].ty).is_some_and(|pt| {
+                        match value::kind(table, table.peeled(pt)) {
+                            Some(TypeKind::Slice(el)) => !table.is_zst(*el),
+                            _ => !table.is_zst(pt),
+                        }
+                    });
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    ..
+                } => {
+                    if value::pointee_of(table, self.func.values[v].ty)
+                        .is_none_or(|pt| table.is_zst(pt))
+                    {
+                        return false;
+                    }
+                    v = *l;
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
+                        && !args.is_empty() =>
+                {
+                    if value::pointee_of(table, self.func.values[v].ty)
+                        .is_none_or(|pt| table.is_zst(pt))
+                    {
+                        return false;
+                    }
+                    v = args[0];
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if !table.crosses_transparent_union(*from)
+                        && value::pointee_of(table, *from).is_some_and(|fp| {
+                            !table.crosses_transparent_union(fp)
+                                && self.flat_array_shape(fp).is_some()
+                        })
+                        && is_non_zst_slice_ptr(*to)
+                    {
+                        return true;
+                    }
+                    if !self.is_non_unscaling_ptr_cast(*from, *to) {
+                        return false;
+                    }
+                    v = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if !self.is_non_unscaling_ptr_cast(*from, *to) || self.byte_view(*src).is_some()
+                    {
+                        return false;
+                    }
+                    let from_is_flat = !table.crosses_transparent_union(*from)
+                        && value::pointee_of(table, *from).is_some_and(|fp| {
+                            !table.crosses_transparent_union(fp)
+                                && self.flat_array_shape(fp).is_some()
+                        });
+                    let to_is_flat = value::pointee_of(table, *to)
+                        .is_some_and(|tp| self.flat_array_shape(tp).is_some());
+                    if from_is_flat && !to_is_flat {
+                        return true;
+                    }
+                    v = *src;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if (path.is_empty() || matches!(path.as_slice(), [Proj::Deref]))
+                    && is_non_zst_slice_ptr(self.func.values[v].ty) =>
+                {
+                    v = *src;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// True iff `v` traces through pure slice/pointer forwarding ops to a guaranteed object buffer
-    /// (a Rust array value, `PodFlat` value, `NativeVec::as_slice`, or constant slice).
+    /// (a Rust array value, `PodFlat` value, safe `&[E; N]` / `&PodFlat` ref, `NativeVec::as_slice`,
+    /// or constant slice).
     fn is_proven_object_slice_val(&self, mut v: ValueId) -> bool {
         let table = self.table;
         for _ in 0..8 {
+            if self.is_flat_buf_or_safe_ref_ty(self.func.values[v].ty) {
+                return true;
+            }
             let Some(def) = self.def_of(v) else {
                 return false;
             };
@@ -1181,15 +1624,80 @@ impl<'a> JsCx<'a> {
                     v: src,
                     ..
                 } => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if !self.is_non_unscaling_ptr_cast(*from, *to) {
+                        return false;
+                    }
+                    if !table.crosses_transparent_union(*from)
+                        && matches!(
+                            value::kind(table, table.peeled(*from)),
+                            Some(TypeKind::Reference { pointee, .. })
+                                if !table.crosses_transparent_union(*pointee)
+                                    && self.flat_array_shape(*pointee).is_some()
+                        )
+                    {
+                        return true;
+                    }
+                    if self.byte_view(*src).is_some() {
+                        return false;
+                    }
+                    if !self.byte_views.raw_byte_derefs()
+                        || (!table.crosses_transparent_union(*from)
+                            && value::pointee_of(table, *from).is_some_and(|pt| {
+                                !table.crosses_transparent_union(pt)
+                                    && self.flat_array_shape(pt).is_some()
+                            }))
+                    {
+                        v = *src;
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    ..
+                } => v = *l,
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(self.interns.str(*name), Some("offset" | "arith_offset"))
+                        && !args.is_empty() =>
+                {
+                    v = args[0];
+                }
                 OpKind::BorrowView {
                     root: Root::Value(src),
                     path,
                     ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
                 } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
-                    if self.flat_array_shape(self.func.values[*src].ty).is_some() {
+                    if self.is_flat_buf_or_safe_ref_ty(self.func.values[*src].ty) {
                         return true;
                     }
                     v = *src;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                } if path.is_empty() => {
+                    return self.is_flat_buf_or_safe_ref_ty(self.func.cells[*c].ty);
+                }
+                OpKind::RawView { .. } if self.match_owned_field_raw_view_val(v).is_some() => {
+                    return true;
                 }
                 OpKind::SliceView { ptr, .. } => {
                     let ptr_ty = self.func.values[*ptr].ty;
@@ -1218,7 +1726,8 @@ impl<'a> JsCx<'a> {
 
     /// Inlines non-byte `__rt.{sfp,slice_from_parts}(data, meta)` when `data` is already a pure
     /// inline `{ $b, $o }` or `{ $b, $o, $l }` literal over a proven object buffer with a numeric
-    /// offset, and unwraps redundant nested 2-arg `slice_from_parts` / `sfp` calls.
+    /// offset (or a proven object-backed slot ident / zero-guarded offset), and unwraps redundant
+    /// nested 2-arg `slice_from_parts` / `sfp` calls.
     fn try_inline_non_byte_slice_from_parts(&self, data: &Expr, meta: &Expr) -> NonByteSliceInline {
         let mut prefix = Vec::new();
         let mut cur = data;
@@ -1247,6 +1756,37 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
+            if let Expr::Cond(cond, then_expr, else_expr) = tail {
+                if matches!(
+                    cond.as_ref(),
+                    Expr::Binary(BinOp::StrictEq, _, zero) if **zero == jsast::num(0)
+                ) {
+                    if let Expr::Ident(name) = then_expr.as_ref() {
+                        if self.unique_ssa_ident_value(name).is_some_and(|v| {
+                            self.is_proven_object_slice_val(v)
+                                && self.is_proven_numeric_off_slot_val(v)
+                        }) {
+                            if let Some(slot) = parse_slot_literal(else_expr) {
+                                let kind_ok = matches!(
+                                    slot.kind,
+                                    SlotLiteralKind::Plain | SlotLiteralKind::Slice { .. }
+                                ) && slot.extras_droppable;
+                                if kind_ok
+                                    && self.is_definitely_number_expr(slot.off)
+                                    && self.is_proven_object_buf(slot.buf)
+                                {
+                                    let lit = ptr::fat_slice(
+                                        slot.buf.clone(),
+                                        slot.off.clone(),
+                                        meta.clone(),
+                                    );
+                                    return NonByteSliceInline::Direct(sequenced_vec(prefix, lit));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(slot) = parse_slot_literal(tail) {
                 let kind_ok = matches!(
                     slot.kind,
@@ -1260,6 +1800,18 @@ impl<'a> JsCx<'a> {
                     return NonByteSliceInline::Direct(sequenced_vec(prefix, lit));
                 }
             }
+            if let Expr::Ident(name) = tail {
+                if self.unique_ssa_ident_value(name).is_some_and(|v| {
+                    self.is_proven_object_slice_val(v) && self.is_proven_numeric_off_slot_val(v)
+                }) {
+                    let lit = ptr::fat_slice(
+                        ptr::slot_buf(tail.clone()),
+                        ptr::slot_off(tail.clone()),
+                        meta.clone(),
+                    );
+                    return NonByteSliceInline::Direct(sequenced_vec(prefix, lit));
+                }
+            }
             return if unwrapped_nested {
                 NonByteSliceInline::Unwrapped(prefix, tail.clone())
             } else {
@@ -1268,6 +1820,11 @@ impl<'a> JsCx<'a> {
         }
         NonByteSliceInline::Fallback
     }
+}
+
+struct OwnedFieldRawViewInfo {
+    direct_root_ident: Option<String>,
+    key: FieldKey,
 }
 
 fn is_definitely_number_expr(expr: &Expr) -> bool {
@@ -1331,5 +1888,136 @@ pub(super) fn extract_window_slot(
             has_expected_w.then(|| (prefix.to_vec(), slot.buf.clone(), slot.off.clone()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+    use mires_jsast::jsast::{self, Expr};
+    use mires_jsast::ptr;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    };
+    use rcgjs_object::opts::Opts;
+
+    use super::super::super::JsCx;
+
+    #[test]
+    fn ptr_add_emits_monomorphic_slot_for_plain_and_slice_literals_and_guards_provenance() {
+        let u8_ty = TypeId(1);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: true,
+                fields: Vec::new(),
+            },
+        });
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: u8_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("offset_test"), None);
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        // Fat slice literal `{ $b: b, $o: 0, $l: 64 }.add(count)` -> monomorphic `{ $b: b, $o: count }`
+        let slice_lit = ptr::fat_slice(jsast::id("b"), jsast::num(0), jsast::num(64));
+        let added = cx.ptr_add(u8_ty, slice_lit, jsast::id("count"));
+        let added_js = jsast::expr_to_string(&added);
+        assert_eq!(added_js, "{ $b: b, $o: count }");
+
+        // Plain slot literal with non-zero numeric offset `{ $b: b, $o: 4 }.add(count)`
+        let plain_lit = ptr::slot(jsast::id("b"), jsast::num(4));
+        let plain_added = jsast::expr_to_string(&cx.ptr_add(u8_ty, plain_lit, jsast::id("count")));
+        assert_eq!(plain_added, "{ $b: b, $o: 4 + count }");
+
+        // String field key `$o: "x"` must NOT drop the zero guard (would turn `"x" + 0` into `"x0"`).
+        let field_lit = ptr::slot(jsast::id("obj"), jsast::string("x"));
+        let field_js = jsast::expr_to_string(&cx.ptr_add(u8_ty, field_lit, jsast::id("count")));
+        assert!(
+            field_js.contains("count === 0 ?"),
+            "string-keyed slot must retain zero guard: {field_js}"
+        );
+
+        // Provenance fields (`$s`, `$w`, `$pr`, `$es`) must keep the safe guarded path.
+        for (prop, val) in [
+            (ptr::SCALE, jsast::num(4)),
+            (ptr::WINDOW, jsast::num(8)),
+            (ptr::PtrProp::Provenance.as_str(), jsast::id("parent")),
+            (ptr::PtrProp::ElemSize.as_str(), jsast::num(4)),
+        ] {
+            let lit = jsast::object_of(vec![
+                (ptr::BUF, jsast::id("b")),
+                (ptr::OFF, jsast::num(0)),
+                (prop, val),
+            ]);
+            let js = jsast::expr_to_string(&cx.ptr_add(u8_ty, lit, jsast::id("count")));
+            assert!(
+                js.contains("count === 0 ?"),
+                "provenance property {prop} must retain safe guarded path: {js}"
+            );
+        }
+
+        // Impure buffer expression in `{ $b: get_buf(), $o: 0, $l: 64 }` is evaluated exactly once.
+        let impure_slice = ptr::fat_slice(
+            jsast::call(jsast::id("get_buf"), Vec::new()),
+            jsast::num(0),
+            jsast::num(64),
+        );
+        let impure_js = jsast::expr_to_string(&cx.ptr_add(u8_ty, impure_slice, jsast::id("count")));
+        assert_eq!(impure_js, "{ $b: get_buf(), $o: count }");
+        assert_eq!(impure_js.matches("get_buf").count(), 1);
+
+        // Arbitrary non-literal identifier pointer retains the zero guard.
+        let ident_js =
+            jsast::expr_to_string(&cx.ptr_add(u8_ty, Expr::Ident("p".to_owned()), jsast::id("c")));
+        assert!(ident_js.contains("c === 0 ?"), "{ident_js}");
     }
 }

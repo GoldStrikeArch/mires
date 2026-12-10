@@ -62,31 +62,51 @@ pub(crate) fn evaluate_groups_local(
     screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
     let groups = candidate.economic_groups();
-    let mut large: Vec<(usize, AbiPlan)> = Vec::new();
-    let mut small: Vec<(usize, AbiPlan, usize)> = Vec::new();
-    for (idx, group) in groups.iter().enumerate() {
-        let plan = candidate.subset(group);
-        let est_trials = estimated_trial_funcs_len(&plan);
-        if est_trials >= LARGE_GROUP_TRIAL_THRESHOLD {
-            large.push((idx, plan));
+    // Measure each group's trial size transiently and immediately drop its `AbiPlan` subset so we
+    // never retain hundreds of cloned `AbiPlan`s (and their `decisions`/`declined` maps) at once.
+    let est_trials: Vec<usize> = if groups.len() >= 16 && crate::par::num_threads() > 1 {
+        crate::par::map(&groups, |group| {
+            let plan = candidate.subset(group);
+            estimated_trial_funcs_len(&plan)
+        })
+    } else {
+        groups
+            .iter()
+            .map(|group| {
+                let plan = candidate.subset(group);
+                estimated_trial_funcs_len(&plan)
+            })
+            .collect()
+    };
+
+    let mut large: Vec<usize> = Vec::new();
+    let mut small: Vec<(usize, usize)> = Vec::new();
+    for (idx, &est) in est_trials.iter().enumerate() {
+        if est >= LARGE_GROUP_TRIAL_THRESHOLD {
+            large.push(idx);
         } else {
-            small.push((idx, plan, est_trials));
+            small.push((idx, est));
         }
     }
     small.sort_by(|a, b| {
-        b.2.cmp(&a.2)
+        b.1.cmp(&a.1)
             .then_with(|| groups[b.0].len().cmp(&groups[a.0].len()))
             .then_with(|| a.0.cmp(&b.0))
     });
 
     let mut verdicts: Vec<Option<GroupVerdict>> = (0..groups.len()).map(|_| None).collect();
     // Large groups invoke inner `par::map` inside `screen_local`; evaluate them sequentially at
-    // the outer level to avoid nested `N × N` thread oversubscription.
-    for (idx, plan) in large {
+    // the outer level to avoid nested `N × N` thread oversubscription, building and dropping each
+    // subset lazily one at a time.
+    for idx in large {
+        let plan = candidate.subset(&groups[idx]);
         verdicts[idx] = Some(eval_one_group(&plan, &screen));
     }
-    let small_results = crate::par::map(&small, |(idx, plan, _)| {
-        (*idx, eval_one_group(plan, &screen))
+    let small_results = crate::par::map(&small, |&(idx, _)| {
+        let plan = candidate.subset(&groups[idx]);
+        let verdict = eval_one_group(&plan, &screen);
+        drop(plan);
+        (idx, verdict)
     });
     for (idx, verdict) in small_results {
         verdicts[idx] = Some(verdict);

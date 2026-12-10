@@ -456,7 +456,7 @@ fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -714,7 +714,7 @@ fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -1048,7 +1048,7 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,

@@ -1557,7 +1557,7 @@ pub(crate) fn commit_universal_native_string_sites<S>(
             continue;
         };
         if !matches!(
-            link_item.jir.body().and_then(|body| body.semantic()),
+            link_item.jir.semantic(),
             Some(BodySemantic::Ordinary | BodySemantic::JsExport)
         ) {
             continue;

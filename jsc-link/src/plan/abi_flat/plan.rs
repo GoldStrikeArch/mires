@@ -1052,9 +1052,7 @@ impl AbiPlan {
             };
             let mut cloned_item = crate::plan::native_types::clone_link_item(item, clone);
             if let Some(&synth_id) = self.synthetic_items.get(clone) {
-                if let Some(body) = cloned_item.jir.body_mut() {
-                    *body.item_mut() = synth_id;
-                }
+                cloned_item.jir.set_body_item_id(synth_id);
             }
             table.insert(clone.clone(), cloned_item);
             let Some(func) = funcs.get(source).cloned() else {
@@ -1160,9 +1158,7 @@ impl AbiPlan {
             };
             let mut cloned_item = crate::plan::native_types::clone_link_item(item, clone);
             if let Some(&synth_id) = self.synthetic_items.get(clone) {
-                if let Some(body) = cloned_item.jir.body_mut() {
-                    *body.item_mut() = synth_id;
-                }
+                cloned_item.jir.set_body_item_id(synth_id);
             }
             clone_items.insert(clone.clone(), cloned_item);
             let Some(func) = source_funcs.get(source).cloned() else {
@@ -1336,7 +1332,7 @@ fn physical_evidence_for_item<'a>(
         return (CrossCrateEvidence::default(), Err(AbiReason::SummaryItem));
     };
     let mut evidence = CrossCrateEvidence {
-        body_decoded: item.jir.body().is_some(),
+        body_decoded: item.jir.has_body_or_header(),
         producer_crate: Some(item.crate_name.clone()),
         ..CrossCrateEvidence::default()
     };
@@ -1347,20 +1343,36 @@ fn physical_evidence_for_item<'a>(
         return (evidence, Err(AbiReason::SummaryMissing));
     };
     evidence.summary_available = true;
-    let Some(body) = item.jir.body() else {
+    let Some(body_ref) = item.jir.body_ref() else {
         return (evidence, Err(AbiReason::SummaryBodyUnavailable));
     };
     let Some(interns) = item.jir.interns() else {
         return (evidence, Err(AbiReason::SummaryInternsUnavailable));
     };
     let validation = if full_verify {
-        let semantic_hash = summary::semantic_hash(body, interns);
-        physical.validate(body, &interns.types, semantic_hash)
+        match body_ref {
+            crate::item::BodyRef::Decoded(body) => {
+                let semantic_hash = summary::semantic_hash(body, interns);
+                physical.validate(body, &interns.types, semantic_hash)
+            }
+            crate::item::BodyRef::EvictedFn(_) => match item.jir.decode_body_ephemeral() {
+                Ok(Some(body)) => {
+                    let semantic_hash = summary::semantic_hash(&body, interns);
+                    physical.validate(&body, &interns.types, semantic_hash)
+                }
+                _ => return (evidence, Err(AbiReason::SummaryBodyUnavailable)),
+            },
+        }
     } else {
         let Some(summary_hash) = index.semantic_hash() else {
             return (evidence, Err(AbiReason::SummaryMissing));
         };
-        physical.validate_header(body, summary_hash)
+        match body_ref {
+            crate::item::BodyRef::Decoded(body) => physical.validate_header(body, summary_hash),
+            crate::item::BodyRef::EvictedFn(header) => {
+                physical.validate_fn_header(header.item, summary_hash)
+            }
+        }
     };
     match validation {
         Ok(validated) => {
@@ -1577,8 +1589,7 @@ fn record_physical_summaries<F: Borrow<Func>>(
                     return true;
                 }
                 let item_intercepted_standard = matches!(
-                    item.and_then(|item| item.jir.body())
-                        .and_then(|body| body.semantic()),
+                    item.and_then(|item| item.jir.semantic()),
                     Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
                 );
                 flat_result_with_opaque(
@@ -2191,9 +2202,7 @@ fn evaluate_initial_candidate<'a, F: Borrow<Func>>(
     else {
         return InitialCandidate::Skip;
     };
-    let semantic = item
-        .and_then(|item| item.jir.body())
-        .and_then(|body| body.semantic());
+    let semantic = item.and_then(|item| item.jir.semantic());
     let item_intercepted_standard = matches!(
         semantic,
         Some(BodySemantic::Standard(op)) if cx.op_policy.is_intercepted_call_site(op)

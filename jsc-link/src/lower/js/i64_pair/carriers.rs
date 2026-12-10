@@ -624,13 +624,14 @@ fn is_known_u8_byte(cx: Option<&JsCx<'_>>, temp_aliases: &[(&str, &Expr)], e: &E
 fn pack_8_bytes_typed_with(
     cx: Option<&JsCx<'_>>,
     temp_aliases: &[(&str, &Expr)],
+    known_u8: bool,
     bytes: [Expr; 8],
 ) -> I64PairExpr {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
     let mask_u8 = |e: Expr| -> Expr {
         if let Some(c) = const_i32(&e) {
             jsast::num(f64::from(c & 255))
-        } else if is_known_u8_byte(cx, temp_aliases, &e) {
+        } else if known_u8 || is_known_u8_byte(cx, temp_aliases, &e) {
             e
         } else {
             jsast::binary(JsBinOp::BitAnd, e, jsast::num(255.0))
@@ -650,19 +651,43 @@ fn pack_8_bytes_typed_with(
     I64PairExpr::new(combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
 }
 
-fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
-    pack_8_bytes_typed_with(None, &[], bytes)
+fn order_8_bytes(bytes: [Expr; 8], big_endian: bool) -> [Expr; 8] {
+    if big_endian {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
+        [b7, b6, b5, b4, b3, b2, b1, b0]
+    } else {
+        bytes
+    }
+}
+
+/// Packs 8 byte expressions `[b0..b7]` (little- or big-endian) directly into signed `Int32`
+/// `(lo, hi)`, eliding `& 255` masks when `known_u8` proves every byte is already in `0..=255`.
+pub fn pack_8_bytes_with(bytes: [Expr; 8], known_u8: bool, big_endian: bool) -> (Expr, Expr) {
+    pack_8_bytes_typed_with(None, &[], known_u8, order_8_bytes(bytes, big_endian)).into_pair()
 }
 
 /// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper preserved for i64_pair unit tests"
+    )
+)]
 pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
-    pack_8_bytes_typed(bytes).into_pair()
+    pack_8_bytes_with(bytes, false, false)
 }
 
 /// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
 /// Peels `Expr::Seq(prefix, [b0..b7])` and bare `[b0..b7]` literals directly so inline window reads
 /// (`try_inline_read_array`) pack straight from the backing buffer with zero array allocation.
-pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
+pub fn bytes_expr_to_i64_pair_with(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    arr: Expr,
+    known_u8: bool,
+    big_endian: bool,
+) -> (Expr, Expr) {
     let can_peel_array = |elems: &[jsast::ArgOrElem]| -> bool {
         elems.len() == 8
             && elems.iter().all(|e| {
@@ -678,7 +703,8 @@ pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Exp
                 .collect::<Vec<_>>()
                 .try_into()
                 .expect("verified 8 elements");
-            pack_8_bytes_typed_with(Some(cx), &[], bytes).into_pair()
+            pack_8_bytes_typed_with(Some(cx), &[], known_u8, order_8_bytes(bytes, big_endian))
+                .into_pair()
         }
         Expr::Seq(mut items)
             if items.last().is_some_and(
@@ -703,7 +729,13 @@ pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Exp
                 .collect::<Vec<_>>()
                 .try_into()
                 .expect("verified 8 elements");
-            let pair = pack_8_bytes_typed_with(Some(cx), &temp_aliases, bytes).into_pair();
+            let pair = pack_8_bytes_typed_with(
+                Some(cx),
+                &temp_aliases,
+                known_u8,
+                order_8_bytes(bytes, big_endian),
+            )
+            .into_pair();
             for pre in items {
                 stmts.push(jsast::expr_stmt(pre));
             }
@@ -712,9 +744,7 @@ pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Exp
         other => {
             let arr = materialize(cx, stmts, other);
             let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
-            pack_8_bytes_typed_with(
-                Some(cx),
-                &[],
+            let bytes = order_8_bytes(
                 [
                     idx(0),
                     idx(1),
@@ -725,16 +755,40 @@ pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Exp
                     idx(6),
                     idx(7),
                 ],
-            )
-            .into_pair()
+                big_endian,
+            );
+            pack_8_bytes_typed_with(Some(cx), &[], known_u8, bytes).into_pair()
         }
     }
+}
+
+/// Converts a `[u8; 8]` array expression (little endian) into `(lo, hi)` with ZERO `BigInt`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper preserved for i64_pair unit tests"
+    )
+)]
+pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
+    bytes_expr_to_i64_pair_with(cx, stmts, arr, false, false)
+}
+
+/// Converts a `[u8; 8]` array expression (big endian) into `(lo, hi)` with ZERO `BigInt`.
+pub fn bytes_expr_to_i64_pair_be(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    arr: Expr,
+    known_u8: bool,
+) -> (Expr, Expr) {
+    bytes_expr_to_i64_pair_with(cx, stmts, arr, known_u8, true)
 }
 
 fn i64_pair_to_bytes_expr_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     pair: I64PairExpr,
+    big_endian: bool,
 ) -> Expr {
     let pair = pair.materialize(cx, stmts);
     let extract = |word: &Int32Expr, byte_idx: u32| {
@@ -753,25 +807,47 @@ fn i64_pair_to_bytes_expr_typed(
             jsast::binary(JsBinOp::BitAnd, shifted, jsast::num(255.0))
         }
     };
-    jsast::array(vec![
-        extract(&pair.lo, 0),
-        extract(&pair.lo, 1),
-        extract(&pair.lo, 2),
-        extract(&pair.lo, 3),
-        extract(&pair.hi, 0),
-        extract(&pair.hi, 1),
-        extract(&pair.hi, 2),
-        extract(&pair.hi, 3),
-    ])
+    if big_endian {
+        jsast::array(vec![
+            extract(&pair.hi, 3),
+            extract(&pair.hi, 2),
+            extract(&pair.hi, 1),
+            extract(&pair.hi, 0),
+            extract(&pair.lo, 3),
+            extract(&pair.lo, 2),
+            extract(&pair.lo, 1),
+            extract(&pair.lo, 0),
+        ])
+    } else {
+        jsast::array(vec![
+            extract(&pair.lo, 0),
+            extract(&pair.lo, 1),
+            extract(&pair.lo, 2),
+            extract(&pair.lo, 3),
+            extract(&pair.hi, 0),
+            extract(&pair.hi, 1),
+            extract(&pair.hi, 2),
+            extract(&pair.hi, 3),
+        ])
+    }
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into a `[u8; 8]` array literal with ZERO `BigInt`.
+/// Converts a 64-bit `(lo, hi)` pair into a little-endian `[u8; 8]` array literal with ZERO `BigInt`.
 pub fn i64_pair_to_bytes_expr(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     pair: (Expr, Expr),
 ) -> Expr {
-    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair))
+    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair), false)
+}
+
+/// Converts a 64-bit `(lo, hi)` pair into a big-endian `[u8; 8]` array literal with ZERO `BigInt`.
+pub fn i64_pair_to_bytes_expr_be(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pair: (Expr, Expr),
+) -> Expr {
+    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair), true)
 }
 
 fn f64_to_bits_pair_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> I64PairExpr {

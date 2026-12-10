@@ -803,7 +803,7 @@ fn run_both_ex(
     let mut lowered = lower_item(&LowerInput {
         name: &js_name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins,
         interns,
         table: &interns.types,

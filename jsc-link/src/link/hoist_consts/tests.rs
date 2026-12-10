@@ -4650,3 +4650,816 @@ fn fold_readonly_bigint_tables_invalidates_loops_branches_try_catch_and_arrow_es
         "dead alias `L = $tbl_ok` should strip while live-out `L = $tbl_ok[0]` is preserved:\n{cfg_js}"
     );
 }
+
+#[test]
+fn hoists_const_bstr_bytes_data_slot_out_of_loop() {
+    let mk_slot = |lit: &str| {
+        mires_jsast::ptr::slot(
+            mires_jsast::ptr::slot_buf(jsast::rt_call(
+                "bstr_bytes_const",
+                vec![jsast::string(lit)],
+            )),
+            jsast::num(0.0),
+        )
+    };
+    let mk_const_bytes = |lit: &str| jsast::rt_call("bstr_bytes_const", vec![jsast::string(lit)]);
+
+    // 1. In-loop `{ $b: __rt.bstr_bytes_const(" ").$b, $o: 0 }` hoists to module `const $hc_*`.
+    // 2. Repeated `__rt.bstr_bytes_const("sep")` (`count >= 2`) hoists to module `const $hc_*`.
+    // 3. Single non-loop `__rt.bstr_bytes_const("once")` and single non-loop slot stay inline.
+    let loop_fn = jsast::function(
+        "scan",
+        vec!["c".to_owned()],
+        vec![
+            Stmt::While(
+                jsast::id("c"),
+                vec![Stmt::ExprStmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![mk_slot(" ")],
+                ))],
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![mk_const_bytes("sep")])),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![mk_const_bytes("sep")])),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![mk_const_bytes("once")])),
+            Stmt::Return(Some(mk_slot("cold"))),
+        ],
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let (table, lowered, defined, live, added) = test_run(opts, vec![("scan", loop_fn)]);
+    assert!(added);
+
+    let slot_hc = table
+        .values()
+        .find(|item| {
+            item.js
+                .contains("{ $b: __rt.bstr_bytes_const(\" \").$b, $o: 0 }")
+        })
+        .expect("expected hoisted bstr_const_slot const");
+    assert_eq!(slot_hc.kind, ItemKind::Const);
+    assert!(defined.contains(&slot_hc.name) && live.contains(&slot_hc.name));
+
+    let bytes_hc = table
+        .values()
+        .find(|item| item.js.contains("= __rt.bstr_bytes_const(\"sep\");"))
+        .expect("expected hoisted bstr_bytes_const const");
+    assert_eq!(bytes_hc.kind, ItemKind::Const);
+    assert!(defined.contains(&bytes_hc.name) && live.contains(&bytes_hc.name));
+    assert_eq!(
+        table.len(),
+        2,
+        "only loop slot and repeated bstr_bytes_const should hoist:\n{:?}",
+        table.values().map(|i| &i.js).collect::<Vec<_>>()
+    );
+
+    let scan_item = lowered[0].1.as_ref().expect("scan item");
+    assert!(scan_item.refs.contains(&slot_hc.name));
+    assert!(scan_item.refs.contains(&bytes_hc.name));
+    let scan_js = jsast::stmt_to_string(&scan_item.decl);
+    assert!(
+        scan_js.contains(&format!("sink({})", slot_hc.name.as_str())),
+        "loop body must reference hoisted slot const:\n{scan_js}"
+    );
+    assert!(
+        !scan_js.contains("bstr_bytes_const(\" \")"),
+        "loop slot literal must be replaced:\n{scan_js}"
+    );
+    assert!(
+        scan_js.matches(bytes_hc.name.as_str()).count() == 2
+            && !scan_js.contains("bstr_bytes_const(\"sep\")"),
+        "repeated bstr_bytes_const must be replaced:\n{scan_js}"
+    );
+    assert!(
+        scan_js.contains("__rt.bstr_bytes_const(\"once\")")
+            && scan_js.contains("__rt.bstr_bytes_const(\"cold\")"),
+        "single non-loop occurrences must remain inline:\n{scan_js}"
+    );
+
+    // Verify `slice_len(str_to_bytes("abc"))` still folds to `3` after emitting `bstr_bytes_const`.
+    let mut interns = Interns::new();
+    let unit = TypeId(1);
+    interns.intern_type(crate::jir::types::TypeDescriptor {
+        id: unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: crate::jir::types::LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: crate::jir::types::JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: unit,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 1,
+        },
+        instantiation: 1,
+    };
+    let sig = crate::jir::semantic::Signature {
+        abi: crate::jir::semantic::AbiSignature {
+            parameters: 0,
+            spread: None,
+            caller_location: false,
+            inline: crate::jir::semantic::InlineHint::None,
+        },
+        arguments: Vec::new(),
+        result: unit,
+    };
+    let func = mires_jir_ssa::repr::FuncBuilder::new(item, sig).finish();
+    let plan = crate::lower::plan::Plan::default();
+    let default_opts = Opts::default();
+    let summary = crate::jir::summary::ItemSummary::synthetic_available(
+        JsName::new("len_fold".to_owned()),
+        None,
+    );
+    let cx = crate::lower::js::JsCx::new(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &default_opts,
+        &summary,
+        None,
+    );
+    let bytes_expr = cx.str_to_bytes(jsast::string("abc"));
+    assert_eq!(
+        jsast::expr_to_string(&bytes_expr),
+        "__rt.bstr_bytes_const(\"abc\")"
+    );
+    assert_eq!(jsast::expr_to_string(&cx.slice_len(bytes_expr)), "3");
+}
+
+#[test]
+fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
+    use super::{
+        item_may_be_rewritten_by_hoist_consts, prescan_item_for_hoist_consts, run_sparse,
+        HoistPreScan, HoistSkippedSummary, SparseLoweredRow,
+    };
+
+    let mk_fn_link = |name: &str, refs: BTreeSet<JsName>| LinkItem {
+        name: JsName::new(name.to_owned()),
+        kind: ItemKind::Fn,
+        js: String::new(),
+        refs,
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: name.to_owned(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: item_map(Vec::new()),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: Default::default(),
+    };
+    let mk_const_link = |name: &str, kind: ItemKind, refs: BTreeSet<JsName>| LinkItem {
+        name: JsName::new(name.to_owned()),
+        kind,
+        js: String::new(),
+        refs,
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: name.to_owned(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: item_map(Vec::new()),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: Default::default(),
+    };
+    let mk_row = |name: &str, decl: Stmt| -> LoweredRow {
+        let js_name = JsName::new(name.to_owned());
+        let refs = super::super::lane::refs_of(&decl, &js_name);
+        (
+            js_name,
+            Ok(LoweredItem {
+                decl,
+                refs,
+                zombies: Vec::new(),
+                loc: None,
+                names: Vec::new(),
+                dts: None,
+                js_alloc_origins: Vec::new(),
+                bigints: BTreeSet::new(),
+                hoisted_consts: BTreeMap::new(),
+            }),
+            OptStats::default(),
+            None,
+        )
+    };
+    let unreachable_throw = || {
+        Stmt::Throw(jsast::rt_call(
+            "abort_error",
+            vec![jsast::new(
+                jsast::id("Error"),
+                vec![Expr::Str(
+                    "rustc_codegen_js: entered unreachable code".to_owned(),
+                )],
+            )],
+        ))
+    };
+    let bstr_const = |s: &str| jsast::rt_call("bstr_bytes_const", vec![jsast::string(s)]);
+    let bstr_slot = |s: &str| {
+        Expr::Object(vec![
+            (
+                mires_jsast::ptr::BUF.to_owned(),
+                Expr::Member(Box::new(bstr_const(s)), mires_jsast::ptr::BUF.to_owned()),
+            ),
+            (mires_jsast::ptr::OFF.to_owned(), Expr::Num(0.0)),
+        ])
+    };
+    let unpack_lo = |src: Expr| {
+        Expr::Binary(
+            BinOp::BitOr,
+            Box::new(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![Expr::Num(32.0), src],
+                )],
+            )),
+            Box::new(Expr::Num(0.0)),
+        )
+    };
+
+    for (ecma_target, fat_str) in [
+        (EcmaTarget::Latest, false),
+        (EcmaTarget::Es2018, false),
+        (EcmaTarget::Latest, true),
+    ] {
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ecma_target,
+            ..crate::opts::LinkOpts::default()
+        });
+
+        let clone_helper_name = format!("{}demo", crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX);
+
+        // Build a rich mixed batch exercising hoist-free items AND every sub-pass of
+        // `hoist_consts::run` (shared consts, loops, BigInt prop split + excluded field in
+        // skipped fn, internal enum tags + leaked tag in skipped fn, static int array upgrade +
+        // shadowed param in skipped fn, bstr_bytes_const/bstr_const_slot, Locations, unreachable
+        // throw outlining, ES2018 BigInt literal, and large-enum clone helper).
+        let items: Vec<(String, ItemKind, Stmt)> = vec![
+            // 1. Duplicate pure consts.
+            (
+                "$cr$h_a".to_owned(),
+                ItemKind::Const,
+                jsast::const_(
+                    "$cr$h_a",
+                    jsast::array(vec![Expr::Num(1.0), Expr::Num(2.0), Expr::Num(3.0)]),
+                ),
+            ),
+            (
+                "$cr$h_b".to_owned(),
+                ItemKind::Const,
+                jsast::const_(
+                    "$cr$h_b",
+                    jsast::array(vec![Expr::Num(1.0), Expr::Num(2.0), Expr::Num(3.0)]),
+                ),
+            ),
+            // 2. Read-only static int arrays: one clean (upgrades), one shadowed by a skipped fn.
+            (
+                "clean_arr".to_owned(),
+                ItemKind::Static,
+                Stmt::Let(
+                    "clean_arr".to_owned(),
+                    Some(jsast::array(vec![
+                        Expr::Num(5.0),
+                        Expr::Num(6.0),
+                        Expr::Num(7.0),
+                        Expr::Num(8.0),
+                    ])),
+                ),
+            ),
+            (
+                "shadowed_arr".to_owned(),
+                ItemKind::Static,
+                Stmt::Let(
+                    "shadowed_arr".to_owned(),
+                    Some(jsast::array(vec![
+                        Expr::Num(9.0),
+                        Expr::Num(10.0),
+                        Expr::Num(11.0),
+                        Expr::Num(12.0),
+                    ])),
+                ),
+            ),
+            // 3. Hoist-free functions (must be classified as `Skip` and dropped before `run_sparse`).
+            (
+                "pure_arith".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "pure_arith",
+                    vec!["a".to_owned(), "b".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Ident("a".to_owned())),
+                        Box::new(Expr::Ident("b".to_owned())),
+                    )))],
+                ),
+            ),
+            (
+                "pure_tuple_slice_copy".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "pure_tuple_slice_copy",
+                    vec!["x".to_owned(), "s".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Object(vec![
+                        (
+                            "_0".to_owned(),
+                            Expr::Member(Box::new(Expr::Ident("x".to_owned())), "_0".to_owned()),
+                        ),
+                        (
+                            mires_jsast::ptr::BUF.to_owned(),
+                            Expr::Member(
+                                Box::new(Expr::Ident("s".to_owned())),
+                                mires_jsast::ptr::BUF.to_owned(),
+                            ),
+                        ),
+                        (
+                            mires_jsast::ptr::OFF.to_owned(),
+                            Expr::Member(
+                                Box::new(Expr::Ident("s".to_owned())),
+                                mires_jsast::ptr::OFF.to_owned(),
+                            ),
+                        ),
+                        (
+                            mires_jsast::ptr::LEN.to_owned(),
+                            Expr::Member(
+                                Box::new(Expr::Ident("s".to_owned())),
+                                mires_jsast::ptr::LEN.to_owned(),
+                            ),
+                        ),
+                    ])))],
+                ),
+            ),
+            (
+                "pure_clone_caller".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "pure_clone_caller",
+                    vec!["v".to_owned()],
+                    vec![Stmt::Return(Some(jsast::call(
+                        jsast::id(&clone_helper_name),
+                        vec![Expr::Ident("v".to_owned())],
+                    )))],
+                ),
+            ),
+            (
+                "pure_int_tag_switch".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "pure_int_tag_switch",
+                    vec!["v".to_owned()],
+                    vec![Stmt::Switch(
+                        Expr::Member(Box::new(Expr::Ident("v".to_owned())), "TAG".to_owned()),
+                        vec![
+                            SwitchCase::single(
+                                Expr::Num(0.0),
+                                vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                            ),
+                            SwitchCase::single(
+                                Expr::Num(1.0),
+                                vec![Stmt::Return(Some(Expr::Num(2.0)))],
+                            ),
+                        ],
+                    )],
+                ),
+            ),
+            // Skipped fn that leaks `"LeakedTag"` (must prevent tag encoding of `"LeakedTag"`).
+            (
+                "skipped_tag_leaker".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "skipped_tag_leaker",
+                    Vec::new(),
+                    vec![Stmt::Return(Some(Expr::Str("LeakedTag".to_owned())))],
+                ),
+            ),
+            // Skipped fn that reads `obj.leaked_bi_prop` plainly (must prevent BigInt split of it).
+            (
+                "skipped_prop_reader".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "skipped_prop_reader",
+                    vec!["obj".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Member(
+                        Box::new(Expr::Ident("obj".to_owned())),
+                        "leaked_bi_prop".to_owned(),
+                    )))],
+                ),
+            ),
+            // Skipped fn whose param shadows `shadowed_arr` (must prevent TypedArray upgrade).
+            (
+                "skipped_arr_shadower".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "skipped_arr_shadower",
+                    vec!["shadowed_arr".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Ident("shadowed_arr".to_owned())))],
+                ),
+            ),
+            // 4. Retained hoist-candidate functions.
+            (
+                "const_and_arr_user".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "const_and_arr_user",
+                    vec!["i".to_owned()],
+                    vec![Stmt::Return(Some(Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Index(
+                            Box::new(Expr::Ident("$cr$h_b".to_owned())),
+                            Box::new(Expr::Ident("i".to_owned())),
+                        )),
+                        Box::new(Expr::Binary(
+                            BinOp::Add,
+                            Box::new(Expr::Index(
+                                Box::new(Expr::Ident("clean_arr".to_owned())),
+                                Box::new(Expr::Ident("i".to_owned())),
+                            )),
+                            Box::new(Expr::Index(
+                                Box::new(Expr::Ident("shadowed_arr".to_owned())),
+                                Box::new(Expr::Ident("i".to_owned())),
+                            )),
+                        )),
+                    )))],
+                ),
+            ),
+            (
+                "local_table_fn".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "local_table_fn",
+                    vec!["i".to_owned()],
+                    vec![
+                        Stmt::Let(
+                            "tbl".to_owned(),
+                            Some(jsast::array(vec![
+                                Expr::Num(10.0),
+                                Expr::Num(20.0),
+                                Expr::Num(30.0),
+                                Expr::Num(40.0),
+                            ])),
+                        ),
+                        Stmt::Return(Some(Expr::Index(
+                            Box::new(Expr::Ident("tbl".to_owned())),
+                            Box::new(Expr::Ident("i".to_owned())),
+                        ))),
+                    ],
+                ),
+            ),
+            (
+                "shared_const_a".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "shared_const_a",
+                    vec!["c".to_owned()],
+                    vec![
+                        Stmt::If(Expr::Ident("c".to_owned()), vec![unreachable_throw()], None),
+                        Stmt::ExprStmt(jsast::call(
+                            jsast::id("pure_arith"),
+                            vec![
+                                bstr_const("sep"),
+                                Expr::Object(vec![
+                                    ("filename".to_owned(), Expr::Str("src/common.rs".to_owned())),
+                                    ("line".to_owned(), Expr::Num(10.0)),
+                                    ("col".to_owned(), Expr::Num(1.0)),
+                                ]),
+                            ],
+                        )),
+                    ],
+                ),
+            ),
+            (
+                "shared_const_b".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "shared_const_b",
+                    vec!["c".to_owned()],
+                    vec![
+                        Stmt::If(Expr::Ident("c".to_owned()), vec![unreachable_throw()], None),
+                        Stmt::LoopForever(vec![Stmt::Return(Some(jsast::call(
+                            jsast::id("pure_arith"),
+                            vec![
+                                bstr_const("sep"),
+                                bstr_slot(" "),
+                                Expr::Object(vec![
+                                    ("filename".to_owned(), Expr::Str("src/common.rs".to_owned())),
+                                    ("line".to_owned(), Expr::Num(20.0)),
+                                    ("col".to_owned(), Expr::Num(2.0)),
+                                ]),
+                            ],
+                        )))]),
+                    ],
+                ),
+            ),
+            (
+                "bigint_prop_fn".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "bigint_prop_fn",
+                    vec!["s".to_owned()],
+                    vec![
+                        Stmt::Let(
+                            "o".to_owned(),
+                            Some(Expr::Object(vec![
+                                ("clean_bi".to_owned(), Expr::BigInt("11".to_owned())),
+                                ("leaked_bi_prop".to_owned(), Expr::BigInt("22".to_owned())),
+                            ])),
+                        ),
+                        Stmt::Return(Some(Expr::Binary(
+                            BinOp::Add,
+                            Box::new(unpack_lo(Expr::Member(
+                                Box::new(Expr::Ident("o".to_owned())),
+                                "clean_bi".to_owned(),
+                            ))),
+                            Box::new(unpack_lo(Expr::Member(
+                                Box::new(Expr::Ident("s".to_owned())),
+                                "leaked_bi_prop".to_owned(),
+                            ))),
+                        ))),
+                    ],
+                ),
+            ),
+            (
+                "bigint_lit_only".to_owned(),
+                ItemKind::Fn,
+                jsast::function(
+                    "bigint_lit_only",
+                    Vec::new(),
+                    vec![Stmt::Return(Some(Expr::BigInt(
+                        "12345678901234567890".to_owned(),
+                    )))],
+                ),
+            ),
+            (
+                clone_helper_name.clone(),
+                ItemKind::Fn,
+                jsast::function(
+                    &clone_helper_name,
+                    vec!["v".to_owned()],
+                    vec![Stmt::Switch(
+                        Expr::Member(Box::new(Expr::Ident("v".to_owned())), "TAG".to_owned()),
+                        vec![
+                            SwitchCase::single(
+                                Expr::Str("EncodedTag".to_owned()),
+                                vec![Stmt::Return(Some(Expr::Object(vec![(
+                                    "TAG".to_owned(),
+                                    Expr::Str("EncodedTag".to_owned()),
+                                )])))],
+                            ),
+                            SwitchCase::single(
+                                Expr::Str("LeakedTag".to_owned()),
+                                vec![Stmt::Return(Some(Expr::Object(vec![(
+                                    "TAG".to_owned(),
+                                    Expr::Str("LeakedTag".to_owned()),
+                                )])))],
+                            ),
+                        ],
+                    )],
+                ),
+            ),
+        ];
+
+        // Build identical initial `(table, defined, live, lowered)` for both full and sparse runs.
+        let mut full_table = BTreeMap::new();
+        let mut full_defined = BTreeSet::new();
+        let mut full_live = BTreeSet::new();
+        let mut full_lowered = Vec::new();
+        for (name, kind, decl) in &items {
+            let row = mk_row(name, decl.clone());
+            let refs = row.1.as_ref().unwrap().refs.clone();
+            let js_name = JsName::new(name.clone());
+            full_defined.insert(js_name.clone());
+            full_live.insert(js_name.clone());
+            let link_item = if *kind == ItemKind::Fn {
+                mk_fn_link(name, refs)
+            } else {
+                mk_const_link(name, *kind, refs)
+            };
+            full_table.insert(js_name, link_item);
+            full_lowered.push(row);
+        }
+
+        let mut sparse_table = full_table.clone();
+        let mut sparse_defined = full_defined.clone();
+        let mut sparse_live = full_live.clone();
+        let mut skipped_summary = HoistSkippedSummary::default();
+        let mut sparse_rows: Vec<SparseLoweredRow> = Vec::with_capacity(items.len());
+        // Snapshot the pre-dropped JS text and refs of every skipped item, just as Wave 3 streams
+        // hoist-free items to JS strings and drops their `jsast::Stmt` trees before Stage 6.
+        let mut streamed_snapshots: BTreeMap<JsName, (String, BTreeSet<JsName>)> = BTreeMap::new();
+
+        for (name, _, decl) in &items {
+            let row = mk_row(name, decl.clone());
+            let item = row.1.as_ref().unwrap();
+            let may_rewrite = item_may_be_rewritten_by_hoist_consts(
+                &row.0,
+                &item.decl,
+                &item.refs,
+                !item.hoisted_consts.is_empty(),
+                &sparse_table,
+                &opts,
+                fat_str,
+            );
+            match prescan_item_for_hoist_consts(
+                &row.0,
+                &item.decl,
+                &item.refs,
+                !item.hoisted_consts.is_empty(),
+                &sparse_table,
+                &opts,
+                fat_str,
+            ) {
+                HoistPreScan::Retain => {
+                    assert!(may_rewrite);
+                    sparse_rows.push(SparseLoweredRow::Retained(Box::new(row)));
+                }
+                HoistPreScan::Skip(facts) => {
+                    assert!(!may_rewrite);
+                    let is_live = sparse_live.contains(&row.0);
+                    let mut worker_summary = HoistSkippedSummary::default();
+                    worker_summary.absorb(facts, is_live);
+                    skipped_summary.merge(worker_summary);
+                    let rendered = jsast::stmt_to_string(&item.decl);
+                    let refs = item.refs.clone();
+                    let has_dts = item.dts.is_some();
+                    let (js_name, lowered_res, _, _) = row;
+                    // Drop `lowered_res` (`LoweredItem` + `jsast::Stmt`) immediately!
+                    drop(lowered_res);
+                    streamed_snapshots.insert(js_name.clone(), (rendered, refs));
+                    sparse_rows.push(SparseLoweredRow::Streamed {
+                        name: js_name,
+                        has_dts,
+                    });
+                }
+            }
+        }
+
+        // Verify the expected hoist-free items were actually dropped before `run_sparse`.
+        for expected_skipped in [
+            "pure_arith",
+            "pure_tuple_slice_copy",
+            "pure_clone_caller",
+            "pure_int_tag_switch",
+            "skipped_tag_leaker",
+            "skipped_prop_reader",
+            "skipped_arr_shadower",
+        ] {
+            assert!(
+                streamed_snapshots.contains_key(expected_skipped),
+                "expected `{expected_skipped}` to be proven hoist-free and dropped"
+            );
+        }
+        // Under ES2018, `bigint_lit_only` must be retained for Stage 6 BigInt hoisting; under
+        // Latest, it has no hoistable construct and is safely skipped.
+        assert_eq!(
+            streamed_snapshots.contains_key("bigint_lit_only"),
+            ecma_target == EcmaTarget::Latest
+        );
+
+        let full_added = run(
+            &mut full_table,
+            &mut full_lowered,
+            &mut full_defined,
+            &mut full_live,
+            &opts,
+            fat_str,
+        );
+        let sparse_added = run_sparse(
+            &mut sparse_table,
+            &mut sparse_rows,
+            &skipped_summary,
+            &mut sparse_defined,
+            &mut sparse_live,
+            &opts,
+            fat_str,
+        );
+
+        // 1. Exact same return flag, `defined`, `live`, and synthesized `table` items.
+        assert_eq!(sparse_added, full_added);
+        assert_eq!(sparse_defined, full_defined);
+        assert_eq!(sparse_live, full_live);
+        assert_eq!(
+            sparse_table.keys().collect::<Vec<_>>(),
+            full_table.keys().collect::<Vec<_>>()
+        );
+        for (name, full_item) in &full_table {
+            let sparse_item = &sparse_table[name];
+            assert_eq!(sparse_item.kind, full_item.kind, "kind mismatch for {name}");
+            assert_eq!(sparse_item.js, full_item.js, "js mismatch for {name}");
+            assert_eq!(sparse_item.refs, full_item.refs, "refs mismatch for {name}");
+        }
+
+        // 2. Exact bit-for-bit rendered AST and `refs` for every item (both retained and dropped).
+        assert_eq!(sparse_rows.len(), full_lowered.len());
+        for (full_row, sparse_row) in full_lowered.iter().zip(sparse_rows.iter()) {
+            let full_item = full_row.1.as_ref().unwrap();
+            let full_js = jsast::stmt_to_string(&full_item.decl);
+            match sparse_row {
+                SparseLoweredRow::Retained(row) => {
+                    assert_eq!(row.0, full_row.0);
+                    let sparse_item = row.1.as_ref().unwrap();
+                    assert_eq!(
+                        jsast::stmt_to_string(&sparse_item.decl),
+                        full_js,
+                        "retained AST mismatch for {}",
+                        row.0
+                    );
+                    assert_eq!(
+                        sparse_item.refs, full_item.refs,
+                        "retained refs mismatch for {}",
+                        row.0
+                    );
+                }
+                SparseLoweredRow::Streamed { name, .. } => {
+                    assert_eq!(*name, full_row.0);
+                    let (streamed_js, streamed_refs) = &streamed_snapshots[name];
+                    assert_eq!(
+                        *streamed_js, full_js,
+                        "streamed item `{name}` was unexpectedly mutated by full hoist_consts::run"
+                    );
+                    assert_eq!(
+                        *streamed_refs, full_item.refs,
+                        "streamed item `{name}` refs unexpectedly changed under full hoist_consts::run"
+                    );
+                }
+                SparseLoweredRow::Declined => unreachable!("fixture has no declined items"),
+            }
+        }
+
+        // 3. Sanity-check that the skipped items' side-facts actually took effect!
+        let clone_full_js = jsast::stmt_to_string(
+            &full_lowered
+                .iter()
+                .find(|r| r.0.as_str() == clone_helper_name)
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .decl,
+        );
+        assert!(
+            clone_full_js.contains("case 0:") && clone_full_js.contains("case \"LeakedTag\":"),
+            "skipped_tag_leaker must exclude LeakedTag while EncodedTag encodes to 0:\n{clone_full_js}"
+        );
+        let bi_full_js = jsast::stmt_to_string(
+            &full_lowered
+                .iter()
+                .find(|r| r.0.as_str() == "bigint_prop_fn")
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .decl,
+        );
+        assert!(
+            bi_full_js.contains("clean_bi$lo") && bi_full_js.contains("leaked_bi_prop:"),
+            "skipped_prop_reader must exclude leaked_bi_prop while clean_bi splits:\n{bi_full_js}"
+        );
+        let clean_arr_js = jsast::stmt_to_string(
+            &full_lowered
+                .iter()
+                .find(|r| r.0.as_str() == "clean_arr")
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .decl,
+        );
+        let shadowed_arr_js = jsast::stmt_to_string(
+            &full_lowered
+                .iter()
+                .find(|r| r.0.as_str() == "shadowed_arr")
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .decl,
+        );
+        assert!(
+            clean_arr_js.contains("new Uint8Array("),
+            "clean_arr upgrades to TypedArray: {clean_arr_js}"
+        );
+        assert!(
+            !shadowed_arr_js.contains("Uint8Array"),
+            "skipped_arr_shadower must block TypedArray upgrade on shadowed_arr: {shadowed_arr_js}"
+        );
+    }
+}

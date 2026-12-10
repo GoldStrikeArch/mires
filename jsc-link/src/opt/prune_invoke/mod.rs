@@ -105,7 +105,7 @@ pub(crate) fn program_has_unwinding_panic<F: Borrow<Func> + Sync>(
 ) -> bool {
     table.iter().any(|(name, item)| {
         item.kind == ItemKind::Fn
-            && item.jir.body().and_then(|body| body.semantic()) == Some(BodySemantic::PanicImpl)
+            && item.jir.semantic() == Some(BodySemantic::PanicImpl)
             && panic_impl_reaches_js_panic_error(table, funcs, name.as_str())
     })
 }
@@ -763,9 +763,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             ) {
                 has_custom_allocator = true;
             }
-            if item.kind == ItemKind::Fn
-                && item.jir.body().and_then(|body| body.semantic()) == Some(BodySemantic::PanicImpl)
-            {
+            if item.kind == ItemKind::Fn && item.jir.semantic() == Some(BodySemantic::PanicImpl) {
                 panic_impls.push(name.as_str());
             }
         }

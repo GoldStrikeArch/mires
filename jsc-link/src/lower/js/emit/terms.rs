@@ -719,7 +719,6 @@ impl<'a> JsCx<'a> {
     /// unsigned integer in the table, or the scrutinee's own type is used instead.
     fn usize_ty(&self) -> TypeId {
         self.table
-            .descriptors()
             .iter()
             .find(|d| {
                 matches!(

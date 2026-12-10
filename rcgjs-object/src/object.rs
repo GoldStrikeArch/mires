@@ -30,10 +30,11 @@
 //! data layout, and the emit-affecting options, so that a mismatch is a diagnostic naming the
 //! rebuild that fixes it instead of a miscompilation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,7 @@ use crate::ident::JsName;
 use crate::jir::codec::{self, Codec, CodecError};
 use crate::jir::decline::Decline;
 use crate::jir::hash::{Hash128, HashAlgorithm};
-use crate::jir::interns::Interns;
+use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::OriginTable;
 use crate::jir::semantic::Body;
 use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayload};
@@ -661,15 +662,16 @@ impl Writer {
 /// sharing an `Arc<Object>` across items can never retain hollowed buffers.
 pub struct Object {
     pub header: Header,
-    interns_section: Vec<u8>,
+    interns_section: RwLock<Vec<u8>>,
     interns_cache: OnceLock<Result<Interns, ObjectError>>,
+    workspace_source_cache: OnceLock<(String, bool)>,
     /// The S3 blob table.
     pub blobs: Vec<BlobEntry>,
     /// The section table, for size reports.
     pub sections: Vec<SectionEntry>,
-    bodies: Vec<u8>,
-    origins: Vec<u8>,
-    sources: Vec<u8>,
+    bodies: RwLock<Vec<u8>>,
+    origins: RwLock<Vec<u8>>,
+    sources: RwLock<Vec<u8>>,
 }
 
 impl Clone for Object {
@@ -680,13 +682,29 @@ impl Clone for Object {
         };
         Self {
             header: self.header.clone(),
-            interns_section: self.interns_section.clone(),
+            interns_section: RwLock::new(
+                self.interns_section
+                    .read()
+                    .expect("interns_section RwLock poisoned")
+                    .clone(),
+            ),
             interns_cache,
+            workspace_source_cache: OnceLock::new(),
             blobs: self.blobs.clone(),
             sections: self.sections.clone(),
-            bodies: self.bodies.clone(),
-            origins: self.origins.clone(),
-            sources: self.sources.clone(),
+            bodies: RwLock::new(self.bodies.read().expect("bodies RwLock poisoned").clone()),
+            origins: RwLock::new(
+                self.origins
+                    .read()
+                    .expect("origins RwLock poisoned")
+                    .clone(),
+            ),
+            sources: RwLock::new(
+                self.sources
+                    .read()
+                    .expect("sources RwLock poisoned")
+                    .clone(),
+            ),
         }
     }
 }
@@ -696,12 +714,28 @@ impl fmt::Debug for Object {
         f.debug_struct("Object")
             .field("header", &self.header)
             .field("interns_decoded", &self.interns_cache.get().is_some())
-            .field("interns_section_len", &self.interns_section.len())
+            .field(
+                "interns_section_len",
+                &self
+                    .interns_section
+                    .read()
+                    .expect("interns_section RwLock poisoned")
+                    .len(),
+            )
             .field("blobs", &self.blobs)
             .field("sections", &self.sections)
-            .field("bodies_len", &self.bodies.len())
-            .field("origins_len", &self.origins.len())
-            .field("sources_len", &self.sources.len())
+            .field(
+                "bodies_len",
+                &self.bodies.read().expect("bodies RwLock poisoned").len(),
+            )
+            .field(
+                "origins_len",
+                &self.origins.read().expect("origins RwLock poisoned").len(),
+            )
+            .field(
+                "sources_len",
+                &self.sources.read().expect("sources RwLock poisoned").len(),
+            )
             .finish()
     }
 }
@@ -820,17 +854,38 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
     Ok(Some(RawObject {
         object: Object {
             header,
-            interns_section,
+            interns_section: RwLock::new(interns_section),
             interns_cache: OnceLock::new(),
+            workspace_source_cache: OnceLock::new(),
             blobs,
             sections,
-            bodies: s3.to_vec(),
-            origins: section(SectionId::Origins)?.to_vec(),
-            sources: section(SectionId::Sources)?.to_vec(),
+            bodies: RwLock::new(s3.to_vec()),
+            origins: RwLock::new(section(SectionId::Origins)?.to_vec()),
+            sources: RwLock::new(section(SectionId::Sources)?.to_vec()),
         },
         summaries,
         item_meta: section(SectionId::ItemMeta)?.to_vec(),
     }))
+}
+
+fn release_section_buf(lock: &RwLock<Vec<u8>>) {
+    let taken = {
+        let mut guard = lock.write().expect("Object section RwLock poisoned");
+        std::mem::take(&mut *guard)
+    };
+    drop(taken);
+}
+
+fn source_matches_workspace(workspace_root: &str, file: &str) -> bool {
+    if crate::opts::is_source_within(Path::new(workspace_root), Path::new(file)) {
+        return true;
+    }
+    if workspace_root.contains('\\') || file.contains('\\') {
+        let norm_root = workspace_root.replace('\\', "/");
+        let norm_file = file.replace('\\', "/");
+        return crate::opts::is_source_within(Path::new(&norm_root), Path::new(&norm_file));
+    }
+    false
 }
 
 impl Object {
@@ -838,24 +893,98 @@ impl Object {
     pub fn interns(&self) -> Result<&Interns, ObjectError> {
         self.interns_cache
             .get_or_init(|| {
-                let packed: Packed = codec::decode(&self.interns_section, "interns section")?;
-                let interns_plain = self
-                    .header
-                    .codec
-                    .decompress(&packed.data, packed.ulen as usize)?;
+                let interns_plain = {
+                    let section = self
+                        .interns_section
+                        .read()
+                        .expect("interns_section RwLock poisoned");
+                    let packed: Packed = codec::decode(&section, "interns section")?;
+                    self.header
+                        .codec
+                        .decompress(&packed.data, packed.ulen as usize)?
+                };
                 Ok(codec::decode(&interns_plain, "interns")?)
             })
             .as_ref()
             .map_err(Clone::clone)
     }
 
+    /// Releases decoded section byte buffers to reclaim RSS once their contents are no longer
+    /// needed.
+    ///
+    /// Only releases `interns_section` once `interns_cache` is populated so subsequent
+    /// [`Self::interns`] calls can never fail. When `keep_bodies` is `true`, retains compressed
+    /// `S3` body bytes so rare retries can re-decode evicted `Body::Function`s; `keep_origins`
+    /// similarly retains `S5` compressed origins.
+    pub fn release_decoded_sections(&self, keep_bodies: bool, keep_origins: bool) {
+        if self.interns_cache.get().is_some() {
+            release_section_buf(&self.interns_section);
+        }
+        release_section_buf(&self.sources);
+        if !keep_bodies {
+            release_section_buf(&self.bodies);
+        }
+        if !keep_origins {
+            release_section_buf(&self.origins);
+        }
+    }
+
+    /// Returns whether any `SourceFact` in this object may lie inside `workspace_root`, without
+    /// decompressing section S5 (`OriginTable`) or S6 (`sources`).
+    ///
+    /// Fails closed (`true`) if section S1 fails to decode or names an unresolved file string, and
+    /// returns `false` when the object has no source facts or every source file lies outside
+    /// `workspace_root`.
+    pub fn may_have_workspace_sources(&self, workspace_root: &str) -> bool {
+        let (cached_root, cached_result) = self.workspace_source_cache.get_or_init(|| {
+            (
+                workspace_root.to_owned(),
+                self.compute_may_have_workspace_sources(workspace_root),
+            )
+        });
+        if cached_root == workspace_root {
+            *cached_result
+        } else {
+            self.compute_may_have_workspace_sources(workspace_root)
+        }
+    }
+
+    fn compute_may_have_workspace_sources(&self, workspace_root: &str) -> bool {
+        let Ok(interns) = self.interns() else {
+            return true;
+        };
+        if interns.source_facts.is_empty() {
+            return false;
+        }
+        let mut last_file: Option<StrId> = None;
+        let mut seen: BTreeSet<StrId> = BTreeSet::new();
+        for fact in interns.source_facts.iter() {
+            if last_file == Some(fact.file) {
+                continue;
+            }
+            last_file = Some(fact.file);
+            if !seen.insert(fact.file) {
+                continue;
+            }
+            let Some(file) = interns.str(fact.file) else {
+                return true;
+            };
+            if source_matches_workspace(workspace_root, file) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Source text captured when this object was compiled, decoded only for map emission.
     pub fn sources(&self) -> Result<BTreeMap<String, String>, ObjectError> {
-        let packed: Packed = codec::decode(&self.sources, "source text section")?;
-        let bytes = self
-            .header
-            .codec
-            .decompress(&packed.data, packed.ulen as usize)?;
+        let bytes = {
+            let section = self.sources.read().expect("sources RwLock poisoned");
+            let packed: Packed = codec::decode(&section, "source text section")?;
+            self.header
+                .codec
+                .decompress(&packed.data, packed.ulen as usize)?
+        };
         Ok(codec::decode(&bytes, "source texts")?)
     }
 
@@ -870,12 +999,14 @@ impl Object {
         else {
             return Ok(None);
         };
-        let bytes = self
-            .inflate(&self.bodies, blob)
-            .map_err(|err| ObjectError::Item {
-                name: item.key.link_name.clone(),
-                message: format!("body blob: {err}"),
-            })?;
+        let bytes = {
+            let section = self.bodies.read().expect("bodies RwLock poisoned");
+            self.inflate(&section, blob)
+        }
+        .map_err(|err| ObjectError::Item {
+            name: item.key.link_name.clone(),
+            message: format!("body blob: {err}"),
+        })?;
         let actual = Hash128::of(&bytes);
         if actual != *expected {
             return Err(ObjectError::Item {
@@ -896,12 +1027,14 @@ impl Object {
         let Some(blob) = item.origin_blob() else {
             return Ok(None);
         };
-        let bytes = self
-            .inflate(&self.origins, &blob)
-            .map_err(|err| ObjectError::Item {
-                name: item.key.link_name.clone(),
-                message: format!("origin blob: {err}"),
-            })?;
+        let bytes = {
+            let section = self.origins.read().expect("origins RwLock poisoned");
+            self.inflate(&section, &blob)
+        }
+        .map_err(|err| ObjectError::Item {
+            name: item.key.link_name.clone(),
+            message: format!("origin blob: {err}"),
+        })?;
         codec::decode_origins(&bytes)
             .map(Some)
             .map_err(|err| ObjectError::Item {
@@ -1517,5 +1650,127 @@ mod tests {
                 name: JsName::new("mount_counter".to_owned())
             }
         );
+    }
+
+    #[test]
+    fn object_release_decoded_sections_reclaims_memory_and_keeps_requested_sections() {
+        let (bytes, bodies) = sample();
+        let raw = read(&bytes).unwrap().unwrap();
+        let (obj, tables) = raw.into_parts();
+
+        // Calling before `interns()` is cached preserves `interns_section` so `interns()` still works.
+        obj.release_decoded_sections(true, true);
+        assert!(
+            !obj.interns_section.read().unwrap().is_empty(),
+            "uncached interns_section must not be dropped"
+        );
+        assert!(obj.sources.read().unwrap().is_empty());
+        assert_eq!(obj.sources.read().unwrap().capacity(), 0);
+        assert!(obj.sources().is_err());
+
+        // Populate `interns_cache`, then release while keeping bodies & origins.
+        assert!(obj.interns().unwrap().types.get(I32).is_some());
+        obj.release_decoded_sections(true, true);
+        assert!(obj.interns_section.read().unwrap().is_empty());
+        assert_eq!(obj.interns_section.read().unwrap().capacity(), 0);
+        assert!(!obj.bodies.read().unwrap().is_empty());
+        assert!(!obj.origins.read().unwrap().is_empty());
+
+        // Cached interns, bodies, and origins all remain readable.
+        assert!(obj.interns().unwrap().types.get(I32).is_some());
+        let (decoded_body, decoded_origins) =
+            obj.decode_verified(&tables.summaries[0]).unwrap().unwrap();
+        assert_eq!(decoded_body, bodies[0]);
+        assert_eq!(
+            decoded_origins.locals.len(),
+            decoded_body.function_locals().len()
+        );
+
+        // Releasing all 4 sections frees bodies & origins heap buffers and fails closed on decode.
+        obj.release_decoded_sections(false, false);
+        assert!(obj.bodies.read().unwrap().is_empty());
+        assert_eq!(obj.bodies.read().unwrap().capacity(), 0);
+        assert!(obj.origins.read().unwrap().is_empty());
+        assert_eq!(obj.origins.read().unwrap().capacity(), 0);
+        assert!(obj.interns().unwrap().types.get(I32).is_some());
+        assert!(obj.body(&tables.summaries[0]).is_err());
+        assert!(obj.origins(&tables.summaries[0]).is_err());
+    }
+
+    #[test]
+    fn may_have_workspace_sources_filters_external_objects_and_fails_closed() {
+        use crate::jir::origin::SourceFact;
+
+        let make_object = |files: &[&str]| -> Object {
+            let mut interns = interns();
+            for (line, file) in files.iter().enumerate() {
+                let file_id = interns.intern_str(file);
+                interns.intern_source_fact(SourceFact {
+                    file: file_id,
+                    line: (line + 1) as u32,
+                    col: 0,
+                });
+            }
+            let bytes = Writer::new(test_header("crate"), interns).finish(b"", &BTreeMap::new());
+            read(&bytes).unwrap().unwrap().into_parts().0
+        };
+
+        // Zero source facts -> false without needing S5 origins.
+        let empty = make_object(&[]);
+        empty.release_decoded_sections(false, false);
+        assert!(!empty.may_have_workspace_sources("/ws/app"));
+        assert!(!empty.may_have_workspace_sources("."));
+
+        // External dependencies (sysroot, registry, sibling dir, parent traversal) -> false.
+        let external = make_object(&[
+            "/rustc/abc123/library/core/src/option.rs",
+            "/Users/dev/.cargo/registry/src/index.crates.io-1/dep-1.0.0/src/lib.rs",
+            "mires-std/src/lib.rs",
+            "/ws/app-other/src/lib.rs",
+            "/ws/app/../other/src/lib.rs",
+        ]);
+        assert!(!external.may_have_workspace_sources("/ws/app"));
+        // Cached hit returns identical result; a different root recomputes accurately.
+        assert!(!external.may_have_workspace_sources("/ws/app"));
+        assert!(external.may_have_workspace_sources("/Users/dev/.cargo/registry"));
+
+        // Mixed external + workspace files -> true for workspace root, false for unrelated root.
+        let mixed = make_object(&[
+            "/rustc/abc123/library/core/src/option.rs",
+            "/ws/app/sub/../src/main.rs",
+        ]);
+        assert!(mixed.may_have_workspace_sources("/ws/app"));
+        assert!(mixed.may_have_workspace_sources("/ws/app/"));
+        assert!(!mixed.may_have_workspace_sources("/ws/other"));
+
+        // Relative root `.` matches clean relative paths and rejects parent/absolute paths.
+        let rel_ws = make_object(&["src/lib.rs"]);
+        assert!(rel_ws.may_have_workspace_sources("."));
+        let rel_outside = make_object(&["../dep/src/lib.rs", "/abs/dep/src/lib.rs"]);
+        assert!(!rel_outside.may_have_workspace_sources("."));
+
+        // Windows backslash normalization works across all host OSes.
+        let win_ws = make_object(&["C:\\ws\\app\\src\\lib.rs"]);
+        assert!(win_ws.may_have_workspace_sources("C:\\ws\\app"));
+        assert!(win_ws.may_have_workspace_sources("C:/ws/app"));
+        assert!(!win_ws.may_have_workspace_sources("C:\\ws\\app-other"));
+        let win_escape = make_object(&["C:\\ws\\app\\..\\other\\src\\lib.rs"]);
+        assert!(!win_escape.may_have_workspace_sources("C:\\ws\\app"));
+
+        // Fail closed on unresolved `StrId` in a `SourceFact`.
+        let mut bad_interns = interns();
+        bad_interns.intern_source_fact(SourceFact {
+            file: StrId(999),
+            line: 1,
+            col: 0,
+        });
+        let bad_bytes = Writer::new(test_header("bad"), bad_interns).finish(b"", &BTreeMap::new());
+        let bad_obj = read(&bad_bytes).unwrap().unwrap().into_parts().0;
+        assert!(bad_obj.may_have_workspace_sources("/ws/app"));
+
+        // Fail closed when S1 interns fails to decode.
+        let corrupt_obj = make_object(&["/rustc/abc/library/core/src/lib.rs"]);
+        *corrupt_obj.interns_section.write().unwrap() = vec![0xff, 0xff];
+        assert!(corrupt_obj.may_have_workspace_sources("/ws/app"));
     }
 }

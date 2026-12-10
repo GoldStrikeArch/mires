@@ -257,6 +257,34 @@ enum HoistKey {
     Bstr(String),
     U8Lut(String),
     PodDag(String),
+    BstrBytesConst(String),
+    BstrConstSlot(String),
+}
+
+impl HoistKey {
+    fn qualifies(&self, expr: &Expr, usage: ConstUsage) -> bool {
+        match self {
+            Self::U8Lut(_) | Self::Loc(_) | Self::PureFactory(_) | Self::PodDag(_) => true,
+            Self::Bstr(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_) => {
+                usage.in_loop || usage.count >= 2
+            }
+            Self::ScalarArr(_) => {
+                let len = match expr {
+                    Expr::Array(elems) => elems.len(),
+                    _ => 0,
+                };
+                usage.in_loop || usage.count >= 2 || len >= 4
+            }
+        }
+    }
+
+    const fn needs_bstr_rewrite(&self, bstr_strings: bool) -> bool {
+        bstr_strings
+            && !matches!(
+                self,
+                Self::PodDag(_) | Self::BstrBytesConst(_) | Self::BstrConstSlot(_)
+            )
+    }
 }
 
 /// Returns the argument index of an immutable POD DAG descriptor array literal for canonical
@@ -346,6 +374,47 @@ fn is_u8_lut_lit(expr: &Expr) -> bool {
                 .and_then(exact_int_lit)
                 .is_some_and(|v| (0..=255).contains(&v))
         })
+}
+
+fn bstr_bytes_const_call_lit<'a>(callee: &Expr, args: &'a [ArgOrElem]) -> Option<&'a str> {
+    let Expr::Member(obj, member) = callee else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt")
+        || ShimHelper::from_name(member) != Some(ShimHelper::BstrBytesConst)
+    {
+        return None;
+    }
+    match args {
+        [ArgOrElem::Value(Expr::Str(lit))] => Some(lit.as_str()),
+        _ => None,
+    }
+}
+
+fn bstr_bytes_const_lit(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Call(callee, args) => bstr_bytes_const_call_lit(callee, args),
+        _ => None,
+    }
+}
+
+fn bstr_const_slot_lit(expr: &Expr) -> Option<&str> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    let [(k0, buf_expr), (k1, Expr::Num(off))] = entries.as_slice() else {
+        return None;
+    };
+    if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || *off != 0.0 {
+        return None;
+    }
+    let Expr::Member(inner, prop) = buf_expr else {
+        return None;
+    };
+    if prop != mires_jsast::ptr::BUF {
+        return None;
+    }
+    bstr_bytes_const_lit(inner)
 }
 
 fn is_location_filename_expr(expr: &Expr) -> bool {
@@ -493,6 +562,12 @@ impl Visit for HoistCollector<'_> {
                 self.record(HoistKey::Loc(expr.to_string()), expr);
                 return;
             }
+            Expr::Object(_) => {
+                if let Some(lit) = bstr_const_slot_lit(expr) {
+                    self.record(HoistKey::BstrConstSlot(lit.to_owned()), expr);
+                    return;
+                }
+            }
             Expr::Index(obj, idx) => {
                 if is_u8_lut_lit(obj) && self.allow_u8_lut() {
                     self.item_u8_lut = true;
@@ -513,6 +588,10 @@ impl Visit for HoistCollector<'_> {
                 return;
             }
             Expr::Call(..) => {
+                if let Some(lit) = bstr_bytes_const_lit(expr) {
+                    self.record(HoistKey::BstrBytesConst(lit.to_owned()), expr);
+                    return;
+                }
                 if let Some((helper, args)) = ast_util::rt_call(expr) {
                     if let Some(dag_idx) = pod_dag_arg_index(helper) {
                         if let Some(ArgOrElem::Value(dag_expr)) = args.get(dag_idx) {
@@ -588,11 +667,21 @@ impl jsast::VisitMut for HoistRewriter<'_> {
             return;
         }
         match expr {
-            Expr::Object(_) if is_location_object(expr) => {
-                let key = HoistKey::Loc(expr.to_string());
-                if let Some(hoisted) = self.resolve(&key) {
-                    *expr = Expr::Ident(hoisted.as_str().to_owned());
-                    self.changed = true;
+            Expr::Object(_) => {
+                if is_location_object(expr) {
+                    let key = HoistKey::Loc(expr.to_string());
+                    if let Some(hoisted) = self.resolve(&key) {
+                        *expr = Expr::Ident(hoisted.as_str().to_owned());
+                        self.changed = true;
+                        return;
+                    }
+                } else if let Some(key) =
+                    bstr_const_slot_lit(expr).map(|lit| HoistKey::BstrConstSlot(lit.to_owned()))
+                {
+                    if let Some(hoisted) = self.resolve(&key) {
+                        *expr = Expr::Ident(hoisted.as_str().to_owned());
+                        self.changed = true;
+                    }
                     return;
                 }
             }
@@ -627,6 +716,15 @@ impl jsast::VisitMut for HoistRewriter<'_> {
                 }
             }
             Expr::Call(callee, args) => {
+                if let Some(key) = bstr_bytes_const_call_lit(callee, args)
+                    .map(|lit| HoistKey::BstrBytesConst(lit.to_owned()))
+                {
+                    if let Some(hoisted) = self.resolve(&key) {
+                        *expr = Expr::Ident(hoisted.as_str().to_owned());
+                        self.changed = true;
+                    }
+                    return;
+                }
                 let dag_idx = match callee.as_ref() {
                     Expr::Member(obj, member) if matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt") => {
                         pod_dag_arg_index(member)
@@ -782,6 +880,7 @@ fn is_pure_const_item_expr(expr: &Expr, pure_idents: &HashSet<&str>, allow_bigin
             e.as_value()
                 .is_some_and(|v| is_pure_const_item_expr(v, pure_idents, allow_bigint))
         }),
+        Expr::Object(_) if bstr_const_slot_lit(expr).is_some() => true,
         Expr::Object(entries) => entries
             .iter()
             .all(|(_, v)| is_pure_const_item_expr(v, pure_idents, allow_bigint)),
@@ -1300,6 +1399,12 @@ fn seed_dedup_key_for_row(
         if let Expr::Str(s) = init_expr {
             return is_hoistable_bstr(s).then(|| (HoistKey::Bstr(s.clone()), entry.name.clone()));
         }
+    }
+    if let Some(lit) = bstr_bytes_const_lit(init_expr) {
+        return Some((HoistKey::BstrBytesConst(lit.to_owned()), entry.name.clone()));
+    }
+    if let Some(lit) = bstr_const_slot_lit(init_expr) {
+        return Some((HoistKey::BstrConstSlot(lit.to_owned()), entry.name.clone()));
     }
     if matches!(init_expr, Expr::Array(_) | Expr::Object(_) | Expr::New(..))
         && !is_location_object(init_expr)
@@ -1866,14 +1971,561 @@ fn rewrite_pass2_items(
     );
 }
 
-/// Hoists read-only scalar lookup tables, nested constant tables, `Location` objects, inline
-/// LUTs/arrays, and outlines repeated `entered unreachable code` throws into a shared helper.
+/// Compact read-only facts extracted from a `hoist_consts`-free item before dropping its
+/// `jsast::Stmt` AST.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HoistSkippedItemFacts {
+    bigint_excluded: BTreeSet<String>,
+    tag_bad_strings: BTreeSet<String>,
+    mutated_idents: BTreeSet<String>,
+    bound_idents: BTreeSet<String>,
+}
+
+/// Program-wide accumulator of read-only facts across all items whose `jsast::Stmt` ASTs were
+/// finalized and dropped before [`run_sparse`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HoistSkippedSummary {
+    bigint_excluded: BTreeSet<String>,
+    tag_bad_strings: BTreeSet<String>,
+    mutated_idents: BTreeSet<String>,
+    live_bound_idents: BTreeSet<String>,
+    dead_bound_idents: BTreeSet<String>,
+}
+
+impl HoistSkippedSummary {
+    /// Merges one skipped item's read-only facts into this program-wide summary.
+    pub(crate) fn absorb(&mut self, facts: HoistSkippedItemFacts, is_live: bool) {
+        self.bigint_excluded.extend(facts.bigint_excluded);
+        self.tag_bad_strings.extend(facts.tag_bad_strings);
+        self.mutated_idents.extend(facts.mutated_idents);
+        if is_live {
+            self.live_bound_idents.extend(facts.bound_idents);
+        } else {
+            self.dead_bound_idents.extend(facts.bound_idents);
+        }
+    }
+
+    /// Merges two worker-local summaries deterministically.
+    #[cfg(test)]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.bigint_excluded.extend(other.bigint_excluded);
+        self.tag_bad_strings.extend(other.tag_bad_strings);
+        self.mutated_idents.extend(other.mutated_idents);
+        self.live_bound_idents.extend(other.live_bound_idents);
+        self.dead_bound_idents.extend(other.dead_bound_idents);
+    }
+}
+
+/// Result of pre-scanning a lowered item before Stage 6 (`hoist_consts::run`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum HoistPreScan {
+    /// `hoist_consts::run` may collect counts from, depend on, or rewrite this item; retain its
+    /// `jsast::Stmt` until after `hoist_consts`.
+    Retain,
+    /// Proven untouched by every sub-pass of `hoist_consts::run` (never mutated, never increments
+    /// any hoist count). Absorb the returned facts into [`HoistSkippedSummary`] and drop the
+    /// `Stmt` immediately.
+    Skip(HoistSkippedItemFacts),
+}
+
+/// One row in the sparse lowered-item slice handed to [`run_sparse`], preserving the exact
+/// canonical `0..items.len()` order while allowing hoist-free items to drop their `Stmt` AST.
+pub(crate) enum SparseLoweredRow {
+    /// Item retained with its full `LoweredItem` (including `decl: Stmt`) for hoisting.
+    Retained(Box<LoweredRow>),
+    /// Item proven hoist-free by [`prescan_item_for_hoist_consts`] and already streamed/dropped.
+    Streamed { name: JsName, has_dts: bool },
+    /// Item whose JIR lowering declined.
+    Declined,
+}
+
+fn is_fixed_blacklisted_bigint_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "_0" | "_1"
+            | "_2"
+            | "_3"
+            | "_4"
+            | "_5"
+            | "_6"
+            | "_7"
+            | "_8"
+            | "_9"
+            | "TAG"
+            | "buf"
+            | "off"
+            | "len"
+            | "sc"
+            | "ptr"
+            | "meta"
+            | mires_jsast::ptr::BUF
+            | mires_jsast::ptr::OFF
+            | mires_jsast::ptr::LEN
+            | mires_jsast::ptr::SCALE
+            | mires_jsast::ptr::WINDOW
+            | mires_jsast::ptr::PTR
+            | mires_jsast::ptr::META
+    ) || name.ends_with("$lo")
+        || name.ends_with("$hi")
+}
+
+fn record_bigint_excluded(out: &mut BTreeSet<String>, name: &str) {
+    if let Some(base) = name
+        .strip_suffix("$lo")
+        .or_else(|| name.strip_suffix("$hi"))
+    {
+        if !is_fixed_blacklisted_bigint_prop(base) {
+            out.insert(base.to_owned());
+        }
+    } else if !is_fixed_blacklisted_bigint_prop(name) {
+        out.insert(name.to_owned());
+    }
+}
+
+fn is_fixed_bad_tag_str(s: &str) -> bool {
+    matches!(s, "Ok" | "Err" | "Ready" | "Pending" | "")
+}
+
+fn rhs_may_be_packed_bigint_or_copy(expr: &Expr, prop: &str) -> bool {
+    match expr {
+        Expr::BigInt(_) => true,
+        Expr::Unary(jsast::UnOp::Neg, inner) => rhs_may_be_packed_bigint_or_copy(inner, prop),
+        Expr::Call(callee, _) => matches!(callee.as_ref(), Expr::Ident(n) if n == "BigInt"),
+        Expr::Binary(jsast::BinOp::BitOr, l, r) => {
+            matches!(l.as_ref(), Expr::Binary(jsast::BinOp::Shl, ..))
+                || matches!(r.as_ref(), Expr::Binary(jsast::BinOp::Shl, ..))
+        }
+        Expr::Member(_, k) => k == prop,
+        _ => false,
+    }
+}
+
+fn is_potential_local_table_rhs(rhs: &Expr) -> bool {
+    match rhs {
+        Expr::Array(elems) => elems.len() >= 2,
+        Expr::Object(entries) => {
+            entries.len() == 3
+                && entries[0].0 == mires_jsast::ptr::BUF
+                && entries[1].0 == mires_jsast::ptr::OFF
+                && entries[2].0 == mires_jsast::ptr::LEN
+        }
+        _ => false,
+    }
+}
+
+fn is_tag_str_eq(l: &Expr, r: &Expr) -> bool {
+    matches!(
+        (l, r),
+        (Expr::Member(_, k), Expr::Str(_)) | (Expr::Str(_), Expr::Member(_, k)) if k == "TAG"
+    )
+}
+
+fn is_mutating_method_name(method: &str) -> bool {
+    matches!(
+        method,
+        "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "splice"
+            | "reverse"
+            | "sort"
+            | "fill"
+            | "copyWithin"
+            | "set"
+            | "delete"
+            | "clear"
+            | "add"
+    )
+}
+
+fn record_mutated_root(out: &mut BTreeSet<String>, mut expr: &Expr) {
+    loop {
+        match expr {
+            Expr::Ident(id) => {
+                out.insert(id.clone());
+                return;
+            }
+            Expr::Member(inner, _) | Expr::Index(inner, _) => expr = inner,
+            _ => return,
+        }
+    }
+}
+
+fn is_known_non_const_global(name: &str) -> bool {
+    matches!(
+        name,
+        "__rt"
+            | "Array"
+            | "ArrayBuffer"
+            | "BigInt"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "Boolean"
+            | "DataView"
+            | "Error"
+            | "Float32Array"
+            | "Float64Array"
+            | "Function"
+            | "Infinity"
+            | "Int16Array"
+            | "Int32Array"
+            | "Int8Array"
+            | "JSON"
+            | "Map"
+            | "Math"
+            | "NaN"
+            | "Number"
+            | "Object"
+            | "Promise"
+            | "Proxy"
+            | "RangeError"
+            | "Reflect"
+            | "RegExp"
+            | "Set"
+            | "String"
+            | "Symbol"
+            | "TextDecoder"
+            | "TextEncoder"
+            | "TypeError"
+            | "Uint16Array"
+            | "Uint32Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "console"
+            | "globalThis"
+            | "isFinite"
+            | "isNaN"
+            | "parseFloat"
+            | "parseInt"
+            | "undefined"
+    ) || crate::lower::js::i64_pair::HELPER_NAMES.contains(&name)
+        || name.starts_with(crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX)
+        || name.starts_with("$soa_")
+}
+
+fn ref_may_be_const_or_static(name: &JsName, table: &BTreeMap<JsName, LinkItem>) -> bool {
+    if let Some(item) = table.get(name) {
+        return !matches!(item.kind, ItemKind::Fn | ItemKind::Import | ItemKind::Alloc);
+    }
+    !is_known_non_const_global(name.as_str())
+}
+
+struct HoistPreScanner {
+    allow_bigint: bool,
+    bstr_strings: bool,
+    es2018_target: bool,
+    retain: bool,
+    facts: HoistSkippedItemFacts,
+}
+
+impl Visit for HoistPreScanner {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if self.retain {
+            return;
+        }
+        match stmt {
+            Stmt::Throw(e) if is_unreachable_abort_expr(e) => {
+                self.retain = true;
+                return;
+            }
+            Stmt::Switch(Expr::Member(_, prop), cases) if prop == "TAG" => {
+                if cases
+                    .iter()
+                    .any(|c| c.tests().any(|t| matches!(t, Expr::Str(_))))
+                {
+                    self.retain = true;
+                    return;
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs {
+                AssignTarget::Ident(_) if is_potential_local_table_rhs(rhs) => {
+                    self.retain = true;
+                    return;
+                }
+                AssignTarget::Member(_, k) => {
+                    if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) {
+                        self.retain = true;
+                        return;
+                    }
+                    if (!is_fixed_blacklisted_bigint_prop(k)
+                        || k.ends_with("$lo")
+                        || k.ends_with("$hi"))
+                        && rhs_may_be_packed_bigint_or_copy(rhs, k)
+                    {
+                        self.retain = true;
+                        return;
+                    }
+                }
+                _ => {}
+            },
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                if items.iter().any(|item| {
+                    matches!(
+                        item,
+                        Expr::Assign(AssignTarget::Ident(_), rhs)
+                            if is_potential_local_table_rhs(rhs)
+                    )
+                }) {
+                    self.retain = true;
+                    return;
+                }
+            }
+            Stmt::Let(n, init) => {
+                self.facts.bound_idents.insert(n.clone());
+                if init.as_ref().is_some_and(is_potential_local_table_rhs) {
+                    self.retain = true;
+                    return;
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    self.facts.bound_idents.insert(n.clone());
+                    if init.as_ref().is_some_and(is_potential_local_table_rhs) {
+                        self.retain = true;
+                        return;
+                    }
+                }
+            }
+            Stmt::Const(n, _) => {
+                self.facts.bound_idents.insert(n.clone());
+            }
+            Stmt::TryCatch { binding, .. } => {
+                self.facts.bound_idents.insert(binding.clone());
+            }
+            Stmt::FunctionDecl { name, params, .. } => {
+                self.facts.bound_idents.insert(name.clone());
+                self.facts.bound_idents.extend(params.iter().cloned());
+            }
+            _ => {}
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.retain {
+            return;
+        }
+        match target {
+            AssignTarget::Ident(id) => {
+                self.facts.mutated_idents.insert(id.clone());
+            }
+            AssignTarget::Member(obj, k) => {
+                record_mutated_root(&mut self.facts.mutated_idents, obj);
+                record_bigint_excluded(&mut self.facts.bigint_excluded, k);
+                self.visit_expr(obj);
+            }
+            AssignTarget::Index(obj, idx) => {
+                record_mutated_root(&mut self.facts.mutated_idents, obj);
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if self.retain {
+            return;
+        }
+        match expr {
+            Expr::Raw(_) => {
+                self.retain = true;
+                return;
+            }
+            Expr::BigInt(_) if self.es2018_target => {
+                self.retain = true;
+                return;
+            }
+            Expr::Str(s) => {
+                if self.bstr_strings && is_hoistable_bstr(s) {
+                    self.retain = true;
+                    return;
+                }
+                if !is_fixed_bad_tag_str(s) {
+                    self.facts.tag_bad_strings.insert(s.clone());
+                }
+                record_bigint_excluded(&mut self.facts.bigint_excluded, s);
+                return;
+            }
+            Expr::Object(entries) => {
+                if is_location_object(expr) || bstr_const_slot_lit(expr).is_some() {
+                    self.retain = true;
+                    return;
+                }
+                for (k, v) in entries {
+                    if k == "TAG" && matches!(v, Expr::Str(_)) {
+                        self.retain = true;
+                        return;
+                    }
+                    if !is_fixed_blacklisted_bigint_prop(k)
+                        && rhs_may_be_packed_bigint_or_copy(v, k)
+                    {
+                        self.retain = true;
+                        return;
+                    }
+                    record_bigint_excluded(&mut self.facts.bigint_excluded, k);
+                }
+            }
+            Expr::Assign(AssignTarget::Member(_, k), rhs)
+                if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) =>
+            {
+                self.retain = true;
+                return;
+            }
+            Expr::Binary(jsast::BinOp::StrictEq | jsast::BinOp::StrictNe, l, r)
+                if is_tag_str_eq(l, r) =>
+            {
+                self.retain = true;
+                return;
+            }
+            Expr::Member(obj, k) => {
+                if matches!(obj.as_ref(), Expr::Ident(n) if n == "BigInt") && k == "asIntN" {
+                    self.retain = true;
+                    return;
+                }
+                record_bigint_excluded(&mut self.facts.bigint_excluded, k);
+            }
+            Expr::Index(obj, _)
+                if is_u8_lut_lit(obj) || is_scalar_array_lit(obj, 2, self.allow_bigint) =>
+            {
+                self.retain = true;
+                return;
+            }
+            Expr::Arrow(params, body) => {
+                if params.is_empty()
+                    && matches!(
+                        body,
+                        ArrowBody::Expr(inner) if is_pure_factory_expr(inner, self.allow_bigint)
+                    )
+                {
+                    self.retain = true;
+                    return;
+                }
+                self.facts.bound_idents.extend(params.iter().cloned());
+            }
+            Expr::Call(callee, args) => {
+                if bstr_bytes_const_call_lit(callee, args).is_some() {
+                    self.retain = true;
+                    return;
+                }
+                if let Some((helper, rt_args)) = ast_util::rt_call(expr) {
+                    if let Some(dag_idx) = pod_dag_arg_index(helper) {
+                        if matches!(
+                            rt_args.get(dag_idx),
+                            Some(ArgOrElem::Value(dag_expr)) if is_pod_dag_lit(dag_expr)
+                        ) {
+                            self.retain = true;
+                            return;
+                        }
+                    }
+                }
+                if let Expr::Member(obj, method) = callee.as_ref() {
+                    if is_mutating_method_name(method) {
+                        record_mutated_root(&mut self.facts.mutated_idents, obj);
+                    }
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// Pre-scans `decl` (for item `name` with free references `refs`) to determine whether [`run`] or
+/// [`run_sparse`] (plus Stage 6 ES2018 BigInt hoisting) can ever rewrite it or collect hoist
+/// counts from it.
 ///
-/// Only runs when `opts.is_optimized()`. Returns `true` if any synthesized module item was
-/// inserted into `table` (signaling downstream reachability recomputation).
-pub(crate) fn run(
+/// Soundness invariant: if this returns [`HoistPreScan::Skip`], every sub-pass of
+/// `hoist_consts::run` is guaranteed never to mutate `decl` and never to increment any hoist
+/// count, table count, or unreachable-throw count from `decl`; absorbing the returned
+/// [`HoistSkippedItemFacts`] into [`HoistSkippedSummary`] makes [`run_sparse`] bit-for-bit
+/// identical to [`run`].
+pub(crate) fn prescan_item_for_hoist_consts(
+    name: &JsName,
+    decl: &Stmt,
+    refs: &BTreeSet<JsName>,
+    has_hoisted_consts: bool,
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+    fat_str: bool,
+) -> HoistPreScan {
+    if !opts.is_optimized() {
+        return HoistPreScan::Skip(HoistSkippedItemFacts::default());
+    }
+    if has_hoisted_consts {
+        return HoistPreScan::Retain;
+    }
+    let Stmt::FunctionDecl {
+        name: fn_name,
+        params,
+        body,
+    } = decl
+    else {
+        return HoistPreScan::Retain;
+    };
+    if fn_name != name.as_str() {
+        return HoistPreScan::Retain;
+    }
+    if refs.iter().any(|r| ref_may_be_const_or_static(r, table)) {
+        return HoistPreScan::Retain;
+    }
+
+    let es2018_target = opts.link.ecma_target == EcmaTarget::Es2018;
+    let mut scanner = HoistPreScanner {
+        allow_bigint: !es2018_target,
+        bstr_strings: !fat_str,
+        es2018_target,
+        retain: false,
+        facts: HoistSkippedItemFacts {
+            bound_idents: params.iter().cloned().collect(),
+            ..HoistSkippedItemFacts::default()
+        },
+    };
+    scanner.visit_stmts(body);
+    if scanner.retain {
+        HoistPreScan::Retain
+    } else {
+        HoistPreScan::Skip(scanner.facts)
+    }
+}
+
+/// Compact per-item hoist scan predicate allowing Stage 5 (`lower_all`) to finalize and
+/// immediately drop `jsast::Stmt` trees for items that `hoist_consts::run` can provably never
+/// rewrite or collect counts from.
+#[cfg(test)]
+pub(crate) fn item_may_be_rewritten_by_hoist_consts(
+    name: &JsName,
+    decl: &Stmt,
+    refs: &BTreeSet<JsName>,
+    has_hoisted_consts: bool,
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+    fat_str: bool,
+) -> bool {
+    matches!(
+        prescan_item_for_hoist_consts(name, decl, refs, has_hoisted_consts, table, opts, fat_str,),
+        HoistPreScan::Retain
+    )
+}
+
+fn placeholder_dts() -> rcgjs_object::dts::Dts {
+    rcgjs_object::dts::Dts {
+        params: Vec::new(),
+        ret: String::new(),
+        types: BTreeMap::new(),
+        rust: String::new(),
+        throws: None,
+        docs: Vec::new(),
+    }
+}
+
+/// Sparse equivalent of [`run`] that accepts [`SparseLoweredRow`] entries where hoist-free items
+/// have already dropped their `jsast::Stmt` ASTs, preserving canonical iteration order and
+/// producing bit-for-bit identical output to [`run`].
+pub(crate) fn run_sparse(
     table: &mut BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
+    entries: &mut [SparseLoweredRow],
+    skipped: &HoistSkippedSummary,
     defined: &mut BTreeSet<JsName>,
     live: &mut BTreeSet<JsName>,
     opts: &Opts,
@@ -1883,11 +2535,158 @@ pub(crate) fn run(
         return false;
     }
 
+    let mut work_rows: Vec<LoweredRow> = Vec::with_capacity(entries.len());
+    let mut retained_slots: Vec<(usize, usize)> = Vec::new();
+    let mut placed_live_bounds = skipped.live_bound_idents.is_empty();
+    let mut placed_dead_bounds = skipped.dead_bound_idents.is_empty();
+
+    for (entry_idx, entry) in entries.iter_mut().enumerate() {
+        match entry {
+            SparseLoweredRow::Retained(_) => {
+                let SparseLoweredRow::Retained(row) =
+                    std::mem::replace(entry, SparseLoweredRow::Declined)
+                else {
+                    unreachable!("checked Retained variant above");
+                };
+                let work_idx = work_rows.len();
+                work_rows.push(*row);
+                retained_slots.push((work_idx, entry_idx));
+            }
+            SparseLoweredRow::Streamed { name, has_dts } => {
+                let is_live = live.contains(name);
+                let params = if is_live && !placed_live_bounds {
+                    placed_live_bounds = true;
+                    skipped.live_bound_idents.iter().cloned().collect()
+                } else if !is_live && !placed_dead_bounds {
+                    placed_dead_bounds = true;
+                    skipped.dead_bound_idents.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let decl = Stmt::FunctionDecl {
+                    name: name.as_str().to_owned(),
+                    params,
+                    body: Vec::new(),
+                };
+                work_rows.push((
+                    name.clone(),
+                    Ok(LoweredItem {
+                        decl,
+                        refs: BTreeSet::new(),
+                        zombies: Vec::new(),
+                        loc: None,
+                        names: Vec::new(),
+                        dts: has_dts.then(placeholder_dts),
+                        js_alloc_origins: Vec::new(),
+                        bigints: BTreeSet::new(),
+                        hoisted_consts: BTreeMap::new(),
+                    }),
+                    OptStats::default(),
+                    None,
+                ));
+            }
+            SparseLoweredRow::Declined => {}
+        }
+    }
+
+    if !placed_dead_bounds {
+        let decl = Stmt::FunctionDecl {
+            name: String::new(),
+            params: skipped.dead_bound_idents.iter().cloned().collect(),
+            body: Vec::new(),
+        };
+        work_rows.push((
+            JsName::new(String::new()),
+            Ok(LoweredItem {
+                decl,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                loc: None,
+                names: Vec::new(),
+                dts: None,
+                js_alloc_origins: Vec::new(),
+                bigints: BTreeSet::new(),
+                hoisted_consts: BTreeMap::new(),
+            }),
+            OptStats::default(),
+            None,
+        ));
+    }
+    debug_assert!(
+        placed_live_bounds,
+        "invariant: live_bound_idents requires at least one live Streamed entry"
+    );
+
+    let added = run_inner(
+        table,
+        &mut work_rows,
+        defined,
+        live,
+        opts,
+        fat_str,
+        Some(skipped),
+    );
+
+    // Move updated `Retained` rows back into `entries` in ascending order without cloning ASTs.
+    let mut retained_iter = retained_slots.into_iter().peekable();
+    for (work_idx, row) in work_rows.into_iter().enumerate() {
+        if let Some(&(_, entry_idx)) = retained_iter.peek().filter(|&&(wi, _)| wi == work_idx) {
+            retained_iter.next();
+            entries[entry_idx] = SparseLoweredRow::Retained(Box::new(row));
+        } else if let Ok(stub) = row.1 {
+            debug_assert!(
+                matches!(&stub.decl, Stmt::FunctionDecl { body, .. } if body.is_empty())
+                    && stub.refs.is_empty(),
+                "invariant: hoist_consts::run_sparse must never mutate a Streamed stub"
+            );
+        }
+    }
+    added
+}
+
+/// Hoists read-only scalar lookup tables, nested constant tables, `Location` objects, inline
+/// LUTs/arrays, and outlines repeated `entered unreachable code` throws into a shared helper.
+///
+/// Only runs when `opts.is_optimized()`. Returns `true` if any synthesized module item was
+/// inserted into `table` (signaling downstream reachability recomputation).
+#[cfg(test)]
+pub(crate) fn run(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+) -> bool {
+    run_inner(table, lowered, defined, live, opts, fat_str, None)
+}
+
+fn run_inner(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+    skipped: Option<&HoistSkippedSummary>,
+) -> bool {
+    if !opts.is_optimized() {
+        return false;
+    }
+
     // Whole-program `BigInt` object property `(lo, hi)` splitting and internal enum `TAG` integer
     // encoding run before Pass 1 and Pass 2 so hoisted nested tables receive split `(lo, hi)`
     // properties and integer `TAG`s in lockstep with their readers, and eliminated `BigInt`
     // constants are never hoisted as ES2018 `BigInt("...")` bindings.
-    let exclusions = collect_program_exclusions(table, lowered, live);
+    let mut exclusions = collect_program_exclusions(table, lowered, live);
+    if let Some(skipped) = skipped {
+        exclusions
+            .boundary_fields
+            .extend(skipped.bigint_excluded.iter().cloned());
+        exclusions
+            .boundary_variants
+            .extend(skipped.tag_bad_strings.iter().cloned());
+    }
     split_bigint_props(lowered, &exclusions);
     encode_internal_tags(lowered, &exclusions);
 
@@ -1899,7 +2698,10 @@ pub(crate) fn run(
     let allow_bigint = opts.link.ecma_target != EcmaTarget::Es2018;
     let bstr_strings = !fat_str;
     let mut const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
-    let mutated_idents = collect_mutated_idents(lowered);
+    let mut mutated_idents = collect_mutated_idents(lowered);
+    if let Some(skipped) = skipped {
+        mutated_idents.extend(skipped.mutated_idents.iter().cloned());
+    }
 
     // Deduplicate identical pure immutable `ItemKind::Const` items (`$cr$h*`, `$ms$h*`, `$msb$h*`,
     // `$fs$h*`) against each other, pool small immutable slice-backing arrays into shared `$sp_b` /
@@ -1991,21 +2793,7 @@ pub(crate) fn run(
     }
 
     for (key, (expr, usage)) in &counts {
-        let qualify = match key {
-            HoistKey::U8Lut(_)
-            | HoistKey::Loc(_)
-            | HoistKey::PureFactory(_)
-            | HoistKey::PodDag(_) => true,
-            HoistKey::Bstr(_) => usage.in_loop || usage.count >= 2,
-            HoistKey::ScalarArr(_) => {
-                let len = match expr {
-                    Expr::Array(elems) => elems.len(),
-                    _ => 0,
-                };
-                usage.in_loop || usage.count >= 2 || len >= 4
-            }
-        };
-        if !qualify {
+        if !key.qualifies(expr, *usage) {
             continue;
         }
         if matches!(key, HoistKey::Loc(_)) {
@@ -2072,7 +2860,7 @@ pub(crate) fn run(
             pending_const_synth.push(PendingSynthConst {
                 name: new_name.clone(),
                 decl: jsast::const_(new_name.as_str(), init_expr),
-                needs_bstr_rewrite: bstr_strings && !matches!(key, HoistKey::PodDag(_)),
+                needs_bstr_rewrite: key.needs_bstr_rewrite(bstr_strings),
             });
             table_dedup.insert(dedup_key, new_name.clone());
             added_any = true;

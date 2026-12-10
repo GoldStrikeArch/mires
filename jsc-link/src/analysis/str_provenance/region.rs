@@ -542,7 +542,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             return false;
         };
         matches!(
-            item.jir.body().and_then(Body::semantic),
+            item.jir.semantic(),
             Some(BodySemantic::Standard(op))
                 if (fast_str_hooks_enabled && op.is_fast_str_op())
                     || (native_string_enabled

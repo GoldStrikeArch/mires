@@ -8096,3 +8096,478 @@ fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_bo
         "raw field pointer escaping to addr exposure alongside swap MUST box Node: {bad_plan:?}"
     );
 }
+
+#[test]
+fn post_abi_windowed_chunk_slice_handles_aggregate_unpacked_and_rejects_flat_slice() {
+    use std::borrow::Cow;
+
+    use crate::plan::abi_flat::{
+        AbiPlan, ByteStrParam, FlatParam, FlatReturnMode, FlatSig, LaneComponent, ParamAccess,
+        ProductNode, RecursiveShape, TaggedShape,
+    };
+
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let arr16_ty = TypeId(4);
+    let slice_arr16_ty = TypeId(5);
+    let ref_slice_arr16_ty = TypeId(6);
+    let raw_slice_arr16_ty = TypeId(7);
+    let raw_arr16_ty = TypeId(8);
+    let wrap_slice_ty = TypeId(9);
+    let ctx_ty = TypeId(10);
+
+    let sym_orig_agg = interns.intern_str("exported$agg_orig");
+    let sym_flat_slice = interns.intern_str("callee$flat_slice");
+    let sym_wrap = interns.intern_str("TransparentSliceWrap");
+    let sym_ctx = interns.intern_str("ChunkCtx");
+    let sym_tag = interns.intern_str("tag");
+    let sym_blocks = interns.intern_str("blocks");
+
+    let mut wrap_desc = make_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 95,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: sym_wrap,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: ref_slice_arr16_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+        false,
+    );
+    wrap_desc.js.peeled = ref_slice_arr16_ty;
+    wrap_desc.js.transparent = Some(rcgjs_object::jir::types::TransparentField {
+        field: 0,
+        ty: ref_slice_arr16_ty,
+    });
+    wrap_desc.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Transparent,
+        ty: ref_slice_arr16_ty,
+        offset: 0,
+    }];
+
+    let ctx_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(sym_tag),
+            ty: usize_ty,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(sym_blocks),
+            ty: ref_slice_arr16_ty,
+            offset: 4,
+        },
+    ];
+    let mut ctx_desc = make_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 95,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: sym_ctx,
+                fields: ctx_fields.clone(),
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    ctx_desc.js.fields = ctx_fields;
+
+    for desc in [
+        make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ),
+        make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ),
+        make_desc(3, TypeKind::Tuple(Vec::new()), 0, false),
+        make_desc(
+            4,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 16,
+            },
+            16,
+            true,
+        ),
+        make_desc(5, TypeKind::Slice(arr16_ty), 0, true),
+        make_desc(
+            6,
+            TypeKind::Reference {
+                pointee: slice_arr16_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        ),
+        make_desc(
+            7,
+            TypeKind::RawPointer {
+                pointee: slice_arr16_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        ),
+        make_desc(
+            8,
+            TypeKind::RawPointer {
+                pointee: arr16_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        ),
+        wrap_desc,
+        ctx_desc,
+    ] {
+        interns.intern_type(desc);
+    }
+
+    // 1. Exhaustive unit check of `FlatSig::is_post_abi_param_unsplit_slice`.
+    let mixed_sig = FlatSig::from_parts(
+        vec![
+            Some(FlatParam::aggregate(
+                ctx_ty,
+                vec![usize_ty, ref_slice_arr16_ty],
+                vec![0, 1],
+                ParamAccess::ByValue,
+            )), // post 0, 1 -> true
+            None, // post 2 -> true
+            Some(FlatParam::slice(
+                ref_slice_arr16_ty,
+                vec![ref_slice_arr16_ty, usize_ty, usize_ty],
+            )), // post 3 -> false
+            Some(FlatParam::recursive_param(
+                ref_slice_arr16_ty,
+                RecursiveShape {
+                    ty: ref_slice_arr16_ty,
+                    root: ProductNode::Leaf {
+                        ty: ref_slice_arr16_ty,
+                        components: vec![
+                            LaneComponent::Buffer,
+                            LaneComponent::Offset,
+                            LaneComponent::Length,
+                        ],
+                    },
+                    fields: Vec::new(),
+                },
+            )), // post 4 -> false
+            Some(FlatParam::byte_str_param(
+                ref_slice_arr16_ty,
+                usize_ty,
+                ByteStrParam::Full,
+            )), // post 5 -> false
+            Some(FlatParam::i64_pair(usize_ty)), // post 6 -> false
+            Some(FlatParam::tagged_param(
+                usize_ty,
+                TaggedShape {
+                    ty: usize_ty,
+                    lanes: Vec::new(),
+                    payload_lanes: 0,
+                    fields: Vec::new(),
+                },
+            )), // post 7 -> false
+            Some(FlatParam::mut_enum(
+                ctx_ty,
+                vec![usize_ty, ref_slice_arr16_ty],
+                vec![0, 1],
+                false,
+            )), // post 8, 9 -> false
+            Some(FlatParam::scalar_ref(usize_ty, false, false)), // post 10 -> false
+        ],
+        FlatReturnMode::Canonical,
+    );
+    assert!(mixed_sig.is_post_abi_param_unsplit_slice(0));
+    assert!(mixed_sig.is_post_abi_param_unsplit_slice(1));
+    assert!(mixed_sig.is_post_abi_param_unsplit_slice(2));
+    for rejected in 3..=12 {
+        assert!(
+            !mixed_sig.is_post_abi_param_unsplit_slice(rejected),
+            "post_idx {rejected} MUST fail closed"
+        );
+    }
+
+    let vd = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+    let mk_item_id = |hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 95,
+            local_hash: hash,
+        },
+        instantiation: 1,
+    };
+
+    // 2. Post-ABI `callee$agg_flat(tag: usize, blocks: &[[u8; 16]], extra: &[[u8; 16]])`:
+    //    `blocks` (post 1, unpacked from FlatParamKind::Aggregate) steps through transparent
+    //    1-field wrapper (`Aggregate` + `Field`); `extra` (post 2, untouched `None`) is cast
+    //    to `*const [u8; 16]` and dereferenced.
+    let agg_item = mk_item_id(10);
+    let mut agg_fn = empty_func(
+        10,
+        vec![
+            mk_op(
+                Some(3),
+                OpKind::Aggregate {
+                    ty: wrap_slice_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(1)],
+                },
+            ),
+            mk_op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(3),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            mk_op(
+                Some(5),
+                OpKind::Unary {
+                    op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                    v: ValueId(4),
+                    ty: ref_slice_arr16_ty,
+                },
+            ),
+            mk_op(
+                Some(6),
+                OpKind::RawView {
+                    root: Root::Value(ValueId(2)),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+            ),
+            mk_op(
+                Some(7),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(6),
+                    from: raw_slice_arr16_ty,
+                    to: raw_arr16_ty,
+                },
+            ),
+            mk_op(Some(8), OpKind::Deref(ValueId(7))),
+        ],
+        vec![
+            vd(usize_ty),
+            vd(ref_slice_arr16_ty),
+            vd(ref_slice_arr16_ty),
+            vd(wrap_slice_ty),
+            vd(ref_slice_arr16_ty),
+            vd(usize_ty),
+            vd(raw_slice_arr16_ty),
+            vd(raw_arr16_ty),
+            vd(arr16_ty),
+        ],
+    );
+    agg_fn.item = agg_item;
+    *agg_fn.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
+
+    // 3. Post-ABI `callee$flat_slice(tag: usize, blocks: &[[u8; 16]])`:
+    //    body is clean, but `FlatParamKind::Slice` on param 1 strips `$w` -> MUST be rejected.
+    let flat_slice_item = mk_item_id(20);
+    let mut flat_slice_fn = empty_func(
+        20,
+        vec![mk_op(
+            Some(2),
+            OpKind::Unary {
+                op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                v: ValueId(1),
+                ty: ref_slice_arr16_ty,
+            },
+        )],
+        vec![vd(usize_ty), vd(ref_slice_arr16_ty), vd(usize_ty)],
+    );
+    flat_slice_fn.item = flat_slice_item;
+    *flat_slice_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+
+    // 4. `caller$retargeted(blocks: &[[u8; 16]])`: calls `agg_item` under stale link_name
+    //    `exported$agg_orig`, retargeted via `retargets_for` to `callee$agg_flat`.
+    let caller_ok_item = mk_item_id(30);
+    let mut caller_ok_fn = empty_func(
+        30,
+        vec![
+            mk_op(
+                Some(1),
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            ),
+            mk_op(
+                None,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: agg_item,
+                        link_name: sym_orig_agg,
+                    },
+                    args: vec![ValueId(1), ValueId(0), ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        vec![vd(ref_slice_arr16_ty), vd(usize_ty)],
+    );
+    caller_ok_fn.item = caller_ok_item;
+    *caller_ok_fn.params_mut() = vec![ValueId(0)];
+
+    // 5. `caller$calls_flat_slice(blocks: &[[u8; 16]])`: calls rejected `callee$flat_slice` ->
+    //    MUST fail closed.
+    let caller_bad_item = mk_item_id(40);
+    let mut caller_bad_fn = empty_func(
+        40,
+        vec![
+            mk_op(
+                Some(1),
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            ),
+            mk_op(
+                None,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: flat_slice_item,
+                        link_name: sym_flat_slice,
+                    },
+                    args: vec![ValueId(1), ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        vec![vd(ref_slice_arr16_ty), vd(usize_ty)],
+    );
+    caller_bad_fn.item = caller_bad_item;
+    *caller_bad_fn.params_mut() = vec![ValueId(0)];
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, f) in [
+        ("callee$agg_flat", agg_fn),
+        ("callee$flat_slice", flat_slice_fn),
+        ("caller$retargeted", caller_ok_fn),
+        ("caller$calls_flat_slice", caller_bad_fn),
+    ] {
+        let js = JsName::new(name.to_owned());
+        table.insert(
+            js.clone(),
+            make_item(
+                name,
+                name,
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        funcs.insert(js, Ok(f));
+    }
+
+    let mut abi = AbiPlan::default();
+    abi.insert_test_target(
+        agg_item,
+        JsName::new("callee$agg_flat".to_owned()),
+        FlatSig::from_parts(
+            vec![
+                Some(FlatParam::aggregate(
+                    ctx_ty,
+                    vec![usize_ty, ref_slice_arr16_ty],
+                    vec![0, 1],
+                    ParamAccess::ByValue,
+                )),
+                None,
+            ],
+            FlatReturnMode::Canonical,
+        ),
+    );
+    abi.insert_test_target(
+        flat_slice_item,
+        JsName::new("callee$flat_slice".to_owned()),
+        FlatSig::from_parts(
+            vec![
+                None,
+                Some(FlatParam::slice(
+                    ref_slice_arr16_ty,
+                    vec![ref_slice_arr16_ty, usize_ty, usize_ty],
+                )),
+            ],
+            FlatReturnMode::Canonical,
+        ),
+    );
+
+    let mut retarget_map: BTreeMap<JsName, crate::lower::CallRetargets> = BTreeMap::new();
+    let mut caller_ok_retargets = crate::lower::CallRetargets::new();
+    caller_ok_retargets.insert(agg_item, JsName::new("callee$agg_flat".to_owned()));
+    retarget_map.insert(
+        JsName::new("caller$retargeted".to_owned()),
+        caller_ok_retargets,
+    );
+
+    let reachable: BTreeSet<JsName> = funcs.keys().cloned().collect();
+    let win = super::array_identity::compute_windowed_chunk_slice_params_post_abi(
+        &table,
+        &funcs,
+        &reachable,
+        None,
+        &abi,
+        |caller| {
+            retarget_map.get(caller).map_or(
+                Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS),
+                Cow::Borrowed,
+            )
+        },
+    );
+
+    assert_eq!(
+        win.get("callee$agg_flat").copied(),
+        Some((1u64 << 1) | (1u64 << 2)),
+        "unpacked FlatParamKind::Aggregate slice (bit 1) + untouched None slice (bit 2) must both be accepted: {win:?}"
+    );
+    assert_eq!(
+        win.get("caller$retargeted").copied(),
+        Some(1u64),
+        "retargeted direct call to agg_flat clone must propagate windowed chunk-slice eligibility: {win:?}"
+    );
+    assert!(
+        !win.contains_key("callee$flat_slice"),
+        "FlatParamKind::Slice callee MUST fail closed: {win:?}"
+    );
+    assert!(
+        !win.contains_key("caller$calls_flat_slice"),
+        "caller of FlatParamKind::Slice callee MUST fail closed: {win:?}"
+    );
+}

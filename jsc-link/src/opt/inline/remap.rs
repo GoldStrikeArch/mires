@@ -55,7 +55,7 @@ pub(super) struct TypeTableLen(usize);
 
 impl TypeTableLen {
     pub(super) fn of(interns: &Interns) -> Self {
-        Self(interns.types.descriptors().len())
+        Self(interns.types.len())
     }
 
     const fn is_under_budget(self) -> bool {
@@ -315,15 +315,20 @@ impl InternsDelta {
         added_export_schemas: &[TypeId],
     ) -> Self {
         let base_strings = mark.strings();
-        let extra_strings = interns.strings.as_slice()[base_strings..].to_vec();
+        let extra_strings: Vec<String> = interns.strings.iter_from(base_strings).cloned().collect();
         let base_bytes = mark.bytes();
-        let extra_bytes = interns.bytes.as_slice()[base_bytes..].to_vec();
+        let extra_bytes: Vec<Vec<u8>> = interns.bytes.iter_from(base_bytes).cloned().collect();
         let base_sigs = mark.sigs();
-        let extra_sigs = interns.sigs.descriptors.as_slice()[base_sigs..].to_vec();
+        let extra_sigs: Vec<SigDescriptor> = interns.sigs.iter_from(base_sigs).cloned().collect();
         let base_source_facts = mark.source_facts();
-        let extra_source_facts = interns.source_facts.as_slice()[base_source_facts..].to_vec();
+        let extra_source_facts: Vec<SourceFact> = interns
+            .source_facts
+            .iter_from(base_source_facts)
+            .cloned()
+            .collect();
         let base_types = mark.types();
-        let extra_types = interns.types.descriptors()[base_types..].to_vec();
+        let extra_types: Vec<TypeDescriptor> =
+            interns.types.iter_from(base_types).cloned().collect();
         let extra_types_index = (extra_types.len() > 16).then(|| {
             extra_types
                 .iter()
@@ -521,14 +526,14 @@ impl<'a> InternsView<'a> {
         let mut out = Vec::new();
         match self {
             Self::Full(interns) => {
-                for desc in interns.types.descriptors() {
+                for desc in interns.types.iter() {
                     if is_location(desc) {
                         out.push(desc.id);
                     }
                 }
             }
             Self::Delta { base, delta } => {
-                for desc in base.types.descriptors() {
+                for desc in base.types.iter() {
                     if is_location(desc) {
                         out.push(desc.id);
                     }
@@ -625,16 +630,15 @@ pub(super) enum SameUnivGraph {
 impl SameUnivGraph {
     pub(super) fn build(interns: &Interns) -> Self {
         let view = InternsView::Full(interns);
-        let descs = interns.types.descriptors();
-        let n = descs.len();
+        let n = interns.types.len();
         let mut id_to_idx: HashMap<TypeId, u32> = HashMap::with_capacity(n);
-        for (i, desc) in descs.iter().enumerate() {
+        for (i, desc) in interns.types.iter().enumerate() {
             id_to_idx.insert(desc.id, i as u32);
         }
         if n <= 4096 {
             let mut direct_bad = vec![false; n];
             let mut any_bad = false;
-            for (i, desc) in descs.iter().enumerate() {
+            for (i, desc) in interns.types.iter().enumerate() {
                 let mut missing = false;
                 if for_each_type_child(view, desc, |child| {
                     if !id_to_idx.contains_key(&child) {
@@ -651,7 +655,7 @@ impl SameUnivGraph {
             let mut bad = HashSet::new();
             if any_bad {
                 let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
-                for (i, desc) in descs.iter().enumerate() {
+                for (i, desc) in interns.types.iter().enumerate() {
                     let _ = for_each_type_child(view, desc, |child| {
                         if let Some(&c_idx) = id_to_idx.get(&child) {
                             rev[c_idx as usize].push(i as u32);
@@ -671,9 +675,9 @@ impl SameUnivGraph {
                         }
                     }
                 }
-                for (i, &b) in direct_bad.iter().enumerate() {
+                for (desc, &b) in interns.types.iter().zip(&direct_bad) {
                     if b {
-                        bad.insert(descs[i].id);
+                        bad.insert(desc.id);
                     }
                 }
             }
@@ -683,7 +687,7 @@ impl SameUnivGraph {
 
         let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut is_bad: Vec<bool> = vec![false; n];
-        for (i, desc) in descs.iter().enumerate() {
+        for (i, desc) in interns.types.iter().enumerate() {
             let mut edges = Vec::new();
             let mut missing = false;
             let res = for_each_type_child(view, desc, |child| {
@@ -2182,7 +2186,10 @@ impl<'a> Remap<'a> {
                     }
                     if is_bad[u as usize] {
                         let base = self.source.base_interns();
-                        let desc = &base.types.descriptors()[u as usize];
+                        let desc = base
+                            .types
+                            .get_at(u as usize)
+                            .expect("invariant: Dense SameUnivGraph index within TypeTable");
                         for_each_type_child(InternsView::Full(base), desc, |_| {})?;
                         return Err(InlineDecline::TypeUnavailable);
                     }

@@ -5732,3 +5732,1179 @@ fn dynamic_dag_scheduler_is_bit_for_bit_deterministic_across_worker_counts() {
         );
     }
 }
+
+#[test]
+fn inlines_acyclic_byte_copy_callee_with_str_derived_aggregate_arg() {
+    use std::num::NonZeroU64;
+
+    use super::eligibility::{callee_copies_bytes_from_arg, traces_to_str_ptr_with_interns};
+    use crate::jir::semantic::CastKind;
+    use crate::jir::types::{AdtMeta, FieldDescriptor, FieldKey, IntWidth, TransparentField};
+
+    let mk_td = |id: u128, kind: TypeKind, size: u64| -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        let is_indirect = matches!(kind, TypeKind::Array { .. } | TypeKind::Adt { .. });
+        let byte_element = matches!(
+            kind,
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            }
+        );
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: tid,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element,
+                fields: Vec::new(),
+            },
+        }
+    };
+
+    let mut interns = Interns::new();
+    let t_u8 = TypeId(1);
+    let t_usize = TypeId(2);
+    let t_bool = TypeId(3);
+    let t_unit = TypeId(4);
+    let t_str = TypeId(5);
+    let t_ref_str = TypeId(6);
+    let t_slice_u8 = TypeId(7);
+    let t_ref_slice_u8 = TypeId(8);
+    let t_const_u8 = TypeId(9);
+    let t_mut_u8 = TypeId(10);
+    let t_nonnull_u8 = TypeId(11);
+    let t_iter = TypeId(12);
+    let t_arr4 = TypeId(13);
+    let t_ref_arr4 = TypeId(14);
+
+    let copy_sym = interns.intern_str("copy_nonoverlapping");
+    let offset_sym = interns.intern_str("offset");
+    let slow_grow_sym = interns.intern_str("slow_grow");
+    let acyclic_sym = interns.intern_str("acyclic_byte_copy");
+    let looping_sym = interns.intern_str("looping_byte_copy");
+
+    interns.intern_type(mk_td(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+    ));
+    interns.intern_type(mk_td(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+    ));
+    interns.intern_type(mk_td(3, TypeKind::Bool, 1));
+    let mut unit_d = mk_td(4, TypeKind::Tuple(Vec::new()), 0);
+    unit_d.layout = LayoutFacts::zst();
+    interns.intern_type(unit_d);
+    let mut str_d = mk_td(5, TypeKind::Str, 0);
+    str_d.layout = LayoutFacts::unknown(false);
+    interns.intern_type(str_d);
+    interns.intern_type(mk_td(
+        6,
+        TypeKind::Reference {
+            pointee: t_str,
+            mutable: false,
+        },
+        8,
+    ));
+    let mut slice_d = mk_td(7, TypeKind::Slice(t_u8), 0);
+    slice_d.layout = LayoutFacts::unknown(false);
+    interns.intern_type(slice_d);
+    interns.intern_type(mk_td(
+        8,
+        TypeKind::Reference {
+            pointee: t_slice_u8,
+            mutable: false,
+        },
+        8,
+    ));
+    interns.intern_type(mk_td(
+        9,
+        TypeKind::RawPointer {
+            pointee: t_u8,
+            mutable: false,
+        },
+        4,
+    ));
+    interns.intern_type(mk_td(
+        10,
+        TypeKind::RawPointer {
+            pointee: t_u8,
+            mutable: true,
+        },
+        4,
+    ));
+    let mut nn_d = mk_td(
+        11,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 11,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_const_u8,
+                    offset: 0,
+                }],
+            },
+        },
+        4,
+    );
+    nn_d.js.is_indirect = false;
+    nn_d.js.peeled = t_const_u8;
+    nn_d.js.transparent = Some(TransparentField {
+        field: 0,
+        ty: t_const_u8,
+    });
+    interns.intern_type(nn_d);
+    interns.intern_type(mk_td(
+        12,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 12,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_nonnull_u8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: t_usize,
+                        offset: 4,
+                    },
+                ],
+            },
+        },
+        8,
+    ));
+    interns.intern_type(mk_td(
+        13,
+        TypeKind::Array {
+            element: t_u8,
+            length: 4,
+        },
+        4,
+    ));
+    interns.intern_type(mk_td(
+        14,
+        TypeKind::Reference {
+            pointee: t_arr4,
+            mutable: false,
+        },
+        4,
+    ));
+
+    let callee_sig = Signature {
+        arguments: vec![t_iter, t_mut_u8, t_bool],
+        result: t_unit,
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+    };
+    let slow_sig = Signature {
+        arguments: vec![t_usize],
+        result: t_unit,
+        abi: AbiSignature {
+            parameters: 1,
+            inline: InlineHint::Never,
+            ..AbiSignature::default()
+        },
+    };
+    let slow_func = {
+        let mut b = FuncBuilder::new(item(900), slow_sig);
+        let _ = b.param(t_usize, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+    };
+
+    // Acyclic non-leaf byte-copying callee (contains a cold slow-path call AND
+    // `copy_nonoverlapping::<u8>` whose `src` traces through `Field`s to `iter`).
+    let acyclic_callee = {
+        let mut b = FuncBuilder::new(item(901), callee_sig.clone());
+        let p_iter = b.param(t_iter, O);
+        let p_dst = b.param(t_mut_u8, O);
+        let p_need_grow = b.param(t_bool, O);
+        let nn = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p_iter,
+                variant: None,
+                field: 0,
+            },
+            t_nonnull_u8,
+            O,
+        );
+        let len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p_iter,
+                variant: None,
+                field: 1,
+            },
+            t_usize,
+            O,
+        );
+        let grow_bb = b.block();
+        let copy_bb = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p_need_grow,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::new(1, BlockTarget::bare(grow_bb))],
+                default: BlockTarget::bare(copy_bb),
+            },
+        );
+        b.effect(
+            grow_bb,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(900),
+                    link_name: slow_grow_sym,
+                },
+                args: vec![len],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(grow_bb, RTerm::Goto(BlockTarget::bare(copy_bb)));
+        let raw_src = b.op(
+            copy_bb,
+            OpKind::Field {
+                base: nn,
+                variant: None,
+                field: 0,
+            },
+            t_const_u8,
+            O,
+        );
+        b.op(
+            copy_bb,
+            OpKind::Intrinsic {
+                name: copy_sym,
+                types: vec![t_u8],
+                args: vec![raw_src, p_dst, len],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            t_unit,
+            O,
+        );
+        b.terminate(copy_bb, RTerm::Return(None));
+        b.finish()
+    };
+
+    // Looping byte-copying callee (contains a cycle, so `callee_copies_bytes_from_arg` is false).
+    let looping_callee = {
+        let mut b = FuncBuilder::new(item(902), callee_sig);
+        let p_iter = b.param(t_iter, O);
+        let p_dst = b.param(t_mut_u8, O);
+        let p_cond = b.param(t_bool, O);
+        let nn = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p_iter,
+                variant: None,
+                field: 0,
+            },
+            t_nonnull_u8,
+            O,
+        );
+        let raw_src = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: nn,
+                variant: None,
+                field: 0,
+            },
+            t_const_u8,
+            O,
+        );
+        let len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p_iter,
+                variant: None,
+                field: 1,
+            },
+            t_usize,
+            O,
+        );
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(loop_bb)));
+        b.op(
+            loop_bb,
+            OpKind::Intrinsic {
+                name: copy_sym,
+                types: vec![t_u8],
+                args: vec![raw_src, p_dst, len],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            t_unit,
+            O,
+        );
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase::new(1, BlockTarget::bare(loop_bb))],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+        b.terminate(exit_bb, RTerm::Return(None));
+        b.finish()
+    };
+
+    assert!(callee_copies_bytes_from_arg(&acyclic_callee, &interns));
+    assert!(!callee_copies_bytes_from_arg(&looping_callee, &interns));
+
+    let build_str_caller = |id: u64, callee_item: ItemId, callee_sym: StrId| -> (Func, ValueId) {
+        let mut b = FuncBuilder::new(
+            item(id),
+            Signature {
+                arguments: vec![t_ref_str, t_mut_u8, t_usize, t_bool],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_str = b.param(t_ref_str, O);
+        let p_dst = b.param(t_mut_u8, O);
+        let p_len = b.param(t_usize, O);
+        let p_flag = b.param(t_bool, O);
+        let bytes = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: p_str,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            O,
+        );
+        let ptr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: t_ref_slice_u8,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            O,
+        );
+        let off = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: offset_sym,
+                types: vec![t_u8],
+                args: vec![ptr, p_len],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            t_const_u8,
+            O,
+        );
+        let nn = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_nonnull_u8,
+                variant: 0,
+                active_field: None,
+                fields: vec![off],
+            },
+            t_nonnull_u8,
+            O,
+        );
+        let iter = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_iter,
+                variant: 0,
+                active_field: None,
+                fields: vec![nn, p_len],
+            },
+            t_iter,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_item,
+                    link_name: callee_sym,
+                },
+                args: vec![iter, p_dst, p_flag],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        (b.finish(), nn)
+    };
+
+    let (caller_pos, nn_val) = build_str_caller(910, item(901), acyclic_sym);
+    assert!(traces_to_str_ptr_with_interns(
+        &caller_pos,
+        &interns.types,
+        Some(&interns),
+        FuncBuilder::ENTRY,
+        nn_val,
+    ));
+    let (caller_neg_loop, _) = build_str_caller(911, item(902), looping_sym);
+
+    // Negative caller passing `&[u8; 4]`-derived aggregate (NOT `&str`-derived).
+    let caller_neg_arr = {
+        let mut b = FuncBuilder::new(
+            item(912),
+            Signature {
+                arguments: vec![t_ref_arr4, t_mut_u8, t_usize, t_bool],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_arr = b.param(t_ref_arr4, O);
+        let p_dst = b.param(t_mut_u8, O);
+        let p_len = b.param(t_usize, O);
+        let p_flag = b.param(t_bool, O);
+        let bytes = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_arr,
+                from: t_ref_arr4,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            O,
+        );
+        let ptr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: t_ref_slice_u8,
+                to: t_const_u8,
+            },
+            t_const_u8,
+            O,
+        );
+        let nn = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_nonnull_u8,
+                variant: 0,
+                active_field: None,
+                fields: vec![ptr],
+            },
+            t_nonnull_u8,
+            O,
+        );
+        let iter = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_iter,
+                variant: 0,
+                active_field: None,
+                fields: vec![nn, p_len],
+            },
+            t_iter,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(901),
+                    link_name: acyclic_sym,
+                },
+                args: vec![iter, p_dst, p_flag],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+    };
+
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+    for (name, func, sz) in [
+        ("slow_grow", slow_func, 2_000),
+        ("acyclic_byte_copy", acyclic_callee, 800),
+        ("looping_byte_copy", looping_callee, 800),
+        ("caller_pos", caller_pos, 400),
+        ("caller_neg_loop", caller_neg_loop, 400),
+        ("caller_neg_arr", caller_neg_arr, 400),
+    ] {
+        let jn = JsName::new(name.to_owned());
+        let verified = func
+            .into_verified::<PreAbi>(&interns.types)
+            .unwrap_or_else(|err| panic!("fixture `{name}` failed verify: {err}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        sizes.insert(jn, sz);
+    }
+
+    let interns_map: BTreeMap<JsName, &Interns> =
+        funcs.keys().map(|n| (n.clone(), &interns)).collect();
+    let graph = callgraph::build(&funcs, &interns_map);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+        .keys()
+        .map(|n| {
+            (
+                n.clone(),
+                Metadata {
+                    universe: &interns,
+                    interns: std::borrow::Cow::Borrowed(&interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &|name, func, meta| {
+                let (_, refs) = measurement(func, meta);
+                let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+                Some((sizes.get(name).copied().unwrap_or(400) + ops * 10, refs))
+            },
+            sole_referrer: &|_, _| false,
+            zombie_free: &|_| true,
+            program_bytes: 100_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let has_call_to = |name: &str, target: StrId| -> bool {
+        funcs[&JsName::new(name.to_owned())]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } if link_name == target
+                )
+            })
+    };
+
+    assert_eq!(
+        stats.applied, 1,
+        "only the &str-derived acyclic site should inline"
+    );
+    assert!(
+        !has_call_to("caller_pos", acyclic_sym),
+        "acyclic u8 byte-copying callee must inline at &str-derived aggregate site"
+    );
+    assert!(
+        has_call_to("caller_neg_loop", looping_sym),
+        "looping byte-copying callee must NOT qualify"
+    );
+    assert!(
+        has_call_to("caller_neg_arr", acyclic_sym),
+        "non-&str array-derived aggregate site must NOT qualify"
+    );
+}
+
+#[test]
+fn try_inline_leaf_in_place_handles_caller_with_unrelated_cells_and_pure_aggregates() {
+    use std::num::NonZeroU64;
+
+    use super::worker::{is_zero_cleanup_leaf, try_inline_leaf_in_place, CallerAnalysis};
+    use crate::jir::types::{
+        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    let mut interns = Interns::new();
+    let t_i32 = I32;
+    let t_pair = TypeId(2);
+    let t_enum = TypeId(3);
+    let t_clone = TypeId(4);
+
+    let mk_int = |id: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    interns.intern_type(mk_int(t_i32));
+    interns.intern_type(TypeDescriptor {
+        id: t_pair,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_i32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: t_i32,
+                        offset: 4,
+                    },
+                ],
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_pair,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_enum,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_enum,
+            unsized_tail: None,
+            enum_repr: Some(WireEnumRepr::Number {
+                width: IntWidth::W32,
+                signed: true,
+            }),
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_clone,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_i32,
+                    offset: 0,
+                }],
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_clone,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let leaf_sym = interns.intern_str("pure_agg_leaf");
+    let leaf_origin = OriginId(7);
+
+    // 6-op pure cell-free leaf (`4 < 6 <= 8`) exercising Copy(!needs_clone), Move(param),
+    // Discriminant, Field, Binary, and Aggregate.
+    let pure_leaf = {
+        let mut b = FuncBuilder::new(
+            item(920),
+            Signature {
+                arguments: vec![t_pair, t_enum],
+                result: t_pair,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_pair = b.param(t_pair, leaf_origin);
+        let p_enum = b.param(t_enum, leaf_origin);
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p_pair,
+                variant: None,
+                field: 0,
+            },
+            t_i32,
+            leaf_origin,
+        );
+        let c0 = b.op(FuncBuilder::ENTRY, OpKind::Copy(f0), t_i32, leaf_origin);
+        let moved_enum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Move(p_enum),
+            t_enum,
+            leaf_origin,
+        );
+        let discr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(moved_enum),
+            t_i32,
+            leaf_origin,
+        );
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: c0,
+                r: discr,
+                ty: t_i32,
+            },
+            t_i32,
+            leaf_origin,
+        );
+        let packed = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![sum, f0],
+            },
+            t_pair,
+            leaf_origin,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(packed)));
+        b.finish()
+    };
+    pure_leaf
+        .verify(&interns.types)
+        .expect("pure leaf verifies");
+    assert!(is_zero_cleanup_leaf(&pure_leaf, &interns.types));
+
+    // Negative 1: callee with its own cell must NOT qualify for in-place leaf inlining.
+    let cell_leaf = {
+        let mut b = FuncBuilder::new(item(921), sig(1));
+        let p = b.param(t_i32, O);
+        let cell = b.cell(t_i32, false, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: p }, O);
+        let v = b.op(FuncBuilder::ENTRY, OpKind::CellLoad(cell), t_i32, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        b.finish()
+    };
+    assert!(!is_zero_cleanup_leaf(&cell_leaf, &interns.types));
+
+    // Negative 2: leaf copying a `needs_clone` type must NOT qualify.
+    let clone_leaf = {
+        let mut b = FuncBuilder::new(
+            item(922),
+            Signature {
+                arguments: vec![t_clone],
+                result: t_clone,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = b.param(t_clone, O);
+        let cp = b.op(FuncBuilder::ENTRY, OpKind::Copy(p), t_clone, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cp)));
+        b.finish()
+    };
+    assert!(!is_zero_cleanup_leaf(&clone_leaf, &interns.types));
+
+    // Caller with an unrelated cell + subsequent use of `p_enum` after the call (ensuring
+    // param-`Move` rewrite to `Copy` keeps SSA free of `UseAfterMove`).
+    let mut cb = FuncBuilder::new(
+        item(923),
+        Signature {
+            arguments: vec![t_pair, t_enum, t_i32],
+            result: t_i32,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let c_pair = cb.param(t_pair, O);
+    let c_enum = cb.param(t_enum, O);
+    let c_x = cb.param(t_i32, O);
+    let unrelated_cell = cb.cell(t_i32, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(unrelated_cell), O);
+    cb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore {
+            cell: unrelated_cell,
+            v: c_x,
+        },
+        O,
+    );
+    let call_res = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(920),
+                link_name: leaf_sym,
+            },
+            args: vec![c_pair, c_enum],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_pair,
+        O,
+    );
+    let loaded = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::CellLoad(unrelated_cell),
+        t_i32,
+        O,
+    );
+    let field0 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Field {
+            base: call_res,
+            variant: None,
+            field: 0,
+        },
+        t_i32,
+        O,
+    );
+    let after_discr = cb.op(FuncBuilder::ENTRY, OpKind::Discriminant(c_enum), t_i32, O);
+    let s1 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: loaded,
+            r: field0,
+            ty: t_i32,
+        },
+        t_i32,
+        O,
+    );
+    let s2 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s1,
+            r: after_discr,
+            ty: t_i32,
+        },
+        t_i32,
+        O,
+    );
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s2)));
+    let mut caller = cb.finish();
+    caller
+        .verify(&interns.types)
+        .expect("caller verifies before in-place");
+    assert!(!caller.cells.is_empty());
+
+    let analysis = CallerAnalysis::of(&caller);
+    // Call op is at index 2 (after CellAlloc, CellStore).
+    assert!(try_inline_leaf_in_place(
+        &mut caller,
+        FuncBuilder::ENTRY,
+        2,
+        &pure_leaf,
+        &interns.types,
+        &analysis,
+    ));
+    assert_eq!(caller.blocks.len(), 1);
+    assert_eq!(caller.values[call_res].origin, leaf_origin);
+    assert!(caller.blocks[FuncBuilder::ENTRY]
+        .plain_ops
+        .iter()
+        .any(|op| op.origin == leaf_origin && matches!(op.kind, OpKind::Aggregate { .. })));
+    let carriers = observed_carriers(&caller);
+    caller
+        .into_verified_carriers::<PreAbi>(&interns.types, carriers)
+        .expect("caller with unrelated cells and in-place pure aggregate must verify cleanly");
+}
+
+#[test]
+fn clean_candidate_preserves_splice_invalid_attribution_without_eager_verify() {
+    use super::eligibility::{clean_candidate, SENTINEL_ASSERT_ORIGIN};
+
+    let mut prog = Prog::new();
+    let t_u32 = TypeId(2);
+    let mut u32_desc = prog.interns.ty(I32).unwrap().clone();
+    u32_desc.id = t_u32;
+    u32_desc.kind = TypeKind::Integer {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    };
+    u32_desc.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    u32_desc.js.peeled = t_u32;
+    prog.interns.intern_type(u32_desc);
+
+    let bad_callee_sym = prog.strid("bad_callee");
+    // Callee expects `i32` and returns `i32`, using 2 blocks so it does not hit in-place leaf.
+    let bad_callee = {
+        let mut b = FuncBuilder::new(item(930), sig(1));
+        let p = b.param(I32, O);
+        let bb1 = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb1)));
+        let one = b.op(
+            bb1,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            I32,
+            O,
+        );
+        let sum = b.op(
+            bb1,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(bb1, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+    prog.add("bad_callee", bad_callee);
+
+    // Caller passes a `u32` arg to `bad_callee(i32) -> i32`, causing an invalid splice edge.
+    let caller = {
+        let mut b = FuncBuilder::new(
+            item(931),
+            Signature {
+                arguments: vec![t_u32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_u32 = b.param(t_u32, O);
+        let res = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(930),
+                    link_name: bad_callee_sym,
+                },
+                args: vec![p_u32],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+        b.finish()
+    };
+    prog.add("caller_mismatch", caller);
+
+    let stats = prog.run(100_000, true);
+    assert_eq!(stats.applied, 0);
+    assert_eq!(
+        stats.declined.get(&InlineDecline::SpliceInvalid).copied(),
+        Some(1),
+        "boundary-mismatched splice must still attribute InlineDecline::SpliceInvalid"
+    );
+    assert_eq!(
+        stats.declined.get(&InlineDecline::CleanupInvalid).copied(),
+        None,
+        "boundary-mismatched splice must not be misattributed as CleanupInvalid"
+    );
+
+    // Direct `clean_candidate` checks: invalid SSA fails closed as `CleanupInvalid`, while a
+    // verified function with a surviving sentinel assert attributes `TrackCallerUnavailable`.
+    let invalid_func = {
+        let mut b = FuncBuilder::new(item(932), sig(1));
+        let p = b.param(I32, O);
+        let moved = b.op(FuncBuilder::ENTRY, OpKind::Move(p), I32, O);
+        let bad_use = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: moved,
+                r: p,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad_use)));
+        b.finish()
+    };
+    assert_eq!(
+        clean_candidate(invalid_func, &prog.interns.types, None).err(),
+        Some(InlineDecline::CleanupInvalid)
+    );
+
+    let t_bool = TypeId(3);
+    let mut bool_desc = prog.interns.ty(I32).unwrap().clone();
+    bool_desc.id = t_bool;
+    bool_desc.kind = TypeKind::Bool;
+    bool_desc.js.int = None;
+    bool_desc.js.peeled = t_bool;
+    prog.interns.intern_type(bool_desc);
+    let sentinel_func = {
+        let mut b = FuncBuilder::new(
+            item(933),
+            Signature {
+                arguments: vec![t_bool, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let cond = b.param(t_bool, O);
+        let x = b.param(I32, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::RemainderByZero(x),
+                track_caller: CallerLocation::None,
+            },
+            SENTINEL_ASSERT_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        b.finish()
+    };
+    assert_eq!(
+        clean_candidate(
+            sentinel_func,
+            &prog.interns.types,
+            Some(SENTINEL_ASSERT_ORIGIN)
+        )
+        .err(),
+        Some(InlineDecline::TrackCallerUnavailable)
+    );
+}

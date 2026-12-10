@@ -656,7 +656,7 @@ pub(crate) fn build_global_type_map_from_interns<'a>(
         if !seen_interns.insert(InternsKey::of(interns)) {
             continue;
         }
-        for desc in interns.types.descriptors() {
+        for desc in interns.types.iter() {
             out.entry(desc.id).or_insert_with(|| desc.clone());
         }
     }

@@ -32,7 +32,7 @@ impl<'a> BoundaryWalkCtx<'a> {
                 .jir
                 .summary()
                 .and_then(|s| s.key.item)
-                .or_else(|| item.jir.body().map(crate::jir::Body::item))
+                .or_else(|| item.jir.body_item_id())
             {
                 items_by_id.entry(id).or_insert(item);
                 items_by_def.entry(id.definition).or_default().push(item);
@@ -52,22 +52,18 @@ impl<'a> BoundaryWalkCtx<'a> {
         if !self.visited_items.insert(item.name.clone()) {
             return;
         }
-        let (Some(interns), Some(body)) = (item.jir.interns(), item.jir.body()) else {
+        let (Some(interns), Some(body_ref)) = (item.jir.interns(), item.jir.body_ref()) else {
             return;
         };
-        match body {
-            crate::jir::Body::Function(fn_body) => {
-                for &arg_ty in &fn_body.signature.arguments {
-                    self.walk_type(arg_ty, interns);
-                }
-                self.walk_type(fn_body.signature.result, interns);
+        if let Some(sig) = body_ref.fn_signature() {
+            for &arg_ty in &sig.arguments {
+                self.walk_type(arg_ty, interns);
             }
-            crate::jir::Body::Static(static_body) => {
-                self.walk_type(static_body.ty, interns);
-            }
-            crate::jir::Body::Vtable(vtable) => {
-                self.walk_type(vtable.concrete, interns);
-            }
+            self.walk_type(sig.result, interns);
+        } else if let Some(static_body) = body_ref.as_static() {
+            self.walk_type(static_body.ty, interns);
+        } else if let Some(vtable) = body_ref.as_vtable() {
+            self.walk_type(vtable.concrete, interns);
         }
     }
 
@@ -199,13 +195,13 @@ pub(super) fn collect_boundary_exclusions(
             continue;
         };
         if seen_interns.insert(interns as *const Interns as usize) {
-            for desc in interns.types.descriptors() {
+            for desc in interns.types.iter() {
                 if desc.boundary() != PinnedBoundary::None || desc.abi() == NominalAbi::C {
                     ctx.walk_type(desc.id, interns);
                 }
             }
         }
-        let Some(body) = item.jir.body() else {
+        let Some(body_ref) = item.jir.body_ref() else {
             continue;
         };
         if item.linkage.is_exported()
@@ -216,40 +212,53 @@ pub(super) fn collect_boundary_exclusions(
         {
             ctx.walk_item_signature(item);
         }
-        for block in body.function_blocks() {
-            let Terminator::Call(call) = &block.terminator else {
-                continue;
-            };
-            let is_boundary_call =
-                matches!(
-                    call.semantic,
-                    CallSemantic::Host(_) | CallSemantic::RawParts
-                ) || (matches!(call.callee, Callee::Foreign { .. } | Callee::Runtime { .. })
-                    && !crate::plan::enum_repr::is_representation_opaque_runtime(
-                        &call.callee,
-                        interns,
-                    ))
-                    || match &call.callee {
-                        Callee::Direct(target) => {
-                            let target_name = ctx
-                                .items_by_id
-                                .get(&target.item)
-                                .map(|it| it.name.as_str())
-                                .or_else(|| interns.str(target.link_name));
-                            !target_name.is_some_and(|n| lowered_ok_str.contains(n))
-                        }
-                        _ => false,
+        match body_ref {
+            crate::item::BodyRef::EvictedFn(header) => {
+                for &ty in &header.boundary_call_tys {
+                    ctx.walk_type(ty, interns);
+                }
+                for &helper_id in &header.boundary_host_helpers {
+                    ctx.walk_item_id(helper_id);
+                }
+            }
+            crate::item::BodyRef::Decoded(body) => {
+                for block in body.function_blocks() {
+                    let Terminator::Call(call) = &block.terminator else {
+                        continue;
                     };
-            if !is_boundary_call {
-                continue;
-            }
-            for arg in &call.arguments {
-                ctx.walk_type(arg.ty, interns);
-            }
-            ctx.walk_type(call.destination.ty, interns);
-            if let Some(host) = call.semantic.host_payload() {
-                for (_, helper) in host.helpers() {
-                    ctx.walk_item_id(helper.item);
+                    let is_boundary_call =
+                        matches!(
+                            call.semantic,
+                            CallSemantic::Host(_) | CallSemantic::RawParts
+                        ) || (matches!(
+                            call.callee,
+                            Callee::Foreign { .. } | Callee::Runtime { .. }
+                        ) && !crate::plan::enum_repr::is_representation_opaque_runtime(
+                            &call.callee,
+                            interns,
+                        )) || match &call.callee {
+                            Callee::Direct(target) => {
+                                let target_name = ctx
+                                    .items_by_id
+                                    .get(&target.item)
+                                    .map(|it| it.name.as_str())
+                                    .or_else(|| interns.str(target.link_name));
+                                !target_name.is_some_and(|n| lowered_ok_str.contains(n))
+                            }
+                            _ => false,
+                        };
+                    if !is_boundary_call {
+                        continue;
+                    }
+                    for arg in &call.arguments {
+                        ctx.walk_type(arg.ty, interns);
+                    }
+                    ctx.walk_type(call.destination.ty, interns);
+                    if let Some(host) = call.semantic.host_payload() {
+                        for (_, helper) in host.helpers() {
+                            ctx.walk_item_id(helper.item);
+                        }
+                    }
                 }
             }
         }

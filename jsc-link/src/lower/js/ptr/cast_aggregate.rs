@@ -12,7 +12,11 @@ use rcgjs_object::jir::types::{
 use super::super::ast_util::{is_one_num, is_zero_num};
 use super::super::value::{self, size_of};
 use super::super::{decline, shim_call, JsCx, Res};
+#[cfg(test)]
+pub(crate) use super::cast::compute_erased_cast_facts;
+pub(crate) use super::cast::ErasedCastFacts;
 use super::cast::{type_fp, CAST_DEPTH};
+pub(in super::super) use super::use_index::FieldRawViewMode;
 use super::use_index::Offset0CastMode;
 use super::{
     is_non_object_literal, parse_slot_literal, peel_seq, prop_access, scalar_int_le_spec,
@@ -1007,7 +1011,7 @@ impl<'a> JsCx<'a> {
         if items.len() <= 1 {
             return None;
         }
-        if let Some(targets) = self.erased_cast_targets {
+        if let Some(targets) = self.erased_cast_targets() {
             let needed = prefix_types.iter().any(|&fty| {
                 targets.contains(&fty)
                     || table.is_zst(fty)

@@ -68,10 +68,10 @@ impl StdCrateIndex {
         let mut seen_interns: HashSet<InternsKey> = HashSet::new();
 
         for item in table.values() {
-            let Some(body) = item.jir.body() else {
+            let Some(body_ref) = item.jir.body_ref() else {
                 continue;
             };
-            let crate_id = body.item().definition.crate_id;
+            let crate_id = body_ref.item().definition.crate_id;
 
             if item.crate_name == "core" || item.crate_name == "alloc" {
                 idx.core_and_alloc.insert(crate_id);
@@ -79,24 +79,39 @@ impl StdCrateIndex {
                 idx.std.insert(crate_id);
             }
 
-            if let Some(func) = body.as_fn() {
-                if matches!(func.semantic, BodySemantic::Standard(op) if is_core_std_op(op)) {
-                    idx.auth_core.insert(crate_id);
-                }
-
-                for block in &func.blocks {
-                    if let Terminator::Call(call) = &block.terminator {
-                        if let CallSemantic::Standard(op) = call.semantic {
-                            if let Callee::Direct(callee_ref) = &call.callee {
-                                let cid = callee_ref.item.definition.crate_id;
-                                idx.core_and_alloc.insert(cid);
-                                if is_core_std_op(op) {
-                                    idx.auth_core.insert(cid);
-                                }
-                                if op == StandardOperation::StrIndex {
-                                    idx.str_index_core.insert(cid);
+            if matches!(body_ref.semantic(), Some(BodySemantic::Standard(op)) if is_core_std_op(op))
+            {
+                idx.auth_core.insert(crate_id);
+            }
+            match body_ref {
+                crate::item::BodyRef::Decoded(body) => {
+                    if let Some(func) = body.as_fn() {
+                        for block in &func.blocks {
+                            if let Terminator::Call(call) = &block.terminator {
+                                if let CallSemantic::Standard(op) = call.semantic {
+                                    if let Callee::Direct(callee_ref) = &call.callee {
+                                        let cid = callee_ref.item.definition.crate_id;
+                                        idx.core_and_alloc.insert(cid);
+                                        if is_core_std_op(op) {
+                                            idx.auth_core.insert(cid);
+                                        }
+                                        if op == StandardOperation::StrIndex {
+                                            idx.str_index_core.insert(cid);
+                                        }
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+                crate::item::BodyRef::EvictedFn(header) => {
+                    for &(op, cid) in &header.std_call_crates {
+                        idx.core_and_alloc.insert(cid);
+                        if is_core_std_op(op) {
+                            idx.auth_core.insert(cid);
+                        }
+                        if op == StandardOperation::StrIndex {
+                            idx.str_index_core.insert(cid);
                         }
                     }
                 }
@@ -141,7 +156,7 @@ impl StdCrateIndex {
                     idx.std.insert(crate_id);
                 }
                 if matches!(
-                    item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic),
+                    item.jir.semantic(),
                     Some(BodySemantic::Standard(op)) if is_core_std_op(op)
                 ) {
                     idx.auth_core.insert(crate_id);
@@ -211,7 +226,7 @@ impl StdCrateIndex {
 /// internal wrapper fields (`RawVec`, `RawVecInner`, `Unique`, `NonNull`, `PhantomData`).
 fn harvest_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
     let mut work = Vec::new();
-    for desc in interns.types.descriptors() {
+    for desc in interns.types.iter() {
         if matches!(
             desc.candidate(),
             RepresentationCandidate::Vec

@@ -1420,6 +1420,11 @@ impl Intrinsic<'_, '_> {
             .first()
             .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
         let ptr = self.arg(0)?;
+        if !is_direct {
+            if let Some(inlined) = self.cx.deref_read_copy_pod_flat(pointee, ptr.clone()) {
+                return Ok(inlined);
+            }
+        }
         let read = if is_direct {
             ptr
         } else {
@@ -1978,7 +1983,7 @@ mod tests {
             let input = LowerInput {
                 name: &js_name,
                 summary: &summary,
-                body: &body,
+                body: crate::item::BodyRef::Decoded(&body),
                 origins: None,
                 interns: &interns,
                 table: &interns.types,

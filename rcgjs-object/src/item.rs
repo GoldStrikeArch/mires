@@ -39,8 +39,11 @@ pub use crate::ident::JsName;
 pub use crate::jir::hash::Hash128;
 pub use crate::jir::interns::Interns;
 pub use crate::jir::origin::OriginTable;
-pub use crate::jir::semantic::Body;
+pub use crate::jir::semantic::{
+    Body, BodySemantic, FnBody, ItemId, Signature, StandardOperation, StaticBody, VtableBody,
+};
 pub use crate::jir::summary::{ItemSummary, SemanticKey, SummaryPayload};
+use crate::jir::types::TypeId;
 pub use crate::jir::Decline;
 pub use crate::object::{
     ChunkTarget, Header, ItemInput, ItemInputBody, ItemKind, ItemMap, Linkage, MapSegment, Object,
@@ -483,16 +486,90 @@ impl InternsSnapshot {
     }
 }
 
+/// Compact function-body header retained in [`LinkJir::EvictedFn`] after Phase A builds
+/// `VerifiedFunc<PreAbi>` and drops the JIR-S `locals`/`blocks` CFG.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FnBodyHeader {
+    pub item: ItemId,
+    pub semantic: BodySemantic,
+    pub signature: Signature,
+    pub caller_location_tys: Vec<TypeId>,
+    pub has_host_block_or_extern: bool,
+    pub boundary_call_tys: Vec<TypeId>,
+    pub boundary_host_helpers: Vec<ItemId>,
+    pub std_call_crates: Vec<(StandardOperation, u64)>,
+}
+
+/// Borrowed view over either a decoded [`Body`] or an evicted function's [`FnBodyHeader`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyRef<'a> {
+    Decoded(&'a Body),
+    EvictedFn(&'a FnBodyHeader),
+}
+
+impl<'a> BodyRef<'a> {
+    pub fn item(self) -> ItemId {
+        match self {
+            Self::Decoded(body) => body.item(),
+            Self::EvictedFn(header) => header.item,
+        }
+    }
+
+    pub fn semantic(self) -> Option<BodySemantic> {
+        match self {
+            Self::Decoded(body) => body.semantic(),
+            Self::EvictedFn(header) => Some(header.semantic),
+        }
+    }
+
+    pub fn is_function(self) -> bool {
+        match self {
+            Self::Decoded(body) => body.is_function(),
+            Self::EvictedFn(_) => true,
+        }
+    }
+
+    pub fn fn_signature(self) -> Option<&'a Signature> {
+        match self {
+            Self::Decoded(body) => body.as_fn().map(|f| &f.signature),
+            Self::EvictedFn(header) => Some(&header.signature),
+        }
+    }
+
+    pub fn as_static(self) -> Option<&'a StaticBody> {
+        match self {
+            Self::Decoded(body) => body.as_static(),
+            Self::EvictedFn(_) => None,
+        }
+    }
+
+    pub fn as_vtable(self) -> Option<&'a VtableBody> {
+        match self {
+            Self::Decoded(body) => body.as_vtable(),
+            Self::EvictedFn(_) => None,
+        }
+    }
+
+    pub fn as_decoded(self) -> Option<&'a Body> {
+        match self {
+            Self::Decoded(body) => Some(body),
+            Self::EvictedFn(_) => None,
+        }
+    }
+}
+
 /// The JIR side of a [`LinkItem`]: what the summary index said about the item, a handle on the
 /// object it came from, and the body once decoded.
 ///
-/// The four legal lifecycle states are modeled directly as enum variants:
+/// The five legal lifecycle states are modeled directly as enum variants:
 /// - [`LinkJir::Synthesized`]: synthesized at link time with no summary, object, or body.
 /// - [`LinkJir::SummaryOnly`]: summary metadata without a backing object (e.g. unit tests or
 ///   synthetic metadata).
 /// - [`LinkJir::Encoded`]: read from an object file; body is not decoded until
 ///   [`LinkJir::decode`] or [`LinkJir::decode_with_origins`] is called for reachable items.
 /// - [`LinkJir::Decoded`]: body (and optionally origins) verified and decoded.
+/// - [`LinkJir::EvictedFn`]: function body's `locals`/`blocks` CFG evicted after Phase A into a
+///   compact [`FnBodyHeader`], re-decodable from `object` (S3) on rare Phase C retry.
 #[derive(Clone, Debug, Default)]
 pub enum LinkJir {
     /// Synthesized at link time: no summary, no object, no body.
@@ -515,6 +592,15 @@ pub enum LinkJir {
         object: Option<Arc<Object>>,
         linked_interns: Option<Arc<Interns>>,
         body: Box<Body>,
+        origins: Option<Box<OriginTable>>,
+    },
+    /// Function body evicted after Phase A SSA construction; compact header metadata and origins
+    /// remain live while full `locals`/`blocks` can be re-decoded from `object` on retry.
+    EvictedFn {
+        summary: Box<ItemSummary>,
+        object: Arc<Object>,
+        linked_interns: Option<Arc<Interns>>,
+        header: Box<FnBodyHeader>,
         origins: Option<Box<OriginTable>>,
     },
 }
@@ -560,7 +646,8 @@ impl LinkJir {
             LinkJir::Synthesized => None,
             LinkJir::SummaryOnly { summary, .. }
             | LinkJir::Encoded { summary, .. }
-            | LinkJir::Decoded { summary, .. } => Some(summary),
+            | LinkJir::Decoded { summary, .. }
+            | LinkJir::EvictedFn { summary, .. } => Some(summary),
         }
     }
 
@@ -570,7 +657,8 @@ impl LinkJir {
             LinkJir::Synthesized => None,
             LinkJir::SummaryOnly { summary, .. }
             | LinkJir::Encoded { summary, .. }
-            | LinkJir::Decoded { summary, .. } => Some(summary),
+            | LinkJir::Decoded { summary, .. }
+            | LinkJir::EvictedFn { summary, .. } => Some(summary),
         }
     }
 
@@ -580,19 +668,86 @@ impl LinkJir {
     }
 
     /// The decoded body, once [`LinkJir::decode`] or [`LinkJir::decode_with_origins`] has
-    /// succeeded.
+    /// succeeded and not been evicted to [`LinkJir::EvictedFn`].
     pub fn body(&self) -> Option<&Body> {
         match self {
             LinkJir::Decoded { body, .. } => Some(body),
+            LinkJir::Synthesized
+            | LinkJir::SummaryOnly { .. }
+            | LinkJir::Encoded { .. }
+            | LinkJir::EvictedFn { .. } => None,
+        }
+    }
+
+    /// Mutably borrows the decoded body, if decoded and not evicted.
+    pub fn body_mut(&mut self) -> Option<&mut Body> {
+        match self {
+            LinkJir::Decoded { body, .. } => Some(body),
+            LinkJir::Synthesized
+            | LinkJir::SummaryOnly { .. }
+            | LinkJir::Encoded { .. }
+            | LinkJir::EvictedFn { .. } => None,
+        }
+    }
+
+    /// Borrowed view over either a decoded [`Body`] or an evicted function's [`FnBodyHeader`].
+    pub fn body_ref(&self) -> Option<BodyRef<'_>> {
+        match self {
+            LinkJir::Decoded { body, .. } => Some(BodyRef::Decoded(body)),
+            LinkJir::EvictedFn { header, .. } => Some(BodyRef::EvictedFn(header)),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
 
-    /// Mutably borrows the decoded body, if decoded.
-    pub fn body_mut(&mut self) -> Option<&mut Body> {
+    /// Compact evicted function header, if in [`LinkJir::EvictedFn`].
+    pub fn fn_header(&self) -> Option<&FnBodyHeader> {
         match self {
-            LinkJir::Decoded { body, .. } => Some(body),
-            LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
+            LinkJir::EvictedFn { header, .. } => Some(header),
+            _ => None,
+        }
+    }
+
+    /// Function semantic classification across both [`LinkJir::Decoded`] and [`LinkJir::EvictedFn`].
+    pub fn semantic(&self) -> Option<BodySemantic> {
+        self.body_ref().and_then(BodyRef::semantic)
+    }
+
+    /// Body `ItemId` across both [`LinkJir::Decoded`] and [`LinkJir::EvictedFn`].
+    pub fn body_item_id(&self) -> Option<ItemId> {
+        self.body_ref().map(BodyRef::item)
+    }
+
+    /// Function signature across both [`LinkJir::Decoded`] (`Body::Function`) and
+    /// [`LinkJir::EvictedFn`].
+    pub fn fn_signature(&self) -> Option<&Signature> {
+        self.body_ref().and_then(BodyRef::fn_signature)
+    }
+
+    /// Whether this entry represents a decoded or evicted function body.
+    pub fn is_function(&self) -> bool {
+        self.body_ref().is_some_and(BodyRef::is_function)
+    }
+
+    /// Whether a body or evicted function header is currently loaded.
+    pub fn has_body_or_header(&self) -> bool {
+        matches!(self, LinkJir::Decoded { .. } | LinkJir::EvictedFn { .. })
+    }
+
+    /// Updates the body's `ItemId` across both [`LinkJir::Decoded`] and [`LinkJir::EvictedFn`].
+    pub fn set_body_item_id(&mut self, id: ItemId) {
+        match self {
+            LinkJir::Decoded { body, .. } => *body.item_mut() = id,
+            LinkJir::EvictedFn { header, .. } => header.item = id,
+            LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => {}
+        }
+    }
+
+    /// Backing [`Object`] handle, if this item originated from an object file.
+    pub fn object(&self) -> Option<&Arc<Object>> {
+        match self {
+            LinkJir::Encoded { object, .. } | LinkJir::EvictedFn { object, .. } => Some(object),
+            LinkJir::Decoded { object, .. } => object.as_ref(),
+            LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => None,
         }
     }
 
@@ -604,7 +759,9 @@ impl LinkJir {
     /// The decoded origin table, once decoded with origins enabled.
     pub fn origins(&self) -> Option<&OriginTable> {
         match self {
-            LinkJir::Decoded { origins, .. } => origins.as_deref(),
+            LinkJir::Decoded { origins, .. } | LinkJir::EvictedFn { origins, .. } => {
+                origins.as_deref()
+            }
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
@@ -612,27 +769,205 @@ impl LinkJir {
     /// Mutably borrows the decoded origin table, if decoded with origins enabled.
     pub fn origins_mut(&mut self) -> Option<&mut OriginTable> {
         match self {
-            LinkJir::Decoded { origins, .. } => origins.as_deref_mut(),
+            LinkJir::Decoded { origins, .. } | LinkJir::EvictedFn { origins, .. } => {
+                origins.as_deref_mut()
+            }
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
 
-    /// Replaces the decoded origin table, returning the previous one when decoded with origins.
+    /// Replaces the decoded origin table, returning the previous one when present.
     pub fn replace_origins(&mut self, next: OriginTable) -> Option<OriginTable> {
         match self {
-            LinkJir::Decoded { origins, .. } => origins.replace(Box::new(next)).map(|prev| *prev),
+            LinkJir::Decoded { origins, .. } | LinkJir::EvictedFn { origins, .. } => {
+                origins.replace(Box::new(next)).map(|prev| *prev)
+            }
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } | LinkJir::Encoded { .. } => None,
         }
     }
 
-    /// Whether the item holds a body, decoded or still encoded in its object.
+    /// Whether the item's original `OriginTable` can be lazily re-decoded from section S5 of its
+    /// backing [`Object`] on retry rather than held in heap undo storage.
+    pub fn can_redecode_origins_from_object(&self) -> bool {
+        match self {
+            LinkJir::Decoded {
+                summary,
+                object: Some(_),
+                ..
+            }
+            | LinkJir::EvictedFn { summary, .. } => summary.origin_blob().is_some(),
+            LinkJir::Synthesized
+            | LinkJir::SummaryOnly { .. }
+            | LinkJir::Encoded { .. }
+            | LinkJir::Decoded { object: None, .. } => false,
+        }
+    }
+
+    /// Re-decodes and restores this item's original `OriginTable` from section S5 of its backing
+    /// [`Object`].
+    pub fn redecode_origins_from_object(&mut self) -> Result<bool, String> {
+        match self {
+            LinkJir::Decoded {
+                summary,
+                object: Some(obj),
+                origins,
+                ..
+            } => {
+                let fresh = obj
+                    .origins(summary)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| {
+                        format!(
+                            "backing object for `{}` has no origin table",
+                            summary.key.link_name,
+                        )
+                    })?;
+                *origins = Some(Box::new(fresh));
+                Ok(true)
+            }
+            LinkJir::EvictedFn {
+                summary,
+                object,
+                origins,
+                ..
+            } => {
+                let fresh = object
+                    .origins(summary)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| {
+                        format!(
+                            "backing object for `{}` has no origin table",
+                            summary.key.link_name,
+                        )
+                    })?;
+                *origins = Some(Box::new(fresh));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Drops the decoded JIR-S `locals`/`blocks` CFG of a backing-object function into
+    /// [`LinkJir::EvictedFn`], retaining compact header metadata and `origins`.
+    ///
+    /// Entries without a backing [`Object`] stay `Decoded` so retries remain lossless.
+    pub fn evict_fn_body(
+        &mut self,
+        build_header: impl FnOnce(&FnBody, Option<&Interns>) -> FnBodyHeader,
+    ) -> bool {
+        let can_evict = matches!(
+            self,
+            LinkJir::Decoded {
+                object: Some(_),
+                body,
+                ..
+            } if matches!(body.as_ref(), Body::Function(_))
+        );
+        if !can_evict {
+            return false;
+        }
+        let prev = std::mem::take(self);
+        let LinkJir::Decoded {
+            summary,
+            object: Some(object),
+            linked_interns,
+            body,
+            origins,
+        } = prev
+        else {
+            unreachable!("checked Decoded function with backing object above");
+        };
+        let Body::Function(fn_body) = *body else {
+            unreachable!("checked Body::Function above");
+        };
+        let interns = linked_interns.as_deref().or_else(|| object.interns().ok());
+        let header = Box::new(build_header(&fn_body, interns));
+        *self = LinkJir::EvictedFn {
+            summary,
+            object,
+            linked_interns,
+            header,
+            origins,
+        };
+        true
+    }
+
+    /// Re-decodes an [`LinkJir::EvictedFn`] body from section S3 of its backing [`Object`],
+    /// preserving `summary`, `object`, `linked_interns`, `origins`, and any updated `ItemId`.
+    pub fn ensure_decoded_fn(&mut self) -> Result<bool, String> {
+        let decoded = match self {
+            LinkJir::EvictedFn {
+                summary,
+                object,
+                header,
+                ..
+            } => {
+                let mut body = object
+                    .decode_verified_body_only(summary)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| {
+                        format!(
+                            "backing object for evicted function `{}` has no body blob",
+                            summary.key.link_name,
+                        )
+                    })?;
+                *body.item_mut() = header.item;
+                body
+            }
+            _ => return Ok(false),
+        };
+        let prev = std::mem::take(self);
+        let LinkJir::EvictedFn {
+            summary,
+            object,
+            linked_interns,
+            origins,
+            ..
+        } = prev
+        else {
+            unreachable!("checked EvictedFn variant above");
+        };
+        *self = LinkJir::Decoded {
+            summary,
+            object: Some(object),
+            linked_interns,
+            body: Box::new(decoded),
+            origins,
+        };
+        Ok(true)
+    }
+
+    /// Ephemerally re-decodes an [`LinkJir::EvictedFn`] body from section S3 without mutating
+    /// `self` (used by witness-mode full physical-summary verification).
+    pub fn decode_body_ephemeral(&self) -> Result<Option<Body>, String> {
+        match self {
+            LinkJir::EvictedFn {
+                summary,
+                object,
+                header,
+                ..
+            } => {
+                let Some(mut body) = object
+                    .decode_verified_body_only(summary)
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(None);
+                };
+                *body.item_mut() = header.item;
+                Ok(Some(body))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the item holds a body, decoded, evicted, or still encoded in its object.
     pub fn has_body(&self) -> bool {
         match self {
             LinkJir::Synthesized => false,
             LinkJir::SummaryOnly { summary, .. } | LinkJir::Encoded { summary, .. } => {
                 summary.has_body()
             }
-            LinkJir::Decoded { .. } => true,
+            LinkJir::Decoded { .. } | LinkJir::EvictedFn { .. } => true,
         }
     }
 
@@ -642,6 +977,11 @@ impl LinkJir {
             LinkJir::Synthesized => None,
             LinkJir::SummaryOnly { linked_interns, .. } => linked_interns.as_deref(),
             LinkJir::Encoded {
+                object,
+                linked_interns,
+                ..
+            }
+            | LinkJir::EvictedFn {
                 object,
                 linked_interns,
                 ..
@@ -659,7 +999,9 @@ impl LinkJir {
     /// The source object's compatibility identity, retained after link-time imports.
     pub fn header(&self) -> Option<&crate::object::Header> {
         match self {
-            LinkJir::Encoded { object, .. } => Some(&object.header),
+            LinkJir::Encoded { object, .. } | LinkJir::EvictedFn { object, .. } => {
+                Some(&object.header)
+            }
             LinkJir::Decoded { object, .. } => object.as_ref().map(|object| &object.header),
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => None,
         }
@@ -676,6 +1018,11 @@ impl LinkJir {
                 })
             }
             LinkJir::Encoded {
+                object,
+                linked_interns,
+                ..
+            }
+            | LinkJir::EvictedFn {
                 object,
                 linked_interns,
                 ..
@@ -701,7 +1048,8 @@ impl LinkJir {
             LinkJir::Synthesized => {}
             LinkJir::SummaryOnly { linked_interns, .. }
             | LinkJir::Encoded { linked_interns, .. }
-            | LinkJir::Decoded { linked_interns, .. } => {
+            | LinkJir::Decoded { linked_interns, .. }
+            | LinkJir::EvictedFn { linked_interns, .. } => {
                 *linked_interns = snapshot.linked_interns.clone();
             }
         }
@@ -730,7 +1078,8 @@ impl LinkJir {
             }
             LinkJir::SummaryOnly { linked_interns, .. }
             | LinkJir::Encoded { linked_interns, .. }
-            | LinkJir::Decoded { linked_interns, .. } => linked_interns.replace(interns),
+            | LinkJir::Decoded { linked_interns, .. }
+            | LinkJir::EvictedFn { linked_interns, .. } => linked_interns.replace(interns),
         }
     }
 
@@ -742,6 +1091,14 @@ impl LinkJir {
     pub fn decode_with_origins(&mut self, load_origins: bool) -> Result<bool, String> {
         match self {
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => Ok(false),
+            LinkJir::EvictedFn { .. } => {
+                self.ensure_decoded_fn()?;
+                if load_origins {
+                    self.decode_with_origins(true)
+                } else {
+                    Ok(true)
+                }
+            }
             LinkJir::Decoded {
                 summary,
                 object,

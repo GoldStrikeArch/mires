@@ -189,12 +189,12 @@ fn classify_core_type_id_cmp(
     table: &BTreeMap<JsName, LinkItem>,
     link_name: &str,
 ) -> Option<CoreTypeIdCmp> {
-    let op = semantic.standard().or_else(|| {
-        match table.get(link_name)?.jir.body()?.as_fn()?.semantic {
+    let op = semantic
+        .standard()
+        .or_else(|| match table.get(link_name)?.jir.semantic()? {
             BodySemantic::Standard(op) => Some(op),
             _ => None,
-        }
-    })?;
+        })?;
     match op {
         StandardOperation::TypeIdEq => Some(CoreTypeIdCmp::ValEq),
         StandardOperation::TypeIdPartialEq => Some(CoreTypeIdCmp::RefEq),

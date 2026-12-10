@@ -15,7 +15,7 @@ use crate::opts::OptimizerPass;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
 use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem, LoweringPhase};
-use super::{decline, emit, fn_opt, value, JsCx, PassGroup, ProgramPlans};
+use super::{decline, emit, fn_opt, value, ErasedCastInfo, JsCx, PassGroup, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 #[expect(
@@ -25,6 +25,14 @@ pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_stmts;
 #[cfg(test)]
 pub(super) use super::fn_opt::fuse_local_bytes_str;
+
+/// Output of function/static/vtable lowering pairing [`LoweredItem`] with whether
+/// [`super::verify_ast::verify_decl`] already passed on the final emitted AST without subsequent
+/// mutations in `finish` (Track 4 B2 Stage-7 verification elision hook).
+pub(crate) struct LoweredOutput {
+    pub item: LoweredItem,
+    pub ast_verified: bool,
+}
 
 struct LoweredParams {
     params: Vec<String>,
@@ -89,14 +97,32 @@ pub fn lower_with_plans(
     )
 }
 
-/// Full function-lowering entrypoint carrying Phase C whole-program plans plus whole-program
-/// `erased_cast_targets` for selective `__rt.note_prefix` elision.
-pub(crate) fn lower_func_with_erased_targets<S>(
+/// Full function-lowering entrypoint carrying Phase C whole-program plans,
+/// [`crate::plan::flat_i64_array::FlatI64ArrayPlan`], full
+/// [`super::ptr::cast_aggregate::ErasedCastFacts`], and the `ast_verified` flag for Track 4 B2.
+pub(crate) fn lower_func_with_flat_and_erased_facts<S>(
     input: &LowerInput<'_>,
     func: &mires_jir_ssa::repr::VerifiedFunc<S>,
     pass_plans: LowerPassPlans<'_>,
-    erased_cast_targets: Option<&BTreeSet<rcgjs_object::jir::types::TypeId>>,
-) -> Result<LoweredItem, Decline> {
+    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    erased_cast_facts: Option<&super::ptr::cast_aggregate::ErasedCastFacts>,
+) -> Result<LoweredOutput, Decline> {
+    lower_func_with_flat_and_erased_info(
+        input,
+        func,
+        pass_plans,
+        flat_i64_array,
+        erased_cast_facts.map_or(ErasedCastInfo::Conservative, ErasedCastInfo::Facts),
+    )
+}
+
+fn lower_func_with_flat_and_erased_info<S>(
+    input: &LowerInput<'_>,
+    func: &mires_jir_ssa::repr::VerifiedFunc<S>,
+    pass_plans: LowerPassPlans<'_>,
+    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    erased_cast_info: ErasedCastInfo<'_>,
+) -> Result<LoweredOutput, Decline> {
     if let Some(BodySemantic::Standard(
         op @ (rcgjs_object::jir::semantic::StandardOperation::F64FromStr
         | rcgjs_object::jir::semantic::StandardOperation::F32FromStr),
@@ -106,7 +132,10 @@ pub(crate) fn lower_func_with_erased_targets<S>(
             input,
             op == rcgjs_object::jir::semantic::StandardOperation::F32FromStr,
         ) {
-            return lowered;
+            return lowered.map(|item| LoweredOutput {
+                item,
+                ast_verified: false,
+            });
         }
     }
     let plan = crate::profile::time("lower.fuse", || {
@@ -116,13 +145,14 @@ pub(crate) fn lower_func_with_erased_targets<S>(
         crate::lower::structure::structure(func, &plan, input.table)
     })?;
     crate::profile::time("lower.js_emit", || {
-        lower_with_pass_plans_and_erased_targets(
+        lower_with_pass_plans_and_erased_info(
             input,
             func,
             &plan,
             structured.region,
             pass_plans,
-            erased_cast_targets,
+            flat_i64_array,
+            erased_cast_info,
         )
     })
 }
@@ -135,24 +165,37 @@ pub fn lower_with_pass_plans(
     region: Region<BlockPayload, RScrut>,
     pass_plans: LowerPassPlans<'_>,
 ) -> Result<LoweredItem, Decline> {
-    lower_with_pass_plans_and_erased_targets(input, func, plan, region, pass_plans, None)
+    lower_with_pass_plans_and_erased_info(
+        input,
+        func,
+        plan,
+        region,
+        pass_plans,
+        None,
+        ErasedCastInfo::Conservative,
+    )
+    .map(|out| out.item)
 }
 
-fn lower_with_pass_plans_and_erased_targets(
+fn lower_with_pass_plans_and_erased_info(
     input: &LowerInput<'_>,
     func: &Func,
     plan: &Plan,
     region: Region<BlockPayload, RScrut>,
     pass_plans: LowerPassPlans<'_>,
-    erased_cast_targets: Option<&BTreeSet<rcgjs_object::jir::types::TypeId>>,
-) -> Result<LoweredItem, Decline> {
+    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    erased_cast_info: ErasedCastInfo<'_>,
+) -> Result<LoweredOutput, Decline> {
     let active_abi = input
         .phase
         .abi()
         .map(|abi| abi.for_target(input.name, func.item));
     let physical = active_abi.and_then(ActiveAbi::target);
     if let Some(lowered) = try_lower_noop_drop_glue(input, func) {
-        return Ok(lowered);
+        return Ok(LoweredOutput {
+            item: lowered,
+            ast_verified: false,
+        });
     }
     let semantic = input.body.semantic();
     match semantic {
@@ -168,13 +211,13 @@ fn lower_with_pass_plans_and_erased_targets(
             rcgjs_object::jir::semantic::StandardOperation::SliceSort,
         ))
     {
-        if let Some(lowered) = try_lower_slice_sort(input, func, physical)? {
+        if let Some(lowered) = try_lower_slice_sort_verified(input, func, physical)? {
             return Ok(lowered);
         }
     }
     let mut cx = crate::profile::time("js_emit.build_cx", || {
-        let mut cx = build_js_cx(input, func, plan, active_abi, pass_plans);
-        cx.set_erased_cast_targets(erased_cast_targets);
+        let mut cx = build_js_cx(input, func, plan, active_abi, pass_plans, flat_i64_array);
+        cx.set_erased_cast_info(erased_cast_info);
         cx
     });
     let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
@@ -243,7 +286,7 @@ fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<Lower
 fn lower_boundary_helper(
     input: &LowerInput<'_>,
     build_body: impl FnOnce(&super::export_boundary::BoundaryCx<'_>, &str) -> Vec<Stmt>,
-) -> Result<LoweredItem, Decline> {
+) -> Result<LoweredOutput, Decline> {
     let default_heap = crate::analysis::heap::HeapPlan::default();
     let boundary = super::export_boundary::BoundaryCx {
         table: input.table,
@@ -270,7 +313,7 @@ fn lower_boundary_helper(
 /// Directly lowers an internal `BodySemantic::JsExportOut` helper (`link_section =
 /// "rcgjs.export.out.v1"`) emitted by `#[js_export] async fn`, replacing its dummy MIR body with
 /// Rust→JS return marshaling (and `Result` unwrap/throw) before any MIR lowering runs.
-fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
         return Err(decline(
             OpClass::Other,
@@ -286,7 +329,7 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIte
 /// "rcgjs.export.tojs.v1"`) backing `mires::marshal_to_js`, replacing its dummy MIR body with
 /// Rust→JS value marshaling via [`super::export_boundary::MarshalRecorder`] /
 /// [`super::export_boundary::FinalizedMarshalPool`] (preserving `Result<T, E>` as a tagged value).
-fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
         return Err(decline(
             OpClass::Other,
@@ -302,7 +345,7 @@ fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
 /// "rcgjs.export.fromjs.v1"`) backing `mires::marshal_from_js`, replacing its dummy MIR body with
 /// JS→Rust value marshaling via [`super::export_boundary::MarshalRecorder`] /
 /// [`super::export_boundary::FinalizedMarshalPool`].
-fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     if func.sig.arguments.is_empty() {
         return Err(decline(
             OpClass::Other,
@@ -319,7 +362,7 @@ fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lower
 /// `fn to_js(&self) -> JsValue`), replacing its fallback Rust MIR body with
 /// [`super::export_boundary::MarshalRecorder`] / [`super::export_boundary::FinalizedMarshalPool`]
 /// lowering under `WireStyle::JsonCodec`.
-fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
         return Err(decline(
             OpClass::Other,
@@ -335,7 +378,7 @@ fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIt
 /// `fn from_js(value: JsValue) -> Result<T, JsDecodeError>`), replacing its fallback Rust MIR
 /// body with [`super::export_boundary::MarshalRecorder`] /
 /// [`super::export_boundary::FinalizedMarshalPool`] lowering under `WireStyle::JsonCodec`.
-fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     if func.sig.arguments.is_empty() {
         return Err(decline(
             OpClass::Other,
@@ -378,6 +421,7 @@ fn build_js_cx<'a>(
     plan: &'a Plan,
     active_abi: Option<ActiveAbi<'a>>,
     pass_plans: LowerPassPlans<'a>,
+    flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
 ) -> JsCx<'a> {
     JsCx::with_plans_for_phase(
         func,
@@ -400,6 +444,7 @@ fn build_js_cx<'a>(
             has_int_to_ptr: pass_plans.has_int_to_ptr,
             soa: pass_plans.soa,
             pod_flat: pass_plans.pod_flat,
+            flat_i64_array,
             nested_clone: input.nested_clone,
             ascii: pass_plans.ascii,
             str_repr: input.str_repr,
@@ -428,6 +473,9 @@ fn setup_flat_abi_params(
     let i64_positions = physical.map_or_else(Vec::new, |sig| sig.i64_pair_jir_positions());
 
     for value in &plan.physical_slices {
+        if cx.pair_arrays().is_skipped_decl(*value) {
+            continue;
+        }
         let Some(name) = cx.name_of(*value) else {
             return Err(decline(
                 OpClass::Other,
@@ -444,6 +492,9 @@ fn setup_flat_abi_params(
         );
     }
     for value in &plan.physical_slots {
+        if cx.pair_arrays().is_skipped_decl(*value) {
+            continue;
+        }
         let Some(name) = cx.name_of(*value) else {
             return Err(decline(
                 OpClass::Other,
@@ -792,7 +843,7 @@ fn build_function_decl(
     lowered_params: LoweredParams,
     lowered_body: LoweredBody,
     readonly_callees: Option<&std::sync::Arc<BTreeSet<JsName>>>,
-) -> Result<LoweredItem, Decline> {
+) -> Result<LoweredOutput, Decline> {
     let LoweredParams {
         params,
         formal_param_names,
@@ -860,16 +911,25 @@ fn build_function_decl(
     )
 }
 
-/// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
-/// (`StandardOperation::SliceSort`). Replaces the fallback insertion-sort body with a direct call
-/// to a monomorphic runtime helper (`__rt.slice_sort_val`, `__rt.slice_sort_ind`, or
-/// `__rt.slice_sort_str` for `&str`/`NativeString` under `Ord::lt`), or a bare `return;` for ZST
-/// element types.
+#[cfg(test)]
 fn try_lower_slice_sort(
     input: &LowerInput<'_>,
     func: &Func,
     physical: Option<&crate::plan::abi_flat::FlatSig>,
 ) -> Result<Option<LoweredItem>, Decline> {
+    try_lower_slice_sort_verified(input, func, physical).map(|opt| opt.map(|out| out.item))
+}
+
+/// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
+/// (`StandardOperation::SliceSort`). Replaces the fallback insertion-sort body with a direct call
+/// to a monomorphic runtime helper (`__rt.slice_sort_val`, `__rt.slice_sort_ind`, or
+/// `__rt.slice_sort_str` for `&str`/`NativeString` under `Ord::lt`), or a bare `return;` for ZST
+/// element types.
+fn try_lower_slice_sort_verified(
+    input: &LowerInput<'_>,
+    func: &Func,
+    physical: Option<&crate::plan::abi_flat::FlatSig>,
+) -> Result<Option<LoweredOutput>, Decline> {
     use mires_jir_ssa::repr::{OpKind, RCallee};
     use rcgjs_object::jir::semantic::{CallSemantic, StandardOperation};
     use rcgjs_object::jir::types::TypeKind;
@@ -1537,11 +1597,12 @@ fn is_standard_partial_ord_lt(
 }
 
 /// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct.
-pub fn lower_static(
+pub(crate) fn lower_static_with_plans(
     input: &LowerInput<'_>,
     plan: &Plan,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-) -> Result<LoweredItem, Decline> {
+    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+) -> Result<LoweredOutput, Decline> {
     let Some(static_body) = input.body.as_static() else {
         return Err(decline(OpClass::Static, "not a static"));
     };
@@ -1561,6 +1622,7 @@ pub fn lower_static(
             active_abi: input.phase.abi(),
             call_retargets: input.call_retargets,
             pod_flat,
+            flat_i64_array,
             str_repr: input.str_repr,
             ..ProgramPlans::default()
         },
@@ -1589,7 +1651,7 @@ pub fn lower_static(
 }
 
 /// A vtable: `const NAME = [<drop or null>, <size>, <align>, <method>, ..]` (`vtable.rs`).
-pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
+pub(crate) fn lower_vtable_verified(input: &LowerInput<'_>) -> Result<LoweredOutput, Decline> {
     let Some(vtable) = input.body.as_vtable() else {
         return Err(decline(OpClass::Vtable, "not a vtable"));
     };
@@ -1657,7 +1719,7 @@ fn finish(
     immutable_slices: &HashSet<String>,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
     readonly_callees: Option<&std::sync::Arc<BTreeSet<JsName>>>,
-) -> Result<LoweredItem, Decline> {
+) -> Result<LoweredOutput, Decline> {
     // A baseline item passes through the shared finished-JavaScript SROA and DCE pipeline in
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
@@ -1714,6 +1776,7 @@ fn finish(
         }
         let is_size_profile =
             input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
+        let mut post_opt_changed = false;
         if run_post_opt {
             match input.phase {
                 LoweringPhase::Final { .. } => {
@@ -1723,7 +1786,7 @@ fn finish(
                         super::post_opt::PostOptMode::SpeedFirst
                     };
                     let _ro_guard = super::ReadonlyCalleesGuard::enter(readonly_callees.cloned());
-                    super::post_opt::run_speed_post_opts_with_mode(
+                    post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
                         mode,
                         immutable_slices,
@@ -1731,7 +1794,7 @@ fn finish(
                 }
                 LoweringPhase::InlineSizingProbe => {}
                 LoweringPhase::CostTrial { .. } => {
-                    super::post_opt::run_speed_post_opts_with_mode(
+                    post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
                         super::post_opt::PostOptMode::Probe,
                         immutable_slices,
@@ -1741,7 +1804,7 @@ fn finish(
         }
         if input.phase.is_final() && run_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-                fn_opt::run_post_speed_cleanup(params, body);
+                fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
         if run_post_opt && input.phase.is_final() && input.opts.is_optimized() && !is_size_profile {
@@ -1754,6 +1817,7 @@ fn finish(
             });
         }
     }
+    let mut verified_in_finish = false;
     if crate::opt::witness::enabled() && !input.phase.is_inline_sizing_probe() {
         let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
         let spills = input.phase.spills();
@@ -1770,8 +1834,8 @@ fn finish(
         if !input.phase.is_final()
             && input
                 .body
-                .as_fn()
-                .is_some_and(|f| f.signature.abi.caller_location)
+                .fn_signature()
+                .is_some_and(|sig| sig.abi.caller_location)
         {
             known_globals.insert(super::CALLER_LOCATION_PARAM);
         }
@@ -1791,6 +1855,7 @@ fn finish(
                 ),
             ));
         }
+        verified_in_finish = true;
     }
     // On the ES2018 target a BigInt constant is a call that parses its digits whenever it runs, so
     // a function's final lowering names a module-level binding instead (`lower/bigint.rs`). Last,
@@ -1830,7 +1895,7 @@ fn finish(
                         return None;
                     }
                     Some(jsast::Loc {
-                        file: file.to_owned(),
+                        file: std::sync::Arc::from(file),
                         line: fact.line,
                         col: fact.col,
                     })
@@ -1842,18 +1907,22 @@ fn finish(
     } else {
         (Vec::new(), None)
     };
-    Ok(LoweredItem {
-        decl,
-        refs,
-        names,
-        loc,
-        // The TypeScript signature needs the type walk `dts::signature(tcx, ..)` ran; the
-        // driver keeps the baseline's when this is `None`.
-        dts: None,
-        zombies,
-        js_alloc_origins,
-        bigints: hoisted,
-        hoisted_consts,
+    let ast_verified = verified_in_finish && input.phase.is_final() && hoisted.is_empty();
+    Ok(LoweredOutput {
+        item: LoweredItem {
+            decl,
+            refs,
+            names,
+            loc,
+            // The TypeScript signature needs the type walk `dts::signature(tcx, ..)` ran; the
+            // driver keeps the baseline's when this is `None`.
+            dts: None,
+            zombies,
+            js_alloc_origins,
+            bigints: hoisted,
+            hoisted_consts,
+        },
+        ast_verified,
     })
 }
 
@@ -2120,7 +2189,7 @@ mod tests {
             let input = LowerInput {
                 name: &name,
                 summary: &summary,
-                body: &body,
+                body: crate::item::BodyRef::Decoded(&body),
                 origins: None,
                 interns: &interns,
                 table: &interns.types,
@@ -2602,7 +2671,7 @@ mod tests {
             let input = LowerInput {
                 name: &name,
                 summary: &summary,
-                body: &body,
+                body: crate::item::BodyRef::Decoded(&body),
                 origins: None,
                 interns: &interns,
                 table: &interns.types,
@@ -2954,7 +3023,7 @@ mod tests {
             let input = LowerInput {
                 name: &name,
                 summary: &summary,
-                body: &body,
+                body: crate::item::BodyRef::Decoded(&body),
                 origins: None,
                 interns: &interns,
                 table: &interns.types,

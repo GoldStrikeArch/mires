@@ -735,7 +735,7 @@ fn discover_probe_std_crate_ids<F: std::borrow::Borrow<Func>>(
 
 fn harvest_probe_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
     let mut work = Vec::new();
-    for desc in interns.types.descriptors() {
+    for desc in interns.types.iter() {
         if matches!(
             desc.candidate(),
             RepresentationCandidate::Vec

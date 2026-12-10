@@ -1586,7 +1586,9 @@ fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
 
 fn backing_object(jir: &LinkJir) -> Option<&Object> {
     match jir {
-        LinkJir::Encoded { object, .. } => Some(object.as_ref()),
+        LinkJir::Encoded { object, .. } | LinkJir::EvictedFn { object, .. } => {
+            Some(object.as_ref())
+        }
         LinkJir::Decoded {
             object: Some(object),
             ..

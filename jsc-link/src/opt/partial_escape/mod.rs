@@ -1538,7 +1538,7 @@ impl IntTypeTableCache {
         let mut seen = [[false; 5]; 2];
         let mut seen_count = 0u8;
         let mut first_by_int_kind = Vec::with_capacity(10);
-        for d in table.descriptors() {
+        for d in table.iter() {
             let Some(int) = d.js.int else {
                 continue;
             };

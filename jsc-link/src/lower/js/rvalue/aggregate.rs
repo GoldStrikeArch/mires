@@ -55,6 +55,9 @@ impl<'a> JsCx<'a> {
         if let Some(layout) = self.pod_flat_layout(ty) {
             return self.aggregate_pod_flat(layout, values);
         }
+        if let Some(info) = self.flat_i64_array_info(ty) {
+            return self.aggregate_flat_i64_array_exprs(info, values);
+        }
         match &descriptor.kind {
             TypeKind::Array { element, length } => {
                 if self.opts.is_optimized()
@@ -419,6 +422,251 @@ impl<'a> JsCx<'a> {
         Lowered::Value(setup, repeated)
             .into_expr()
             .expect("operand captures are assignments")
+    }
+
+    fn aggregate_flat_i64_array_exprs(
+        &mut self,
+        info: crate::plan::flat_i64_array::FlatI64ArrayInfo,
+        values: Vec<Expr>,
+    ) -> Res<Expr> {
+        if values.len() != info.len {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!(
+                    "FlatI64Array aggregate element count mismatch: got {}, expected {}",
+                    values.len(),
+                    info.len
+                ),
+            ));
+        }
+        let mut seq = Vec::new();
+        let mut lanes = Vec::with_capacity(info.len * 2);
+        let mut all_zero = true;
+        for expr in values {
+            if matches!(&expr, Expr::BigInt(s) if s == "0") {
+                lanes.push(jsast::num(0.0));
+                lanes.push(jsast::num(0.0));
+                continue;
+            }
+            all_zero = false;
+            let atom = if super::super::i64_pair::is_trivial(&expr) {
+                expr
+            } else {
+                let (bind, tmp) = self.temp(expr);
+                if let Stmt::ExprStmt(e) = bind {
+                    seq.push(e);
+                }
+                tmp
+            };
+            let (lo, hi) = super::super::i64_pair::unpack_bigint_exprs(atom);
+            lanes.push(lo);
+            lanes.push(hi);
+        }
+        let constructed = if all_zero {
+            super::super::constant::flat_i64_array_zero_expr(info)
+        } else {
+            jsast::new(jsast::id("Int32Array"), vec![jsast::array(lanes)])
+        };
+        Ok(if seq.is_empty() {
+            constructed
+        } else {
+            seq.push(constructed);
+            jsast::seq(seq)
+        })
+    }
+
+    fn flat_i64_operand_pair(&mut self, seq: &mut Vec<Expr>, v: ValueId) -> Res<(Expr, Expr)> {
+        if let Some((lo, hi)) = self.state.i64_pair(v) {
+            return Ok((lo.clone(), hi.clone()));
+        }
+        if self.is_i64_pair_value(v) {
+            return self.pair_of(v);
+        }
+        if let Some(mires_jir_ssa::repr::Op {
+            kind: OpKind::Const(tree),
+            ..
+        }) = self.def_of(v)
+        {
+            if let Some(pair) = self.const_i64_pair(tree, self.ty_of(v)?) {
+                return Ok(pair);
+            }
+        }
+        let expr = self.expr_of(v)?;
+        let atom = if super::super::i64_pair::is_trivial(&expr) {
+            expr
+        } else {
+            let (bind, tmp) = self.temp(expr);
+            if let Stmt::ExprStmt(e) = bind {
+                seq.push(e);
+            }
+            tmp
+        };
+        Ok(super::super::i64_pair::unpack_bigint_exprs(atom))
+    }
+
+    /// Lowers `[e0, e1, ...]` of a committed `FlatI64Array` into an interleaved
+    /// `new Int32Array([lo0, hi0, ...])` (or `new Int32Array(2 * N)` when all-zero).
+    pub(in super::super) fn lower_flat_i64_array_aggregate(
+        &mut self,
+        info: crate::plan::flat_i64_array::FlatI64ArrayInfo,
+        fields: &[ValueId],
+    ) -> Res<Expr> {
+        if fields.len() != info.len {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!(
+                    "FlatI64Array aggregate element count mismatch: got {}, expected {}",
+                    fields.len(),
+                    info.len
+                ),
+            ));
+        }
+        let mut seq: Vec<Expr> = Vec::new();
+        let mut pairs: Vec<(Expr, Expr)> = Vec::with_capacity(info.len);
+        for &fv in fields {
+            pairs.push(self.flat_i64_operand_pair(&mut seq, fv)?);
+        }
+        let all_zero = pairs.iter().all(|(lo, hi)| {
+            super::super::i64_pair::const_i32(lo) == Some(0)
+                && super::super::i64_pair::const_i32(hi) == Some(0)
+                && jsast::is_droppable(lo)
+                && jsast::is_droppable(hi)
+        });
+        let constructed = if all_zero {
+            jsast::new(
+                jsast::id("Int32Array"),
+                vec![jsast::num((info.len * 2) as f64)],
+            )
+        } else {
+            let mut lanes = Vec::with_capacity(info.len * 2);
+            for (lo, hi) in pairs {
+                lanes.push(lo);
+                lanes.push(hi);
+            }
+            jsast::new(jsast::id("Int32Array"), vec![jsast::array(lanes)])
+        };
+        Ok(if seq.is_empty() {
+            constructed
+        } else {
+            seq.push(constructed);
+            jsast::seq(seq)
+        })
+    }
+
+    /// Lowers `[e; N]` of a committed `FlatI64Array` into `new Int32Array(2 * N)` (zero),
+    /// `new Int32Array(2 * N).fill(c)` (equal constant lanes), `new Int32Array([lo, hi, ...])`
+    /// (`N <= 16`), or a compact loop initializer (`N > 16`).
+    pub(in super::super) fn lower_flat_i64_array_repeat(
+        &mut self,
+        info: crate::plan::flat_i64_array::FlatI64ArrayInfo,
+        v: ValueId,
+    ) -> Res<Expr> {
+        let mut seq: Vec<Expr> = Vec::new();
+        let (mut lo, mut hi) = self.flat_i64_operand_pair(&mut seq, v)?;
+        let lanes = info.len * 2;
+        if super::super::i64_pair::const_i32(&lo) == Some(0)
+            && super::super::i64_pair::const_i32(&hi) == Some(0)
+            && jsast::is_droppable(&lo)
+            && jsast::is_droppable(&hi)
+        {
+            let alloc = jsast::new(jsast::id("Int32Array"), vec![jsast::num(lanes as f64)]);
+            return Ok(if seq.is_empty() {
+                alloc
+            } else {
+                seq.push(alloc);
+                jsast::seq(seq)
+            });
+        }
+        if let (Some(cl), Some(ch)) = (
+            super::super::i64_pair::const_i32(&lo),
+            super::super::i64_pair::const_i32(&hi),
+        ) {
+            if cl == ch && jsast::is_droppable(&lo) && jsast::is_droppable(&hi) {
+                let filled = jsast::method_call(
+                    jsast::new(jsast::id("Int32Array"), vec![jsast::num(lanes as f64)]),
+                    "fill",
+                    vec![jsast::num(f64::from(cl))],
+                );
+                return Ok(if seq.is_empty() {
+                    filled
+                } else {
+                    seq.push(filled);
+                    jsast::seq(seq)
+                });
+            }
+        }
+        let constructed = if info.len <= 16 {
+            if info.len > 1 && !super::super::ast_util::is_pure_atom(&lo) {
+                let (bind, tmp) = self.temp(lo);
+                if let Stmt::ExprStmt(e) = bind {
+                    seq.push(e);
+                }
+                lo = tmp;
+            }
+            if info.len > 1 && !super::super::ast_util::is_pure_atom(&hi) {
+                let (bind, tmp) = self.temp(hi);
+                if let Stmt::ExprStmt(e) = bind {
+                    seq.push(e);
+                }
+                hi = tmp;
+            }
+            let mut elems = Vec::with_capacity(lanes);
+            for _ in 0..info.len {
+                elems.push(lo.clone());
+                elems.push(hi.clone());
+            }
+            jsast::new(jsast::id("Int32Array"), vec![jsast::array(elems)])
+        } else {
+            let body = vec![
+                Stmt::Let(
+                    "$a".to_owned(),
+                    Some(jsast::new(
+                        jsast::id("Int32Array"),
+                        vec![jsast::num(lanes as f64)],
+                    )),
+                ),
+                Stmt::Let("$i".to_owned(), Some(jsast::num(0.0))),
+                jsast::while_(
+                    jsast::binary(jsast::BinOp::Lt, jsast::id("$i"), jsast::num(lanes as f64)),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(jsast::id("$a"), jsast::id("$i")),
+                            jsast::id("$lo"),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(
+                                jsast::id("$a"),
+                                jsast::binary(
+                                    jsast::BinOp::BitOr,
+                                    jsast::id("$i"),
+                                    jsast::num(1.0),
+                                ),
+                            ),
+                            jsast::id("$hi"),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("$i"),
+                            jsast::i32_wrap(jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::id("$i"),
+                                jsast::num(2.0),
+                            )),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("$a"))),
+            ];
+            jsast::call(
+                jsast::arrow_block(vec!["$lo".to_owned(), "$hi".to_owned()], body),
+                vec![lo, hi],
+            )
+        };
+        Ok(if seq.is_empty() {
+            constructed
+        } else {
+            seq.push(constructed);
+            jsast::seq(seq)
+        })
     }
 
     /// Folds `[x; 8]` / `[x, x, ..., x]` -> `u64`/`i64` transmutes (e.g. `u64::from_ne_bytes([x; 8])`

@@ -694,7 +694,6 @@ impl Heap {
 /// only needs the element type reachable through it).
 fn slice_type_of(element: TypeId, fallback: TypeId, table: &TypeTable) -> TypeId {
     table
-        .descriptors()
         .iter()
         .find(|descriptor| matches!(descriptor.kind, TypeKind::Slice(e) if e == element))
         .map_or(fallback, |descriptor| descriptor.id)

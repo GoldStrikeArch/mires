@@ -327,7 +327,7 @@ fn check_emission(
                     let input = LowerInput {
                         name: &name,
                         summary: &summary,
-                        body,
+                        body: crate::item::BodyRef::Decoded(body),
                         origins: None,
                         interns,
                         table: &interns.types,

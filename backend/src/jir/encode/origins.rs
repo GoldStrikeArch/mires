@@ -1,6 +1,7 @@
 //! Source-origin recording, inline-stack tracking, and debug local-name extraction.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rustc_index::IndexVec;
 use rustc_middle::mir;
@@ -238,7 +239,7 @@ fn location_of(tcx: TyCtxt<'_>, span: Span) -> Option<Loc> {
         return None;
     }
     Some(Loc {
-        file,
+        file: Arc::from(file),
         line: position.line as u32,
         col: position.col.0 as u32,
     })

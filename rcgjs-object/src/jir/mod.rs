@@ -35,7 +35,7 @@ pub struct JirItem {
 
 pub use decline::Decline;
 pub use hash::Hash128;
-pub use interns::{BytesId, InternPool, Interns, InternsCheckpoint, SigId, StrId};
+pub use interns::{BytesId, InternPool, InternPoolIter, Interns, InternsCheckpoint, SigId, StrId};
 pub use origin::{
     CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };
@@ -51,6 +51,6 @@ pub use types::{
     AdtKind, AdtMeta, BoundaryKind, CoroutineDesc, DropKind, EnumRepr, EnumTagLayout,
     ExportFieldDefault, ExportFieldPolicy, ExportSchema, FloatWidth, IntWidth, LayoutShape,
     SavedLocal, SavedLocalId, SigDescriptor, SigTable, SpecializedEnumRepr, TypeDescriptor,
-    TypeTable, WireEnumRepr,
+    TypeTable, TypeTableIter, WireEnumRepr,
 };
 pub use verify::{VerifyError, VerifyErrorKind};

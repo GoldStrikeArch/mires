@@ -740,7 +740,7 @@ fn respects_optimizer_profile_and_native_vec_gates() {
 
 fn replace_type(types: &mut TypeTable, updated: TypeDescriptor) {
     let mut rebuilt = TypeTable::new();
-    for d in types.descriptors() {
+    for d in types.iter() {
         if d.id == updated.id {
             rebuilt.insert(updated.clone());
         } else {

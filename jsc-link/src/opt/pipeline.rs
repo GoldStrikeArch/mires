@@ -442,7 +442,7 @@ fn run_dce_step<T: PipelineTarget>(
         any_changed,
         |func, witnesses| {
             let changed = crate::profile::time("opt.dce", || {
-                dce::run_with(func, cx.table, dce_options, witnesses)
+                dce::run_with_interns(func, cx.table, cx.interns, dce_options, witnesses)
             });
             if changed {
                 PassResult::Changed(true)
@@ -1009,7 +1009,7 @@ fn run_slice_iter<T: PipelineTarget>(
         }
         let mut dce_epoch = WitnessedPass::new(func);
         let (dce_func, dce_witnesses) = dce_epoch.split_mut();
-        if dce::run_with(dce_func, cx.table, dce_options, dce_witnesses) {
+        if dce::run_with_interns(dce_func, cx.table, cx.interns, dce_options, dce_witnesses) {
             stats.ast_dce_changed = true;
         }
         if let Err(decline) =

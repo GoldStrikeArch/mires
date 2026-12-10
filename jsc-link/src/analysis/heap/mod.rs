@@ -70,6 +70,7 @@ pub use containers::{
     ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
 };
 
+pub(crate) use array_identity::compute_windowed_chunk_slice_params_post_abi;
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
 use boxes::{
     compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
@@ -1443,10 +1444,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
 
         let in_rc_or_sync = is_rc_or_sync_item(item);
         let in_alloc_global_impl = is_global_alloc_impl_item(item);
-        let is_drop_glue = matches!(
-            item.jir.body().and_then(|b| b.semantic()),
-            Some(BodySemantic::DropGlue { .. })
-        );
+        let is_drop_glue = matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
         let next_non_rc = if in_rc_or_sync {
             false
         } else if in_alloc_global_impl || is_drop_glue {
@@ -1497,7 +1495,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             tail_ptr_maps.entry(key).or_insert_with(|| {
                 let ty_table = &interns.types;
                 let mut map = HashMap::new();
-                for desc in ty_table.descriptors() {
+                for desc in ty_table.iter() {
                     if let Some(pt) = value::pointee_of(ty_table, desc.id) {
                         if ty_table.unsized_tail(pt).is_some() {
                             map.insert(desc.id, pt);
@@ -1536,10 +1534,8 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
             let mut local = JirScanChunk::default();
             for &(_, item, func, interns) in &jir_ref[range.clone()] {
-                let is_drop_glue = matches!(
-                    item.jir.body().and_then(|b| b.semantic()),
-                    Some(BodySemantic::DropGlue { .. })
-                );
+                let is_drop_glue =
+                    matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
                 let tail_key = TypeTableKey::of(&interns.types);
                 let tail_map = tail_ref.get(&tail_key);
                 scan_func_for_boxes_with_tails(

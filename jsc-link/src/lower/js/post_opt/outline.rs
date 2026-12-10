@@ -1259,6 +1259,7 @@ struct BuiltinShadowing {
     math: bool,
     bigint: bool,
     number: bool,
+    int32_array: bool,
 }
 
 impl BuiltinShadowing {
@@ -1267,6 +1268,7 @@ impl BuiltinShadowing {
             math: local_names.contains("Math"),
             bigint: local_names.contains("BigInt"),
             number: local_names.contains("Number"),
+            int32_array: local_names.contains("Int32Array"),
         }
     }
 }
@@ -1484,10 +1486,116 @@ fn is_proven_primitive_num_or_bigint(
     }
 }
 
+fn collect_int32_array_deps(expr: &Expr, deps: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::New(callee, _) => matches!(callee.as_ref(), Expr::Ident(id) if id == "Int32Array"),
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Member(obj, prop) if prop == "slice" || prop == "subarray" => {
+                collect_int32_array_deps(obj, deps)
+            }
+            _ => false,
+        },
+        Expr::Ident(id) => {
+            deps.push(id.clone());
+            true
+        }
+        Expr::Cond(_, t, e) => {
+            collect_int32_array_deps(t, deps) && collect_int32_array_deps(e, deps)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|last| collect_int32_array_deps(last, deps)),
+        _ => false,
+    }
+}
+
+/// Computes the set of non-parameter, non-entry-live locals in `body` whose EVERY assignment
+/// produces an `Int32Array` instance (`new Int32Array(...)`, `.slice()`, `.subarray()`, or copy).
+fn collect_int32_array_vars(
+    params: &[String],
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    local_index: &VarIndex,
+    disqualified_locals: &HashSet<String>,
+    live_at_entry: &LiveBitSet,
+    shadow: BuiltinShadowing,
+) -> HashSet<String> {
+    if shadow.int32_array {
+        return HashSet::new();
+    }
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    if param_set.contains("Int32Array") {
+        return HashSet::new();
+    }
+    let mut has_write: HashSet<String> = HashSet::new();
+    let mut deps_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bad: HashSet<String> = HashSet::new();
+    let scan = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !local_names.contains(name) {
+            return;
+        }
+        if ctx.scope.in_closure() {
+            if ctx.scope.targets_outer() {
+                bad.insert(name.to_owned());
+            }
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit => {}
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
+                has_write.insert(name.to_owned());
+                let mut rhs_deps = Vec::new();
+                if collect_int32_array_deps(rhs, &mut rhs_deps) {
+                    if !rhs_deps.is_empty() {
+                        deps_of.entry(name.to_owned()).or_default().extend(rhs_deps);
+                    }
+                } else {
+                    bad.insert(name.to_owned());
+                }
+            }
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                bad.insert(name.to_owned());
+            }
+        }
+    });
+    if scan.has_raw {
+        return HashSet::new();
+    }
+
+    let mut arr_vars: HashSet<String> = has_write
+        .into_iter()
+        .filter(|n| {
+            !param_set.contains(n.as_str())
+                && !disqualified_locals.contains(n)
+                && !bad.contains(n)
+                && !local_index.contains_in_slice(live_at_entry.words(), n)
+        })
+        .collect();
+
+    loop {
+        let before = arr_vars.len();
+        let snapshot = arr_vars.clone();
+        arr_vars.retain(|n| {
+            deps_of
+                .get(n)
+                .is_none_or(|deps| deps.iter().all(|d| snapshot.contains(d)))
+        });
+        if arr_vars.len() == before {
+            break;
+        }
+    }
+    arr_vars
+}
+
 /// Extracts the set of local identifiers that must themselves be strictly signed `i32` for `expr`
 /// to be strictly signed 32-bit `[-2^31, 2^31 - 1]` (never `-0.0`, `NaN`, `undefined`, `BigInt`,
 /// or unsigned `u32 >= 2^31`). Returns `false` if `expr` is not provably signed `i32`.
-fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec<String>) -> bool {
+fn collect_strict_i32_deps(
+    expr: &Expr,
+    shadow: BuiltinShadowing,
+    int32_array_vars: &HashSet<String>,
+    deps: &mut Vec<String>,
+) -> bool {
     match expr {
         Expr::Num(n) => {
             n.is_finite()
@@ -1509,7 +1617,7 @@ fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec
             if is_guaranteed_non_bigint_expr(inner, shadow) {
                 true
             } else {
-                collect_strict_i32_deps(inner, shadow, deps)
+                collect_strict_i32_deps(inner, shadow, int32_array_vars, deps)
             }
         }
         Expr::Binary(
@@ -1522,12 +1630,12 @@ fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec
                 return true;
             }
             let mut l_deps = Vec::new();
-            if collect_strict_i32_deps(l, shadow, &mut l_deps) {
+            if collect_strict_i32_deps(l, shadow, int32_array_vars, &mut l_deps) {
                 deps.extend(l_deps);
                 return true;
             }
             let mut r_deps = Vec::new();
-            if collect_strict_i32_deps(r, shadow, &mut r_deps) {
+            if collect_strict_i32_deps(r, shadow, int32_array_vars, &mut r_deps) {
                 deps.extend(r_deps);
                 return true;
             }
@@ -1535,6 +1643,9 @@ fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec
         }
         Expr::Binary(BinOp::UShr, _, r) => {
             exact_nonneg_u32(r).is_some_and(|shift| (1..=31).contains(&shift))
+        }
+        Expr::Index(base, _) => {
+            matches!(base.as_ref(), Expr::Ident(arr) if int32_array_vars.contains(arr))
         }
         Expr::Call(callee, args) => {
             if !shadow.number
@@ -1565,17 +1676,19 @@ fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec
             true
         }
         Expr::Cond(_, t, e) => {
-            collect_strict_i32_deps(t, shadow, deps) && collect_strict_i32_deps(e, shadow, deps)
+            collect_strict_i32_deps(t, shadow, int32_array_vars, deps)
+                && collect_strict_i32_deps(e, shadow, int32_array_vars, deps)
         }
         Expr::Seq(items) => items
             .last()
-            .is_some_and(|last| collect_strict_i32_deps(last, shadow, deps)),
+            .is_some_and(|last| collect_strict_i32_deps(last, shadow, int32_array_vars, deps)),
         _ => false,
     }
 }
 
 /// Computes the set of non-parameter, non-const, non-entry-live locals in `body` whose EVERY
-/// assignment produces a strictly signed 32-bit integer in `[-2^31, 2^31 - 1]`.
+/// assignment produces a strictly signed 32-bit integer in `[-2^31, 2^31 - 1]`, along with the
+/// set of proven `Int32Array` locals.
 fn collect_strict_signed_i32_vars(
     params: &[String],
     body: &[Stmt],
@@ -1583,11 +1696,20 @@ fn collect_strict_signed_i32_vars(
     local_index: &VarIndex,
     const_locals: &HashSet<String>,
     disqualified_locals: &HashSet<String>,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let shadow = BuiltinShadowing::from_locals(local_names);
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
     let mut live_at_entry = LiveBitSet::new(local_index.len());
     walk_stmts_live_backward(body, &mut live_at_entry, local_index, false);
+    let int32_array_vars = collect_int32_array_vars(
+        params,
+        body,
+        local_names,
+        local_index,
+        disqualified_locals,
+        &live_at_entry,
+        shadow,
+    );
 
     let mut has_write: HashSet<String> = HashSet::new();
     let mut deps_of: HashMap<String, Vec<String>> = HashMap::new();
@@ -1607,7 +1729,7 @@ fn collect_strict_signed_i32_vars(
             LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) => {
                 has_write.insert(name.to_owned());
                 let mut rhs_deps = Vec::new();
-                if collect_strict_i32_deps(rhs, shadow, &mut rhs_deps) {
+                if collect_strict_i32_deps(rhs, shadow, &int32_array_vars, &mut rhs_deps) {
                     if !rhs_deps.is_empty() {
                         deps_of.entry(name.to_owned()).or_default().extend(rhs_deps);
                     }
@@ -1624,7 +1746,7 @@ fn collect_strict_signed_i32_vars(
         }
     });
     if scan.has_raw {
-        return HashSet::new();
+        return (HashSet::new(), int32_array_vars);
     }
 
     let mut i32_vars: HashSet<String> = has_write
@@ -1650,7 +1772,7 @@ fn collect_strict_signed_i32_vars(
             break;
         }
     }
-    i32_vars
+    (i32_vars, int32_array_vars)
 }
 
 /// Refines whole-function `strict_i32_vars` for one straight-line `run`: any non-live-in local
@@ -1681,7 +1803,7 @@ fn compute_run_strict_i32_vars(
             LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) => {
                 has_write.insert(name.to_owned());
                 let mut rhs_deps = Vec::new();
-                if collect_strict_i32_deps(rhs, shadow, &mut rhs_deps) {
+                if collect_strict_i32_deps(rhs, shadow, ctx.int32_array_vars, &mut rhs_deps) {
                     if !rhs_deps.is_empty() {
                         deps_of.entry(name.to_owned()).or_default().extend(rhs_deps);
                     }
@@ -1891,7 +2013,19 @@ fn run_may_call_or_throw(
                 return;
             }
             match expr {
-                Expr::New(..) | Expr::Raw(_) => {
+                Expr::New(callee, args) => {
+                    let is_pure_i32_alloc = !self.shadow.int32_array
+                        && matches!(callee.as_ref(), Expr::Ident(id) if id == "Int32Array")
+                        && matches!(
+                            args.as_slice(),
+                            [ArgOrElem::Value(len)]
+                                if exact_nonneg_u32(len).is_some_and(|n| n <= 65_536)
+                        );
+                    if !is_pure_i32_alloc {
+                        self.impure = true;
+                    }
+                }
+                Expr::Raw(_) => {
                     self.impure = true;
                 }
                 Expr::Call(callee, args) => {
@@ -2166,6 +2300,7 @@ struct StraightLineCtx<'a> {
     const_locals: &'a HashSet<String>,
     disqualified_locals: &'a HashSet<String>,
     strict_i32_vars: &'a HashSet<String>,
+    int32_array_vars: &'a HashSet<String>,
     short_local_lens: &'a HashMap<String, usize>,
     scratch_index: &'a VarIndex,
     used_names: &'a mut HashSet<String>,
@@ -2271,7 +2406,7 @@ pub(super) fn outline_large_straight_line_runs(
     let local_index = VarIndex::from_set(&local_names);
     let scratch_index = VarIndex::from_set(&scratch_globals);
 
-    let strict_i32_vars = collect_strict_signed_i32_vars(
+    let (strict_i32_vars, int32_array_vars) = collect_strict_signed_i32_vars(
         params,
         body,
         &local_names,
@@ -2289,6 +2424,7 @@ pub(super) fn outline_large_straight_line_runs(
         const_locals: &const_locals,
         disqualified_locals: &disqualified_locals,
         strict_i32_vars: &strict_i32_vars,
+        int32_array_vars: &int32_array_vars,
         short_local_lens: &short_local_lens,
         scratch_index: &scratch_index,
         used_names: &mut used_names,
@@ -2957,6 +3093,27 @@ fn try_outline_straight_line_run(
     }
 
     Some(parent_stmts)
+}
+
+#[cfg(test)]
+pub(super) fn strict_signed_i32_vars_for_test(decl: &Stmt) -> HashSet<String> {
+    let Stmt::FunctionDecl { params, body, .. } = decl else {
+        return HashSet::new();
+    };
+    let (local_names, _) = collect_fn_locals(params, body);
+    let Some((const_locals, disqualified_locals)) = scan_decl_safety(body) else {
+        return HashSet::new();
+    };
+    let local_index = VarIndex::from_set(&local_names);
+    collect_strict_signed_i32_vars(
+        params,
+        body,
+        &local_names,
+        &local_index,
+        &const_locals,
+        &disqualified_locals,
+    )
+    .0
 }
 
 #[cfg(test)]

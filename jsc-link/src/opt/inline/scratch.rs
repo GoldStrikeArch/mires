@@ -144,7 +144,7 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
     }
 
     if old_strings < new_strings {
-        for s in &base.strings.as_slice()[old_strings..] {
+        for s in base.strings.iter_from(old_strings) {
             scratch.intern_str(s);
         }
         if scratch.strings.len() != new_strings {
@@ -154,7 +154,7 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
     }
 
     if old_bytes < new_bytes {
-        for b in &base.bytes.as_slice()[old_bytes..] {
+        for b in base.bytes.iter_from(old_bytes) {
             scratch.intern_bytes(b);
         }
         if scratch.bytes.len() != new_bytes {
@@ -164,7 +164,7 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
     }
 
     if old_sigs < new_sigs {
-        for sig in &base.sigs.descriptors.as_slice()[old_sigs..] {
+        for sig in base.sigs.iter_from(old_sigs) {
             scratch.intern_sig(sig.clone());
         }
         if scratch.sigs.len() != new_sigs {
@@ -174,7 +174,7 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
     }
 
     if old_facts < new_facts {
-        for fact in &base.source_facts.as_slice()[old_facts..] {
+        for fact in base.source_facts.iter_from(old_facts) {
             scratch.intern_source_fact(fact.clone());
         }
         if scratch.source_facts.len() != new_facts {
@@ -184,7 +184,7 @@ pub(super) fn sync_interns_tail(scratch: &mut Interns, base: &Interns) {
     }
 
     if old_types < new_types {
-        for desc in &base.types.descriptors()[old_types..] {
+        for desc in base.types.iter_from(old_types) {
             scratch.intern_type(desc.clone());
             if let Some(spec) = base.types.specialized_enum_repr(desc.id) {
                 scratch.types.set_specialized_enum_repr(desc.id, spec);

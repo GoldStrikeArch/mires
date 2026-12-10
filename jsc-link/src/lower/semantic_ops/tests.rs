@@ -1310,7 +1310,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         let input = LowerInput {
             name,
             summary: li.jir.summary().unwrap(),
-            body: li.jir.body().unwrap(),
+            body: crate::item::BodyRef::Decoded(li.jir.body().unwrap()),
             origins: None,
             interns: li_interns,
             table: &li_interns.types,
@@ -2541,7 +2541,7 @@ fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
         let input = LowerInput {
             name,
             summary: li.jir.summary().unwrap(),
-            body: li.jir.body().unwrap(),
+            body: crate::item::BodyRef::Decoded(li.jir.body().unwrap()),
             origins: None,
             interns: li_interns,
             table: &li_interns.types,

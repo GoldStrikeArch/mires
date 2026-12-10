@@ -760,20 +760,30 @@ impl<'a> JsCx<'a> {
                     .is_some_and(|sbv| matches!(sbv, super::super::ByteView::VarSlice { .. }))
                 {
                     self.expr_of(src)
+                } else if let Some(sbv) = self.byte_view(src) {
+                    let base = self.byte_view_base_expr(sbv, src)?;
+                    let len = self.byte_view_len_expr(src)?;
+                    Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
                 } else {
-                    let base = if let Some(sbv) = self.byte_view(src) {
-                        self.byte_view_base_expr(sbv, src)?
-                    } else if base.is_some() {
+                    let base = if base.is_some() {
                         self.byte_view_base_expr(res_bv, result)?
                     } else {
                         self.expr_of(src)?
                     };
-                    let len = if self.byte_view(src).is_some() {
-                        self.byte_view_len_expr(src)?
+                    if matches!(base, Expr::Ident(_) | Expr::Str(_)) {
+                        let len = jsast::member(base.clone(), "length");
+                        Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
                     } else {
-                        jsast::member(base.clone(), "length")
-                    };
-                    Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
+                        let tmp = self.alloc_temp();
+                        let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), base);
+                        let id = jsast::id(tmp);
+                        let slice = mires_jsast::ptr::fat_slice(
+                            id.clone(),
+                            jsast::num(0),
+                            jsast::member(id, "length"),
+                        );
+                        Ok(jsast::seq(vec![assign, slice]))
+                    }
                 }
             }
             super::super::ByteView::ThinPtr { .. } => self.byte_view_off_expr(src),

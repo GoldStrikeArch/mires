@@ -2399,7 +2399,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
     .with_abi(Some(body.as_fn().unwrap().signature.abi));
     let input = crate::lower::LowerInput {
         name: &name,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         table: &tt.interns.types,
         interns: &tt.interns,
@@ -4008,7 +4008,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
         .with_abi(Some(body.as_fn().unwrap().signature.abi));
         let input = crate::lower::LowerInput {
             name: &name,
-            body,
+            body: crate::item::BodyRef::Decoded(body),
             origins: None,
             table: &tt.interns.types,
             interns: &tt.interns,
@@ -5307,7 +5307,7 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
             .with_abi(Some(body.as_fn().unwrap().signature.abi));
             let input = crate::lower::LowerInput {
                 name: &name,
-                body,
+                body: crate::item::BodyRef::Decoded(body),
                 origins: None,
                 table: &tt.interns.types,
                 interns: &tt.interns,

@@ -75,6 +75,25 @@ impl PhysicalSummary {
     }
 
     /// Checks format, item identity, and `semantic_hash` against a checksummed object summary
+    /// for a known function body (decoded or evicted) without recomputing full body facts.
+    pub fn validate_fn_header(
+        &self,
+        item: ItemId,
+        semantic_hash: Hash128,
+    ) -> Result<ValidatedPhysicalSummary<'_>, PhysicalSummaryValidation> {
+        if self.format != PHYSICAL_SUMMARY_FORMAT {
+            return Err(PhysicalSummaryValidation::Format);
+        }
+        if self.item != item {
+            return Err(PhysicalSummaryValidation::Item);
+        }
+        if self.semantic_hash != semantic_hash {
+            return Err(PhysicalSummaryValidation::Body);
+        }
+        Ok(ValidatedPhysicalSummary(self))
+    }
+
+    /// Checks format, item identity, and `semantic_hash` against a checksummed object summary
     /// without recomputing full body facts (O(1) proof for production linking; use [`Self::validate`]
     /// under witness verification or untrusted inputs).
     pub fn validate_header(
@@ -82,19 +101,11 @@ impl PhysicalSummary {
         body: &Body,
         semantic_hash: Hash128,
     ) -> Result<ValidatedPhysicalSummary<'_>, PhysicalSummaryValidation> {
-        if self.format != PHYSICAL_SUMMARY_FORMAT {
-            return Err(PhysicalSummaryValidation::Format);
-        }
-        if self.item != body.item() {
-            return Err(PhysicalSummaryValidation::Item);
-        }
-        if self.semantic_hash != semantic_hash {
-            return Err(PhysicalSummaryValidation::Body);
-        }
+        let validated = self.validate_fn_header(body.item(), semantic_hash)?;
         if !matches!(body, Body::Function(_)) {
             return Err(PhysicalSummaryValidation::Facts);
         }
-        Ok(ValidatedPhysicalSummary(self))
+        Ok(validated)
     }
 
     /// Checks the summary schema, identity, body hash, and every derived fact, returning an

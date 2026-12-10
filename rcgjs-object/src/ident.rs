@@ -5,6 +5,7 @@
 //! deterministic FNV-1a naming, source locations, and string literal escaping.
 
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +79,7 @@ impl fmt::Display for JsName {
 /// is how a source map's decoded form reads; the encoder makes the line 0 based.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Loc {
-    pub file: String,
+    pub file: Arc<str>,
     pub line: u32,
     pub col: u32,
 }

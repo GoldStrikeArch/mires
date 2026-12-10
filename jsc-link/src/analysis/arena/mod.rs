@@ -298,7 +298,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         {
             continue;
         }
-        let body_sem = item.jir.body().and_then(Body::semantic);
+        let body_sem = item.jir.semantic();
         let Some(interns) = item.jir.interns() else {
             if !is_synthesized_item(item) {
                 poisoned_defs.saturate();
@@ -528,7 +528,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_
             return;
         };
         let is_vec_drop_body = matches!(
-            item.jir.body().and_then(Body::semantic),
+            item.jir.semantic(),
             Some(BodySemantic::Standard(StandardOperation::VecDrop))
         );
         if is_vec_drop_body {
@@ -540,10 +540,8 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_
                     continue;
                 }
                 let is_drop_glue = self.table.get(r).is_some_and(|ri| {
-                    matches!(
-                        ri.jir.body().and_then(Body::semantic),
-                        Some(BodySemantic::DropGlue { .. })
-                    ) && !ri.debug_path.contains("raw_vec::RawVec")
+                    matches!(ri.jir.semantic(), Some(BodySemantic::DropGlue { .. }))
+                        && !ri.debug_path.contains("raw_vec::RawVec")
                         && !ri.name.as_str().contains("raw_vec$RawVec")
                 });
                 if is_drop_glue {
@@ -634,7 +632,7 @@ fn is_skipped_stdlib_hook(
     {
         return true;
     }
-    if let Some(sem) = item.jir.body().and_then(Body::semantic) {
+    if let Some(sem) = item.jir.semantic() {
         if let BodySemantic::Standard(op) = sem {
             if op_policy.skips_hook_in_reachability(op) {
                 return true;
@@ -782,12 +780,11 @@ pub(super) struct TableReachIndex {
 
 impl TableReachIndex {
     fn build(types: &TypeTable, candidate_defs: &[DefinitionId]) -> Self {
-        let descs = types.descriptors();
-        let n = descs.len();
+        let n = types.len();
         let k = candidate_defs.len();
 
         let mut id_to_idx: HashMap<TypeId, usize> = HashMap::with_capacity(n);
-        for (i, d) in descs.iter().enumerate() {
+        for (i, d) in types.iter().enumerate() {
             id_to_idx.insert(d.id, i);
         }
         let mut def_to_cidx: HashMap<DefinitionId, usize> = HashMap::with_capacity(k);
@@ -802,7 +799,7 @@ impl TableReachIndex {
         let mut array_nodes: Vec<(usize, usize)> = Vec::new();
         let mut holder_vec_entries: Vec<Vec<(u32, DefinitionId, u32)>> = vec![Vec::new(); n];
 
-        for (i, desc) in descs.iter().enumerate() {
+        for (i, desc) in types.iter().enumerate() {
             for_each_type_child(&desc.kind, |child_ty, by_val| {
                 if let Some(&cidx) = id_to_idx.get(&child_ty) {
                     rev_with_args[cidx].push(i);

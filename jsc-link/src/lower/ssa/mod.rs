@@ -571,7 +571,7 @@ impl Analysis {
     fn references(&self, table: &TypeTable) -> &BTreeMap<(TypeId, bool), TypeId> {
         self.references.get_or_init(|| {
             let mut references = BTreeMap::new();
-            for descriptor in table.descriptors() {
+            for descriptor in table.iter() {
                 if let TypeKind::Reference { pointee, mutable } = descriptor.kind {
                     references
                         .entry((pointee, mutable))
@@ -668,7 +668,6 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
         Some(())
     };
     table
-        .descriptors()
         .iter()
         .find(|descriptor| match descriptor.kind {
             TypeKind::Reference {

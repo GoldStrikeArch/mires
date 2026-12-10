@@ -5,6 +5,7 @@
 //! via return/global/opaque call), enabling zero-Proxy `TypedArray.prototype.subarray` views for
 //! `&[E; N]` chunks passed into pure leaf helpers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
@@ -557,6 +558,7 @@ struct WinChunkFnUses<'a> {
     func: &'a Func,
     interns: &'a Interns,
     pod_flat: Option<&'a PodFlatPlan>,
+    call_retargets: Cow<'a, crate::lower::CallRetargets>,
     val_uses: Vec<Vec<IdFreeUse<'a>>>,
     cell_loads: Vec<Vec<&'a mires_jir_ssa::repr::Op>>,
     cell_addr_taken: Vec<bool>,
@@ -912,19 +914,48 @@ fn step_win_chunk_slice(
                 }
             }
             OpKind::Aggregate {
-                variant, fields, ..
+                ty,
+                variant,
+                active_field,
+                fields,
             } => {
                 let Some(r) = op.result else { return false };
-                for (idx, &fld) in fields.iter().enumerate() {
-                    if fld == s {
-                        wl.agg_queue.push((
-                            r,
-                            vec![(*variant, idx as u32)],
-                            WinChunkTracked::Slice,
-                        ));
+                let is_transparent_slice = active_field.is_none()
+                    && fields.len() == 1
+                    && fields[0] == s
+                    && !table.crosses_transparent_union(*ty)
+                    && value::pointee_of(table, table.peeled(*ty))
+                        .is_some_and(|tp| is_same_chunk_slice(table, tp, target.arr_ty));
+                if is_transparent_slice {
+                    wl.slice_queue.push(r);
+                } else {
+                    for (idx, &fld) in fields.iter().enumerate() {
+                        if fld == s {
+                            wl.agg_queue.push((
+                                r,
+                                vec![(*variant, idx as u32)],
+                                WinChunkTracked::Slice,
+                            ));
+                        }
                     }
                 }
                 true
+            }
+            OpKind::Field { base, .. } if *base == s => {
+                let Some(r) = op.result else { return false };
+                let r_ty = f.func.values[r].ty;
+                let rt = table.peeled(r_ty);
+                if table.is_zst(rt) {
+                    true
+                } else if !table.crosses_transparent_union(r_ty)
+                    && value::pointee_of(table, rt)
+                        .is_some_and(|tp| is_same_chunk_slice(table, tp, target.arr_ty))
+                {
+                    wl.slice_queue.push(r);
+                    true
+                } else {
+                    false
+                }
             }
             OpKind::RawView {
                 root: Root::Value(v),
@@ -947,12 +978,16 @@ fn step_win_chunk_slice(
                 }
             }
             OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
+                callee: RCallee::Direct { item, link_name },
                 semantic: CallSemantic::Ordinary,
                 args,
                 ..
             } => {
-                let Some(callee_str) = f.interns.str(*link_name) else {
+                let callee_str = if let Some(retarget) = f.call_retargets.get(item) {
+                    retarget.as_str()
+                } else if let Some(name) = f.interns.str(*link_name) {
+                    name
+                } else {
                     return false;
                 };
                 let Some(&mask) = win_map.get(callee_str) else {
@@ -1291,12 +1326,56 @@ fn check_windowed_chunk_slice_param(
 
 /// Computes the greatest-fixpoint per-function bitmask (bits `0..64`) of `&[[E; N]]` /
 /// `&mut [[E; N]]` chunk-slice parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }`
-/// records directly without `__rt.chunk_slice` `Proxy` wrapping.
+/// records directly without `__rt.chunk_slice` `Proxy` wrapping (pre-ABI numbering).
 pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable_jir: &BTreeSet<JsName>,
     pod_flat: Option<&PodFlatPlan>,
+) -> BTreeMap<JsName, u64> {
+    compute_windowed_chunk_slice_params_impl(table, funcs, reachable_jir, pod_flat, None, |_| {
+        Cow::Borrowed(crate::lower::EMPTY_CALL_RETARGETS)
+    })
+}
+
+/// Post-ABI counterpart to [`compute_windowed_chunk_slice_params`] over `AbiRewritten` functions:
+/// bit positions reflect post-ABI JIR parameter indices (including scalarized slice fields unpacked
+/// from `FlatParamKind::Aggregate` while failing closed on Phase-C-split `FlatParamKind::Slice` /
+/// `Recursive` / etc.), and direct calls resolve through `retargets_for` with exact Phase-C
+/// precedence (`abi_plan.call_retargets(caller)` + `fat_region`).
+pub(crate) fn compute_windowed_chunk_slice_params_post_abi<
+    'a,
+    F: std::borrow::Borrow<Func> + Sync,
+    R: Fn(&JsName) -> Cow<'a, crate::lower::CallRetargets> + Sync,
+>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    reachable_jir: &BTreeSet<JsName>,
+    pod_flat: Option<&'a PodFlatPlan>,
+    abi_plan: &'a crate::plan::abi_flat::AbiPlan,
+    retargets_for: R,
+) -> BTreeMap<JsName, u64> {
+    compute_windowed_chunk_slice_params_impl(
+        table,
+        funcs,
+        reachable_jir,
+        pod_flat,
+        Some(abi_plan),
+        retargets_for,
+    )
+}
+
+fn compute_windowed_chunk_slice_params_impl<
+    'a,
+    F: std::borrow::Borrow<Func> + Sync,
+    R: Fn(&JsName) -> Cow<'a, crate::lower::CallRetargets> + Sync,
+>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    reachable_jir: &BTreeSet<JsName>,
+    pod_flat: Option<&'a PodFlatPlan>,
+    abi_plan: Option<&'a crate::plan::abi_flat::AbiPlan>,
+    retargets_for: R,
 ) -> BTreeMap<JsName, u64> {
     let candidates: Vec<WinChunkCandidate<'_>> = reachable_jir
         .iter()
@@ -1304,10 +1383,7 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
             let item = table.get(name)?;
             if item.kind != ItemKind::Fn
                 || item.linkage.is_exported()
-                || !matches!(
-                    item.jir.body().and_then(|b| b.semantic()),
-                    Some(BodySemantic::Ordinary)
-                )
+                || !matches!(item.jir.semantic(), Some(BodySemantic::Ordinary))
             {
                 return None;
             }
@@ -1317,10 +1393,16 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
             if n_params == 0 {
                 return None;
             }
+            let flat_sig = abi_plan.and_then(|abi| abi.target_signature(name, func.item));
             let mut init_mask = 0u64;
             let mut param_shapes = Vec::with_capacity(n_params);
             for (i, &p) in func.params().iter().take(n_params).enumerate() {
-                let shape = chunk_slice_param_shape(&interns.types, pod_flat, func.values[p].ty);
+                let unsplit_ok = flat_sig.is_none_or(|sig| sig.is_post_abi_param_unsplit_slice(i));
+                let shape = if unsplit_ok {
+                    chunk_slice_param_shape(&interns.types, pod_flat, func.values[p].ty)
+                } else {
+                    None
+                };
                 if shape.is_some() {
                     init_mask |= 1u64 << i;
                 }
@@ -1337,13 +1419,14 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
         return BTreeMap::new();
     }
 
-    let built: Vec<(JsName, u64, WinChunkFnUses<'_>)> = crate::par::map(&candidates, |cand| {
+    let built: Vec<(JsName, u64, WinChunkFnUses<'a>)> = crate::par::map(&candidates, |cand| {
         let name = cand.name;
         let init_mask = cand.init_mask;
         let param_shapes = &cand.param_shapes;
         let item = &table[name];
         let func: &Func = funcs[name].as_ref().expect("filtered Ok func").borrow();
         let interns = item.jir.interns().expect("filtered interns");
+        let call_retargets = retargets_for(name);
         let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
         let mut cell_loads: Vec<Vec<&mires_jir_ssa::repr::Op>> = vec![Vec::new(); func.cells.len()];
         let mut cell_addr_taken = vec![false; func.cells.len()];
@@ -1417,6 +1500,7 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
                 func,
                 interns,
                 pod_flat,
+                call_retargets,
                 val_uses,
                 cell_loads,
                 cell_addr_taken,

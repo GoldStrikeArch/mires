@@ -237,29 +237,29 @@ fn index_collection_items(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
             continue;
         };
-        if let Some(info) = classify_collection_item(item, interns, body) {
+        if let Some(info) = classify_collection_item(item, interns, body_ref) {
             maps.entry(info.map_ty).or_insert(MapPlanEntry {
                 kind: info.kind,
                 state: MapPlanState::Candidate,
             });
             supported_map_items.insert(name.clone(), info);
             if info.kind == NativeCollectionKind::BTreeMap {
-                if let Some(fn_body) = body.as_fn() {
-                    if let BodySemantic::Standard(op) = fn_body.semantic {
-                        if op.is_btree_map_iter_producer()
-                            && interns
-                                .types
-                                .get(info.map_ty)
-                                .is_some_and(|d| d.allocator() == AllocatorIdentity::Global)
-                        {
-                            let iter_ty = interns.types.peeled(fn_body.signature.result);
-                            iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
-                            if op == StandardOperation::BTreeMapIntoIter {
-                                btree_into_iter_tys.insert(iter_ty);
-                            }
+                if let (Some(BodySemantic::Standard(op)), Some(sig)) =
+                    (body_ref.semantic(), body_ref.fn_signature())
+                {
+                    if op.is_btree_map_iter_producer()
+                        && interns
+                            .types
+                            .get(info.map_ty)
+                            .is_some_and(|d| d.allocator() == AllocatorIdentity::Global)
+                    {
+                        let iter_ty = interns.types.peeled(sig.result);
+                        iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
+                        if op == StandardOperation::BTreeMapIntoIter {
+                            btree_into_iter_tys.insert(iter_ty);
                         }
                     }
                 }
@@ -293,15 +293,16 @@ fn index_collection_items(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(fn_body), Some(interns)) =
-            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
-        else {
+        let (Some(semantic), Some(signature), Some(interns)) = (
+            item.jir.semantic(),
+            item.jir.fn_signature(),
+            item.jir.interns(),
+        ) else {
             continue;
         };
-        match fn_body.semantic {
+        match semantic {
             BodySemantic::Standard(op) if op.is_btree_map_iter_method() => {
-                if let Some(iter_ty) =
-                    btree_map_iter_ty_of_semantic(&interns.types, op, &fn_body.signature)
+                if let Some(iter_ty) = btree_map_iter_ty_of_semantic(&interns.types, op, signature)
                 {
                     if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
                         supported_map_items.insert(
@@ -880,10 +881,7 @@ fn is_box_raw_provenance_item(item: &LinkItem, interns: &Interns) -> bool {
 }
 
 fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
-    if matches!(
-        item.jir.body().and_then(Body::semantic),
-        Some(BodySemantic::DropGlue { .. })
-    ) {
+    if matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. })) {
         return true;
     }
     let (crate_name, path) = semantic_ops::item_origin_info(item, interns);
@@ -896,12 +894,11 @@ fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
-    body: &rcgjs_object::jir::semantic::Body,
+    body: crate::item::BodyRef<'_>,
 ) -> Option<SupportedMapItem> {
     let table = &interns.types;
-    let fn_body = body.as_fn()?;
-    let sig = &fn_body.signature;
-    match fn_body.semantic {
+    let sig = body.fn_signature()?;
+    match body.semantic()? {
         BodySemantic::DropGlue { ty: dropped, .. } => {
             let (kind, map_ty) = map::collection_kind_of(table, dropped)?;
             return Some(SupportedMapItem {
@@ -972,7 +969,7 @@ fn classify_collection_item(
     let TypeKind::Adt { def, .. } = &table.get(map_ty)?.kind else {
         return None;
     };
-    if def.crate_id != fn_body.item.definition.crate_id {
+    if def.crate_id != body.item().definition.crate_id {
         return None;
     }
 
@@ -1694,10 +1691,10 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     }
 
     let core_crate_id = table.values().find_map(|item| {
-        let body = item.jir.body()?;
+        let id = item.jir.body_item_id()?;
         let interns = item.jir.interns()?;
         let (crate_name, _) = semantic_ops::item_origin_info(item, interns);
-        (crate_name == "core").then_some(body.item().definition.crate_id)
+        (crate_name == "core").then_some(id.definition.crate_id)
     });
 
     for name in reachable {
@@ -1712,7 +1709,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         // Exported / root functions cannot change their ABI for native collections / iterators or
         // escape `Box` to host.
         if item.linkage.is_exported() || item.linkage.is_root() {
-            if let Some(body) = item.jir.body() {
+            if let Some(body) = item.jir.body_ref() {
                 let mut record_ty = |ty: TypeId| {
                     memo.collect_collections(types, ty, &mut audit.disqualified_maps);
                     memo.collect_iter_maps_with_adt_args(
@@ -1722,32 +1719,22 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                         &mut audit.disqualified_maps,
                     );
                 };
-                match body {
-                    Body::Function(fn_body) => {
-                        for &ty in fn_body
-                            .signature
-                            .arguments
-                            .iter()
-                            .chain(std::iter::once(&fn_body.signature.result))
-                        {
-                            record_ty(ty);
-                        }
+                if let Some(sig) = body.fn_signature() {
+                    for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                        record_ty(ty);
                     }
-                    Body::Static(static_body) => record_ty(static_body.ty),
-                    Body::Vtable(vtable) => record_ty(vtable.concrete),
+                } else if let Some(static_body) = body.as_static() {
+                    record_ty(static_body.ty);
+                } else if let Some(vtable) = body.as_vtable() {
+                    record_ty(vtable.concrete);
                 }
             }
         }
 
         // `Box::into_raw` / `Box::from_raw` / `Box::leak` disqualifies that `Box<T>`.
         if is_box_raw_provenance_item(item, interns) {
-            if let Some(fn_body) = item.jir.body().and_then(Body::as_fn) {
-                for &ty in fn_body
-                    .signature
-                    .arguments
-                    .iter()
-                    .chain(std::iter::once(&fn_body.signature.result))
-                {
+            if let Some(sig) = item.jir.fn_signature() {
+                for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
                     memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
                 }
             }
@@ -2291,13 +2278,11 @@ fn formatter_is_audited_fn(
                 let Some(fmt_item) = table.get(link_name) else {
                     return false;
                 };
-                let (Some(fmt_body), Some(fmt_interns)) = (
-                    fmt_item.jir.body().and_then(Body::as_fn),
-                    fmt_item.jir.interns(),
-                ) else {
+                let (Some(sig), Some(fmt_interns)) =
+                    (fmt_item.jir.fn_signature(), fmt_item.jir.interns())
+                else {
                     return false;
                 };
-                let sig = &fmt_body.signature;
                 if sig.arguments.len() != 2 {
                     return false;
                 }
@@ -3333,12 +3318,14 @@ fn plan_box_drops(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(fn_body), Some(interns)) =
-            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
-        else {
+        let (Some(fn_semantic), Some(fn_signature), Some(interns)) = (
+            item.jir.semantic(),
+            item.jir.fn_signature(),
+            item.jir.interns(),
+        ) else {
             continue;
         };
-        let BodySemantic::DropGlue { ty: dropped, .. } = fn_body.semantic else {
+        let BodySemantic::DropGlue { ty: dropped, .. } = fn_semantic else {
             continue;
         };
         let Some(desc) = interns.types.get(dropped) else {
@@ -3376,8 +3363,8 @@ fn plan_box_drops(
         }
 
         let probe_cx = LowerCx {
-            semantic: fn_body.semantic,
-            sig: &fn_body.signature,
+            semantic: fn_semantic,
+            sig: fn_signature,
             table: &interns.types,
             interns,
             element_glue: None,
@@ -3414,8 +3401,8 @@ fn plan_box_drops(
         };
 
         let lcx = LowerCx {
-            semantic: fn_body.semantic,
-            sig: &fn_body.signature,
+            semantic: fn_semantic,
+            sig: fn_signature,
             table: &interns.types,
             interns,
             element_glue: element_glue.as_ref(),
@@ -3584,9 +3571,11 @@ fn validate_collection_items(
         let Some(item) = table.get(name) else {
             return Err("legality.missing-item missing collection item".to_owned());
         };
-        let (Some(fn_body), Some(interns)) =
-            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
-        else {
+        let (Some(fn_semantic), Some(fn_signature), Some(interns)) = (
+            item.jir.semantic(),
+            item.jir.fn_signature(),
+            item.jir.interns(),
+        ) else {
             return Err("legality.missing-jir missing JIR body".to_owned());
         };
         let Some(info) = supported_map_items.get(name) else {
@@ -3608,11 +3597,11 @@ fn validate_collection_items(
         let semantic = if into_iter_drop_glues.contains(name) {
             BodySemantic::Standard(StandardOperation::BTreeMapIntoIterDrop)
         } else {
-            fn_body.semantic
+            fn_semantic
         };
         let lcx = LowerCx {
             semantic,
-            sig: &fn_body.signature,
+            sig: fn_signature,
             table: &interns.types,
             interns,
             element_glue,

@@ -33,12 +33,14 @@ mod tests;
 
 use rcgjs_object::index_vec::IndexVec;
 
+use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, Dominators, Func, OpKind, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, EnumTagLayout, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::Cfg;
+use super::copy_elide::FreshOwnedTypeCache;
 use super::witness::Witness;
 
 /// The fixpoint bound. A round that changes nothing stops earlier.
@@ -69,6 +71,22 @@ struct DcePolicy<'a> {
     fold_constant_params: bool,
     allow_deletions: bool,
     pure_call: Option<&'a dyn Fn(&RCallee) -> bool>,
+}
+
+/// Scoped knobs for speculative DCE runs (e.g. inline sizing probes) without changing [`Options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DceScope {
+    pub max_rounds: Option<usize>,
+    pub skip_copy_elide: bool,
+    pub skip_payload_merge: bool,
+}
+
+/// Per-subpass change summary returned by [`run_scoped_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DceRunOutcome {
+    pub changed: bool,
+    pub copy_elide_changed: bool,
+    pub payload_merge_changed: bool,
 }
 
 impl<'a> Options<'a> {
@@ -161,33 +179,36 @@ impl CfgCache {
 /// Compact single-pass bitflag summary of op and terminator kinds present in a [`Func`], used to
 /// skip inapplicable sub-passes in [`run_with`] and [`prune_constant_cfg`] without rescanning IR.
 #[derive(Clone, Copy, Default)]
-pub(super) struct OpPresence(u16);
+pub(super) struct OpPresence(u32);
 
 impl OpPresence {
-    const DEREF: u16 = 1 << 0;
-    const CONST_COMPOUND: u16 = 1 << 1;
-    const DISCR: u16 = 1 << 2;
-    const BITAND: u16 = 1 << 3;
-    const BINARY: u16 = 1 << 4;
-    const ADD_WITH_OVERFLOW: u16 = 1 << 5;
-    const ASSERT: u16 = 1 << 6;
-    const SWITCH: u16 = 1 << 7;
-    const NON_ENTRY_PARAMS: u16 = 1 << 8;
-    const COPY: u16 = 1 << 9;
-    const PTR_ROUNDTRIP: u16 = 1 << 10;
-    const AGGREGATE: u16 = 1 << 11;
-    const VARIANT_FIELD: u16 = 1 << 12;
-    const CELL_LOAD: u16 = 1 << 13;
-    const CELL_STORE: u16 = 1 << 14;
-    const MULTI_PTR_METADATA: u16 = 1 << 15;
+    const DEREF: u32 = 1 << 0;
+    const CONST_COMPOUND: u32 = 1 << 1;
+    const DISCR: u32 = 1 << 2;
+    const BITAND: u32 = 1 << 3;
+    const BINARY: u32 = 1 << 4;
+    const ADD_WITH_OVERFLOW: u32 = 1 << 5;
+    const ASSERT: u32 = 1 << 6;
+    const SWITCH: u32 = 1 << 7;
+    const NON_ENTRY_PARAMS: u32 = 1 << 8;
+    const COPY: u32 = 1 << 9;
+    const PTR_ROUNDTRIP: u32 = 1 << 10;
+    const AGGREGATE: u32 = 1 << 11;
+    const VARIANT_FIELD: u32 = 1 << 12;
+    const CELL_LOAD: u32 = 1 << 13;
+    const CELL_STORE: u32 = 1 << 14;
+    const MULTI_PTR_METADATA: u32 = 1 << 15;
+    const PTR_METADATA: u32 = 1 << 16;
+    const PTR_COERCION: u32 = 1 << 17;
+    const INTRINSIC: u32 = 1 << 18;
 
     #[inline]
-    pub(super) const fn has(self, flag: u16) -> bool {
+    pub(super) const fn has(self, flag: u32) -> bool {
         (self.0 & flag) != 0
     }
 
     pub(super) fn of(func: &Func) -> Self {
-        let mut bits = 0u16;
+        let mut bits = 0u32;
         let mut ptr_meta_count = 0u8;
         for (block_id, block) in func.blocks.iter_enumerated() {
             if block_id.0 != 0 && !block.params.is_empty() {
@@ -218,14 +239,24 @@ impl OpPresence {
                     OpKind::Assert { .. } => bits |= Self::ASSERT,
                     OpKind::Copy(_) => bits |= Self::COPY,
                     OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        kind:
+                            kind
+                            @ (CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion),
                         ..
+                    } if op.result.is_some() => {
+                        bits |= Self::PTR_ROUNDTRIP;
+                        if matches!(kind, CastKind::PointerCoercion) {
+                            bits |= Self::PTR_COERCION;
+                        }
                     }
-                    | OpKind::RawView {
+                    OpKind::RawView {
                         root: Root::Value(_),
                         ..
                     } if op.result.is_some() => {
                         bits |= Self::PTR_ROUNDTRIP;
+                    }
+                    OpKind::Intrinsic { .. } => {
+                        bits |= Self::INTRINSIC;
                     }
                     OpKind::Aggregate {
                         active_field: None, ..
@@ -238,10 +269,13 @@ impl OpPresence {
                     OpKind::Unary {
                         op: UnaryOp::PtrMetadata,
                         ..
-                    } if op.result.is_some() && ptr_meta_count < 2 => {
-                        ptr_meta_count += 1;
-                        if ptr_meta_count == 2 {
-                            bits |= Self::MULTI_PTR_METADATA;
+                    } if op.result.is_some() => {
+                        bits |= Self::PTR_METADATA;
+                        if ptr_meta_count < 2 {
+                            ptr_meta_count += 1;
+                            if ptr_meta_count == 2 {
+                                bits |= Self::MULTI_PTR_METADATA;
+                            }
                         }
                     }
                     _ => {}
@@ -281,20 +315,35 @@ impl BuiltUnpinned {
 }
 
 /// Lazily computed per-round facts (`OpPresence`, `pinned_values`, `built_unpinned`) shared across
-/// DCE sub-passes and invalidated only when a sub-pass mutates `func`.
+/// DCE sub-passes and invalidated only when a sub-pass mutates `func`, alongside a `TypeTable`-keyed
+/// [`FreshOwnedTypeCache`] reused across all rounds on the same immutable `TypeTable`.
 pub(super) struct RoundCache {
     presence: Option<OpPresence>,
     pinned: Option<IndexVec<ValueId, bool>>,
     built: Option<BuiltUnpinned>,
+    fresh_types: FreshOwnedTypeCache,
 }
 
 impl RoundCache {
     pub(super) fn new() -> Self {
+        Self::with_fresh_cache(FreshOwnedTypeCache::default())
+    }
+
+    pub(super) fn with_fresh_cache(fresh_types: FreshOwnedTypeCache) -> Self {
         Self {
             presence: None,
             pinned: None,
             built: None,
+            fresh_types,
         }
+    }
+
+    pub(super) fn into_fresh_cache(self) -> FreshOwnedTypeCache {
+        self.fresh_types
+    }
+
+    pub(super) fn fresh_types(&mut self) -> &mut FreshOwnedTypeCache {
+        &mut self.fresh_types
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -348,12 +397,18 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
     let mut witnesses = Vec::new();
     for _ in 0..ROUNDS {
         let mut round = false;
-        if cache.presence(func).has(OpPresence::BINARY) {
+        let p = cache.presence(func);
+        let can_fold_unsize_meta =
+            p.has(OpPresence::PTR_METADATA) && p.has(OpPresence::PTR_COERCION);
+        if p.has(OpPresence::BINARY) {
             round |= cache.record(const_fold::fold_constant_comparisons(
                 func,
                 table,
                 &mut witnesses,
+                can_fold_unsize_meta,
             ));
+        } else if can_fold_unsize_meta {
+            round |= cache.record(const_fold::fold_array_unsize_ptr_metadata(func, table));
         }
         if cache.presence(func).has(OpPresence::SWITCH) {
             let folded =
@@ -379,6 +434,82 @@ pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {
     run_with(func, table, &Options::default(), &mut Vec::new())
 }
 
+/// Eliminates no-op `Intrinsic("forget")` ops and dead pure pointer/metadata intrinsics
+/// (`offset`, `arith_offset`, `slice_get_unchecked`, `ptr_metadata`) in `plain_ops` so dead
+/// wrapper structs (such as `core::array::from_fn`'s drop guard) and folded constant-array
+/// pointer chains are swept by `remove_dead_ops` in the same DCE round.
+fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) -> bool {
+    let mut has_dead_check = false;
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let mut drop_indices: Vec<usize> = Vec::new();
+        for (idx, op) in block.plain_ops.iter_mut().enumerate() {
+            let OpKind::Intrinsic { name, .. } = &op.kind else {
+                continue;
+            };
+            match interns.str(*name) {
+                Some("forget") => match op.result {
+                    None => {
+                        drop_indices.push(idx);
+                        changed = true;
+                    }
+                    Some(res) => {
+                        let res_def = func.values[res];
+                        if res_def.carrier == Carrier::Baseline && table.is_zst(res_def.ty) {
+                            op.kind = OpKind::Const(ConstTree::Unit);
+                            changed = true;
+                        }
+                    }
+                },
+                Some("offset" | "arith_offset" | "slice_get_unchecked" | "ptr_metadata") => {
+                    has_dead_check = true;
+                }
+                _ => {}
+            }
+        }
+        for idx in drop_indices.into_iter().rev() {
+            block.plain_ops.remove(idx);
+        }
+    }
+    if !has_dead_check {
+        return changed;
+    }
+
+    let mut used: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = used.get_mut(v) {
+                    *slot = true;
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            if let Some(slot) = used.get_mut(v) {
+                *slot = true;
+            }
+        });
+    }
+    for block in &mut func.blocks {
+        let before = block.plain_ops.len();
+        block.plain_ops.retain(|op| {
+            let OpKind::Intrinsic { name, .. } = &op.kind else {
+                return true;
+            };
+            if !matches!(
+                interns.str(*name),
+                Some("offset" | "arith_offset" | "slice_get_unchecked" | "ptr_metadata")
+            ) {
+                return true;
+            }
+            op.result
+                .is_some_and(|r| used.get(r).copied().unwrap_or(true))
+        });
+        changed |= block.plain_ops.len() != before;
+    }
+    changed
+}
+
 /// Runs `ast-dce` with pass options and a witness log for the rewrites that carry one.
 pub fn run_with(
     func: &mut Func,
@@ -386,21 +517,83 @@ pub fn run_with(
     options: &Options<'_>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
+    let mut fresh_cache = FreshOwnedTypeCache::default();
+    run_scoped_with_interns(
+        func,
+        table,
+        None,
+        options,
+        DceScope::default(),
+        &mut fresh_cache,
+        witnesses,
+    )
+    .changed
+}
+
+/// Runs `ast-dce` with [`Interns`] access enabled for intrinsic-aware promoted constant folding
+/// (`volatile_load`/`read_via_copy`/`offset`/`slice_get_unchecked`) and no-op `forget` sweeping.
+pub fn run_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    options: &Options<'_>,
+    witnesses: &mut Vec<Witness>,
+) -> bool {
+    let mut fresh_cache = FreshOwnedTypeCache::default();
+    run_scoped_with_interns(
+        func,
+        table,
+        Some(interns),
+        options,
+        DceScope::default(),
+        &mut fresh_cache,
+        witnesses,
+    )
+    .changed
+}
+
+/// Runs `ast-dce` with scoped round/sub-pass bounds and a caller-reusable [`FreshOwnedTypeCache`]
+/// tied to `table`.
+pub(crate) fn run_scoped_with(
+    func: &mut Func,
+    table: &TypeTable,
+    options: &Options<'_>,
+    scope: DceScope,
+    fresh_cache: &mut FreshOwnedTypeCache,
+    witnesses: &mut Vec<Witness>,
+) -> DceRunOutcome {
+    run_scoped_with_interns(func, table, None, options, scope, fresh_cache, witnesses)
+}
+
+pub(crate) fn run_scoped_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    options: &Options<'_>,
+    scope: DceScope,
+    fresh_cache: &mut FreshOwnedTypeCache,
+    witnesses: &mut Vec<Witness>,
+) -> DceRunOutcome {
     let policy = options.policy();
-    let mut cache = RoundCache::new();
+    let mut cache = RoundCache::with_fresh_cache(std::mem::take(fresh_cache));
     let mut changed =
         if policy.allow_deletions && cache.presence(func).has(OpPresence::ADD_WITH_OVERFLOW) {
             cache.record(checked_arith::split_unsigned_checked_adds(func, table))
         } else {
             false
         };
+    let mut copy_elide_changed = false;
+    let mut payload_merge_changed = false;
     let mut cfg = CfgCache::new();
-    for _ in 0..ROUNDS {
+    let max_rounds = scope.max_rounds.unwrap_or(ROUNDS);
+    for _ in 0..max_rounds {
         let mut round = false;
         if policy.allow_deletions {
             let p = cache.presence(func);
-            if p.has(OpPresence::DEREF) && p.has(OpPresence::CONST_COMPOUND) {
-                round |= cache.record(const_fold::fold_const_ref_derefs(func, table));
+            if p.has(OpPresence::CONST_COMPOUND)
+                && (p.has(OpPresence::DEREF) || (interns.is_some() && p.has(OpPresence::INTRINSIC)))
+            {
+                round |= cache.record(const_fold::fold_const_ref_derefs(func, table, interns));
             }
             if cache.presence(func).has(OpPresence::DISCR) {
                 let step = const_fold::fold_constant_discriminants(func, table, &mut cache);
@@ -422,10 +615,18 @@ pub fn run_with(
                 round |= cache.record(step);
             }
         }
-        if cache.presence(func).has(OpPresence::BINARY) {
+        let p = cache.presence(func);
+        let can_fold_unsize_meta =
+            p.has(OpPresence::PTR_METADATA) && p.has(OpPresence::PTR_COERCION);
+        if p.has(OpPresence::BINARY) {
             round |= cache.record(const_fold::fold_constant_comparisons(
-                func, table, witnesses,
+                func,
+                table,
+                witnesses,
+                can_fold_unsize_meta,
             ));
+        } else if can_fold_unsize_meta {
+            round |= cache.record(const_fold::fold_array_unsize_ptr_metadata(func, table));
         }
         if policy.allow_deletions {
             if cache.presence(func).has(OpPresence::ADD_WITH_OVERFLOW) {
@@ -433,8 +634,11 @@ pub fn run_with(
                     func, table, &mut cfg,
                 ));
             }
-            if cache.presence(func).has(OpPresence::COPY) {
-                round |= cache.record(copy_elide::elide_redundant_copies(func, table, &mut cfg));
+            if !scope.skip_copy_elide && cache.presence(func).has(OpPresence::COPY) {
+                let step =
+                    copy_elide::elide_redundant_copies(func, table, &mut cfg, cache.fresh_types());
+                copy_elide_changed |= step;
+                round |= cache.record(step);
             }
             if cache.presence(func).has(OpPresence::MULTI_PTR_METADATA) {
                 round |= cache.record(copy_elide::cse_ptr_metadata(func, table, &mut cfg));
@@ -458,17 +662,25 @@ pub fn run_with(
                 );
                 round |= cache.record(step);
             }
-            let p = cache.presence(func);
-            if p.has(OpPresence::NON_ENTRY_PARAMS)
-                && p.has(OpPresence::AGGREGATE)
-                && p.has(OpPresence::VARIANT_FIELD)
-            {
-                let step = jump_thread::split_payload_merges(func, table, &mut cfg, &mut cache);
-                round |= cache.record(step);
+            if !scope.skip_payload_merge {
+                let p = cache.presence(func);
+                if p.has(OpPresence::NON_ENTRY_PARAMS)
+                    && p.has(OpPresence::AGGREGATE)
+                    && p.has(OpPresence::VARIANT_FIELD)
+                {
+                    let step = jump_thread::split_payload_merges(func, table, &mut cfg, &mut cache);
+                    payload_merge_changed |= step;
+                    round |= cache.record(step);
+                }
             }
         }
         round |= cache.record(cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg)));
         if policy.allow_deletions {
+            if let Some(interns) = interns {
+                if cache.presence(func).has(OpPresence::INTRINSIC) {
+                    round |= cache.record(sweep_pure_intrinsics(func, table, interns));
+                }
+            }
             round |= cache.record(cleanup::remove_dead_ops(func, policy.pure_call));
             if cache.presence(func).has(OpPresence::NON_ENTRY_PARAMS) {
                 round |= cache.record(cleanup::remove_trivial_params(
@@ -483,8 +695,13 @@ pub fn run_with(
             break;
         }
     }
+    *fresh_cache = cache.into_fresh_cache();
     cleanup::compact_values(func);
-    changed
+    DceRunOutcome {
+        changed,
+        copy_elide_changed,
+        payload_merge_changed,
+    }
 }
 
 /// `bits` read as a signed integer of `width` bits, sign-extended to `i128`.
@@ -607,5 +824,288 @@ pub(super) fn substitute(func: &mut Func, map: &IndexVec<ValueId, Option<ValueId
                 *v = new;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use std::num::NonZeroU64;
+
+    use rcgjs_object::jir::interns::StrId;
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+    use rcgjs_object::jir::types::{
+        AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor,
+    };
+
+    use super::*;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::FuncBuilder;
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        let is_indirect = matches!(kind, TypeKind::Array { .. } | TypeKind::Adt { .. });
+        let needs_clone = is_indirect;
+        let byte_element = matches!(
+            kind,
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            }
+        );
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: tid,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn ptr_metadata_folds_without_binary_ops_and_dce_scope_controls_subpasses() {
+        let mut tbl = TypeTable::new();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let arr_ty = TypeId(3);
+        let ref_arr_ty = TypeId(4);
+        let slice_ty = TypeId(5);
+        let ref_slice_ty = TypeId(6);
+        let pair_ty = TypeId(7);
+
+        tbl.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        tbl.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        tbl.insert(mk_desc(
+            3,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 16,
+            },
+            16,
+        ));
+        tbl.insert(mk_desc(
+            4,
+            TypeKind::Reference {
+                pointee: arr_ty,
+                mutable: false,
+            },
+            4,
+        ));
+        let mut slice_desc = mk_desc(5, TypeKind::Slice(u8_ty), 0);
+        slice_desc.layout = LayoutFacts::unknown(false);
+        tbl.insert(slice_desc);
+        tbl.insert(mk_desc(
+            6,
+            TypeKind::Reference {
+                pointee: slice_ty,
+                mutable: false,
+            },
+            8,
+        ));
+        tbl.insert(mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 7,
+                },
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: usize_ty,
+                        offset: 0,
+                    }],
+                },
+            },
+            4,
+        ));
+
+        // 1. Unary-only function (zero `OpKind::Binary` ops): `PtrMetadata` of array-unsize
+        //    coercion must fold in both `run_with` and `prune_constant_cfg`.
+        let build_unary_only = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![ref_arr_ty],
+                    result: usize_ty,
+                },
+            );
+            let p = b.param(ref_arr_ty, OriginId(0));
+            let slice = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: p,
+                    from: ref_arr_ty,
+                    to: ref_slice_ty,
+                },
+                ref_slice_ty,
+                OriginId(0),
+            );
+            let len = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: ref_slice_ty,
+                },
+                usize_ty,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len)));
+            b.finish()
+        };
+
+        let mut f_run = build_unary_only();
+        assert!(!OpPresence::of(&f_run).has(OpPresence::BINARY));
+        assert!(OpPresence::of(&f_run).has(OpPresence::PTR_METADATA));
+        assert!(run_with(
+            &mut f_run,
+            &tbl,
+            &Options::default(),
+            &mut Vec::new()
+        ));
+        f_run.verify(&tbl).expect("folded unary-only func verifies");
+        assert!(f_run.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+            )
+        }));
+
+        let mut f_prune = build_unary_only();
+        assert!(prune_constant_cfg(&mut f_prune, &tbl));
+        f_prune
+            .verify(&tbl)
+            .expect("pruned unary-only func verifies");
+        assert!(f_prune.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+            )));
+
+        // 2. `DceScope::skip_copy_elide` skips copy elision while reusing `FreshOwnedTypeCache`.
+        let build_fresh_copy = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![usize_ty],
+                    result: pair_ty,
+                },
+            );
+            let x = b.param(usize_ty, OriginId(0));
+            let agg = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: pair_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                pair_ty,
+                OriginId(0),
+            );
+            let cp = b.op(FuncBuilder::ENTRY, OpKind::Copy(agg), pair_ty, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cp)));
+            b.finish()
+        };
+
+        let mut fresh_cache = FreshOwnedTypeCache::default();
+        let mut f_skip = build_fresh_copy();
+        let skipped = run_scoped_with(
+            &mut f_skip,
+            &tbl,
+            &Options::default(),
+            DceScope {
+                max_rounds: Some(2),
+                skip_copy_elide: true,
+                skip_payload_merge: true,
+            },
+            &mut fresh_cache,
+            &mut Vec::new(),
+        );
+        assert!(!skipped.copy_elide_changed);
+        assert!(f_skip.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Copy(_))));
+
+        let mut f_full = build_fresh_copy();
+        let full = run_scoped_with(
+            &mut f_full,
+            &tbl,
+            &Options::default(),
+            DceScope {
+                max_rounds: Some(2),
+                skip_copy_elide: false,
+                skip_payload_merge: false,
+            },
+            &mut fresh_cache,
+            &mut Vec::new(),
+        );
+        assert!(full.copy_elide_changed);
+        assert!(!f_full.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Copy(_))));
     }
 }

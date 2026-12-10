@@ -244,9 +244,7 @@ impl<'a> CloneInstaller<'a> {
         let synth_id = self.fresh_item_id();
 
         let mut cloned_item = crate::plan::native_types::clone_link_item(orig_item, &clone_name);
-        if let Some(body) = cloned_item.jir.body_mut() {
-            *body.item_mut() = synth_id;
-        }
+        cloned_item.jir.set_body_item_id(synth_id);
         if let Some(summary) = cloned_item.jir.summary_mut() {
             summary.key.item = Some(synth_id);
         }
@@ -739,17 +737,17 @@ fn install_fast_str_op_bodies<S>(
         if !live.contains(name) || !offered_set.contains(name) || repr_bodies.contains_key(name) {
             continue;
         }
-        let Some(body) = item.jir.body() else {
+        let Some(body_ref) = item.jir.body_ref() else {
             continue;
         };
-        let Some(BodySemantic::Standard(op)) = body.semantic() else {
+        let Some(BodySemantic::Standard(op)) = body_ref.semantic() else {
             continue;
         };
         if !op.is_fast_str_op() {
             continue;
         }
-        if let Some((native_body, cmp_variants)) = build_fat_str_fast_op_body(op, item, body) {
-            fast_ops.push((name.clone(), body.item(), op, native_body, cmp_variants));
+        if let Some((native_body, cmp_variants)) = build_fat_str_fast_op_body(op, item, body_ref) {
+            fast_ops.push((name.clone(), body_ref.item(), op, native_body, cmp_variants));
         }
     }
 
@@ -826,7 +824,7 @@ fn install_nstr_bridges<S>(
             if !live.contains(name) || !offered_set.contains(name) {
                 continue;
             }
-            if let Some(BodySemantic::Standard(op)) = item.jir.body().and_then(Body::semantic) {
+            if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
                 if is_fat_str_bridged_nstr_op(op) {
                     bridge_targets.insert(name.clone(), op);
                 }
@@ -894,8 +892,7 @@ fn install_nstr_bridges<S>(
             let orig_id = installer
                 .table
                 .get(&target_name)
-                .and_then(|item| item.jir.body())
-                .map(Body::item);
+                .and_then(|item| item.jir.body_item_id());
             let Some((clone_name, synth_id)) = installer.install_synthetic_clone(
                 &target_name,
                 orig_id,

@@ -26,7 +26,9 @@ mod window;
 
 pub use ptr_to_int::{simplify_addr_align_mask, simplify_addr_zero_eq};
 
+#[cfg(test)]
 pub(crate) use cast::compute_erased_cast_targets;
+pub(crate) use cast::{compute_erased_cast_facts, ErasedCastFacts};
 
 pub(super) use carriers::{
     FatSliceExpr, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, WindowSlotExpr,

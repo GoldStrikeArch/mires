@@ -13,10 +13,12 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
-use std::ops::{Deref, Index};
+use std::ops::Index;
+use std::sync::{Arc, OnceLock};
 
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::index_vec::Idx;
@@ -108,6 +110,45 @@ impl Bucket {
     }
 }
 
+/// Identity `BuildHasher` for keys that are already SplitMix64-finalized `u64` hashes.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildIdentityHasher;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut acc = self.0;
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            acc ^= u64::from_le_bytes(buf);
+        }
+        self.0 = acc;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+}
+
+impl BuildHasher for BuildIdentityHasher {
+    type Hasher = IdentityHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
 /// Compact hash-bucket index mapping a deterministic 64-bit hash to table indices without owning a
 /// second copy of the indexed values.
 #[derive(Clone, Debug, Default)]
@@ -116,15 +157,20 @@ struct HashIndex {
         clippy::disallowed_types,
         reason = "private O(1) lookup index over ordered Vec entries; never iterated or serialized"
     )]
-    buckets: std::collections::HashMap<u64, Bucket>,
+    buckets: std::collections::HashMap<u64, Bucket, BuildIdentityHasher>,
 }
 
 impl HashIndex {
+    fn clear(&mut self) {
+        self.buckets.clear();
+    }
+
     fn reset(&mut self, capacity: usize) {
         self.buckets.clear();
         self.buckets.reserve(capacity);
     }
 
+    #[inline]
     fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
         let bucket = self.buckets.get(&hash)?;
         bucket.as_slice().iter().copied().find(|&idx| matches(idx))
@@ -146,96 +192,181 @@ impl HashIndex {
     }
 }
 
+fn build_hash_index<T: Eq + Hash>(entries: &[T]) -> HashIndex {
+    let mut index = HashIndex::default();
+    index.reset(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let hash = hash_key(entry);
+        if index
+            .find(hash, |existing| entries[existing as usize] == *entry)
+            .is_none()
+        {
+            index.insert(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+        }
+    }
+    index
+}
+
+struct InternPoolBase<T> {
+    entries: Vec<T>,
+    index: OnceLock<HashIndex>,
+}
+
+/// Deterministic insertion-order iterator over an [`InternPool`]'s base and delta entries.
+#[derive(Clone, Debug)]
+pub struct InternPoolIter<'a, T> {
+    base: std::slice::Iter<'a, T>,
+    extra: std::slice::Iter<'a, T>,
+}
+
+impl<'a, T> Iterator for InternPoolIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.base.next().or_else(|| self.extra.next())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.base.len() + self.extra.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for InternPoolIter<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.extra.next_back().or_else(|| self.base.next_back())
+    }
+}
+
+impl<T> ExactSizeIterator for InternPoolIter<'_, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.base.len() + self.extra.len()
+    }
+}
+
+impl<T> std::iter::FusedIterator for InternPoolIter<'_, T> {}
+
 /// An append-only interning pool indexed by a typed identifier `Id`.
 ///
-/// The backing `entries` vector and deduplicating hash index are private and always updated
-/// together: [`Deserialize`] automatically rebuilds the lookup index from the serialized entries,
-/// and [`Self::truncate`] rebuilds it if shortened, making entry/index desync unrepresentable at
-/// compile time.
+/// Decoded pools keep a shared [`Arc`] base whose deduplicating hash index is built lazily on first
+/// lookup/interning. Cloning shares the base in O(1), and mutating a shared clone appends into a
+/// small per-clone delta overlay (`extra` / `extra_index`) so rollbacks and speculative clones
+/// never copy the base table.
 pub struct InternPool<Id, T> {
-    entries: Vec<T>,
-    index: HashIndex,
+    base: Arc<InternPoolBase<T>>,
+    extra: Vec<T>,
+    extra_index: HashIndex,
     _id: PhantomData<fn(&Id)>,
 }
 
-impl<Id: Idx, T> InternPool<Id, T> {
-    /// Creates an empty pool.
+impl<Id, T> InternPool<Id, T> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            index: HashIndex::default(),
+            base: Arc::new(InternPoolBase {
+                entries: Vec::new(),
+                index: OnceLock::new(),
+            }),
+            extra: Vec::new(),
+            extra_index: HashIndex::default(),
             _id: PhantomData,
         }
     }
 
-    /// Returns the entry at `id`, or `None` if out of bounds.
-    pub fn get_id(&self, id: Id) -> Option<&T> {
-        self.entries.get(id.index())
-    }
-
-    /// The number of interned entries.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.base.entries.len() + self.extra.len()
     }
 
-    /// Whether the pool contains no entries.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.base.entries.is_empty() && self.extra.is_empty()
     }
 
-    /// Borrows all entries in insertion order.
-    pub fn as_slice(&self) -> &[T] {
-        &self.entries
+    pub fn iter(&self) -> InternPoolIter<'_, T> {
+        InternPoolIter {
+            base: self.base.entries.iter(),
+            extra: self.extra.iter(),
+        }
     }
 
-    /// Iterates over all entries in insertion order.
-    pub fn iter(&self) -> std::slice::Iter<'_, T> {
-        self.entries.iter()
+    pub fn iter_from(&self, start: usize) -> InternPoolIter<'_, T> {
+        let base_len = self.base.entries.len();
+        if start <= base_len {
+            InternPoolIter {
+                base: self.base.entries[start..].iter(),
+                extra: self.extra.iter(),
+            }
+        } else {
+            let extra_start = (start - base_len).min(self.extra.len());
+            InternPoolIter {
+                base: [].iter(),
+                extra: self.extra[extra_start..].iter(),
+            }
+        }
+    }
+}
+
+impl<Id: Idx, T> InternPool<Id, T> {
+    #[inline]
+    pub fn get_id(&self, id: Id) -> Option<&T> {
+        let idx = id.index();
+        let base_len = self.base.entries.len();
+        if idx < base_len {
+            self.base.entries.get(idx)
+        } else {
+            self.extra.get(idx - base_len)
+        }
     }
 }
 
 impl<Id: Idx, T: Eq + Hash> InternPool<Id, T> {
-    /// Builds a pool from existing entries, indexing every distinct value (first occurrence wins).
+    /// Builds a pool from existing entries; the lookup index is constructed lazily on first lookup
+    /// or interning (first occurrence wins).
     pub fn from_entries(entries: Vec<T>) -> Self {
-        let mut pool = Self {
-            entries,
-            index: HashIndex::default(),
+        Self {
+            base: Arc::new(InternPoolBase {
+                entries,
+                index: OnceLock::new(),
+            }),
+            extra: Vec::new(),
+            extra_index: HashIndex::default(),
             _id: PhantomData,
-        };
-        pool.rebuild_index();
-        pool
-    }
-
-    fn rebuild_index(&mut self) {
-        self.index.reset(self.entries.len());
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let hash = hash_key(entry);
-            if self
-                .index
-                .find(hash, |existing| self.entries[existing as usize] == *entry)
-                .is_none()
-            {
-                self.index
-                    .insert(hash, u32::try_from(idx).expect("InternPool overflows u32"));
-            }
         }
     }
 
-    /// Returns the canonical id of `value` if already interned.
+    fn base_index(&self) -> &HashIndex {
+        self.base
+            .index
+            .get_or_init(|| build_hash_index(&self.base.entries))
+    }
+
     pub fn find<Q>(&self, value: &Q) -> Option<Id>
     where
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let hash = hash_key(value);
-        self.index
-            .find(hash, |idx| {
-                self.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
-            })
-            .map(|idx| Id::new(idx as usize))
+        if !self.base.entries.is_empty() {
+            if let Some(idx) = self.base_index().find(hash, |idx| {
+                self.base.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
+            }) {
+                return Some(Id::new(idx as usize));
+            }
+        }
+        if !self.extra.is_empty() {
+            if let Some(rel) = self.extra_index.find(hash, |rel| {
+                self.extra.get(rel as usize).map(Borrow::borrow) == Some(value)
+            }) {
+                return Some(Id::new(self.base.entries.len() + rel as usize));
+            }
+        }
+        None
     }
 
-    /// Whether `value` is present in the pool.
     pub fn contains<Q>(&self, value: &Q) -> bool
     where
         T: Borrow<Q>,
@@ -244,63 +375,133 @@ impl<Id: Idx, T: Eq + Hash> InternPool<Id, T> {
         self.find(value).is_some()
     }
 
-    /// Interns a borrowed value, allocating an owned copy via [`ToOwned`] only on first sight.
+    fn push_missing(&mut self, hash: u64, value: T) -> Id {
+        if self.extra.is_empty() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                let idx = u32::try_from(base.entries.len()).expect("InternPool overflows u32");
+                base.index.get_or_init(|| build_hash_index(&base.entries));
+                let index = base
+                    .index
+                    .get_mut()
+                    .expect("invariant: base index initialized");
+                base.entries.push(value);
+                index.insert(hash, idx);
+                return Id::new(idx as usize);
+            }
+        }
+        let id_idx = u32::try_from(self.len()).expect("InternPool overflows u32");
+        let rel_idx = u32::try_from(self.extra.len()).expect("InternPool overflows u32");
+        self.extra.push(value);
+        self.extra_index.insert(hash, rel_idx);
+        Id::new(id_idx as usize)
+    }
+
     pub fn intern_borrowed<Q>(&mut self, value: &Q) -> Id
     where
         T: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = T> + ?Sized,
     {
         let hash = hash_key(value);
-        if let Some(idx) = self.index.find(hash, |idx| {
-            self.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
-        }) {
-            return Id::new(idx as usize);
+        if !self.base.entries.is_empty() {
+            if let Some(idx) = self.base_index().find(hash, |idx| {
+                self.base.entries.get(idx as usize).map(Borrow::borrow) == Some(value)
+            }) {
+                return Id::new(idx as usize);
+            }
         }
-        let idx = u32::try_from(self.entries.len()).expect("InternPool overflows u32");
-        self.entries.push(value.to_owned());
-        self.index.insert(hash, idx);
-        Id::new(idx as usize)
+        if !self.extra.is_empty() {
+            if let Some(rel) = self.extra_index.find(hash, |rel| {
+                self.extra.get(rel as usize).map(Borrow::borrow) == Some(value)
+            }) {
+                return Id::new(self.base.entries.len() + rel as usize);
+            }
+        }
+        self.push_missing(hash, value.to_owned())
     }
 
-    /// Interns an owned value, returning its existing id if already present.
     pub fn intern(&mut self, value: T) -> Id {
         let hash = hash_key(&value);
-        if let Some(idx) = self
-            .index
-            .find(hash, |idx| self.entries.get(idx as usize) == Some(&value))
-        {
-            return Id::new(idx as usize);
+        if !self.base.entries.is_empty() {
+            if let Some(idx) = self.base_index().find(hash, |idx| {
+                self.base.entries.get(idx as usize) == Some(&value)
+            }) {
+                return Id::new(idx as usize);
+            }
         }
-        let idx = u32::try_from(self.entries.len()).expect("InternPool overflows u32");
-        self.entries.push(value);
-        self.index.insert(hash, idx);
-        Id::new(idx as usize)
+        if !self.extra.is_empty() {
+            if let Some(rel) = self
+                .extra_index
+                .find(hash, |rel| self.extra.get(rel as usize) == Some(&value))
+            {
+                return Id::new(self.base.entries.len() + rel as usize);
+            }
+        }
+        self.push_missing(hash, value)
     }
 
     /// Truncates the pool to `len` entries, keeping its lookup index in sync.
     ///
-    /// Removes truncated tail entries directly from the hash index in O(delta) when fewer than a
-    /// quarter of the pool is dropped, and rebuilds the index otherwise.
-    pub fn truncate(&mut self, len: usize) {
-        let old_len = self.entries.len();
+    /// Truncations at or above `base.len()` touch only the delta overlay in O(|delta|) without
+    /// cloning or mutating the shared base.
+    pub fn truncate(&mut self, len: usize)
+    where
+        T: Clone,
+    {
+        let old_len = self.len();
         if len >= old_len {
             return;
         }
-        if old_len - len < old_len / 4 {
-            for idx in (len..old_len).rev() {
-                let hash = hash_key(&self.entries[idx]);
-                self.index
-                    .remove(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+        let base_len = self.base.entries.len();
+        if len >= base_len {
+            let new_extra_len = len - base_len;
+            if new_extra_len == 0 {
+                self.extra.clear();
+                self.extra_index.clear();
+            } else {
+                let old_extra_len = self.extra.len();
+                if old_extra_len - new_extra_len < old_extra_len / 4 {
+                    for idx in (new_extra_len..old_extra_len).rev() {
+                        let hash = hash_key(&self.extra[idx]);
+                        self.extra_index
+                            .remove(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+                    }
+                    self.extra.truncate(new_extra_len);
+                } else {
+                    self.extra.truncate(new_extra_len);
+                    self.extra_index = build_hash_index(&self.extra);
+                }
             }
-            self.entries.truncate(len);
+            return;
+        }
+        self.extra.clear();
+        self.extra_index.clear();
+        if let Some(base) = Arc::get_mut(&mut self.base) {
+            let old_base_len = base.entries.len();
+            if let Some(index) = base.index.get_mut() {
+                if old_base_len - len < old_base_len / 4 {
+                    for idx in (len..old_base_len).rev() {
+                        let hash = hash_key(&base.entries[idx]);
+                        index.remove(hash, u32::try_from(idx).expect("InternPool overflows u32"));
+                    }
+                    base.entries.truncate(len);
+                } else {
+                    base.entries.truncate(len);
+                    base.index = OnceLock::new();
+                }
+            } else {
+                base.entries.truncate(len);
+            }
         } else {
-            self.entries.truncate(len);
-            self.rebuild_index();
+            let entries = self.base.entries[..len].to_vec();
+            self.base = Arc::new(InternPoolBase {
+                entries,
+                index: OnceLock::new(),
+            });
         }
     }
 }
 
-impl<Id: Idx, T> Default for InternPool<Id, T> {
+impl<Id, T> Default for InternPool<Id, T> {
     fn default() -> Self {
         Self::new()
     }
@@ -308,9 +509,15 @@ impl<Id: Idx, T> Default for InternPool<Id, T> {
 
 impl<Id, T: Clone> Clone for InternPool<Id, T> {
     fn clone(&self) -> Self {
+        let (extra, extra_index) = if self.extra.is_empty() {
+            (Vec::new(), HashIndex::default())
+        } else {
+            (self.extra.clone(), self.extra_index.clone())
+        };
         Self {
-            entries: self.entries.clone(),
-            index: self.index.clone(),
+            base: Arc::clone(&self.base),
+            extra,
+            extra_index,
             _id: PhantomData,
         }
     }
@@ -318,37 +525,33 @@ impl<Id, T: Clone> Clone for InternPool<Id, T> {
 
 impl<Id, T: fmt::Debug> fmt::Debug for InternPool<Id, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.entries.fmt(f)
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 impl<Id, T: PartialEq> PartialEq for InternPool<Id, T> {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
+        self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
 
 impl<Id, T: Eq> Eq for InternPool<Id, T> {}
 
-impl<Id, T> Deref for InternPool<Id, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-
 impl<Id: Idx, T> Index<Id> for InternPool<Id, T> {
     type Output = T;
 
     fn index(&self, id: Id) -> &Self::Output {
-        &self.entries[id.index()]
+        self.get_id(id).expect("InternPool index out of bounds")
     }
 }
 
 impl<Id, T: Serialize> Serialize for InternPool<Id, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.entries.serialize(serializer)
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for entry in self.iter() {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
     }
 }
 
@@ -560,10 +763,12 @@ impl Interns {
     ///
     /// The encoder inserts a placeholder before walking a type's components so a recursive
     /// nominal type terminates; this is the check it makes first.
+    #[inline]
     pub fn has_type(&self, id: TypeId) -> bool {
-        self.types.get(id).is_some()
+        self.types.contains(id)
     }
 
+    #[inline]
     pub fn str(&self, id: StrId) -> Option<&str> {
         self.strings.get_id(id).map(String::as_str)
     }
@@ -588,18 +793,22 @@ impl Interns {
         self.strings.iter().map(String::as_str)
     }
 
+    #[inline]
     pub fn bytes(&self, id: BytesId) -> Option<&[u8]> {
         self.bytes.get_id(id).map(Vec::as_slice)
     }
 
+    #[inline]
     pub fn sig(&self, id: SigId) -> Option<&SigDescriptor> {
         self.sigs.get(id)
     }
 
+    #[inline]
     pub fn source_fact(&self, id: SourceFactId) -> Option<&SourceFact> {
         self.source_facts.get_id(id)
     }
 
+    #[inline]
     pub fn ty(&self, id: TypeId) -> Option<&TypeDescriptor> {
         self.types.get(id)
     }
@@ -1113,5 +1322,92 @@ mod tests {
         interns
             .verify_export_schemas()
             .expect("export schemas verify after rollback");
+    }
+
+    #[test]
+    fn intern_pool_cow_clone_lazy_index_and_delta_truncate() {
+        let mut original: InternPool<StrId, String> = InternPool::new();
+        for i in 0..8 {
+            assert_eq!(original.intern(format!("base_{i}")), StrId(i));
+        }
+
+        // Postcard roundtrip produces a pool with an uninitialized lazy HashIndex.
+        let wire = postcard::to_allocvec(&original).expect("serialize InternPool");
+        let decoded: InternPool<StrId, String> =
+            postcard::from_bytes(&wire).expect("deserialize InternPool");
+        assert!(
+            decoded.base.index.get().is_none(),
+            "deserialized InternPool must not eagerly build HashIndex"
+        );
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(decoded.get_id(StrId(3)).map(String::as_str), Some("base_3"));
+        assert_eq!(decoded.iter().count(), 8);
+        assert!(
+            decoded.base.index.get().is_none(),
+            "read-only indexing/iteration must keep HashIndex uninitialized"
+        );
+
+        // Cloning shares the same Arc<InternPoolBase> without initializing the index.
+        let mut overlay = decoded.clone();
+        assert!(std::sync::Arc::ptr_eq(&decoded.base, &overlay.base));
+        assert!(decoded.base.index.get().is_none());
+
+        // Interning on a shared clone lazily builds the shared base index and writes new items
+        // exclusively into `extra`, leaving `decoded` untouched.
+        assert_eq!(overlay.intern_borrowed("base_2"), StrId(2));
+        assert!(decoded.base.index.get().is_some());
+        assert_eq!(overlay.intern_borrowed("extra_0"), StrId(8));
+        assert_eq!(overlay.intern("extra_1".to_owned()), StrId(9));
+        assert_eq!(overlay.intern_borrowed("extra_0"), StrId(8));
+        assert!(std::sync::Arc::ptr_eq(&decoded.base, &overlay.base));
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(decoded.find("extra_0"), None);
+        assert_eq!(overlay.len(), 10);
+        assert_eq!(overlay.extra.len(), 2);
+        assert_eq!(overlay.find("extra_1"), Some(StrId(9)));
+        assert_eq!(
+            overlay.iter_from(7).map(String::as_str).collect::<Vec<_>>(),
+            vec!["base_7", "extra_0", "extra_1"]
+        );
+        assert_eq!(
+            overlay.iter_from(9).map(String::as_str).collect::<Vec<_>>(),
+            vec!["extra_1"]
+        );
+
+        // PartialEq and Serialize ignore the base/extra split.
+        let mut flat: InternPool<StrId, String> = InternPool::from_entries(
+            (0..8)
+                .map(|i| format!("base_{i}"))
+                .chain(["extra_0".to_owned(), "extra_1".to_owned()])
+                .collect(),
+        );
+        assert_eq!(overlay, flat);
+        assert_eq!(
+            postcard::to_allocvec(&overlay).expect("serialize overlay"),
+            postcard::to_allocvec(&flat).expect("serialize flat")
+        );
+
+        // Delta truncation rolls back `extra` without detaching `base`.
+        overlay.truncate(9);
+        assert!(std::sync::Arc::ptr_eq(&decoded.base, &overlay.base));
+        assert_eq!(overlay.len(), 9);
+        assert_eq!(overlay.find("extra_1"), None);
+        assert_eq!(overlay.find("extra_0"), Some(StrId(8)));
+
+        overlay.truncate(8);
+        assert!(std::sync::Arc::ptr_eq(&decoded.base, &overlay.base));
+        assert!(overlay.extra.is_empty());
+        assert_eq!(overlay, decoded);
+        assert_eq!(overlay.find("extra_0"), None);
+
+        // Truncating into a shared base detaches cleanly without affecting `decoded`.
+        overlay.truncate(4);
+        assert!(!std::sync::Arc::ptr_eq(&decoded.base, &overlay.base));
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(overlay.len(), 4);
+        assert_eq!(overlay.find("base_3"), Some(StrId(3)));
+        assert_eq!(overlay.find("base_4"), None);
+        flat.truncate(4);
+        assert_eq!(overlay, flat);
     }
 }

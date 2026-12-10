@@ -174,75 +174,130 @@ pub(crate) fn has_any_clone_copy(func: &Func, table: &TypeTable) -> bool {
     })
 }
 
-/// Whether a by-value Rust call result of type `ty` is guaranteed to be a freshly owned value with
-/// no interior references, raw pointers, unions, or transparent cloning wrappers (`UnsafeCell<T>`).
-pub(crate) fn is_fresh_owned_call_result_ty(table: &TypeTable, ty: TypeId) -> bool {
-    let mut seen = BTreeSet::new();
-    is_fresh_owned_call_result_ty_inner(table, ty, 0, &mut seen)
+const MAX_FRESH_OWNED_DEPTH: u8 = 16;
+
+/// Intrinsic fresh-owned height of a `TypeId` independent of starting query depth.
+///
+/// `Fresh { max_subdepth }` means the type's entire reachable subgraph is acyclic and valid, with
+/// maximum root-to-node path length `max_subdepth <= 16`; it is fresh at recursion depth `d` iff
+/// `d + max_subdepth <= 16`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshHeight {
+    NotFresh,
+    Fresh { max_subdepth: u8 },
 }
 
-fn is_fresh_owned_call_result_ty_inner(
-    table: &TypeTable,
-    ty: TypeId,
-    depth: usize,
-    seen: &mut BTreeSet<TypeId>,
-) -> bool {
-    if depth > 16 {
-        return false;
+impl FreshHeight {
+    const fn is_fresh_at_depth(self, depth: u8) -> bool {
+        match self {
+            Self::NotFresh => false,
+            Self::Fresh { max_subdepth } => {
+                depth.saturating_add(max_subdepth) <= MAX_FRESH_OWNED_DEPTH
+            }
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FreshCacheEntry {
+    Visiting,
+    Cached(FreshHeight),
+}
+
+enum FreshChildCursor<'a> {
+    Single(Option<TypeId>),
+    Slice(&'a [TypeId]),
+    StructFields(&'a [rcgjs_object::jir::types::FieldDescriptor]),
+    EnumVariants {
+        variants: &'a [rcgjs_object::jir::types::VariantDescriptor],
+        variant_idx: usize,
+        field_idx: usize,
+    },
+}
+
+impl FreshChildCursor<'_> {
+    fn next_child(&mut self) -> Option<TypeId> {
+        match self {
+            Self::Single(slot) => slot.take(),
+            Self::Slice(slice) => {
+                let (&first, rest) = slice.split_first()?;
+                *slice = rest;
+                Some(first)
+            }
+            Self::StructFields(fields) => {
+                let (first, rest) = fields.split_first()?;
+                *fields = rest;
+                Some(first.ty)
+            }
+            Self::EnumVariants {
+                variants,
+                variant_idx,
+                field_idx,
+            } => {
+                while let Some(variant) = variants.get(*variant_idx) {
+                    if let Some(field) = variant.fields.get(*field_idx) {
+                        *field_idx += 1;
+                        return Some(field.ty);
+                    }
+                    *variant_idx += 1;
+                    *field_idx = 0;
+                }
+                None
+            }
+        }
+    }
+}
+
+enum FreshNode<'a> {
+    Immediate(FreshHeight),
+    Children(FreshChildCursor<'a>),
+}
+
+fn classify_fresh_node(table: &TypeTable, ty: TypeId) -> FreshNode<'_> {
     let Some(desc) = table.get(ty) else {
-        return false;
+        return FreshNode::Immediate(FreshHeight::NotFresh);
     };
     if !desc.layout.is_sized()
         || desc.boundary() != PinnedBoundary::None
         || desc.js.crosses_transparent_union
     {
-        return false;
+        return FreshNode::Immediate(FreshHeight::NotFresh);
     }
     if desc.layout.is_zst() {
-        return true;
+        return FreshNode::Immediate(FreshHeight::Fresh { max_subdepth: 0 });
     }
     if let Some(inner) = desc.js.transparent {
         // Reject transparent wrappers over cloning aggregates (`UnsafeCell<Aggregate>`, etc.);
         // allow transparent scalar wrappers (`NonZeroU32`, `Wrapping<u32>`).
         if desc.js.needs_clone {
-            return false;
+            return FreshNode::Immediate(FreshHeight::NotFresh);
         }
-        return is_fresh_owned_call_result_ty_inner(table, inner.ty, depth + 1, seen);
+        return FreshNode::Children(FreshChildCursor::Single(Some(inner.ty)));
     }
-    if !seen.insert(ty) {
-        return false;
-    }
-    let ok = match &desc.kind {
+    match &desc.kind {
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
         | TypeKind::Float(_)
         | TypeKind::Never
         | TypeKind::FnDef { .. }
-        | TypeKind::FnPtr { .. } => true,
-        TypeKind::Pattern(base) => {
-            is_fresh_owned_call_result_ty_inner(table, *base, depth + 1, seen)
-        }
-        TypeKind::Tuple(elems) => elems
-            .iter()
-            .all(|&e| is_fresh_owned_call_result_ty_inner(table, e, depth + 1, seen)),
+        | TypeKind::FnPtr { .. } => FreshNode::Immediate(FreshHeight::Fresh { max_subdepth: 0 }),
+        TypeKind::Pattern(base) => FreshNode::Children(FreshChildCursor::Single(Some(*base))),
+        TypeKind::Tuple(elems) => FreshNode::Children(FreshChildCursor::Slice(elems)),
         TypeKind::Array { element, .. } => {
-            is_fresh_owned_call_result_ty_inner(table, *element, depth + 1, seen)
+            FreshNode::Children(FreshChildCursor::Single(Some(*element)))
         }
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
-        } => fields
-            .iter()
-            .all(|f| is_fresh_owned_call_result_ty_inner(table, f.ty, depth + 1, seen)),
+        } => FreshNode::Children(FreshChildCursor::StructFields(fields)),
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
-        } => variants.iter().all(|v| {
-            v.fields
-                .iter()
-                .all(|f| is_fresh_owned_call_result_ty_inner(table, f.ty, depth + 1, seen))
+        } => FreshNode::Children(FreshChildCursor::EnumVariants {
+            variants,
+            variant_idx: 0,
+            field_idx: 0,
         }),
         TypeKind::Reference { .. }
         | TypeKind::RawPointer { .. }
@@ -257,25 +312,160 @@ fn is_fresh_owned_call_result_ty_inner(
         | TypeKind::Foreign(_)
         | TypeKind::Dynamic { .. }
         | TypeKind::Slice(_)
-        | TypeKind::Str => false,
-    };
-    seen.remove(&ty);
-    ok
+        | TypeKind::Str => FreshNode::Immediate(FreshHeight::NotFresh),
+    }
 }
 
-/// Whether `kind` is an ordinary/stdlib Rust call whose result is freshly owned.
-pub(crate) fn is_fresh_owned_call_kind(kind: &OpKind, res_ty: TypeId, table: &TypeTable) -> bool {
-    let OpKind::Call {
-        callee, semantic, ..
-    } = kind
-    else {
-        return false;
-    };
-    matches!(
-        callee,
-        RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
-    ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
-        && is_fresh_owned_call_result_ty(table, res_ty)
+/// Exact `O(|V| + |E|)` memoization cache for fresh-owned call-result type queries.
+///
+/// Computes each `TypeId`'s intrinsic [`FreshHeight`] once using an iterative 3-state
+/// (`Visiting` / `Cached`) postorder walk without backtracking.
+#[derive(Default)]
+pub(crate) struct FreshOwnedTypeCache {
+    entries: HashMap<TypeId, FreshCacheEntry>,
+}
+
+impl FreshOwnedTypeCache {
+    fn height(&mut self, table: &TypeTable, root: TypeId) -> FreshHeight {
+        if !self.entries.is_empty() {
+            if let Some(entry) = self.entries.get(&root).copied() {
+                return match entry {
+                    FreshCacheEntry::Cached(h) => h,
+                    FreshCacheEntry::Visiting => FreshHeight::NotFresh,
+                };
+            }
+        }
+        struct Frame<'a> {
+            ty: TypeId,
+            cursor: FreshChildCursor<'a>,
+            max_subdepth: u8,
+        }
+        let cursor = match classify_fresh_node(table, root) {
+            FreshNode::Immediate(h) => {
+                return h;
+            }
+            FreshNode::Children(cursor) => cursor,
+        };
+        self.entries.insert(root, FreshCacheEntry::Visiting);
+        let mut stack = vec![Frame {
+            ty: root,
+            cursor,
+            max_subdepth: 0,
+        }];
+
+        while let Some(top) = stack.last_mut() {
+            if let Some(child) = top.cursor.next_child() {
+                match self.entries.get(&child).copied() {
+                    Some(FreshCacheEntry::Cached(FreshHeight::Fresh { max_subdepth: ch }))
+                        if ch < MAX_FRESH_OWNED_DEPTH =>
+                    {
+                        top.max_subdepth = top.max_subdepth.max(ch + 1);
+                    }
+                    Some(FreshCacheEntry::Cached(_)) | Some(FreshCacheEntry::Visiting) => {
+                        // Any `NotFresh`, height-16 child, or active cycle disqualifies every
+                        // conjunctive ancestor currently on the stack.
+                        for frame in stack.drain(..) {
+                            self.entries
+                                .insert(frame.ty, FreshCacheEntry::Cached(FreshHeight::NotFresh));
+                        }
+                        return FreshHeight::NotFresh;
+                    }
+                    None => match classify_fresh_node(table, child) {
+                        FreshNode::Immediate(FreshHeight::Fresh { max_subdepth: ch }) => {
+                            self.entries.insert(
+                                child,
+                                FreshCacheEntry::Cached(FreshHeight::Fresh { max_subdepth: ch }),
+                            );
+                            if ch < MAX_FRESH_OWNED_DEPTH {
+                                top.max_subdepth = top.max_subdepth.max(ch + 1);
+                            } else {
+                                for frame in stack.drain(..) {
+                                    self.entries.insert(
+                                        frame.ty,
+                                        FreshCacheEntry::Cached(FreshHeight::NotFresh),
+                                    );
+                                }
+                                return FreshHeight::NotFresh;
+                            }
+                        }
+                        FreshNode::Immediate(FreshHeight::NotFresh) => {
+                            self.entries
+                                .insert(child, FreshCacheEntry::Cached(FreshHeight::NotFresh));
+                            for frame in stack.drain(..) {
+                                self.entries.insert(
+                                    frame.ty,
+                                    FreshCacheEntry::Cached(FreshHeight::NotFresh),
+                                );
+                            }
+                            return FreshHeight::NotFresh;
+                        }
+                        FreshNode::Children(child_cursor) => {
+                            self.entries.insert(child, FreshCacheEntry::Visiting);
+                            stack.push(Frame {
+                                ty: child,
+                                cursor: child_cursor,
+                                max_subdepth: 0,
+                            });
+                        }
+                    },
+                }
+            } else {
+                let done = stack.pop().expect("invariant: stack non-empty");
+                let h = FreshHeight::Fresh {
+                    max_subdepth: done.max_subdepth,
+                };
+                self.entries.insert(done.ty, FreshCacheEntry::Cached(h));
+                if let Some(parent) = stack.last_mut() {
+                    if done.max_subdepth < MAX_FRESH_OWNED_DEPTH {
+                        parent.max_subdepth = parent.max_subdepth.max(done.max_subdepth + 1);
+                    } else {
+                        for frame in stack.drain(..) {
+                            self.entries
+                                .insert(frame.ty, FreshCacheEntry::Cached(FreshHeight::NotFresh));
+                        }
+                        return FreshHeight::NotFresh;
+                    }
+                } else {
+                    return h;
+                }
+            }
+        }
+        FreshHeight::NotFresh
+    }
+
+    pub(crate) fn is_fresh_at_depth(&mut self, table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+        self.height(table, ty).is_fresh_at_depth(depth)
+    }
+
+    pub(crate) fn is_fresh_owned_call_result_ty(&mut self, table: &TypeTable, ty: TypeId) -> bool {
+        self.is_fresh_at_depth(table, ty, 0)
+    }
+
+    pub(crate) fn is_fresh_owned_call_kind(
+        &mut self,
+        kind: &OpKind,
+        res_ty: TypeId,
+        table: &TypeTable,
+    ) -> bool {
+        let OpKind::Call {
+            callee, semantic, ..
+        } = kind
+        else {
+            return false;
+        };
+        matches!(
+            callee,
+            RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
+        ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
+            && self.is_fresh_owned_call_result_ty(table, res_ty)
+    }
+}
+
+/// Whether a by-value Rust call result of type `ty` is guaranteed to be a freshly owned value with
+/// no interior references, raw pointers, unions, or transparent cloning wrappers (`UnsafeCell<T>`).
+#[cfg(test)]
+pub(crate) fn is_fresh_owned_call_result_ty(table: &TypeTable, ty: TypeId) -> bool {
+    FreshOwnedTypeCache::default().is_fresh_owned_call_result_ty(table, ty)
 }
 
 /// Computes which values are ONLY observed by `Discriminant` and disjoint `Field` ops (never
@@ -547,14 +737,13 @@ pub(crate) fn check_barrier_free_from(
     Some(Some(reach_end))
 }
 
-/// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
-/// is a provably fresh, uniquely-owned value (including disjoint field projections and fresh-owned
-/// merge phis), and forwards read-only / copy-only `Copy(src)` uses (both same-block and dominated
-/// cross-block when `src` is provably unmodified and unmoved between the `Copy` and every use).
-pub(crate) fn elide_same_block_fresh_and_readonly_copies(
+/// Variant of [`elide_same_block_fresh_and_readonly_copies`] reusing a caller-supplied
+/// [`FreshOwnedTypeCache`] across optimizer rounds.
+pub(crate) fn elide_same_block_fresh_and_readonly_copies_with_cache(
     func: &mut Func,
     table: &TypeTable,
     cfg: &mut CfgCache,
+    fresh_types: &mut FreshOwnedTypeCache,
 ) -> bool {
     if !has_any_clone_copy(func, table) {
         return false;
@@ -606,12 +795,15 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies(
                 && cfg_ref.doms.preds.get(n_blk).map(Vec::as_slice) == Some(&[b_id])
             {
                 if let Some(res) = op.result {
+                    let ri = res.0 as usize;
                     let res_def = func.values[res];
                     if res_def.carrier == Carrier::Baseline
-                        && is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
+                        && (total_uses.get(ri).copied() == Some(1)
+                            || disjoint_field_ok.get(ri).copied().unwrap_or(false))
+                        && fresh_types.is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
                     {
-                        origin_block[res.0 as usize] = Some(n_blk);
-                        fresh_owned[res.0 as usize] = true;
+                        origin_block[ri] = Some(n_blk);
+                        fresh_owned[ri] = true;
                     }
                 }
             }
@@ -745,7 +937,14 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies(
                         origin_block[res.0 as usize] = Some(bb);
                     }
                 }
-                OpKind::Call { .. } if is_fresh_owned_call_kind(&op.kind, res_def.ty, table) => {
+                OpKind::Call { .. }
+                    if (total_uses.get(res.0 as usize).copied() == Some(1)
+                        || disjoint_field_ok
+                            .get(res.0 as usize)
+                            .copied()
+                            .unwrap_or(false))
+                        && fresh_types.is_fresh_owned_call_kind(&op.kind, res_def.ty, table) =>
+                {
                     fresh_owned[res.0 as usize] = true;
                     origin_block[res.0 as usize] = Some(bb);
                 }
@@ -949,4 +1148,395 @@ fn analyze_copy_forward(
     Some(CopyForwardPlan {
         rewrite_move: move_site.is_some(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    use rcgjs_object::jir::interns::StrId;
+    use rcgjs_object::jir::semantic::DefinitionId;
+    use rcgjs_object::jir::types::{
+        AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+        TransparentField, TypeDescriptor, VariantDescriptor,
+    };
+
+    fn ref_unmemoized_dfs(
+        table: &TypeTable,
+        ty: TypeId,
+        depth: usize,
+        seen: &mut BTreeSet<TypeId>,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if !desc.layout.is_sized()
+            || desc.boundary() != PinnedBoundary::None
+            || desc.js.crosses_transparent_union
+        {
+            return false;
+        }
+        if desc.layout.is_zst() {
+            return true;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if desc.js.needs_clone {
+                return false;
+            }
+            return ref_unmemoized_dfs(table, inner.ty, depth + 1, seen);
+        }
+        if !seen.insert(ty) {
+            return false;
+        }
+        let ok = match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. } => true,
+            TypeKind::Pattern(base) => ref_unmemoized_dfs(table, *base, depth + 1, seen),
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .all(|&e| ref_unmemoized_dfs(table, e, depth + 1, seen)),
+            TypeKind::Array { element, .. } => ref_unmemoized_dfs(table, *element, depth + 1, seen),
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => fields
+                .iter()
+                .all(|f| ref_unmemoized_dfs(table, f.ty, depth + 1, seen)),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|f| ref_unmemoized_dfs(table, f.ty, depth + 1, seen))
+            }),
+            _ => false,
+        };
+        seen.remove(&ty);
+        ok
+    }
+
+    fn base_js(id: TypeId) -> JsFacts {
+        JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn sized(bytes: u64) -> LayoutFacts {
+        LayoutFacts::sized(bytes, NonZeroU64::MIN)
+    }
+
+    fn field(ty: TypeId) -> FieldDescriptor {
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty,
+            offset: 0,
+        }
+    }
+
+    fn def_id(h: u64) -> DefinitionId {
+        DefinitionId {
+            crate_id: 0,
+            local_hash: h,
+        }
+    }
+
+    fn struct_desc(id: TypeId, fields: Vec<TypeId>, size: u64) -> TypeDescriptor {
+        let mut js = base_js(id);
+        js.needs_clone = size > 0;
+        js.is_indirect = size > 0;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(id.0 as u64),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: fields.into_iter().map(field).collect(),
+                },
+            },
+            layout: sized(size),
+            js,
+        }
+    }
+
+    fn enum_desc(id: TypeId, variants: Vec<Vec<TypeId>>) -> TypeDescriptor {
+        let mut js = base_js(id);
+        js.needs_clone = true;
+        js.is_indirect = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(id.0 as u64),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Enum {
+                    variants: variants
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, fs)| VariantDescriptor {
+                            name: StrId(i as u32),
+                            fields: fs.into_iter().map(field).collect(),
+                            logical_discr: i as i128,
+                        })
+                        .collect(),
+                    tag_layout: EnumTagLayout::default(),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+            },
+            layout: sized(8),
+            js,
+        }
+    }
+
+    #[test]
+    fn fresh_owned_cache_matches_unmemoized_dfs_on_recursive_and_deep_enums() {
+        let mut table = TypeTable::new();
+        let mut all_ids = Vec::new();
+        let mut add = |desc: TypeDescriptor| -> TypeId {
+            let id = desc.id;
+            table.insert(desc);
+            all_ids.push(id);
+            id
+        };
+
+        // 1. Primitives & ZST
+        let u32_ty = add(TypeDescriptor {
+            id: TypeId(1),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4),
+            js: base_js(TypeId(1)),
+        });
+        let ref_u32 = add(TypeDescriptor {
+            id: TypeId(2),
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: sized(8),
+            js: base_js(TypeId(2)),
+        });
+        let raw_u32 = add(TypeDescriptor {
+            id: TypeId(3),
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: sized(8),
+            js: base_js(TypeId(3)),
+        });
+        let zst_holding_ref = add(struct_desc(TypeId(4), vec![ref_u32], 0));
+
+        // 2. Transparent wrappers: NonZeroU32 (fresh) vs UnsafeCell<Struct> (not fresh) vs transparent union
+        let mut nz_js = base_js(TypeId(5));
+        nz_js.transparent = Some(TransparentField {
+            field: 0,
+            ty: u32_ty,
+        });
+        let nonzero_u32 = add(TypeDescriptor {
+            id: TypeId(5),
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(5),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![field(u32_ty)],
+                },
+            },
+            layout: sized(4),
+            js: nz_js,
+        });
+        let pair_u32 = add(struct_desc(TypeId(6), vec![u32_ty, nonzero_u32], 8));
+        let mut unsafe_cell_js = base_js(TypeId(7));
+        unsafe_cell_js.needs_clone = true;
+        unsafe_cell_js.transparent = Some(TransparentField {
+            field: 0,
+            ty: pair_u32,
+        });
+        let unsafe_cell_pair = add(TypeDescriptor {
+            id: TypeId(7),
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(7),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![field(pair_u32)],
+                },
+            },
+            layout: sized(8),
+            js: unsafe_cell_js,
+        });
+        let union_ty = add(TypeDescriptor {
+            id: TypeId(8),
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(8),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Union {
+                    name: StrId(0),
+                    fields: vec![field(u32_ty)],
+                },
+            },
+            layout: sized(4),
+            js: base_js(TypeId(8)),
+        });
+        let mut cross_union_js = base_js(TypeId(9));
+        cross_union_js.crosses_transparent_union = true;
+        let cross_union_ty = add(TypeDescriptor {
+            id: TypeId(9),
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty]),
+            layout: sized(4),
+            js: cross_union_js,
+        });
+        let fieldless_enum = add(enum_desc(TypeId(10), vec![vec![], vec![]]));
+
+        // 3. Deep nesting chain of length 19 (depths 15, 16, 17, 18, 19 from u32_ty).
+        let mut chain = vec![u32_ty];
+        for step in 1..=19u128 {
+            let id = TypeId(100 + step);
+            let prev = *chain.last().unwrap();
+            let desc = if step % 3 == 0 {
+                enum_desc(id, vec![vec![], vec![prev]])
+            } else {
+                struct_desc(id, vec![prev], 8)
+            };
+            chain.push(add(desc));
+        }
+
+        // 4. Diamond DAGs combining shallow + deep arms (`depth 15`, `depth 16`, `depth 17`).
+        let diamond_15 = add(struct_desc(TypeId(200), vec![u32_ty, chain[14]], 16));
+        let diamond_16 = add(struct_desc(TypeId(201), vec![u32_ty, chain[15]], 16));
+        let diamond_17 = add(struct_desc(TypeId(202), vec![u32_ty, chain[16]], 16));
+
+        // 5. Recursive / cyclic types:
+        //    - Direct self-cycle `Node -> Node`
+        //    - Mutual cycle `Expr -> Stmt -> Expr` (with fresh sibling arms)
+        //    - Box/Vec-like enum holding a raw pointer alongside recursive enum
+        //    - Transparent cycle `TransCycleA -> TransCycleB -> TransCycleA`
+        let self_cycle = TypeId(300);
+        add(enum_desc(self_cycle, vec![vec![u32_ty], vec![self_cycle]]));
+        let expr_ty = TypeId(301);
+        let stmt_ty = TypeId(302);
+        add(enum_desc(
+            expr_ty,
+            vec![vec![u32_ty], vec![pair_u32, stmt_ty]],
+        ));
+        add(enum_desc(stmt_ty, vec![vec![nonzero_u32], vec![expr_ty]]));
+        let box_vec_enum = add(enum_desc(
+            TypeId(303),
+            vec![vec![u32_ty], vec![raw_u32, u32_ty]],
+        ));
+        let trans_a = TypeId(304);
+        let trans_b = TypeId(305);
+        let mut trans_a_js = base_js(trans_a);
+        trans_a_js.transparent = Some(TransparentField {
+            field: 0,
+            ty: trans_b,
+        });
+        add(TypeDescriptor {
+            id: trans_a,
+            name: None,
+            kind: TypeKind::Adt {
+                def: def_id(304),
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![field(trans_b)],
+                },
+            },
+            layout: sized(4),
+            js: trans_a_js,
+        });
+        add(struct_desc(trans_b, vec![trans_a], 4));
+
+        // Spot-check key semantic expectations directly.
+        assert!(is_fresh_owned_call_result_ty(&table, zst_holding_ref));
+        assert!(is_fresh_owned_call_result_ty(&table, nonzero_u32));
+        assert!(is_fresh_owned_call_result_ty(&table, pair_u32));
+        assert!(is_fresh_owned_call_result_ty(&table, fieldless_enum));
+        assert!(!is_fresh_owned_call_result_ty(&table, unsafe_cell_pair));
+        assert!(!is_fresh_owned_call_result_ty(&table, union_ty));
+        assert!(!is_fresh_owned_call_result_ty(&table, cross_union_ty));
+        assert!(is_fresh_owned_call_result_ty(&table, chain[15]));
+        assert!(is_fresh_owned_call_result_ty(&table, chain[16]));
+        assert!(!is_fresh_owned_call_result_ty(&table, chain[17]));
+        assert!(is_fresh_owned_call_result_ty(&table, diamond_15));
+        assert!(is_fresh_owned_call_result_ty(&table, diamond_16));
+        assert!(!is_fresh_owned_call_result_ty(&table, diamond_17));
+        assert!(!is_fresh_owned_call_result_ty(&table, self_cycle));
+        assert!(!is_fresh_owned_call_result_ty(&table, expr_ty));
+        assert!(!is_fresh_owned_call_result_ty(&table, stmt_ty));
+        assert!(!is_fresh_owned_call_result_ty(&table, box_vec_enum));
+        assert!(!is_fresh_owned_call_result_ty(&table, trans_a));
+        assert!(!is_fresh_owned_call_result_ty(&table, trans_b));
+
+        // Exhaustively compare warm cache (in BOTH forward and reverse TypeId orders) and cold
+        // caches against the reference unmemoized DFS at every starting depth `0..=17`.
+        let mut forward_cache = FreshOwnedTypeCache::default();
+        let mut reverse_cache = FreshOwnedTypeCache::default();
+        for &ty in &all_ids {
+            for depth in 0..=17u8 {
+                let expected =
+                    ref_unmemoized_dfs(&table, ty, usize::from(depth), &mut BTreeSet::new());
+                assert_eq!(
+                    forward_cache.is_fresh_at_depth(&table, ty, depth),
+                    expected,
+                    "forward warm cache mismatch on {ty:?} at depth {depth}"
+                );
+                let mut cold_cache = FreshOwnedTypeCache::default();
+                assert_eq!(
+                    cold_cache.is_fresh_at_depth(&table, ty, depth),
+                    expected,
+                    "cold cache mismatch on {ty:?} at depth {depth}"
+                );
+            }
+        }
+        for &ty in all_ids.iter().rev() {
+            for depth in 0..=17u8 {
+                let expected =
+                    ref_unmemoized_dfs(&table, ty, usize::from(depth), &mut BTreeSet::new());
+                assert_eq!(
+                    reverse_cache.is_fresh_at_depth(&table, ty, depth),
+                    expected,
+                    "reverse warm cache mismatch on {ty:?} at depth {depth}"
+                );
+            }
+        }
+    }
 }

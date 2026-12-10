@@ -153,10 +153,13 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
 }
 
 /// Resolves the `(Less, Equal, Greater)` enum values of `core::cmp::Ordering` for `BstrCmp`.
-fn ordering_variant_exprs(item: &LinkItem, body: &crate::jir::Body) -> Option<OrderingExprs> {
+fn ordering_variant_exprs(
+    item: &LinkItem,
+    body: crate::item::BodyRef<'_>,
+) -> Option<OrderingExprs> {
     let interns = item.jir.interns()?;
     let table = &interns.types;
-    let ordering_ty = body.as_fn()?.signature.result;
+    let ordering_ty = body.fn_signature()?.result;
     let variant = |name: &str| -> Option<Expr> {
         let index = table
             .variants(table.peeled(ordering_ty))
@@ -183,7 +186,7 @@ fn expr_has_free_idents(expr: &Expr) -> bool {
 pub fn build_fat_str_fast_op_body(
     op: StandardOperation,
     item: &LinkItem,
-    body: &crate::jir::Body,
+    body: crate::item::BodyRef<'_>,
 ) -> Option<(NativeBody, Option<OrderingExprs>)> {
     let a = FatStrSliceExpr::from_slice(jsast::id("$a"));
     let b = FatStrSliceExpr::from_slice(jsast::id("$b"));
@@ -193,7 +196,7 @@ pub fn build_fat_str_fast_op_body(
         jsast::binary(BinOp::StrictEq, b.scale(), jsast::undefined()),
     );
 
-    let sig = &body.as_fn()?.signature;
+    let sig = body.fn_signature()?;
     match op {
         StandardOperation::BstrEq => {
             (sig.arguments.len() == 2).then(|| (build_eq_body(a, b, unscaled_ab), None))
@@ -306,7 +309,7 @@ fn build_eq_body(a: FatStrSliceExpr, b: FatStrSliceExpr, unscaled_ab: Expr) -> N
 
 fn build_cmp_body(
     item: &LinkItem,
-    body: &crate::jir::Body,
+    body: crate::item::BodyRef<'_>,
     a: FatStrSliceExpr,
     b: FatStrSliceExpr,
     unscaled_ab: Expr,

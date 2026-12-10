@@ -930,7 +930,7 @@ mod unwrap_slice_view_tests {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns,
             table: &interns.types,

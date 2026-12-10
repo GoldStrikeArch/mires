@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, RCallee, ValueId};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{BinaryOp, Body, CastKind, DropGlue};
+use rcgjs_object::jir::semantic::{BinaryOp, CastKind, DropGlue};
 use rcgjs_object::jir::types::{
     AdtKind, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
@@ -428,9 +428,10 @@ impl<'a> ByteViewFuncCx<'a> {
                 let dp = target.debug_path.as_str();
                 let target_is_std = target.crate_name == "core"
                     || target.crate_name == "alloc"
-                    || target.jir.body().is_some_and(|b| {
-                        self.std_crate_ids.contains(&b.item().definition.crate_id)
-                    });
+                    || target
+                        .jir
+                        .body_item_id()
+                        .is_some_and(|id| self.std_crate_ids.contains(&id.definition.crate_id));
                 // True sinks (free memory or query nullness/metadata without returning a pointer).
                 if dp.starts_with("alloc::alloc::Global::deallocate")
                     || dp.starts_with("alloc::Global::deallocate")
@@ -453,7 +454,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.ends_with("::dealloc_elems")
                             || dp.contains("rcgjs_typed_dealloc")))
                     || matches!(
-                        target.jir.body().and_then(Body::semantic),
+                        target.jir.semantic(),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(
                             rcgjs_object::jir::semantic::StandardOperation::TypedDealloc
                                 | rcgjs_object::jir::semantic::StandardOperation::TypedDeallocRaw
@@ -474,7 +475,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.starts_with("std::alloc::Global::shrink_impl")
                             || dp.ends_with("::realloc_elems")))
                     || matches!(
-                        target.jir.body().and_then(Body::semantic),
+                        target.jir.semantic(),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(
                             rcgjs_object::jir::semantic::StandardOperation::TypedRealloc
                         ))

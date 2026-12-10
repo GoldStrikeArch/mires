@@ -4242,7 +4242,7 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
     func.sig.result = U8;
     func.verify(&types).expect("fixture verifies");
 
-    assert!(const_fold::fold_const_ref_derefs(&mut func, &types));
+    assert!(const_fold::fold_const_ref_derefs(&mut func, &types, None));
     assert!(const_fold::fold_constant_discriminants(
         &mut func,
         &types,
@@ -4927,4 +4927,759 @@ fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
     assert_eq!(func.values.len(), 1);
     // Second sweep is a clean no-op.
     assert!(!cleanup::remove_dead_ops(&mut func, None));
+}
+
+#[test]
+fn const_fold_ptr_metadata_of_array_unsize_coercion() {
+    use rcgjs_object::jir::types::{IntWidth, PointerForm};
+
+    const USIZE: TypeId = TypeId(20);
+    const ARR16: TypeId = TypeId(21);
+    const REF_ARR16: TypeId = TypeId(22);
+    const SLICE: TypeId = TypeId(23);
+    const REF_SLICE: TypeId = TypeId(24);
+    const RAW_SLICE: TypeId = TypeId(25);
+    const BOOL: TypeId = TypeId(26);
+
+    let mut tbl = table();
+    let mk_js = |peeled, int, pf| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: pf,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: USIZE,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(
+            USIZE,
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            None,
+        ),
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: mk_js(BOOL, None, None),
+    });
+    tbl.insert(TypeDescriptor {
+        id: ARR16,
+        name: None,
+        kind: TypeKind::Array {
+            element: I32,
+            length: 16,
+        },
+        layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(ARR16, None, None),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_ARR16,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ARR16,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(REF_ARR16, None, Some(PointerForm::Thin)),
+    });
+    tbl.insert(TypeDescriptor {
+        id: SLICE,
+        name: None,
+        kind: TypeKind::Slice(I32),
+        layout: LayoutFacts::default(),
+        js: mk_js(SLICE, None, None),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_SLICE,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(REF_SLICE, None, Some(PointerForm::FatSlice)),
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_SLICE,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: SLICE,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(RAW_SLICE, None, Some(PointerForm::FatSlice)),
+    });
+
+    // 1. Positive: `&[i32; 16] -> &[i32]` via PointerCoercion, reborrow `[Deref]`, PtrToPtr,
+    //    and loop-invariant block parameter must fold `PtrMetadata` to `16` and fold `0 < 16`.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 777,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![REF_ARR16, BOOL],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let arr_ref = b.param(REF_ARR16, NO_ORIGIN);
+    let cond = b.param(BOOL, NO_ORIGIN);
+    let coerced = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::PointerCoercion,
+            v: arr_ref,
+            from: REF_ARR16,
+            to: REF_SLICE,
+        },
+        REF_SLICE,
+        NO_ORIGIN,
+    );
+    let reborrow = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(coerced),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_SLICE,
+        NO_ORIGIN,
+    );
+    let raw = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: reborrow,
+            from: REF_SLICE,
+            to: RAW_SLICE,
+        },
+        RAW_SLICE,
+        NO_ORIGIN,
+    );
+    let hdr = b.block();
+    let exit = b.block();
+    let loop_ptr = b.block_param(hdr, RAW_SLICE, NO_ORIGIN);
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![raw])));
+
+    let meta = b.op(
+        hdr,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: loop_ptr,
+            ty: RAW_SLICE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let zero = b.op(
+        hdr,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let cmp = b.op(
+        hdr,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: zero,
+            r: meta,
+            ty: USIZE,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        hdr,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::new(1, BlockTarget::new(hdr, vec![loop_ptr]))],
+            default: BlockTarget::new(exit, vec![meta, cmp]),
+        },
+    );
+    let ret_len = b.block_param(exit, USIZE, NO_ORIGIN);
+    let _ret_cmp = b.block_param(exit, BOOL, NO_ORIGIN);
+    b.terminate(exit, RTerm::Return(Some(ret_len)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("initial IR verifies");
+    let mut witnesses = Vec::new();
+    assert!(run_with(
+        &mut func,
+        &tbl,
+        &Options::default(),
+        &mut witnesses
+    ));
+    func.verify(&tbl).expect("folded IR verifies");
+    assert!(
+        !func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        ..
+                    }
+                )
+            })
+        }),
+        "PtrMetadata of array-unsize coercion must fold away completely"
+    );
+    assert!(
+        func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 })
+                )
+            })
+        }),
+        "folded PtrMetadata must become constant 16"
+    );
+
+    // 2. Negative: opaque slice parameter `&[i32]` must NOT fold.
+    let mut b2 = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 778,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![REF_SLICE],
+            result: USIZE,
+        },
+    );
+    let e2 = FuncBuilder::ENTRY;
+    let opaque_slice = b2.param(REF_SLICE, NO_ORIGIN);
+    let meta2 = b2.op(
+        e2,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: opaque_slice,
+            ty: REF_SLICE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    b2.terminate(e2, RTerm::Return(Some(meta2)));
+    let mut func2 = finished(b2);
+    assert!(!const_fold::fold_array_unsize_ptr_metadata(
+        &mut func2, &tbl
+    ));
+    assert!(func2.blocks[e2].plain_ops.iter().any(|op| matches!(
+        op.kind,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn fold_const_ref_derefs_folds_promoted_const_raw_ptr_offset_volatile_load_and_rejects_static() {
+    use crate::jir::interns::Interns;
+    use crate::jir::semantic::{GlobalReference, StaticRef};
+    use crate::jir::types::{IntWidth, PointerForm};
+    use std::num::NonZeroU64;
+
+    const UNIT: TypeId = TypeId(10);
+    const U64: TypeId = TypeId(11);
+    const USIZE: TypeId = TypeId(12);
+    const U8: TypeId = TypeId(13);
+    const ARR_U64_4: TypeId = TypeId(14);
+    const SLICE_U64: TypeId = TypeId(15);
+    const REF_ARR4: TypeId = TypeId(16);
+    const REF_SLICE: TypeId = TypeId(17);
+    const RAW_SLICE: TypeId = TypeId(18);
+    const RAW_U64: TypeId = TypeId(19);
+    const RAW_U8: TypeId = TypeId(20);
+    const MUT_RAW_U64: TypeId = TypeId(21);
+    const GUARD_STRUCT: TypeId = TypeId(22);
+
+    let mut interns = Interns::new();
+    let sym_volatile = interns.intern_str("volatile_load");
+    let sym_read_copy = interns.intern_str("read_via_copy");
+    let sym_offset = interns.intern_str("offset");
+    let sym_forget = interns.intern_str("forget");
+    let sym_static = interns.intern_str("STATIC_K64");
+    let sym_guard = interns.intern_str("Guard");
+
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mk_int = |id: TypeId, width: IntWidth, signed: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer { signed, width },
+        layout: LayoutFacts::sized(
+            u64::from(width.bytes()),
+            NonZeroU64::new(u64::from(width.bytes())).unwrap(),
+        ),
+        js: JsFacts {
+            int: Some(IntFacts { signed, width }),
+            ..base_js(id)
+        },
+    };
+    interns.intern_type(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_js(UNIT),
+    });
+    interns.intern_type(mk_int(U64, IntWidth::W64, false));
+    interns.intern_type(mk_int(USIZE, IntWidth::W32, false));
+    interns.intern_type(mk_int(U8, IntWidth::W8, false));
+    interns.intern_type(TypeDescriptor {
+        id: ARR_U64_4,
+        name: None,
+        kind: TypeKind::Array {
+            element: U64,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..base_js(ARR_U64_4)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: SLICE_U64,
+        name: None,
+        kind: TypeKind::Slice(U64),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..base_js(SLICE_U64)
+        },
+    });
+    for (id, kind, form) in [
+        (
+            REF_ARR4,
+            TypeKind::Reference {
+                pointee: ARR_U64_4,
+                mutable: false,
+            },
+            PointerForm::Thin,
+        ),
+        (
+            REF_SLICE,
+            TypeKind::Reference {
+                pointee: SLICE_U64,
+                mutable: false,
+            },
+            PointerForm::FatSlice,
+        ),
+        (
+            RAW_SLICE,
+            TypeKind::RawPointer {
+                pointee: SLICE_U64,
+                mutable: false,
+            },
+            PointerForm::FatSlice,
+        ),
+        (
+            RAW_U64,
+            TypeKind::RawPointer {
+                pointee: U64,
+                mutable: false,
+            },
+            PointerForm::Thin,
+        ),
+        (
+            RAW_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            PointerForm::Thin,
+        ),
+        (
+            MUT_RAW_U64,
+            TypeKind::RawPointer {
+                pointee: U64,
+                mutable: true,
+            },
+            PointerForm::Thin,
+        ),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                pointer_form: Some(form),
+                ..base_js(id)
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: GUARD_STRUCT,
+        name: Some(sym_guard),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: sym_guard,
+                fields: vec![rcgjs_object::jir::types::FieldDescriptor {
+                    key: rcgjs_object::jir::types::FieldKey::Index(0),
+                    ty: USIZE,
+                    offset: 0,
+                }],
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..base_js(GUARD_STRUCT)
+        },
+    });
+
+    let k64_elems = vec![
+        ConstTree::Scalar {
+            bits: 0x428a2f98d728ae22,
+            bytes: 8,
+        },
+        ConstTree::Scalar {
+            bits: 0x7137449123ef65cd,
+            bytes: 8,
+        },
+        ConstTree::Scalar {
+            bits: 0xb5c0fbcfec4d3b2f,
+            bytes: 8,
+        },
+        ConstTree::Scalar {
+            bits: 0xe9b5dba58189dbbc,
+            bytes: 8,
+        },
+    ];
+
+    // 1. Positive: promoted `&[u64; 4]` -> `&[u64]` -> `*const [u64]` -> `*const u64` ->
+    //    `BinaryOp::Offset(2)` + `volatile_load`, and `Intrinsic("offset", 3)` + `read_via_copy`,
+    //    plus dead `Guard` consumed only by `Intrinsic("forget")` swept completely!
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let k64_ref = b.op(
+            entry,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(
+                k64_elems.clone(),
+            )))),
+            REF_ARR4,
+            NO_ORIGIN,
+        );
+        let slice_ref = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: k64_ref,
+                from: REF_ARR4,
+                to: REF_SLICE,
+            },
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        let raw_slice = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(slice_ref),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE,
+            NO_ORIGIN,
+        );
+        let base_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_slice,
+                from: RAW_SLICE,
+                to: RAW_U64,
+            },
+            RAW_U64,
+            NO_ORIGIN,
+        );
+        let idx2 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let idx3 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let ptr2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base_ptr,
+                r: idx2,
+                ty: RAW_U64,
+            },
+            RAW_U64,
+            NO_ORIGIN,
+        );
+        let val2 = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_volatile,
+                types: vec![U64],
+                fallback: None,
+                args: vec![ptr2],
+                track_caller: CallerLocation::None,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let ptr3 = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_offset,
+                types: vec![RAW_U64, USIZE],
+                fallback: None,
+                args: vec![base_ptr, idx3],
+                track_caller: CallerLocation::None,
+            },
+            RAW_U64,
+            NO_ORIGIN,
+        );
+        let val3 = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_read_copy,
+                types: vec![U64],
+                fallback: None,
+                args: vec![ptr3],
+                track_caller: CallerLocation::None,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        // Dead guard wrapped around `idx2` and passed to `Intrinsic("forget")`.
+        let guard = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: GUARD_STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![idx2],
+            },
+            GUARD_STRUCT,
+            NO_ORIGIN,
+        );
+        let _forgot = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_forget,
+                types: vec![GUARD_STRUCT],
+                fallback: None,
+                args: vec![guard],
+                track_caller: CallerLocation::None,
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        let xor = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: val2,
+                r: val3,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(xor)));
+        let mut func = b.finish();
+        func.sig.result = U64;
+        func.verify(&interns.types).expect("fixture verifies");
+
+        let mut witnesses = Vec::new();
+        assert!(run_with_interns(
+            &mut func,
+            &interns.types,
+            &interns,
+            &Options::default(),
+            &mut witnesses,
+        ));
+        func.verify(&interns.types).expect("folded IR verifies");
+        super::super::witness::check_all(&witnesses, &func, &interns.types)
+            .expect("witnesses check");
+
+        // All volatile_load / read_via_copy / offset / forget / Guard ops are gone, and the XOR
+        // folded all the way to a single u64 scalar constant!
+        assert!(
+            !func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Intrinsic { .. } | OpKind::Aggregate { .. })),
+            "promoted volatile_load/read_via_copy/forget/Guard must fold away: {:?}",
+            func.blocks[entry].plain_ops
+        );
+        let expected_xor = 0xb5c0fbcfec4d3b2fu128 ^ 0xe9b5dba58189dbbcu128;
+        assert!(
+            func.blocks[entry].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits, bytes: 8 }) if bits == expected_xor
+            )),
+            "expected folded constant {expected_xor:#x}, got {:?}",
+            func.blocks[entry].plain_ops
+        );
+    }
+
+    // 2. Negative: static/global pointer, cross-type cast (`*const [u64] -> *const u8`), and
+    //    mutable cast (`*mut u64`) must NEVER fold.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let static_ptr = b.op(
+            entry,
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(StaticRef {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 55,
+                    },
+                    link_name: sym_static,
+                }),
+                offset: 0,
+            }),
+            RAW_U64,
+            NO_ORIGIN,
+        );
+        let static_load = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_volatile,
+                types: vec![U64],
+                fallback: None,
+                args: vec![static_ptr],
+                track_caller: CallerLocation::None,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let k64_ref = b.op(
+            entry,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(
+                k64_elems,
+            )))),
+            REF_ARR4,
+            NO_ORIGIN,
+        );
+        let raw_arr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: k64_ref,
+                from: REF_ARR4,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let _cross_byte = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_volatile,
+                types: vec![U8],
+                fallback: None,
+                args: vec![raw_arr],
+                track_caller: CallerLocation::None,
+            },
+            U8,
+            NO_ORIGIN,
+        );
+        let mut_ptr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: k64_ref,
+                from: REF_ARR4,
+                to: MUT_RAW_U64,
+            },
+            MUT_RAW_U64,
+            NO_ORIGIN,
+        );
+        let _mut_load = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: sym_volatile,
+                types: vec![U64],
+                fallback: None,
+                args: vec![mut_ptr],
+                track_caller: CallerLocation::None,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(static_load)));
+        let mut func = b.finish();
+        func.sig.result = U64;
+        func.verify(&interns.types)
+            .expect("negative fixture verifies");
+
+        assert!(
+            !const_fold::fold_const_ref_derefs(&mut func, &interns.types, Some(&interns)),
+            "static/cross-type/mutable raw pointer reads must never fold"
+        );
+    }
 }

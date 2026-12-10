@@ -185,6 +185,7 @@ pub(super) fn rewrite_shared_interns(
                 &plan.immutable_int_tag_enums,
                 sentinel_str,
             );
+            cloned.types.compact_base();
             let arc = Arc::new(cloned);
             rewritten_arcs.insert(InternsKey::of(&arc));
             mutated_interns.insert(key, arc.clone());
@@ -234,6 +235,38 @@ pub(super) fn rewrite_shared_interns(
     }
     drop(pinned_orig);
     undo
+}
+
+/// Re-applies `plan.newtype_erasures` `ConstTree` rewrites onto `names` after evicted function
+/// bodies are re-decoded from their backing objects on a non-enum retry.
+pub(crate) fn reapply_newtype_const_trees(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    plan: &EnumReprPlan,
+    names: &[JsName],
+) {
+    if plan.newtype_erasures.is_empty() {
+        return;
+    }
+    for name in names {
+        let Some(item) = table.get_mut(name) else {
+            continue;
+        };
+        let Some(snap) = item.jir.snapshot_interns() else {
+            continue;
+        };
+        let Some(interns) = snap.interns() else {
+            continue;
+        };
+        if let Some(body) = item.jir.body_mut() {
+            rewrite_body_const_trees_recorded(
+                name,
+                body,
+                &interns.types,
+                &plan.newtype_erasures,
+                None,
+            );
+        }
+    }
 }
 
 fn const_tree_has_aggregate(tree: &ConstTree) -> bool {
@@ -591,7 +624,6 @@ fn apply_decisions_to_table(
         }
 
         let outer_wrappers: Vec<(TypeId, TypeId)> = table
-            .descriptors()
             .iter()
             .filter_map(|desc| {
                 if desc.js.peeled == desc.id {
@@ -693,8 +725,8 @@ fn apply_decisions_to_table(
             if table.get(id).is_some() {
                 table.set_specialized_enum_repr(id, repr);
             }
-            if let Some(desc) = table.get_mut(id) {
-                if immutable_int_tag_enums.contains(&id) {
+            if immutable_int_tag_enums.contains(&id) {
+                if let Some(desc) = table.get_mut(id) {
                     desc.js.needs_clone = false;
                 }
             }
@@ -704,7 +736,6 @@ fn apply_decisions_to_table(
 
     // Pass 2: Cascade enum facts to transparent and `Pattern` wrappers whose `peeled` changed.
     let wrapper_updates: Vec<(TypeId, Option<SpecializedEnumRepr>, bool, bool)> = table
-        .descriptors()
         .iter()
         .filter_map(|desc| {
             let peeled = desc.js.peeled;
@@ -740,7 +771,6 @@ fn apply_decisions_to_table(
     // Pass 3: Cascade `PointerForm::Thin -> PointerForm::Slot` on references whose pointee became
     // direct (`!is_indirect`), then propagate updated `pointer_form` to transparent wrappers.
     let ref_updates: Vec<TypeId> = table
-        .descriptors()
         .iter()
         .filter_map(|desc| {
             if desc.js.pointer_form != Some(PointerForm::Thin) {
@@ -771,7 +801,6 @@ fn apply_decisions_to_table(
     }
 
     let ptr_wrapper_updates: Vec<(TypeId, Option<PointerForm>)> = table
-        .descriptors()
         .iter()
         .filter_map(|desc| {
             let peeled = desc.js.peeled;

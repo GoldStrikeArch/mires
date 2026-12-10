@@ -1,21 +1,25 @@
 //! Callee/site eligibility predicates, `#[track_caller]` forwarding, and host-boundary guards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rcgjs_object::index_vec::IndexVec;
 
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    Func, Op, OpKind, PassResult, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
-    ThrowingOpMut, ValueId, VerifiedFunc,
+    Func, Op, OpKind, PreAbi, RAssertMessage, RBlock, RBlockId, RCallee, RTerm, ThrowingOpMut,
+    ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
 };
 use crate::jir::types::{AdtKind, IntWidth, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 
-use super::super::cfg::collapse_forwarders;
+use super::super::cfg::{collapse_forwarders, Cfg};
+use super::super::copy_elide::FreshOwnedTypeCache;
+use super::super::dce::{DceRunOutcome, DceScope};
 use super::super::{candidates, observed_carriers, partial_escape};
 use super::remap::{InternsView, MetaRef, WorkMeta};
 use super::{InlineDecline, Site};
@@ -241,11 +245,94 @@ pub(super) fn try_import_assert_panic_dep(
     }
 }
 
-pub(super) fn clean_candidate(
+pub(super) struct CleanResult {
+    pub(super) verified: VerifiedFunc<PreAbi>,
+    pub(super) dce: DceRunOutcome,
+}
+
+/// Checks O(arity + callee.blocks) entry/return edge type and carrier compatibility before
+/// splicing so skipping eager full `verify_carriers` can never let DCE hide a mismatched boundary.
+pub(super) fn splice_boundary_compatible(
+    func: &Func,
+    block_id: RBlockId,
+    at: usize,
+    callee: &Func,
+) -> bool {
+    let Some(call_op) = func.blocks.get(block_id).and_then(|b| b.op(at)) else {
+        return false;
+    };
+    let OpKind::Call { args, .. } = &call_op.kind else {
+        return false;
+    };
+    let callee_params = callee.params();
+    if args.len() != callee_params.len() {
+        return false;
+    }
+    for (&arg, &param) in args.iter().zip(callee_params.iter()) {
+        let Some(arg_def) = func.values.get(arg) else {
+            return false;
+        };
+        let Some(param_def) = callee.values.get(param) else {
+            return false;
+        };
+        if arg_def.ty != param_def.ty || arg_def.carrier != param_def.carrier {
+            return false;
+        }
+    }
+    if let Some(res) = call_op.result {
+        let Some(res_def) = func.values.get(res) else {
+            return false;
+        };
+        for block in &callee.blocks {
+            if let RTerm::Return(ret_v) = block.term {
+                let Some(rv) = ret_v else {
+                    return false;
+                };
+                let Some(rv_def) = callee.values.get(rv) else {
+                    return false;
+                };
+                if rv_def.ty != res_def.ty || rv_def.carrier != res_def.carrier {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn callee_has_copy(callee: &Func) -> bool {
+    callee.blocks.iter().any(|b| {
+        b.plain_ops
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Copy(_)))
+    })
+}
+
+pub(super) fn callee_may_unlock_payload_merge(callee: &Func) -> bool {
+    callee.blocks.iter().any(|b| {
+        matches!(b.term, RTerm::Switch { .. })
+            || b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Aggregate {
+                        active_field: None,
+                        ..
+                    } | OpKind::Field {
+                        variant: Some(_),
+                        ..
+                    }
+                )
+            })
+    })
+}
+
+pub(super) fn clean_candidate_scoped(
     mut candidate: Func,
     table: &TypeTable,
     sentinel_assert_origin: Option<OriginId>,
-) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
+    scope: DceScope,
+    fresh_cache: &mut FreshOwnedTypeCache,
+) -> Result<CleanResult, InlineDecline> {
     let has_sentinel_assert = |func: &Func| {
         sentinel_assert_origin.is_some_and(|sentinel| {
             func.blocks.iter().any(|block| {
@@ -262,55 +349,48 @@ pub(super) fn clean_candidate(
         });
     }
     let dce_opts = crate::opt::dce::Options::with_policy(true, true, None);
-    let mut candidate_dce = candidate.clone();
-    let verified_dce = if crate::profile::time("clean.dce", || {
-        crate::opt::dce::run_with(&mut candidate_dce, table, &dce_opts, &mut Vec::new())
-    }) {
-        let carriers = observed_carriers(&candidate_dce);
-        crate::profile::time("clean.verify", || {
-            candidate_dce.into_verified_carriers::<PreAbi>(table, carriers)
-        })
-        .ok()
-    } else {
-        None
-    };
-    if let Some(verified) = verified_dce {
-        if has_sentinel_assert(&verified) {
-            return Err(InlineDecline::TrackCallerUnavailable);
-        }
-        if verified.cells.is_empty() {
-            return Ok(verified);
-        }
-        let (verified, ()) = verified.try_pass(
+    let dce = crate::profile::time("clean.dce", || {
+        crate::opt::dce::run_scoped_with(
+            &mut candidate,
             table,
-            observed_carriers,
-            |raw| {
-                let unboxed =
-                    crate::profile::time("clean.unbox", || partial_escape::unbox_cells(raw, table));
-                if unboxed {
-                    PassResult::Changed(())
-                } else {
-                    PassResult::Unchanged(())
-                }
-            },
-            |_| InlineDecline::CleanupInvalid,
-        )?;
-        return Ok(verified);
-    }
-    if has_sentinel_assert(&candidate) {
-        return Err(InlineDecline::TrackCallerUnavailable);
-    }
+            &dce_opts,
+            scope,
+            fresh_cache,
+            &mut Vec::new(),
+        )
+    });
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.unbox", || {
             partial_escape::unbox_cells(&mut candidate, table)
         });
     }
     let carriers = observed_carriers(&candidate);
-    crate::profile::time("clean.verify", || {
+    let verified = crate::profile::time("clean.verify", || {
         candidate
             .into_verified_carriers::<PreAbi>(table, carriers)
             .map_err(|_| InlineDecline::CleanupInvalid)
-    })
+    })?;
+    if has_sentinel_assert(&verified) {
+        return Err(InlineDecline::TrackCallerUnavailable);
+    }
+    Ok(CleanResult { verified, dce })
+}
+
+#[cfg(test)]
+pub(super) fn clean_candidate(
+    candidate: Func,
+    table: &TypeTable,
+    sentinel_assert_origin: Option<OriginId>,
+) -> Result<VerifiedFunc<PreAbi>, InlineDecline> {
+    let mut fresh_cache = FreshOwnedTypeCache::default();
+    clean_candidate_scoped(
+        candidate,
+        table,
+        sentinel_assert_origin,
+        DceScope::default(),
+        &mut fresh_cache,
+    )
+    .map(|res| res.verified)
 }
 
 /// Whether a `StandardOperation` is lowered inline at the call site without emitting a JS call.
@@ -940,26 +1020,111 @@ pub(super) fn is_str_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-pub(super) fn is_immut_byte_slice_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
-    matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
-        Some(TypeKind::Reference {
-            pointee,
-            mutable: false,
-        }) if matches!(
-            table.get(table.peeled(*pointee)).map(|d| &d.kind),
-            Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
-        )
-    )
+fn single_non_zst_field(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: Option<u32>,
+) -> Option<(u32, TypeId)> {
+    if variant.is_none() {
+        if let Some(tf) = table.transparent_field(ty) {
+            return Some((tf.field, tf.ty));
+        }
+    }
+    let peeled = table.peeled(ty);
+    match &table.get(peeled)?.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } if variant.is_none() => {
+            let mut live = fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !table.is_zst(f.ty));
+            match (live.next(), live.next()) {
+                (Some((idx, f)), None) => Some((idx as u32, f.ty)),
+                _ => None,
+            }
+        }
+        TypeKind::Tuple(elems) if variant.is_none() => {
+            let mut live = elems.iter().enumerate().filter(|(_, &e)| !table.is_zst(e));
+            match (live.next(), live.next()) {
+                (Some((idx, &e)), None) => Some((idx as u32, e)),
+                _ => None,
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            let vi = variant? as usize;
+            let v = variants.get(vi)?;
+            let mut live = v
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !table.is_zst(f.ty));
+            match (live.next(), live.next()) {
+                (Some((idx, f)), None) => Some((idx as u32, f.ty)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
+pub(super) fn is_byte_slice_or_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = table.peeled(ty);
+    for _ in 0..4 {
+        let Some(desc) = table.get(cur) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }
+            | TypeKind::RawPointer { pointee, .. } => {
+                let pt = table.peeled(*pointee);
+                return table.byte_element(pt)
+                    || matches!(table.get(pt).map(|d| &d.kind), Some(TypeKind::Str))
+                    || matches!(
+                        table.get(pt).map(|d| &d.kind),
+                        Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+                    );
+            }
+            _ => {
+                let Some((_, field_ty)) = single_non_zst_field(table, cur, None) else {
+                    return false;
+                };
+                let next = table.peeled(field_ty);
+                if next == cur {
+                    return false;
+                }
+                cur = next;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(super) fn traces_to_str_ptr(
     func: &Func,
     table: &TypeTable,
     hint_block: RBlockId,
+    v: ValueId,
+) -> bool {
+    traces_to_str_ptr_with_interns(func, table, None, hint_block, v)
+}
+
+pub(super) fn traces_to_str_ptr_with_interns(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    hint_block: RBlockId,
     mut v: ValueId,
 ) -> bool {
-    for _ in 0..8 {
+    for _ in 0..16 {
         if is_str_ptr_ty(table, func.values[v].ty) {
             return true;
         }
@@ -971,10 +1136,10 @@ pub(super) fn traces_to_str_ptr(
             | OpKind::Move(src)
             | OpKind::Cast {
                 kind:
-                    crate::jir::semantic::CastKind::Transmute
-                    | crate::jir::semantic::CastKind::PointerCoercion
-                    | crate::jir::semantic::CastKind::PtrToPtr
-                    | crate::jir::semantic::CastKind::Subtype,
+                    CastKind::Transmute
+                    | CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype,
                 v: src,
                 ..
             } => v = *src,
@@ -988,19 +1153,139 @@ pub(super) fn traces_to_str_ptr(
             } => v = *src,
             OpKind::SliceView { ptr, .. } => v = *ptr,
             OpKind::Binary {
-                op: crate::jir::semantic::BinaryOp::Offset,
+                op: BinaryOp::Offset,
                 l: src,
                 ..
             } => v = *src,
+            OpKind::Aggregate {
+                ty,
+                active_field: None,
+                fields,
+                ..
+            } => {
+                if let Some(tf) = table.transparent_field(*ty) {
+                    let Some(&src) = fields.get(tf.field as usize) else {
+                        return false;
+                    };
+                    v = src;
+                } else {
+                    let mut live = fields
+                        .iter()
+                        .copied()
+                        .filter(|&f| !table.is_zst(func.values[f].ty));
+                    match (live.next(), live.next()) {
+                        (Some(src), None) => v = src,
+                        _ => return false,
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let base_ty = func.values[*base].ty;
+                if single_non_zst_field(table, base_ty, *variant)
+                    .is_some_and(|(idx, _)| idx == *field)
+                {
+                    v = *base;
+                } else if let Some(Op {
+                    kind:
+                        OpKind::Aggregate {
+                            variant: agg_variant,
+                            active_field: None,
+                            fields,
+                            ..
+                        },
+                    ..
+                }) = find_value_def(func, hint_block, *base)
+                {
+                    if variant.unwrap_or(0) != *agg_variant {
+                        return false;
+                    }
+                    let Some(&src) = fields.get(*field as usize) else {
+                        return false;
+                    };
+                    v = src;
+                } else {
+                    return false;
+                }
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                let Some(iname) = interns.and_then(|i| i.str(*name)) else {
+                    return false;
+                };
+                if matches!(
+                    iname,
+                    "transmute"
+                        | "transmute_unchecked"
+                        | "offset"
+                        | "arith_offset"
+                        | "slice_get_unchecked"
+                ) {
+                    let Some(&src) = args.first() else {
+                        return false;
+                    };
+                    v = src;
+                } else {
+                    return false;
+                }
+            }
             _ => return false,
         }
     }
     is_str_ptr_ty(table, func.values[v].ty)
 }
 
-pub(super) fn site_has_str_derived_byte_slice_arg(
+fn value_or_aggregate_has_str_derived_byte(
     func: &Func,
     table: &TypeTable,
+    interns: &Interns,
+    hint_block: RBlockId,
+    start: ValueId,
+    depth: u8,
+) -> bool {
+    if is_byte_slice_or_ptr_ty(table, func.values[start].ty)
+        && traces_to_str_ptr_with_interns(func, table, Some(interns), hint_block, start)
+    {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let mut cur = start;
+    for _ in 0..4 {
+        let Some(op) = find_value_def(func, hint_block, cur) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Aggregate {
+                active_field: None,
+                fields,
+                ..
+            } => {
+                return fields.iter().any(|&field_val| {
+                    value_or_aggregate_has_str_derived_byte(
+                        func,
+                        table,
+                        interns,
+                        hint_block,
+                        field_val,
+                        depth - 1,
+                    )
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(super) fn site_has_str_derived_byte_arg(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
     site: &Site,
 ) -> bool {
     let Some(op) = func
@@ -1014,9 +1299,265 @@ pub(super) fn site_has_str_derived_byte_slice_arg(
         return false;
     };
     args.iter().any(|&arg| {
-        is_immut_byte_slice_ref_ty(table, func.values[arg].ty)
-            && traces_to_str_ptr(func, table, site.block, arg)
+        value_or_aggregate_has_str_derived_byte(func, table, interns, site.block, arg, 2)
     })
+}
+
+fn cfg_is_acyclic(cfg: &Cfg) -> bool {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Color {
+        Unvisited,
+        Visiting,
+        Done,
+    }
+    let n = cfg.doms.succs.len();
+    let mut color = vec![Color::Unvisited; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if color[start] != Color::Unvisited {
+            continue;
+        }
+        color[start] = Color::Visiting;
+        stack.push((start, 0));
+        while let Some((u, next_idx)) = stack.last_mut() {
+            let succs = &cfg.doms.succs[RBlockId(*u as u32)];
+            if *next_idx < succs.len() {
+                let v = succs[*next_idx].0 as usize;
+                *next_idx += 1;
+                if v >= n {
+                    continue;
+                }
+                match color[v] {
+                    Color::Visiting => return false,
+                    Color::Unvisited => {
+                        color[v] = Color::Visiting;
+                        stack.push((v, 0));
+                    }
+                    Color::Done => {}
+                }
+            } else {
+                color[*u] = Color::Done;
+                stack.pop();
+            }
+        }
+    }
+    true
+}
+
+fn view_is_u8(interns: InternsView<'_>, ty: TypeId) -> bool {
+    match interns {
+        InternsView::Full(full) => crate::lower::js::value::is_u8(&full.types, ty),
+        InternsView::Delta { .. } => {
+            let peeled = interns.ty(ty).map_or(ty, |d| d.js.peeled);
+            matches!(
+                interns.ty(peeled).map(|d| &d.kind),
+                Some(TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                })
+            )
+        }
+    }
+}
+
+fn view_is_zst(interns: InternsView<'_>, ty: TypeId) -> bool {
+    interns.ty(ty).is_some_and(|d| d.layout.is_zst())
+}
+
+fn src_traces_to_entry_param(
+    callee: &Func,
+    interns: InternsView<'_>,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    param_incoming: &BTreeMap<ValueId, Vec<ValueId>>,
+    src: ValueId,
+) -> bool {
+    let entry_params = callee.params();
+    let mut work: Vec<ValueId> = vec![src];
+    let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    let mut reached_param = false;
+    let mut steps = 0usize;
+    while let Some(cur) = work.pop() {
+        if steps >= 32 {
+            return false;
+        }
+        steps += 1;
+        if entry_params.contains(&cur) {
+            reached_param = true;
+            continue;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some((bi, oi)) = defs.get(cur).copied().flatten() {
+            let Some(op) = callee.blocks[bi].op(oi) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(s)
+                | OpKind::Move(s)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Subtype,
+                    v: s,
+                    ..
+                }
+                | OpKind::BorrowView {
+                    root: crate::jir::repr::Root::Value(s),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: crate::jir::repr::Root::Value(s),
+                    ..
+                }
+                | OpKind::SliceView { ptr: s, .. }
+                | OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: s,
+                    ..
+                } => work.push(*s),
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
+                    if let Some((agg_bi, agg_oi)) = defs.get(*base).copied().flatten() {
+                        if let Some(Op {
+                            kind:
+                                OpKind::Aggregate {
+                                    variant: agg_v,
+                                    active_field: None,
+                                    fields,
+                                    ..
+                                },
+                            ..
+                        }) = callee.blocks[agg_bi].op(agg_oi)
+                        {
+                            if variant.unwrap_or(0) != *agg_v {
+                                return false;
+                            }
+                            let Some(&fval) = fields.get(*field as usize) else {
+                                return false;
+                            };
+                            work.push(fval);
+                            continue;
+                        }
+                    }
+                    work.push(*base);
+                }
+                OpKind::Aggregate {
+                    ty,
+                    active_field: None,
+                    fields,
+                    ..
+                } => {
+                    if let Some(tf) = interns.ty(*ty).and_then(|d| d.js.transparent) {
+                        let Some(&fval) = fields.get(tf.field as usize) else {
+                            return false;
+                        };
+                        work.push(fval);
+                    } else {
+                        let mut live = fields
+                            .iter()
+                            .copied()
+                            .filter(|&f| !view_is_zst(interns, callee.values[f].ty));
+                        match (live.next(), live.next()) {
+                            (Some(fval), None) => work.push(fval),
+                            _ => return false,
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. } => {
+                    let Some(iname) = interns.str(*name) else {
+                        return false;
+                    };
+                    if matches!(
+                        iname,
+                        "offset"
+                            | "arith_offset"
+                            | "transmute"
+                            | "transmute_unchecked"
+                            | "slice_get_unchecked"
+                    ) {
+                        let Some(&s) = args.first() else {
+                            return false;
+                        };
+                        work.push(s);
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if let Some(incoming) = param_incoming.get(&cur) {
+            if incoming.is_empty() {
+                return false;
+            }
+            work.extend(incoming.iter().copied());
+        } else {
+            return false;
+        }
+    }
+    reached_param
+}
+
+/// Whether `callee` has an acyclic CFG and contains a `u8` `copy_nonoverlapping` / `copy`
+/// intrinsic whose source pointer traces back to a callee entry parameter.
+pub(super) fn callee_copies_bytes_from_arg<'a>(
+    callee: &Func,
+    interns: impl Into<InternsView<'a>>,
+) -> bool {
+    let interns = interns.into();
+    let mut copy_srcs: Vec<ValueId> = Vec::new();
+    for block in &callee.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Intrinsic {
+                name, types, args, ..
+            } = &op.kind
+            {
+                if matches!(interns.str(*name), Some("copy_nonoverlapping" | "copy"))
+                    && types.first().is_some_and(|t| view_is_u8(interns, *t))
+                {
+                    if let Some(&src) = args.first() {
+                        copy_srcs.push(src);
+                    }
+                }
+            }
+        }
+    }
+    if copy_srcs.is_empty() || !cfg_is_acyclic(&Cfg::of(callee)) {
+        return false;
+    }
+
+    let mut defs: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, callee.values.len());
+    for (bi, block) in callee.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs[res] = Some((bi, oi));
+            }
+        }
+    }
+    let mut param_incoming: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    for block in &callee.blocks {
+        for (target, args) in block.term.edges() {
+            if target == RBlockId(0) {
+                continue;
+            }
+            let target_params = &callee.blocks[target].params;
+            for (pos, &arg) in args.iter().enumerate() {
+                if let Some(&param) = target_params.get(pos) {
+                    param_incoming.entry(param).or_default().push(arg);
+                }
+            }
+        }
+    }
+
+    copy_srcs
+        .into_iter()
+        .any(|src| src_traces_to_entry_param(callee, interns, &defs, &param_incoming, src))
 }
 
 /// Rewrites implicit `#[track_caller]` forwarding ops in `callee` to the call-site

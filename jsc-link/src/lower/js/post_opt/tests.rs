@@ -3181,3 +3181,349 @@ fn straight_line_outliner_hoists_pure_bigint_math_builtins_and_guards_impure_or_
     );
     verify_all(&shad_bi, &hoisted_shad);
 }
+
+#[test]
+fn coalesce_copy_fixpoint_keeps_int32_separate_from_bigint_and_array() {
+    let params = vec!["p".to_owned(), "k".to_owned()];
+    let mut body = vec![
+        jsast::lets(vec![
+            ("arr".to_owned(), None),
+            ("i0".to_owned(), None),
+            ("i1".to_owned(), None),
+            ("i2".to_owned(), None),
+            ("bi0".to_owned(), None),
+            ("bi1".to_owned(), None),
+            ("obj0".to_owned(), None),
+            ("obj1".to_owned(), None),
+            ("num0".to_owned(), None),
+        ]),
+        // `arr = new Int32Array(4);` -> ValueBucket::Int32Array
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("arr"),
+            jsast::new(jsast::id("Int32Array"), vec![jsast::num(4.0)]),
+        ),
+        // `i0 = p | 0; i1 = i0; sink_i(i1);` -> Int32 copy chain; `i0` and `i1` are disjoint!
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("i0"),
+            jsast::binary(BinOp::BitOr, jsast::id("p"), jsast::num(0.0)),
+        ),
+        jsast::assign_stmt(jsast::AssignTarget::ident("i1"), jsast::id("i0")),
+        jsast::expr_stmt(jsast::call(jsast::id("sink_i"), vec![jsast::id("i1")])),
+        // `i2 = arr[k]; sink_i(i2);` -> Int32 via local Int32Array index, disjoint from i0/i1
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("i2"),
+            jsast::index(jsast::id("arr"), jsast::id("k")),
+        ),
+        jsast::expr_stmt(jsast::call(jsast::id("sink_i"), vec![jsast::id("i2")])),
+        // `bi0 = 1n; bi1 = bi0; sink_b(bi1);` -> BigInt copy chain, disjoint from all Int32 locals
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("bi0"),
+            Expr::BigInt("1".to_owned()),
+        ),
+        jsast::assign_stmt(jsast::AssignTarget::ident("bi1"), jsast::id("bi0")),
+        jsast::expr_stmt(jsast::call(jsast::id("sink_b"), vec![jsast::id("bi1")])),
+        // `obj0 = [1]; obj1 = obj0; sink_o(obj1);` -> Other array literal, disjoint from Int32/BigInt
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("obj0"),
+            jsast::array(vec![jsast::num(1.0)]),
+        ),
+        jsast::assign_stmt(jsast::AssignTarget::ident("obj1"), jsast::id("obj0")),
+        jsast::expr_stmt(jsast::call(jsast::id("sink_o"), vec![jsast::id("obj1")])),
+        // `num0 = p >>> 0; return num0;` -> Number bucket, distinct from Int32/BigInt/Other
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("num0"),
+            jsast::binary(BinOp::UShr, jsast::id("p"), jsast::num(0.0)),
+        ),
+        Stmt::Return(Some(jsast::id("num0"))),
+    ];
+
+    coalesce_disjoint_locals_with_threshold(&params, &mut body, 2);
+    let printed = jsast::stmt_to_string(&Stmt::FunctionDecl {
+        name: "buckets_fixpoint".to_owned(),
+        params,
+        body: body.clone(),
+    });
+    let decls = match &body[0] {
+        Stmt::Lets(decls) => decls.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        _ => panic!("expected leading Lets:\n{printed}"),
+    };
+    // Exactly 5 disjoint buckets survive: Int32Array(arr), Int32(i0/i1/i2), BigInt(bi0/bi1),
+    // Other(obj0/obj1), Number(num0). No cross-bucket merging allowed!
+    assert_eq!(
+        decls.len(),
+        5,
+        "expected 5 distinct bucket slots (Int32Array, Int32, BigInt, Other, Number), got {decls:?}:\n{printed}"
+    );
+    // Coalescing `i1 -> i0`, `bi1 -> bi0`, `obj1 -> obj0` must strip all newly-created `x = x;`.
+    for d in &decls {
+        assert!(
+            !printed.contains(&format!("{d} = {d};")),
+            "no-op self-assignment `{d} = {d};` must be stripped:\n{printed}"
+        );
+    }
+    // Verify each sink call receives a distinct bucket slot.
+    let extract_arg = |call_prefix: &str| -> String {
+        let start = printed.find(call_prefix).expect("missing sink call") + call_prefix.len();
+        let rest = &printed[start..];
+        let end = rest.find(')').expect("missing closing paren");
+        rest[..end].trim().to_owned()
+    };
+    let i_slot = extract_arg("sink_i(");
+    let b_slot = extract_arg("sink_b(");
+    let o_slot = extract_arg("sink_o(");
+    assert_ne!(
+        i_slot, b_slot,
+        "Int32 must not coalesce with BigInt:\n{printed}"
+    );
+    assert_ne!(
+        i_slot, o_slot,
+        "Int32 must not coalesce with JS Array:\n{printed}"
+    );
+    assert_ne!(
+        b_slot, o_slot,
+        "BigInt must not coalesce with JS Array:\n{printed}"
+    );
+}
+
+#[test]
+fn outline_recognizes_local_int32_array_loads_as_strict_i32() {
+    use std::collections::BTreeMap;
+
+    // 1. Direct strict-i32 classification on `new Int32Array(...)`, `.slice()`, and negatives.
+    let decl = Stmt::FunctionDecl {
+        name: "typed_arr_loads".to_owned(),
+        params: vec!["k".to_owned(), "ext_arr".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i_lo".to_owned(), None),
+                ("i_lo_copy".to_owned(), None),
+                ("v_direct".to_owned(), None),
+                ("v_slice".to_owned(), None),
+                ("v_chain".to_owned(), None),
+                ("js_arr".to_owned(), None),
+                ("v_js_arr".to_owned(), None),
+                ("v_param_arr".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("i_lo"),
+                jsast::new(jsast::id("Int32Array"), vec![jsast::num(16.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("i_lo_copy"),
+                jsast::call(jsast::member(jsast::id("i_lo"), "slice"), Vec::new()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v_direct"),
+                jsast::index(jsast::id("i_lo"), jsast::id("k")),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v_slice"),
+                jsast::index(jsast::id("i_lo_copy"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(jsast::AssignTarget::ident("v_chain"), jsast::id("v_direct")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("js_arr"),
+                jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v_js_arr"),
+                jsast::index(jsast::id("js_arr"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v_param_arr"),
+                jsast::index(jsast::id("ext_arr"), jsast::num(0.0)),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::BitXor,
+                jsast::id("v_chain"),
+                jsast::id("v_slice"),
+            ))),
+        ],
+    };
+    let strict = outline::strict_signed_i32_vars_for_test(&decl);
+    assert!(
+        strict.contains("v_direct"),
+        "Int32Array[k] must be strict i32: {strict:?}"
+    );
+    assert!(
+        strict.contains("v_slice"),
+        "Int32Array.slice()[0] must be strict i32: {strict:?}"
+    );
+    assert!(
+        strict.contains("v_chain"),
+        "copy of Int32Array load must be strict i32: {strict:?}"
+    );
+    assert!(
+        !strict.contains("v_js_arr"),
+        "plain JS Array[0] must NOT be strict i32: {strict:?}"
+    );
+    assert!(
+        !strict.contains("v_param_arr"),
+        "param array[0] must NOT be strict i32: {strict:?}"
+    );
+    assert!(
+        !strict.contains("i_lo"),
+        "Int32Array object itself must NOT be strict i32: {strict:?}"
+    );
+
+    // 2. Shadowed `Int32Array` must disable recognition.
+    let shadowed = Stmt::FunctionDecl {
+        name: "shadowed_ta".to_owned(),
+        params: vec!["Int32Array".to_owned(), "k".to_owned()],
+        body: vec![
+            jsast::lets(vec![("a".to_owned(), None), ("v".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("a"),
+                jsast::new(jsast::id("Int32Array"), vec![jsast::num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v"),
+                jsast::index(jsast::id("a"), jsast::id("k")),
+            ),
+            Stmt::Return(Some(jsast::id("v"))),
+        ],
+    };
+    assert!(
+        !outline::strict_signed_i32_vars_for_test(&shadowed).contains("v"),
+        "shadowed Int32Array must not classify loads as strict i32"
+    );
+
+    // 3. End-to-end straight-line outlining: loads from local `new Int32Array(16)` cross chunk
+    //    cuts via module-level `$ol_i32_*` Int32Array transport (never falling back to `$ol_v_`).
+    let mut big_body = vec![
+        jsast::lets(vec![
+            ("w_lo".to_owned(), None),
+            ("w_hi".to_owned(), None),
+            ("l0".to_owned(), None),
+            ("h0".to_owned(), None),
+            ("l1".to_owned(), None),
+            ("h1".to_owned(), None),
+            ("acc".to_owned(), None),
+        ]),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("w_lo"),
+            jsast::new(jsast::id("Int32Array"), vec![jsast::num(16.0)]),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("w_hi"),
+            jsast::new(jsast::id("Int32Array"), vec![jsast::num(16.0)]),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("l0"),
+            jsast::index(jsast::id("w_lo"), jsast::num(0.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("h0"),
+            jsast::index(jsast::id("w_hi"), jsast::num(0.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("l1"),
+            jsast::index(jsast::id("w_lo"), jsast::num(1.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("h1"),
+            jsast::index(jsast::id("w_hi"), jsast::num(1.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("acc"),
+            jsast::binary(BinOp::BitOr, jsast::id("seed"), jsast::num(0.0)),
+        ),
+    ];
+    for r in 0..500usize {
+        let slot = (r & 15) as f64;
+        let slot2 = ((r + 1) & 15) as f64;
+        // Consume `l0, h0, l1, h1, acc` BEFORE overwriting them so all 5 stay live across cuts!
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("acc"),
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("acc"),
+                        jsast::binary(BinOp::BitXor, jsast::id("l0"), jsast::id("h0")),
+                    ),
+                    jsast::binary(BinOp::BitXor, jsast::id("l1"), jsast::id("h1")),
+                ),
+                jsast::num(0.0),
+            ),
+        ));
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id("w_lo"), jsast::num(slot)),
+            jsast::id("acc"),
+        ));
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id("w_hi"), jsast::num(slot2)),
+            jsast::binary(BinOp::BitXor, jsast::id("acc"), jsast::num(r as f64)),
+        ));
+        // Reload `l0, h0, l1, h1` purely from local `Int32Array`s (no `| 0` wrapper!).
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("l0"),
+            jsast::index(jsast::id("w_lo"), jsast::num(slot)),
+        ));
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("h0"),
+            jsast::index(jsast::id("w_hi"), jsast::num(slot2)),
+        ));
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("l1"),
+            jsast::index(jsast::id("w_lo"), jsast::num(slot2)),
+        ));
+        big_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("h1"),
+            jsast::index(jsast::id("w_hi"), jsast::num(slot)),
+        ));
+    }
+    big_body.push(Stmt::Return(Some(jsast::binary(
+        BinOp::BitXor,
+        jsast::id("acc"),
+        jsast::binary(
+            BinOp::BitXor,
+            jsast::binary(BinOp::BitXor, jsast::id("l0"), jsast::id("h0")),
+            jsast::binary(BinOp::BitXor, jsast::id("l1"), jsast::id("h1")),
+        ),
+    ))));
+    let mut big_decl = Stmt::FunctionDecl {
+        name: "ta_unrolled".to_owned(),
+        params: vec!["seed".to_owned()],
+        body: big_body,
+    };
+    let mut hoisted = BTreeMap::new();
+    outline_large_switch_arms(&mut big_decl, "ta_unrolled", &mut hoisted);
+    let i32_globals: Vec<_> = hoisted
+        .keys()
+        .filter(|k| k.as_str().starts_with("$ol_i32_"))
+        .collect();
+    assert_eq!(
+        i32_globals.len(),
+        1,
+        "expected module-level Int32Array scratch for outlined Int32Array-load kernel"
+    );
+    let i32_buf = i32_globals[0].as_str().to_owned();
+    let parent_js = jsast::stmt_to_string(&big_decl);
+    let helpers_js = hoisted
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("$ol_ta_unrolled_"))
+        .map(|(_, e)| jsast::expr_to_string(e))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for var in ["l0", "h0", "l1", "h1"] {
+        assert!(
+            parent_js.contains(&format!("{var} = {i32_buf}[")),
+            "parent must read Int32Array-loaded `{var}` from {i32_buf}:\n{parent_js}"
+        );
+        assert!(
+            helpers_js.contains(&format!("{i32_buf}["))
+                && (helpers_js.contains(&format!("= {var};"))
+                    || helpers_js.contains(&format!("{var} = {i32_buf}["))),
+            "Int32Array-loaded `{var}` must transport via {i32_buf}:\n{helpers_js}"
+        );
+        assert!(
+            !helpers_js
+                .lines()
+                .any(|line| line.contains("$ol_v_") && line.contains(var)),
+            "`{var}` must never be boxed through $ol_v_:\n{helpers_js}"
+        );
+    }
+}

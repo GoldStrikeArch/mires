@@ -1650,7 +1650,7 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
                 Some(jsast::call(jsast::id("as_str"), vec![jsast::id("src")])),
             ),
             Stmt::Loc(jsast::Loc {
-                file: "test.rs".to_owned(),
+                file: "test.rs".into(),
                 line: 1,
                 col: 0,
             }),

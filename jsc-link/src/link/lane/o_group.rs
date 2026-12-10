@@ -292,7 +292,7 @@ fn affected_types_in_table(
 ) -> HashSet<TypeId> {
     let mut affected = HashSet::new();
     let mut queue: Vec<TypeId> = Vec::new();
-    for desc in table.descriptors() {
+    for desc in table.iter() {
         let direct = changed_tys.contains(&desc.id)
             || changed_tys.contains(&desc.js.peeled)
             || matches!(&desc.kind, TypeKind::Adt { def, .. } if changed_defs.contains(def))
@@ -310,7 +310,7 @@ fn affected_types_in_table(
         return affected;
     }
     let mut parents: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
-    for desc in table.descriptors() {
+    for desc in table.iter() {
         for_each_child_type(desc, |child| {
             parents.entry(child).or_default().push(desc.id);
         });
@@ -336,7 +336,7 @@ fn func_affected_by_heap_diff(
     mode_diff: HeapModeDiff,
 ) -> bool {
     if mode_diff.any() {
-        match item.jir.body().and_then(|b| b.semantic()) {
+        match item.jir.semantic() {
             Some(
                 BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
@@ -783,7 +783,7 @@ impl InlineRoundState {
                 if use_analytical {
                     let interns = item.jir.interns()?;
                     item.jir.summary()?;
-                    item.jir.body()?;
+                    item.jir.body_ref()?;
                     Some(estimate_inline_cost(
                         func.as_func(),
                         interns,
@@ -897,9 +897,10 @@ impl InlineRoundState {
                 MetadataPayload::Both { origins, summary } => (Some(origins), Some(summary)),
             };
             if let Some(origins) = origins {
+                let can_redecode = item.jir.can_redecode_origins_from_object();
                 if let Some(prev) = item.jir.replace_origins(origins) {
                     if let Some(log) = undo.as_deref_mut() {
-                        log.record_origins(&update.name, prev);
+                        log.record_origins(&update.name, prev, can_redecode);
                     }
                 }
             }
@@ -985,7 +986,7 @@ impl InlineRoundState {
                     let item = table.get(name)?;
                     if use_analytical {
                         item.jir.summary()?;
-                        item.jir.body()?;
+                        item.jir.body_ref()?;
                         Some(estimate_inline_cost(
                             func.as_func(),
                             &metadata.interns,
@@ -1269,9 +1270,10 @@ fn run_pre_prune_range(
                 &interns.types,
                 crate::opt::observed_carriers,
                 |raw| {
-                    if crate::opt::dce::run_with(
+                    if crate::opt::dce::run_with_interns(
                         raw,
                         &interns.types,
+                        interns,
                         &dce_options,
                         &mut cleanup_witnesses,
                     ) {
@@ -1481,8 +1483,13 @@ fn run_summary_pure_call_dce(
             };
             let mut rewritten = func.clone();
             let mut witnesses = Vec::new();
-            if !crate::opt::dce::run_with(&mut rewritten, &interns.types, &options, &mut witnesses)
-            {
+            if !crate::opt::dce::run_with_interns(
+                &mut rewritten,
+                &interns.types,
+                interns,
+                &options,
+                &mut witnesses,
+            ) {
                 return PassOutcome::Unchanged;
             }
             let witnesses_recorded = witnesses.len() as u32;

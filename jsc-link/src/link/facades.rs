@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::std_index::StdCrateIndex;
 use crate::diag::Sink;
-use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
+use crate::item::{BodyRef, ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jir::semantic::{BodySemantic, Callee, Terminator};
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
-use crate::jir::{Body, DefinitionId, Interns};
+use crate::jir::{DefinitionId, Interns};
 use crate::jsast;
 use crate::lower::bstr::{self, Crossing, StrHostMode};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
@@ -30,25 +30,42 @@ struct PanicLocationKeys {
 
 /// Returns the `core::panic::Location` ADT definition referenced by any `caller_location`
 /// intrinsic inside `body`, if present.
-pub(crate) fn item_caller_location_def(body: &Body, interns: &Interns) -> Option<DefinitionId> {
+pub(crate) fn item_caller_location_def(
+    body: BodyRef<'_>,
+    interns: &Interns,
+) -> Option<DefinitionId> {
     let types = &interns.types;
-    for block in body.function_blocks() {
-        let Terminator::Call(call) = &block.terminator else {
-            continue;
-        };
-        if let Callee::Intrinsic { name, .. } = &call.callee {
-            if interns.str(*name) == Some("caller_location") {
-                let loc_ty =
-                    value::pointee_of(types, call.destination.ty).unwrap_or(call.destination.ty);
+    match body {
+        BodyRef::Decoded(body) => {
+            for block in body.function_blocks() {
+                let Terminator::Call(call) = &block.terminator else {
+                    continue;
+                };
+                if let Callee::Intrinsic { name, .. } = &call.callee {
+                    if interns.str(*name) == Some("caller_location") {
+                        let loc_ty = value::pointee_of(types, call.destination.ty)
+                            .unwrap_or(call.destination.ty);
+                        if let Some(TypeKind::Adt { def, .. }) =
+                            types.get(types.peeled(loc_ty)).map(|d| &d.kind)
+                        {
+                            return Some(*def);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        BodyRef::EvictedFn(header) => {
+            for &loc_ty in &header.caller_location_tys {
                 if let Some(TypeKind::Adt { def, .. }) =
                     types.get(types.peeled(loc_ty)).map(|d| &d.kind)
                 {
                     return Some(*def);
                 }
             }
+            None
         }
     }
-    None
 }
 
 /// Collects global `core::panic::Location` definition IDs and `core` crate IDs across the link
@@ -59,7 +76,7 @@ pub(crate) fn collect_panic_location_context(
 ) -> (BTreeSet<DefinitionId>, BTreeSet<u64>) {
     let mut global_loc_defs = BTreeSet::new();
     for item in table.values() {
-        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
             continue;
         };
         if let Some(def) = item_caller_location_def(body, interns) {
@@ -73,7 +90,7 @@ pub(crate) fn collect_panic_location_context(
 fn panic_location_field_keys(
     types: &TypeTable,
     interns: &Interns,
-    body: Option<&Body>,
+    body: Option<BodyRef<'_>>,
     global_loc_defs: &BTreeSet<DefinitionId>,
     core_crate_ids: &BTreeSet<u64>,
 ) -> PanicLocationKeys {
@@ -81,14 +98,23 @@ fn panic_location_field_keys(
     let mut own_crate = None;
     if let Some(body) = body {
         own_crate = Some(body.item().definition.crate_id);
-        for block in body.function_blocks() {
-            if let Terminator::Call(call) = &block.terminator {
-                if let Callee::Intrinsic { name, .. } = &call.callee {
-                    if interns.str(*name) == Some("caller_location") {
-                        let loc_ty = value::pointee_of(types, call.destination.ty)
-                            .unwrap_or(call.destination.ty);
-                        exact_tys.insert(types.peeled(loc_ty));
+        match body {
+            BodyRef::Decoded(body) => {
+                for block in body.function_blocks() {
+                    if let Terminator::Call(call) = &block.terminator {
+                        if let Callee::Intrinsic { name, .. } = &call.callee {
+                            if interns.str(*name) == Some("caller_location") {
+                                let loc_ty = value::pointee_of(types, call.destination.ty)
+                                    .unwrap_or(call.destination.ty);
+                                exact_tys.insert(types.peeled(loc_ty));
+                            }
+                        }
                     }
+                }
+            }
+            BodyRef::EvictedFn(header) => {
+                for &loc_ty in &header.caller_location_tys {
+                    exact_tys.insert(types.peeled(loc_ty));
                 }
             }
         }
@@ -215,15 +241,16 @@ pub(super) fn js_export_facades(
         if !item.linkage.is_exported() {
             continue;
         }
-        let (Some(fn_body), Some(interns)) =
-            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
-        else {
+        let (Some(semantic), Some(signature), Some(interns)) = (
+            item.jir.semantic(),
+            item.jir.fn_signature(),
+            item.jir.interns(),
+        ) else {
             continue;
         };
-        if fn_body.semantic != BodySemantic::JsExport {
+        if semantic != BodySemantic::JsExport {
             continue;
         }
-        let signature = &fn_body.signature;
         if signature.abi.spread.is_some()
             || usize::from(signature.abi.parameters)
                 != signature.arguments.len() + usize::from(signature.abi.caller_location)
@@ -257,13 +284,12 @@ pub(super) fn js_export_facades(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
             continue;
         };
-        let Some(fn_body) = body.as_fn() else {
+        let Some(signature) = body.fn_signature() else {
             continue;
         };
-        let signature = &fn_body.signature;
         let boundary = BoundaryCx {
             table: &interns.types,
             interns,
@@ -378,14 +404,13 @@ pub(super) fn byte_string_facades(
         if s == "rust_begin_unwind" || s.ends_with("17rust_begin_unwind") {
             continue;
         }
-        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
             continue;
         };
-        let Some(fn_body) = body.as_fn() else {
+        let Some(signature) = body.fn_signature() else {
             continue;
         };
         let types = &interns.types;
-        let signature = &fn_body.signature;
         let reaches = |ty: &TypeId| bstr::reaches_str(types, *ty);
         if !signature.arguments.iter().any(reaches)
             && !reaches(&signature.result)

@@ -30,6 +30,7 @@ pub(super) fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
         &mut decl,
         allow_extended,
         None,
+        None,
         &mut try_cache,
         &mut SnapshotSink::Skip,
     );
@@ -40,23 +41,28 @@ pub(super) fn split_locals_in_place(
     decl: &mut Stmt,
     allow_extended: bool,
     max_lanes: Option<usize>,
+    precomputed_shapes: Option<BTreeMap<String, RawShape>>,
     try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
 ) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
     };
-    let mut uses: BTreeMap<String, LocalUse> = declared_locals(body)
-        .into_iter()
-        .filter(|local| !params.contains(local))
-        .map(|local| (local, LocalUse::default()))
-        .collect();
-    if uses.is_empty() {
-        return false;
-    }
-    collect_stmts_with_try_opaque(body, &mut uses, try_cache.get(body));
-
-    let shapes = split_shapes(body, &uses, allow_extended);
+    let shapes = match precomputed_shapes {
+        Some(shapes) => shapes,
+        None => {
+            let mut uses: BTreeMap<String, LocalUse> = declared_locals(body)
+                .into_iter()
+                .filter(|local| !params.contains(local))
+                .map(|local| (local, LocalUse::default()))
+                .collect();
+            if uses.is_empty() {
+                return false;
+            }
+            collect_stmts_with_try_opaque(body, &mut uses, try_cache.get(body));
+            split_shapes(body, &uses, allow_extended)
+        }
+    };
     let shape_allowed = |shape: &RawShape| {
         !shape.is_empty() && max_lanes.is_none_or(|limit| shape.lane_count() <= limit)
     };

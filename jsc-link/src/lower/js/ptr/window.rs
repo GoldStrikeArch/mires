@@ -723,19 +723,48 @@ impl<'a> LowerEnv<'a> {
                     }
                 }
                 OpKind::Aggregate {
-                    variant, fields, ..
+                    ty,
+                    variant,
+                    active_field,
+                    fields,
                 } => {
                     let Some(r) = op.result else { return false };
-                    for (idx, &f) in fields.iter().enumerate() {
-                        if f == s {
-                            wl.agg_queue.push((
-                                r,
-                                vec![(*variant, idx as u32)],
-                                ChunkTracked::Slice,
-                            ));
+                    let is_transparent_slice = active_field.is_none()
+                        && fields.len() == 1
+                        && fields[0] == s
+                        && !table.crosses_transparent_union(*ty)
+                        && value::pointee_of(table, table.peeled(*ty))
+                            .is_some_and(|tp| is_same_chunk_slice(table, tp, target_arr));
+                    if is_transparent_slice {
+                        wl.slice_queue.push(r);
+                    } else {
+                        for (idx, &f) in fields.iter().enumerate() {
+                            if f == s {
+                                wl.agg_queue.push((
+                                    r,
+                                    vec![(*variant, idx as u32)],
+                                    ChunkTracked::Slice,
+                                ));
+                            }
                         }
                     }
                     true
+                }
+                OpKind::Field { base, .. } if *base == s => {
+                    let Some(r) = op.result else { return false };
+                    let r_ty = func.values[r].ty;
+                    let rt = table.peeled(r_ty);
+                    if table.is_zst(rt) {
+                        true
+                    } else if !table.crosses_transparent_union(r_ty)
+                        && value::pointee_of(table, rt)
+                            .is_some_and(|tp| is_same_chunk_slice(table, tp, target_arr))
+                    {
+                        wl.slice_queue.push(r);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 OpKind::RawView {
                     root: Root::Value(v),
@@ -775,38 +804,15 @@ impl<'a> LowerEnv<'a> {
                         return false;
                     }
                     let flat_sig = self.abi_plan().and_then(|abi| abi.call_signature(*item));
-                    let orig_param_idx = |arg_idx: usize| -> Option<usize> {
-                        let Some(sig) = flat_sig else {
-                            return Some(arg_idx);
-                        };
-                        let mut cursor = 0usize;
-                        for (orig_idx, param) in sig.params.iter().enumerate() {
-                            match param {
-                                None => {
-                                    if cursor == arg_idx {
-                                        return Some(orig_idx);
-                                    }
-                                    cursor += 1;
-                                }
-                                Some(flat) => {
-                                    let arity = flat.jir_param_arity();
-                                    if arg_idx < cursor + arity {
-                                        return None;
-                                    }
-                                    cursor += arity;
-                                }
-                            }
-                        }
-                        None
-                    };
                     for (arg_idx, arg) in args.iter().enumerate() {
                         if *arg != s {
                             continue;
                         }
-                        let Some(orig_idx) = orig_param_idx(arg_idx) else {
+                        if !flat_sig.is_none_or(|sig| sig.is_post_abi_param_unsplit_slice(arg_idx))
+                        {
                             return false;
-                        };
-                        if orig_idx >= 64 || (mask & (1u64 << orig_idx)) == 0 {
+                        }
+                        if arg_idx >= 64 || (mask & (1u64 << arg_idx)) == 0 {
                             return false;
                         }
                     }
@@ -1238,6 +1244,25 @@ impl<'a> LowerEnv<'a> {
                             && types
                                 .first()
                                 .is_some_and(|t| is_pure_value_ty(table, self.pod_flat, *t)) => {}
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                self.interns.str(*name),
+                                Some(
+                                    "write_via_move"
+                                        | "volatile_store"
+                                        | "unaligned_volatile_store"
+                                        | "nontemporal_store"
+                                )
+                            ) && args.first() == Some(&v)
+                                && args.get(1) != Some(&v) => {}
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                self.interns.str(*name),
+                                Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
+                            ) && args.first() == Some(&v)
+                                && op.result.is_none_or(|r| {
+                                    is_pure_value_ty(table, self.pod_flat, func.values[r].ty)
+                                }) => {}
                         OpKind::Cast {
                             kind:
                                 CastKind::PointerCoercion

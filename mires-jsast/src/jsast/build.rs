@@ -657,7 +657,7 @@ pub fn comment(text: impl Into<String>) -> Stmt {
 }
 
 /// A source location marker, which prints nothing. See [`Stmt::Loc`].
-pub fn loc(file: impl Into<String>, line: u32, col: u32) -> Stmt {
+pub fn loc(file: impl Into<std::sync::Arc<str>>, line: u32, col: u32) -> Stmt {
     Stmt::Loc(Loc {
         file: file.into(),
         line,

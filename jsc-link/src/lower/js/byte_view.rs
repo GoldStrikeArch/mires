@@ -892,11 +892,16 @@ impl<'a> ByteViewAnalyzer<'a> {
                     | OpKind::RawView {
                         root: Root::Cell(c),
                         ..
-                    }
-                    | OpKind::Drop {
-                        root: Root::Cell(c),
-                        ..
                     } => {
+                        if let Some(slot) = self.cell_has_escaping_view.get_mut(c.0 as usize) {
+                            *slot = true;
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) => {
                         if let Some(slot) = self.cell_has_escaping_view.get_mut(c.0 as usize) {
                             *slot = true;
                         }
@@ -924,8 +929,16 @@ impl<'a> ByteViewAnalyzer<'a> {
             let mut changed = false;
             for block in &self.func.blocks {
                 for op in block.all_ops() {
-                    if let (Some(res), OpKind::Copy(src) | OpKind::Move(src)) =
-                        (op.result, &op.kind)
+                    if let (
+                        Some(res),
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        },
+                    ) = (op.result, &op.kind)
                     {
                         if let Some(ci) = self.ref_to_cell[src.0 as usize] {
                             if self.ref_to_cell[res.0 as usize].is_none() {
@@ -942,11 +955,17 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
     }
 
-    /// Tracks non-escaping aggregate containers (closures, tuples, structs) holding ByteView
-    /// fields or shared refs to ByteView cells, and computes final `cell_ok` eligibility.
+    /// Tracks non-escaping aggregate containers (closures, tuples, structs, including nested
+    /// containers such as `Zip<Iter, Iter>`) holding ByteView fields or shared refs to ByteView
+    /// cells, and computes final `cell_ok` eligibility.
     fn analyze_agg_containers(&mut self) {
-        self.seed_agg_containers();
-        self.propagate_agg_origins();
+        const MAX_AGG_NEST_DEPTH: usize = 8;
+        for _ in 0..MAX_AGG_NEST_DEPTH {
+            if !self.seed_agg_containers() {
+                break;
+            }
+            self.propagate_agg_origins();
+        }
         self.check_agg_escapes();
         self.check_ref_to_cell_escapes();
         self.cell_ok = self
@@ -964,7 +983,8 @@ impl<'a> ByteViewAnalyzer<'a> {
             .collect();
     }
 
-    fn seed_agg_containers(&mut self) {
+    fn seed_agg_containers(&mut self) -> bool {
+        let mut seeded = false;
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 if let (
@@ -977,6 +997,10 @@ impl<'a> ByteViewAnalyzer<'a> {
                     },
                 ) = (op.result, &op.kind)
                 {
+                    let ri = res.0 as usize;
+                    if self.agg_fields[ri].is_some() {
+                        continue;
+                    }
                     if classify_ty(self.table, *ty).is_none()
                         && !self.table.is_zst(*ty)
                         && !self
@@ -986,15 +1010,18 @@ impl<'a> ByteViewAnalyzer<'a> {
                         && fields.iter().any(|&f| {
                             is_byte_view_candidate(self.func, self.table, f)
                                 || self.ref_to_cell[f.0 as usize].is_some()
+                                || self.agg_origin[f.0 as usize].is_some()
+                                || self.agg_ref[f.0 as usize].is_some()
                         })
                     {
-                        let ri = res.0 as usize;
                         self.agg_fields[ri] = Some(fields.clone());
                         self.agg_origin[ri] = Some(ri);
+                        seeded = true;
                     }
                 }
             }
         }
+        seeded
     }
 
     fn propagate_agg_origins(&mut self) {
@@ -1017,7 +1044,13 @@ impl<'a> ByteViewAnalyzer<'a> {
     fn propagate_agg_op(&mut self, op: &Op) -> bool {
         let mut changed = false;
         match &op.kind {
-            OpKind::Copy(src) | OpKind::Move(src) => {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => {
                 if let Some(res) = op.result {
                     let (si, ri) = (src.0 as usize, res.0 as usize);
                     if let Some(orig) = self.agg_origin[si] {
@@ -1101,9 +1134,22 @@ impl<'a> ByteViewAnalyzer<'a> {
                             .as_ref()
                             .and_then(|fs| fs.get(*field as usize))
                         {
-                            if let Some(ci) = self.ref_to_cell[fv.0 as usize] {
-                                if self.ref_to_cell[res.0 as usize].is_none() {
-                                    self.ref_to_cell[res.0 as usize] = Some(ci);
+                            let (fi, ri) = (fv.0 as usize, res.0 as usize);
+                            if let Some(ci) = self.ref_to_cell[fi] {
+                                if self.ref_to_cell[ri].is_none() {
+                                    self.ref_to_cell[ri] = Some(ci);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(child_orig) = self.agg_origin[fi] {
+                                if self.agg_origin[ri].is_none() {
+                                    self.agg_origin[ri] = Some(child_orig);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(child_ref) = self.agg_ref[fi] {
+                                if self.agg_ref[ri].is_none() {
+                                    self.agg_ref[ri] = Some(child_ref);
                                     changed = true;
                                 }
                             }
@@ -1173,6 +1219,12 @@ impl<'a> ByteViewAnalyzer<'a> {
             self.ref_to_val[ri] = Some(fv);
             return true;
         }
+        if let Some(child_orig) = self.agg_origin[fv.0 as usize] {
+            if self.agg_ref[ri].is_none() {
+                self.agg_ref[ri] = Some(child_orig);
+                return true;
+            }
+        }
         false
     }
 
@@ -1215,6 +1267,37 @@ impl<'a> ByteViewAnalyzer<'a> {
                 self.check_agg_cell_escapes(op);
             }
         }
+        // Monotone parent -> child propagation: if a tracked parent container escapes, every
+        // nested tracked child aggregate stored in its fields escapes as well.
+        loop {
+            let mut changed = false;
+            for parent in 0..self.agg_fields.len() {
+                if !self.agg_escaped[parent] {
+                    continue;
+                }
+                let Some(fields) = self.agg_fields[parent].as_ref() else {
+                    continue;
+                };
+                for &f in fields {
+                    let fi = f.0 as usize;
+                    if let Some(child) = self.agg_origin[fi] {
+                        if !self.agg_escaped[child] {
+                            self.agg_escaped[child] = true;
+                            changed = true;
+                        }
+                    }
+                    if let Some(child) = self.agg_ref[fi] {
+                        if !self.agg_escaped[child] {
+                            self.agg_escaped[child] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     fn check_agg_op_escapes(&mut self, op: &Op) {
@@ -1223,10 +1306,19 @@ impl<'a> ByteViewAnalyzer<'a> {
             OpKind::Field { variant: None, .. }
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
                 | OpKind::Drop {
                     glue: DropGlue::None,
                     ..
                 }
+        );
+        let is_safe_agg_container = matches!(
+            &op.kind,
+            OpKind::Aggregate { .. }
+                if op.result.is_some_and(|r| self.agg_fields[r.0 as usize].is_some())
         );
         let is_safe_agg_borrow = matches!(
             &op.kind,
@@ -1255,7 +1347,12 @@ impl<'a> ByteViewAnalyzer<'a> {
         );
         let is_safe_agg_deref =
             matches!(&op.kind, OpKind::Deref(p) if self.agg_ref[p.0 as usize].is_some());
-        if !is_agg_field_op && !is_safe_agg_borrow && !is_safe_agg_store && !is_safe_agg_deref {
+        if !is_agg_field_op
+            && !is_safe_agg_container
+            && !is_safe_agg_borrow
+            && !is_safe_agg_store
+            && !is_safe_agg_deref
+        {
             op.kind.for_each_use(|u| {
                 if let Some(orig) = self.agg_origin[u.0 as usize].or(self.agg_ref[u.0 as usize]) {
                     self.agg_escaped[orig] = true;
@@ -1264,7 +1361,17 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
         if !matches!(
             &op.kind,
-            OpKind::Deref(_) | OpKind::Copy(_) | OpKind::Move(_)
+            OpKind::Deref(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                }
         ) {
             op.kind.for_each_use(|u| {
                 if self.ref_to_val[u.0 as usize].is_some() {
@@ -1380,11 +1487,14 @@ impl<'a> ByteViewAnalyzer<'a> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 let safe_ref_use = match &op.kind {
-                    OpKind::Deref(p) | OpKind::Copy(p) | OpKind::Move(p)
-                        if self.ref_to_cell[p.0 as usize].is_some() =>
-                    {
-                        true
-                    }
+                    OpKind::Deref(p)
+                    | OpKind::Copy(p)
+                    | OpKind::Move(p)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: p,
+                        ..
+                    } if self.ref_to_cell[p.0 as usize].is_some() => true,
                     OpKind::Drop {
                         glue: DropGlue::None,
                         ..
@@ -1470,6 +1580,13 @@ impl<'a> ByteViewAnalyzer<'a> {
     }
 
     fn union_byte_view_components(&mut self) {
+        for (i, &escaped) in self.ref_to_val_escaped.iter().enumerate() {
+            if escaped {
+                if let Some(v) = self.ref_to_val[i] {
+                    self.poisoned[v.0 as usize] = true;
+                }
+            }
+        }
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 if let Some(res) = op.result {
@@ -1514,6 +1631,15 @@ impl<'a> ByteViewAnalyzer<'a> {
     }
 
     fn union_void_op(&mut self, op: &Op) {
+        if matches!(
+            &op.kind,
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+        ) {
+            return;
+        }
         if let OpKind::CellStore { cell, v } = &op.kind {
             let ci = cell.0 as usize;
             if self.cell_ok.get(ci).copied().unwrap_or(false) {
@@ -1718,7 +1844,11 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn union_cast_op(&mut self, op: &Op, res: ValueId, res_kind: Option<ByteKind>) -> bool {
         let OpKind::Cast {
-            kind: kind @ (CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion),
+            kind:
+                kind @ (CastKind::Transmute
+                | CastKind::PtrToPtr
+                | CastKind::PointerCoercion
+                | CastKind::Subtype),
             v: src,
             from,
             to,
@@ -1727,6 +1857,20 @@ impl<'a> ByteViewAnalyzer<'a> {
             return false;
         };
         let r = res.0 as usize;
+        if matches!(kind, CastKind::Subtype) {
+            if null_niche_byte_payload(self.table, *from).is_some()
+                == null_niche_byte_payload(self.table, *to).is_some()
+            {
+                if let (Some(sk), Some(rk)) = (classify_ty(self.table, *from), res_kind) {
+                    if sk == rk {
+                        self.union_same_kind(src.0 as usize, r, sk);
+                        self.valid_op_def[r] = true;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         if is_immutable_str_ref(self.table, *from) {
             if let Some(k) = classify_ty(self.table, *to) {
                 self.roots[r] = Some(ByteViewRoot {
@@ -2089,7 +2233,25 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
                 false
             }
-            "offset" | "arith_offset"
+            "offset"
+                if args.len() == 2
+                    && types.first().is_none_or(|t| {
+                        value::is_u8(self.table, *t) || is_immutable_byte_ptr(self.table, *t)
+                    })
+                    && self
+                        .func
+                        .ty(args[0])
+                        .is_some_and(|lt| is_immutable_byte_ptr(self.table, lt))
+                    && self
+                        .func
+                        .ty(res)
+                        .is_some_and(|rt| is_immutable_byte_ptr(self.table, rt)) =>
+            {
+                self.uf.union(args[0].0 as usize, r);
+                self.valid_op_def[r] = true;
+                true
+            }
+            "arith_offset"
                 if args.len() == 2
                     && types.first().is_some_and(|t| value::is_u8(self.table, *t))
                     && self
@@ -2362,7 +2524,9 @@ impl<'a> ByteViewAnalyzer<'a> {
                     kind: ByteKind::Slice,
                     ..
                 }) => {
-                    let chosen = if *base == ValueId(i as u32) {
+                    let chosen = if *base == ValueId(i as u32)
+                        || is_reusable_base_str(self.func, self.plan, *base).is_none()
+                    {
                         ValueId(i as u32)
                     } else {
                         *base
@@ -2689,8 +2853,15 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
 
             if has_var_slice && !needs_single_base {
-                let all_roots_reusable = comp_roots.keys().all(|&(raw_base, _)| {
-                    is_reusable_base_str(self.func, self.plan, raw_base).is_some()
+                let all_roots_reusable = members.iter().all(|&v| {
+                    let Some(root) = self.roots[v] else {
+                        return true;
+                    };
+                    is_reusable_base_str(self.func, self.plan, root.base).is_some()
+                        || (!root.is_str_obj
+                            && root.kind == ByteKind::Slice
+                            && is_reusable_base_str(self.func, self.plan, ValueId(v as u32))
+                                .is_some())
                 });
                 if !all_roots_reusable {
                     continue;
@@ -3392,6 +3563,1158 @@ mod tests {
             b.terminate(e, RTerm::Return(Some(val)));
             let func = b.finish();
             assert!(run_analyze(&interns, &func).is_empty());
+        }
+    }
+
+    fn lower_test_func(interns: &Interns, name: &str, func: &Func, plan: &Plan) -> String {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::item::JsName;
+        use rcgjs_object::jir::semantic::{Body, BodySemantic, FnBody};
+        use rcgjs_object::jir::summary::ItemSummary;
+
+        let structured = crate::lower::structure::structure(func, plan, &interns.types)
+            .expect("structure test func");
+        let opts = Opts::default();
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: super::super::host::EMPTY_ITEMS,
+            drop_glue: super::super::host::EMPTY_DROP_GLUE,
+            vtables: &super::super::unsize::EMPTY_VTABLES,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: None,
+            nested_clone: crate::lower::NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let lowered = super::super::function::lower(&input, func, plan, structured.region)
+            .expect("lower test func");
+        mires_jsast::jsast::stmt_to_string(&lowered.decl)
+    }
+
+    #[test]
+    fn offset_intrinsic_with_ptr_type_arg_stays_in_byte_view() {
+        const PTR_MUT_U8: TypeId = TypeId(15);
+
+        let mut interns = test_interns();
+        let mut ptr_mut_u8 = desc(
+            PTR_MUT_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            4,
+        );
+        ptr_mut_u8.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(ptr_mut_u8);
+        let offset_sym = interns.intern_str("offset");
+        let arith_offset_sym = interns.intern_str("arith_offset");
+
+        // Rust 2024 `offset<*const u8, usize>` (+delta) followed by `offset<*mut u8, isize>` (-1).
+        let mut b = FuncBuilder::new(dummy_item(101), sig(vec![STR_REF, USIZE], U8));
+        let s = b.param(STR_REF, NO_ORIGIN);
+        let delta = b.param(USIZE, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let bytes = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let start = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: REF_SLICE_U8,
+                to: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let fwd = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: offset_sym,
+                types: vec![PTR_U8, USIZE],
+                fallback: None,
+                args: vec![start, delta],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let neg_one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u32::MAX as u128,
+                bytes: 4,
+            }),
+            ISIZE,
+            NO_ORIGIN,
+        );
+        let back = b.op(
+            e,
+            OpKind::Intrinsic {
+                name: offset_sym,
+                types: vec![PTR_MUT_U8, ISIZE],
+                fallback: None,
+                args: vec![fwd, neg_one],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let byte = b.op(e, OpKind::Deref(back), U8, NO_ORIGIN);
+        b.terminate(e, RTerm::Return(Some(byte)));
+        let func = b.finish();
+
+        let plan =
+            crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+        let map = analyze(&func, &plan, &interns.types, &interns);
+        for v in [bytes, start, fwd, back] {
+            assert_eq!(map[&v].base_str(), Some(s), "missing base_str for {v:?}");
+        }
+        assert_eq!(map[&fwd].mode(), ByteViewMode::ThinPtr);
+        assert_eq!(map[&back].mode(), ByteViewMode::ThinPtr);
+
+        let js = lower_test_func(&interns, "offset_ptr_ty", &func, &plan);
+        assert!(
+            js.contains(".charCodeAt("),
+            "expected charCodeAt in byte-view lowering:\n{js}"
+        );
+        assert!(
+            !js.contains("bstr_bytes"),
+            "byte-view offset must not materialize bstr_bytes:\n{js}"
+        );
+
+        let script = format!(
+            "{js}\n\
+             if (offset_ptr_ty('abcdef', 3) !== 'c'.charCodeAt(0)) throw new Error('bad byte');\n\
+             if (offset_ptr_ty('abcdef', 1) !== 'a'.charCodeAt(0)) throw new Error('bad zero byte');\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+
+        // `arith_offset` still requires `types[0]` to be `u8` (rejects pointer type arg).
+        let mut ba = FuncBuilder::new(dummy_item(102), sig(vec![STR_REF, ISIZE], U8));
+        let sa = ba.param(STR_REF, NO_ORIGIN);
+        let da = ba.param(ISIZE, NO_ORIGIN);
+        let ea = FuncBuilder::ENTRY;
+        let ba_bytes = ba.op(
+            ea,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: sa,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let ba_ptr = ba.op(
+            ea,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: ba_bytes,
+                from: REF_SLICE_U8,
+                to: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let ba_off = ba.op(
+            ea,
+            OpKind::Intrinsic {
+                name: arith_offset_sym,
+                types: vec![PTR_U8],
+                fallback: None,
+                args: vec![ba_ptr, da],
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let ba_ch = ba.op(ea, OpKind::Deref(ba_off), U8, NO_ORIGIN);
+        ba.terminate(ea, RTerm::Return(Some(ba_ch)));
+        let fa = ba.finish();
+        assert!(
+            run_analyze(&interns, &fa).is_empty(),
+            "arith_offset<*const u8> must not match u8-only arith_offset arm"
+        );
+    }
+
+    #[test]
+    fn non_inlined_slice_root_over_inlined_deref_uses_borrow_slice() {
+        const SLICE_STR_REF: TypeId = TypeId(16);
+        const REF_SLICE_STR_REF: TypeId = TypeId(17);
+        const REF_STR_REF: TypeId = TypeId(18);
+
+        let mut interns = test_interns();
+        interns.intern_type(desc(SLICE_STR_REF, TypeKind::Slice(STR_REF), 0));
+        interns.intern_type(ptr_desc(
+            REF_SLICE_STR_REF,
+            SLICE_STR_REF,
+            PointerForm::FatSlice,
+            false,
+        ));
+        interns.intern_type(ptr_desc(REF_STR_REF, STR_REF, PointerForm::Slot, false));
+        let offset_sym = interns.intern_str("offset");
+
+        // 1. Materialized `f` (2 uses: `len` and `as_ptr`) over inlined `probe = Deref(D[u])`:
+        //    succeeds with `FullSlice { base: None }` and `ThinPtrSource::BorrowSlice(f)`.
+        {
+            let mut b = FuncBuilder::new(dummy_item(201), sig(vec![REF_SLICE_STR_REF, USIZE], U8));
+            let slices = b.param(REF_SLICE_STR_REF, NO_ORIGIN);
+            let u = b.param(USIZE, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let elem_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(slices),
+                    path: vec![Proj::Deref, Proj::Index(u)],
+                    mutable: false,
+                },
+                REF_STR_REF,
+                NO_ORIGIN,
+            );
+            let probe = b.op(e, OpKind::Deref(elem_ptr), STR_REF, NO_ORIGIN);
+            let f = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: probe,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: f,
+                    ty: REF_SLICE_U8,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            let p0 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: f,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let hdr = b.block();
+            let cur = b.block_param(hdr, PTR_U8, NO_ORIGIN);
+            let acc = b.block_param(hdr, U8, NO_ORIGIN);
+            let end = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![p0, len],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                U8,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![p0, zero])));
+            let cond = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: cur,
+                    r: end,
+                    ty: PTR_U8,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            let step = b.block();
+            let exit = b.block();
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(step),
+                },
+            );
+            let ch = b.op(step, OpKind::Deref(cur), U8, NO_ORIGIN);
+            let next_acc = b.op(
+                step,
+                OpKind::Binary {
+                    op: BinaryOp::BitXor,
+                    l: acc,
+                    r: ch,
+                    ty: U8,
+                },
+                U8,
+                NO_ORIGIN,
+            );
+            let one = b.op(
+                step,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                USIZE,
+                NO_ORIGIN,
+            );
+            let next_cur = b.op(
+                step,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![cur, one],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                step,
+                RTerm::Goto(BlockTarget::new(hdr, vec![next_cur, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+            let func = b.finish();
+
+            let plan =
+                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            assert!(
+                plan.inline.contains(&probe),
+                "expected probe Deref to be inlined"
+            );
+            assert!(
+                !plan.inline.contains(&f),
+                "expected multi-use byte slice root `f` to be materialized"
+            );
+            let map = analyze(&func, &plan, &interns.types, &interns);
+            assert_eq!(map[&f], ByteView::full_slice(None));
+            assert_eq!(map[&p0], ByteView::thin_ptr(ThinPtrSource::BorrowSlice(f)));
+            assert_eq!(map[&cur], ByteView::thin_ptr(ThinPtrSource::BorrowSlice(f)));
+
+            let js = lower_test_func(&interns, "xor_probe", &func, &plan);
+            assert!(
+                js.contains(".charCodeAt("),
+                "expected charCodeAt over materialized slice root:\n{js}"
+            );
+            assert!(
+                !js.contains("bstr_bytes"),
+                "must not fall back to bstr_bytes:\n{js}"
+            );
+            assert_eq!(
+                js.matches(".$b[").count(),
+                1,
+                "slice element load must execute once outside the loop:\n{js}"
+            );
+        }
+
+        // 2. Single-use inlined `f` over inlined `probe`: fails closed without duplicating load.
+        {
+            let mut b = FuncBuilder::new(dummy_item(202), sig(vec![REF_SLICE_STR_REF, USIZE], U8));
+            let slices = b.param(REF_SLICE_STR_REF, NO_ORIGIN);
+            let u = b.param(USIZE, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let elem_ptr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(slices),
+                    path: vec![Proj::Deref, Proj::Index(u)],
+                    mutable: false,
+                },
+                REF_STR_REF,
+                NO_ORIGIN,
+            );
+            let probe = b.op(e, OpKind::Deref(elem_ptr), STR_REF, NO_ORIGIN);
+            let f = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: probe,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let p0 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: f,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let ch = b.op(e, OpKind::Deref(p0), U8, NO_ORIGIN);
+            b.terminate(e, RTerm::Return(Some(ch)));
+            let func = b.finish();
+
+            let plan =
+                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            assert!(plan.inline.contains(&probe), "probe should be inlined");
+            assert!(plan.inline.contains(&f), "1-use `f` should be inlined");
+            assert!(
+                analyze(&func, &plan, &interns.types, &interns).is_empty(),
+                "1-use inlined `f` over inlined `probe` must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn materialized_var_slice_root_over_inlined_deref_binds_temp() {
+        const SLICE_STR_REF: TypeId = TypeId(16);
+        const REF_SLICE_STR_REF: TypeId = TypeId(17);
+        const REF_STR_REF: TypeId = TypeId(18);
+
+        let mut interns = test_interns();
+        interns.intern_type(desc(SLICE_STR_REF, TypeKind::Slice(STR_REF), 0));
+        interns.intern_type(ptr_desc(
+            REF_SLICE_STR_REF,
+            SLICE_STR_REF,
+            PointerForm::FatSlice,
+            false,
+        ));
+        interns.intern_type(ptr_desc(REF_STR_REF, STR_REF, PointerForm::Slot, false));
+
+        // Materialized `VarSlice` root `f` over inlined `probe`: binds a temp so `D[u]`
+        // is evaluated strictly once (never cloned for `.length`).
+        let mut b = FuncBuilder::new(
+            dummy_item(203),
+            sig(vec![REF_SLICE_STR_REF, USIZE, BOOL], U8),
+        );
+        let slices = b.param(REF_SLICE_STR_REF, NO_ORIGIN);
+        let u = b.param(USIZE, NO_ORIGIN);
+        let flag = b.param(BOOL, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let elem_ptr = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(slices),
+                path: vec![Proj::Deref, Proj::Index(u)],
+                mutable: false,
+            },
+            REF_STR_REF,
+            NO_ORIGIN,
+        );
+        let probe = b.op(e, OpKind::Deref(elem_ptr), STR_REF, NO_ORIGIN);
+        let f = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: probe,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let sub = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(f),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Subslice {
+                        from: 1,
+                        to: 0,
+                        from_end: true,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let join = b.block();
+        let chosen = b.block_param(join, REF_SLICE_U8, NO_ORIGIN);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(0, BlockTarget::new(join, vec![f]))],
+                default: BlockTarget::new(join, vec![sub]),
+            },
+        );
+        let zero = b.op(
+            join,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let elem = b.op(
+            join,
+            OpKind::BorrowView {
+                root: Root::Value(chosen),
+                path: vec![Proj::Deref, Proj::Index(zero)],
+                mutable: false,
+            },
+            REF_U8,
+            NO_ORIGIN,
+        );
+        let ch = b.op(join, OpKind::Deref(elem), U8, NO_ORIGIN);
+        b.terminate(join, RTerm::Return(Some(ch)));
+        let func = b.finish();
+
+        let plan =
+            crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+        assert!(plan.inline.contains(&probe), "probe should be inlined");
+        assert!(
+            !plan.inline.contains(&f),
+            "multi-use `f` should be materialized"
+        );
+        let map = analyze(&func, &plan, &interns.types, &interns);
+        assert_eq!(map[&f], ByteView::var_slice(None));
+        assert_eq!(map[&chosen], ByteView::var_slice(None));
+        assert_eq!(
+            map[&elem],
+            ByteView::thin_ptr(ThinPtrSource::BorrowSlice(chosen))
+        );
+
+        let js = lower_test_func(&interns, "varslice_probe", &func, &plan);
+        assert!(
+            js.contains(".charCodeAt("),
+            "expected charCodeAt in VarSlice lowering:\n{js}"
+        );
+        assert!(
+            !js.contains("bstr_bytes"),
+            "VarSlice over materialized root must not emit bstr_bytes:\n{js}"
+        );
+        assert_eq!(
+            js.matches(".$b[").count(),
+            1,
+            "VarSlice construction must evaluate non-duplicable probe once via temp:\n{js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end nested Zip<Iter, Iter> byte-view fixture testing positive lowering, Node execution, and fail-closed escape"
+    )]
+    fn nested_zip_byte_iter_aggregates_stay_in_byte_view() {
+        use rcgjs_object::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey};
+
+        const ITER_U8: TypeId = TypeId(20);
+        const ZIP_ITER: TypeId = TypeId(21);
+
+        let mut interns = test_interns();
+        let f_ptr = interns.intern_str("ptr");
+        let f_end = interns.intern_str("end");
+        let f_a = interns.intern_str("a");
+        let f_b = interns.intern_str("b");
+        let f_index = interns.intern_str("index");
+        let f_len = interns.intern_str("len");
+        let s_iter = interns.intern_str("ByteIter");
+        let s_zip = interns.intern_str("ZipByteIter");
+        let offset_sym = interns.intern_str("offset");
+
+        let iter_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_ptr),
+                ty: PTR_U8,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_end),
+                ty: PTR_U8,
+                offset: 4,
+            },
+        ];
+        let mut iter_desc = desc(
+            ITER_U8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: iter_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+        );
+        iter_desc.js.is_indirect = true;
+        iter_desc.js.fields = iter_fields;
+        interns.intern_type(iter_desc);
+
+        let zip_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_a),
+                ty: ITER_U8,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_b),
+                ty: ITER_U8,
+                offset: 8,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_index),
+                ty: USIZE,
+                offset: 16,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_len),
+                ty: USIZE,
+                offset: 20,
+            },
+        ];
+        let mut zip_desc = desc(
+            ZIP_ITER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_zip,
+                    fields: zip_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            24,
+        );
+        zip_desc.js.is_indirect = true;
+        zip_desc.js.fields = zip_fields;
+        interns.intern_type(zip_desc);
+
+        // 1. Positive: two `&str`s -> `ByteIter` aggregates -> outer `ZipByteIter` aggregate ->
+        //    unpacked in loop reading both via `offset` + `Deref` (with `CastKind::Subtype` and
+        //    `DropGlue::None`).
+        {
+            let mut b = FuncBuilder::new(dummy_item(210), sig(vec![STR_REF, STR_REF], U8));
+            let s1 = b.param(STR_REF, NO_ORIGIN);
+            let s2 = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+
+            let b1_raw = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s1,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let b1 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: b1_raw,
+                    from: REF_SLICE_U8,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let b2 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s2,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let len1 = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: b1,
+                    ty: REF_SLICE_U8,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            let len2 = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: b2,
+                    ty: REF_SLICE_U8,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            let p1 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: b1,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let p2 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: b2,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let e1 = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![p1, len1],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let e2 = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![p2, len2],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let iter_a = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ITER_U8,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p1, e1],
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let iter_a_moved = b.op(e, OpKind::Move(iter_a), ITER_U8, NO_ORIGIN);
+            let iter_b = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ITER_U8,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p2, e2],
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let zero_u = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                USIZE,
+                NO_ORIGIN,
+            );
+            let zip = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ZIP_ITER,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![iter_a_moved, iter_b, zero_u, len1],
+                },
+                ZIP_ITER,
+                NO_ORIGIN,
+            );
+            let za = b.op(
+                e,
+                OpKind::Field {
+                    base: zip,
+                    variant: None,
+                    field: 0,
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let zb = b.op(
+                e,
+                OpKind::Field {
+                    base: zip,
+                    variant: None,
+                    field: 1,
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let pa0 = b.op(
+                e,
+                OpKind::Field {
+                    base: za,
+                    variant: None,
+                    field: 0,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let ea0 = b.op(
+                e,
+                OpKind::Field {
+                    base: za,
+                    variant: None,
+                    field: 1,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let pb0 = b.op(
+                e,
+                OpKind::Field {
+                    base: zb,
+                    variant: None,
+                    field: 0,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let eb0 = b.op(
+                e,
+                OpKind::Field {
+                    base: zb,
+                    variant: None,
+                    field: 1,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(b1),
+                    path: Vec::new(),
+                    glue: DropGlue::None,
+                },
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Value(zip),
+                    path: Vec::new(),
+                    glue: DropGlue::None,
+                },
+                NO_ORIGIN,
+            );
+            let zero_b = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                U8,
+                NO_ORIGIN,
+            );
+
+            let hdr = b.block();
+            let cur_a = b.block_param(hdr, PTR_U8, NO_ORIGIN);
+            let cur_b = b.block_param(hdr, PTR_U8, NO_ORIGIN);
+            let acc = b.block_param(hdr, U8, NO_ORIGIN);
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget::new(hdr, vec![pa0, pb0, zero_b])),
+            );
+
+            let cond_a = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: cur_a,
+                    r: ea0,
+                    ty: PTR_U8,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            let chk_b = b.block();
+            let step = b.block();
+            let exit = b.block();
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cond_a,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(chk_b),
+                },
+            );
+            let cond_b = b.op(
+                chk_b,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: cur_b,
+                    r: eb0,
+                    ty: PTR_U8,
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                chk_b,
+                RTerm::Switch {
+                    scrut: cond_b,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(step),
+                },
+            );
+
+            let ch_a = b.op(step, OpKind::Deref(cur_a), U8, NO_ORIGIN);
+            let ch_b = b.op(step, OpKind::Deref(cur_b), U8, NO_ORIGIN);
+            let diff = b.op(
+                step,
+                OpKind::Binary {
+                    op: BinaryOp::BitXor,
+                    l: ch_a,
+                    r: ch_b,
+                    ty: U8,
+                },
+                U8,
+                NO_ORIGIN,
+            );
+            let next_acc = b.op(
+                step,
+                OpKind::Binary {
+                    op: BinaryOp::BitOr,
+                    l: acc,
+                    r: diff,
+                    ty: U8,
+                },
+                U8,
+                NO_ORIGIN,
+            );
+            let one = b.op(
+                step,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                USIZE,
+                NO_ORIGIN,
+            );
+            let next_a = b.op(
+                step,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![cur_a, one],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let next_b = b.op(
+                step,
+                OpKind::Intrinsic {
+                    name: offset_sym,
+                    types: vec![PTR_U8, USIZE],
+                    fallback: None,
+                    args: vec![cur_b, one],
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                step,
+                RTerm::Goto(BlockTarget::new(hdr, vec![next_a, next_b, next_acc])),
+            );
+            b.terminate(exit, RTerm::Return(Some(acc)));
+            let func = b.finish();
+
+            let plan =
+                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let map = analyze(&func, &plan, &interns.types, &interns);
+            for v in [b1_raw, b1, p1, e1, pa0, ea0, cur_a, next_a] {
+                assert_eq!(
+                    map.get(&v).copied().and_then(ByteView::base_str),
+                    Some(s1),
+                    "expected first string byte-view provenance for {v:?}"
+                );
+            }
+            for v in [b2, p2, e2, pb0, eb0, cur_b, next_b] {
+                assert_eq!(
+                    map.get(&v).copied().and_then(ByteView::base_str),
+                    Some(s2),
+                    "expected second string byte-view provenance for {v:?}"
+                );
+            }
+
+            let js = lower_test_func(&interns, "zip_xor_eq", &func, &plan);
+            assert!(
+                js.contains(".charCodeAt("),
+                "expected charCodeAt in nested Zip byte-view lowering:\n{js}"
+            );
+            assert!(
+                !js.contains("bstr_bytes"),
+                "nested Zip byte-iter must not materialize bstr_bytes:\n{js}"
+            );
+
+            let script = format!(
+                "{js}\n\
+                 if (zip_xor_eq('SELECT', 'SELECT') !== 0) throw new Error('equal mismatch');\n\
+                 if (zip_xor_eq('SELECT', 'select') !== 32) throw new Error('case diff mismatch');\n\
+                 console.log('OK');\n"
+            );
+            let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+            assert!(
+                out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+        }
+
+        // 2. Negative: escaping outer `ZipByteIter` (returned from the function) must propagate
+        //    escape down to BOTH child `ByteIter` aggregates and poison both `&str`s.
+        {
+            let mut b = FuncBuilder::new(dummy_item(211), sig(vec![STR_REF, STR_REF], ZIP_ITER));
+            let s1 = b.param(STR_REF, NO_ORIGIN);
+            let s2 = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+
+            let b1 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s1,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let b2 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s2,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let p1 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: b1,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let p2 = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: b2,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            let iter_a = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ITER_U8,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p1, p1],
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let iter_b = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ITER_U8,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![p2, p2],
+                },
+                ITER_U8,
+                NO_ORIGIN,
+            );
+            let zero_u = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                USIZE,
+                NO_ORIGIN,
+            );
+            let zip = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ZIP_ITER,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![iter_a, iter_b, zero_u, zero_u],
+                },
+                ZIP_ITER,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(zip)));
+            let func = b.finish();
+
+            assert!(
+                run_analyze(&interns, &func).is_empty(),
+                "escaping outer Zip must fail closed and poison both child ByteIter aggregates"
+            );
         }
     }
 }

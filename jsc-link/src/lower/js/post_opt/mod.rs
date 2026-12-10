@@ -50,24 +50,27 @@ pub(super) fn run_speed_post_opts(decl: &mut Stmt) {
 }
 
 /// Entry point called from `function::finish` on a lowered `Stmt::FunctionDecl`.
+///
+/// Returns `true` if any pass modified expressions/statements in a way that may expose follow-up
+/// `fn_opt` cleanups.
 pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
     mode: PostOptMode,
     immutable_slices: &HashSet<String>,
-) {
+) -> bool {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
-        return;
+        return false;
     };
     let (mut local_names, uninit_locals) = collect_fn_locals(params, body);
 
     // 1. Fold constant expressions, constant array indexing, single-assign literal propagation,
     //    redundant fresh-array `.slice()` calls, and constant switches.
-    crate::profile::time("post_opt.fold_const", || {
-        dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
+    let mut changed = crate::profile::time("post_opt.fold_const", || {
+        dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names)
     });
 
     if mode == PostOptMode::Probe {
-        return;
+        return changed;
     }
     let speed_first = mode == PostOptMode::SpeedFirst;
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
@@ -75,32 +78,32 @@ pub(super) fn run_speed_post_opts_with_mode(
     // 1b. Elide `.subarray(0, N)` view allocations on full-buffer `raw_array_to_ref` window slots.
     //     Runs after inline pricing (`mode != Probe`) in both `SizeFirst` and `SpeedFirst` so
     //     downstream LICM also hoists the zero-alloc form.
-    crate::profile::time("post_opt.raw_array_subarray", || {
-        dce_copy::elide_full_length_raw_array_subarray(body);
+    changed |= crate::profile::time("post_opt.raw_array_subarray", || {
+        dce_copy::elide_full_length_raw_array_subarray(body)
     });
 
     // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
     if speed_first && !super::PassGroup::LoopOpt.is_disabled() {
-        crate::profile::time("post_opt.hoist_props", || {
+        changed |= crate::profile::time("post_opt.hoist_props", || {
             loop_opt::hoist_loop_invariant_props(
                 body,
                 &mut local_names,
                 &mut extra_decls,
                 immutable_slices,
-            );
+            )
         });
     }
 
     // 2b. Inline zero-alloc `$w` fast path for remaining non-hoisted `__rt.unwindow` accesses.
     if speed_first {
-        crate::profile::time("post_opt.unwindow_fast", || {
-            dce_copy::inline_unwindow_fast_path(body);
+        changed |= crate::profile::time("post_opt.unwindow_fast", || {
+            dce_copy::inline_unwindow_fast_path(body)
         });
     }
 
     // 3. Clean up dead pure local assignments and single-write copies inside loops.
-    crate::profile::time("post_opt.cleanup_loop_copies", || {
-        dce_copy::cleanup_dead_local_assigns(body, &local_names);
+    changed |= crate::profile::time("post_opt.cleanup_loop_copies", || {
+        dce_copy::cleanup_dead_local_assigns(body, &local_names)
     });
 
     // 4. Lower dense ASCII byte membership (`>= 6` byte constants in `0..=255` tested against a
@@ -119,7 +122,9 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     if !extra_decls.is_empty() {
         prepend_decls(body, extra_decls);
+        changed = true;
     }
+    changed
 }
 
 /// Parallel version of [`recursive_function_names`] for link-time commit preparation.

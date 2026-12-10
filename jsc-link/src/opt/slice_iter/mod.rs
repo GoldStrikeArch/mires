@@ -324,7 +324,6 @@ fn is_sized_non_zst(table: &TypeTable, ty: TypeId) -> bool {
 
 fn signed_i32_type(table: &TypeTable) -> Option<TypeId> {
     table
-        .descriptors()
         .iter()
         .find(|d| {
             table.int_info(d.id) == Some((true, 32)) && table.int_repr(d.id) == IntRepr::Number
@@ -341,7 +340,6 @@ fn cursor_type_for_slice(table: &TypeTable, usize_ty: TypeId, usize_bytes: u8) -
 
 fn ref_to_type(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
     table
-        .descriptors()
         .iter()
         .find(|d| {
             matches!(
@@ -357,7 +355,6 @@ fn ref_to_type(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<Type
 
 fn bool_type(table: &TypeTable) -> Option<TypeId> {
     table
-        .descriptors()
         .iter()
         .find(|descriptor| matches!(descriptor.kind, TypeKind::Bool))
         .map(|descriptor| descriptor.id)

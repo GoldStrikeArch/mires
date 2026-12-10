@@ -41,7 +41,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{Body, TypeId};
+use rcgjs_object::jir::semantic::TypeId;
 use rcgjs_object::jir::types::{SpecializedEnumRepr, TransparentField};
 
 use crate::analysis::type_escape::{
@@ -56,6 +56,7 @@ use self::analyze::{select_enum_reprs, select_newtype_erasures};
 use self::apply::{apply_newtype_erasures_to_global, rewrite_shared_interns};
 use self::scan::EnumBoundaryScanner;
 
+pub(crate) use self::apply::reapply_newtype_const_trees;
 pub use self::apply::EnumUndoSnapshot;
 pub(crate) use self::scan::is_representation_opaque_runtime;
 
@@ -135,31 +136,21 @@ pub fn collect_item_signature_types_from_interns<'a>(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let Some(body) = item.jir.body() else {
+        let Some(body) = item.jir.body_ref() else {
             continue;
         };
         let Some(interns) = interns_for(name) else {
             continue;
         };
-        match body {
-            Body::Function(fn_body) => {
-                for &input in &fn_body.signature.arguments {
-                    visit_type_closure(input, interns, &global_types, out, &mut visited);
-                }
-                visit_type_closure(
-                    fn_body.signature.result,
-                    interns,
-                    &global_types,
-                    out,
-                    &mut visited,
-                );
+        if let Some(sig) = body.fn_signature() {
+            for &input in &sig.arguments {
+                visit_type_closure(input, interns, &global_types, out, &mut visited);
             }
-            Body::Static(static_body) => {
-                visit_type_closure(static_body.ty, interns, &global_types, out, &mut visited);
-            }
-            Body::Vtable(vtable) => {
-                visit_type_closure(vtable.concrete, interns, &global_types, out, &mut visited);
-            }
+            visit_type_closure(sig.result, interns, &global_types, out, &mut visited);
+        } else if let Some(static_body) = body.as_static() {
+            visit_type_closure(static_body.ty, interns, &global_types, out, &mut visited);
+        } else if let Some(vtable) = body.as_vtable() {
+            visit_type_closure(vtable.concrete, interns, &global_types, out, &mut visited);
         }
     }
 }

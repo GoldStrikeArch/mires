@@ -374,7 +374,7 @@ impl InterceptedOpPolicy {
 
 /// Extracts the [`StandardOperation`] tag from `item`'s decoded JIR body, if any.
 pub(crate) fn item_standard_op(item: &LinkItem) -> Option<StandardOperation> {
-    match item.jir.body()?.semantic()? {
+    match item.jir.semantic()? {
         BodySemantic::Standard(op) => Some(op),
         _ => None,
     }

@@ -182,6 +182,14 @@ impl<'a> JsCx<'a> {
         if let TypeKind::Pattern(base) = descriptor.kind {
             return self.const_expr_at(tree, base, depth + 1);
         }
+        if let Some(info) = self.flat_i64_array_info(ty) {
+            return flat_i64_array_const_expr(info, tree, table).ok_or_else(|| {
+                decline(
+                    OpClass::Constant,
+                    "unsupported constant tree for committed FlatI64Array",
+                )
+            });
+        }
         match tree {
             ConstTree::Unit => {
                 if let Some(layout) = self.pod_flat_layout(ty) {
@@ -377,6 +385,15 @@ impl<'a> JsCx<'a> {
         }
         if let Some(layout) = self.pod_flat_layout(ty) {
             return pod_flat_scalar_expr(bits, layout);
+        }
+        if let Some(info) = self.flat_i64_array_info(ty) {
+            return flat_i64_array_const_expr(info, &ConstTree::Scalar { bits, bytes: 8 }, table)
+                .ok_or_else(|| {
+                    decline(
+                        OpClass::Constant,
+                        "scalar constant of a multi-element FlatI64Array",
+                    )
+                });
         }
         match &descriptor.kind {
             TypeKind::Bool => Ok(jsast::boolean(bits != 0)),
@@ -1019,7 +1036,11 @@ impl<'a> JsCx<'a> {
                                     | TypeKind::RawPointer { mutable: false, .. }
                             )
                         );
-                        if is_immut && !elements.is_empty() && !table.is_indirect(*element) {
+                        if is_immut
+                            && !elements.is_empty()
+                            && !table.is_indirect(*element)
+                            && self.flat_i64_array_info(pointee).is_none()
+                        {
                             self.maybe_hoist_memory_slot(elements, *element, value)
                         } else {
                             self.maybe_hoist_const_ref(inner, ty, pointee, value)
@@ -1614,7 +1635,7 @@ fn try_unique_core_location_keys(
     let types = env.table;
     let interns = env.interns;
     let mut found: Option<(String, bool, String, String)> = None;
-    for descriptor in types.descriptors() {
+    for descriptor in types.iter() {
         let TypeKind::Adt {
             def,
             kind: AdtKind::Struct { name, fields },
@@ -1834,7 +1855,7 @@ fn collect_location_candidates<'a>(
     };
 
     let mut candidates: Vec<LocationCandidate<'a>> = Vec::new();
-    for descriptor in types.descriptors() {
+    for descriptor in types.iter() {
         let TypeKind::Adt {
             def,
             kind: AdtKind::Struct { name, fields },
@@ -2043,13 +2064,46 @@ fn unpack_pod_flat_scalar_into(
     Ok(())
 }
 
+/// Returns `new Int32Array(2 * N)` for an all-zero or uninitialized committed `FlatI64Array`.
+pub(super) fn flat_i64_array_zero_expr(
+    info: crate::plan::flat_i64_array::FlatI64ArrayInfo,
+) -> Expr {
+    jsast::new(
+        jsast::id("Int32Array"),
+        vec![jsast::num((info.len * 2) as f64)],
+    )
+}
+
+/// Lowers a `ConstTree` (`Aggregate`, `Slice`, `Unit`, or length-1 `Scalar`) of a committed
+/// `FlatI64Array` into `new Int32Array([lo0, hi0, ...])` or `new Int32Array(2 * N)` when all-zero.
+pub(super) fn flat_i64_array_const_expr(
+    info: crate::plan::flat_i64_array::FlatI64ArrayInfo,
+    tree: &ConstTree,
+    table: &TypeTable,
+) -> Option<Expr> {
+    let values = crate::plan::flat_i64_array::extract_const_i64_array_bits(info, tree, table)?;
+    if values.iter().all(|&bits| bits == 0) {
+        return Some(flat_i64_array_zero_expr(info));
+    }
+    let mut lanes = Vec::with_capacity(values.len() * 2);
+    for bits in values {
+        let (lo, hi) = super::i64_pair::literal_pair(u128::from(bits));
+        lanes.push(lo);
+        lanes.push(hi);
+    }
+    Some(jsast::new(
+        jsast::id("Int32Array"),
+        vec![jsast::array(lanes)],
+    ))
+}
+
 fn is_pure_byte_typed_array_new(expr: &Expr, allow_bigint: bool) -> bool {
     let Expr::New(callee, args) = expr else {
         return false;
     };
     if !matches!(
         callee.as_ref(),
-        Expr::Ident(name) if name == "Uint8Array" || name == "Int8Array"
+        Expr::Ident(name) if matches!(name.as_str(), "Uint8Array" | "Int8Array" | "Int32Array")
     ) {
         return false;
     }
@@ -2072,7 +2126,7 @@ fn is_nonempty_byte_typed_array_new(expr: &Expr) -> bool {
     };
     if !matches!(
         callee.as_ref(),
-        Expr::Ident(name) if name == "Uint8Array" || name == "Int8Array"
+        Expr::Ident(name) if matches!(name.as_str(), "Uint8Array" | "Int8Array" | "Int32Array")
     ) {
         return false;
     }
@@ -3002,5 +3056,93 @@ mod tests {
             jsast::expr_to_string(cx.state.hoisted_consts.values().next().unwrap()),
             "new Uint8Array([10, 20, 30, 40])"
         );
+    }
+
+    #[test]
+    fn flat_i64_array_const_helpers_emit_interleaved_int32array_and_compact_zeros() {
+        let mut interns = Interns::new();
+        let u64_ty = TypeId(300);
+        let i64_ty = TypeId(301);
+        interns.intern_type(mk_desc(
+            u64_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            false,
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W64,
+            }),
+        ));
+        interns.intern_type(mk_desc(
+            i64_ty,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W64,
+            },
+            LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            false,
+            Some(IntFacts {
+                signed: true,
+                width: IntWidth::W64,
+            }),
+        ));
+
+        let info2 = crate::plan::flat_i64_array::FlatI64ArrayInfo {
+            len: 2,
+            signed: false,
+            elem_ty: u64_ty,
+        };
+        let tree = ConstTree::Aggregate(vec![
+            ConstTree::Scalar {
+                bits: 0x6a09_e667_f3bc_c908,
+                bytes: 8,
+            },
+            ConstTree::Scalar {
+                bits: 0xffff_ffff_0000_0001,
+                bytes: 8,
+            },
+        ]);
+        let expr = flat_i64_array_const_expr(info2, &tree, &interns.types).expect("flat const");
+        assert_eq!(
+            jsast::expr_to_string(&expr),
+            format!(
+                "new Int32Array([{}, {}, 1, -1])",
+                0xf3bc_c908u32 as i32, 0x6a09_e667u32 as i32
+            )
+        );
+        assert!(expr_hoistable_const_ref(&expr, false));
+        assert!(is_nonempty_byte_typed_array_new(&expr));
+
+        let zero_tree = ConstTree::Aggregate(vec![
+            ConstTree::Scalar { bits: 0, bytes: 8 },
+            ConstTree::Scalar { bits: 0, bytes: 8 },
+        ]);
+        let zero_expr =
+            flat_i64_array_const_expr(info2, &zero_tree, &interns.types).expect("zero const");
+        assert_eq!(jsast::expr_to_string(&zero_expr), "new Int32Array(4)");
+        assert_eq!(
+            jsast::expr_to_string(&flat_i64_array_zero_expr(info2)),
+            "new Int32Array(4)"
+        );
+
+        let info1 = crate::plan::flat_i64_array::FlatI64ArrayInfo {
+            len: 1,
+            signed: true,
+            elem_ty: i64_ty,
+        };
+        let neg_one = ConstTree::Scalar {
+            bits: u128::from(u64::MAX),
+            bytes: 8,
+        };
+        assert_eq!(
+            jsast::expr_to_string(
+                &flat_i64_array_const_expr(info1, &neg_one, &interns.types).expect("len 1 scalar")
+            ),
+            "new Int32Array([-1, -1])"
+        );
+        assert!(flat_i64_array_const_expr(info2, &ConstTree::Address(4), &interns.types).is_none());
     }
 }

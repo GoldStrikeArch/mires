@@ -60,6 +60,7 @@ pub(super) const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
 pub(super) const SPEED_INLINE_HINT_FOOTPRINT: u64 = 448;
 pub(super) const SPEED_INLINE_ALWAYS_FOOTPRINT: u64 = 640;
+pub(super) const SPEED_STR_BYTE_COPY_FOOTPRINT: u64 = 1_024;
 /// Hard caller size ceiling in size-first mode (`!speed`): keeps giant generated/parser functions
 /// (e.g. 50+ KB `sqlparser` routines) from admitting hundreds of full-function inline probes while
 /// leaving normal callers (<= 10 KB) with their full 2x headroom.

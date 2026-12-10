@@ -9,8 +9,7 @@ use mires_jsast::jsast::{
 };
 
 use super::super::ast_util::{
-    any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_mentions_ident,
+    any_local_expr_in_stmts, any_local_stmt, exact_u32, expr_has_side_effect, expr_mentions_ident,
     has_unlabeled_switch_break, is_pure_math_callee, rt_shim_call, rt_shim_member,
     scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
     visit_local_writes_stmts, LocalWrite, TypedArrayKind,
@@ -169,78 +168,223 @@ fn collect_prop_lit_candidates(body: &[Stmt], uninit_locals: &HashSet<String>) -
     visited.into_iter().map(str::to_owned).collect()
 }
 
+fn apply_active_subst_stmt(stmt: &mut Stmt, repls: &HashMap<String, Expr>) {
+    match repls.len() {
+        0 => {}
+        1 => {
+            let (k, v) = repls.iter().next().expect("single entry");
+            subst_ident_stmts(std::slice::from_mut(stmt), k, v);
+        }
+        _ => MultiIdentSubst { repls }.visit_stmt_mut(stmt),
+    }
+}
+
+/// Replaces read occurrences of any identifier in `repls` with its mapped `Expr`,
+/// matching `ast_util::subst_ident_stmts` (skipping plain assignment LHS and nested
+/// functions/arrows).
+struct MultiIdentSubst<'a> {
+    repls: &'a HashMap<String, Expr>,
+}
+
+impl VisitMut for MultiIdentSubst<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if matches!(stmt, Stmt::FunctionDecl { .. }) {
+            return;
+        }
+        jsast::walk_stmt_mut(self, stmt);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Expr::Ident(n) = expr {
+            if let Some(repl) = self.repls.get(n) {
+                *expr = repl.clone();
+            }
+            return;
+        }
+        if !matches!(expr, Expr::Arrow(..)) {
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+}
+
+/// Visits every read occurrence of an identifier in `stmt` (excluding plain assignment LHS),
+/// matching `ast_util::count_ident_reads_stmts`.
+fn visit_ident_reads_stmt(stmt: &Stmt, mut f: impl FnMut(&str)) {
+    struct ReadVisit<F>(F);
+    impl<F: FnMut(&str)> Visit for ReadVisit<F> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(id) => (self.0)(id),
+                Expr::Assign(lhs, rhs) => {
+                    jsast::walk_assign_target(self, lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        (self.0)(id);
+                    } else {
+                        jsast::walk_assign_target(self, lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    ReadVisit(&mut f).visit_stmt(stmt);
+}
+
 fn prop_local_lits_in_single_block(
     stmts: &mut Vec<Stmt>,
     single_write_reads: &HashMap<String, usize>,
 ) -> bool {
-    let mut changed = false;
-    let mut i = 0;
-    while i + 1 < stmts.len() {
-        // Handle both standalone `x = lit;` and comma-sequence `a = lit1, b = lit2;`
-        if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) = &stmts[i] {
-            if let Some(&total_reads) = single_write_reads.get(name) {
-                if let Some(lit) = SimpleLit::from_expr(rhs) {
-                    if is_lit_worth_inlining(&lit, total_reads)
-                        && count_ident_reads_stmts(&stmts[i + 1..], name) == total_reads
-                    {
-                        let target = name.clone();
-                        let repl = lit.to_expr();
-                        subst_ident_stmts(&mut stmts[i + 1..], &target, &repl);
-                        stmts.remove(i);
-                        changed = true;
-                        continue;
+    let n = stmts.len();
+    if n < 2 || single_write_reads.is_empty() {
+        return false;
+    }
+
+    // Pre-scan top-level assignments in `stmts[..n - 1]` to index candidate locals in this block.
+    // Every key in `single_write_reads` has `writes == 1` globally, so each appears at most once;
+    // guard duplicates defensively in case a caller passes synthetic counts.
+    let mut cand_id: HashMap<String, usize> = HashMap::new();
+    let mut cand_totals: Vec<usize> = Vec::new();
+    let mut def_stmts: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, stmt) in stmts[..n - 1].iter().enumerate() {
+        let mut ids_here: Vec<usize> = Vec::new();
+        let mut register = |name: &str| {
+            if let Some(&total) = single_write_reads.get(name) {
+                if !cand_id.contains_key(name) {
+                    let id = cand_totals.len();
+                    cand_id.insert(name.to_owned(), id);
+                    cand_totals.push(total);
+                    ids_here.push(id);
+                }
+            }
+        };
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), _)) => register(name),
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items {
+                    if let Expr::Assign(AssignTarget::Ident(name), _) = item {
+                        register(name);
                     }
                 }
             }
-        } else if let Stmt::ExprStmt(Expr::Seq(items)) = &stmts[i] {
-            // Check if any qualifying literal assignment in `Seq` has all its reads in
-            // `stmts[i + 1..]` (and none in earlier/later elements of the same `Seq`).
-            let mut extracted: Vec<(usize, String, SimpleLit)> = Vec::new();
-            for (k, item) in items.iter().enumerate() {
-                if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
-                    if let Some(&total_reads) = single_write_reads.get(name) {
-                        if let Some(lit) = SimpleLit::from_expr(rhs) {
-                            let seq_reads: usize = items
-                                .iter()
-                                .map(|it| count_ident_reads_expr(it, name))
-                                .sum();
-                            if is_lit_worth_inlining(&lit, total_reads)
-                                && seq_reads == 0
-                                && count_ident_reads_stmts(&stmts[i + 1..], name) == total_reads
-                            {
-                                extracted.push((k, name.clone(), lit));
+            _ => {}
+        }
+        if !ids_here.is_empty() {
+            def_stmts.push((i, ids_here));
+        }
+    }
+    if cand_id.is_empty() {
+        return false;
+    }
+
+    // Pass 1 (linear backward scan): determine for every candidate def whether 100% of its reads
+    // occur strictly in `stmts[i + 1..]` and 0 occur within `stmts[i]` itself. Since propagating
+    // a `SimpleLit` replaces an ident with a literal (0 ident reads), this set is invariant across
+    // all substitutions in Pass 2.
+    let mut suffix_reads = vec![0usize; cand_totals.len()];
+    let mut all_reads_strictly_after = vec![false; cand_totals.len()];
+    let mut def_cursor = def_stmts.len();
+    let mut any_eligible = false;
+    for j in (0..n).rev() {
+        let defs_here = if def_cursor > 0 && def_stmts[def_cursor - 1].0 == j {
+            def_cursor -= 1;
+            Some(&def_stmts[def_cursor].1)
+        } else {
+            None
+        };
+        let snapshots: Vec<(usize, usize)> = defs_here
+            .map(|ids| ids.iter().map(|&id| (id, suffix_reads[id])).collect())
+            .unwrap_or_default();
+        visit_ident_reads_stmt(&stmts[j], |name| {
+            if let Some(&id) = cand_id.get(name) {
+                suffix_reads[id] += 1;
+            }
+        });
+        for (id, after) in snapshots {
+            if after == cand_totals[id] && suffix_reads[id] == after {
+                all_reads_strictly_after[id] = true;
+                any_eligible = true;
+            }
+        }
+    }
+    if !any_eligible {
+        return false;
+    }
+
+    // Pass 2 (linear forward scan + in-place compaction): apply accumulated literal substitutions
+    // to each statement (enabling transitive `a = 7; b = a; c = -b;` chains in one pass), then
+    // extract newly-qualifying literal assignments.
+    let mut active_subst: HashMap<String, Expr> = HashMap::new();
+    let mut changed = false;
+    let mut write_idx = 0usize;
+    for read_idx in 0..n {
+        apply_active_subst_stmt(&mut stmts[read_idx], &active_subst);
+        let mut drop_stmt = false;
+        if read_idx + 1 < n {
+            match &mut stmts[read_idx] {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                    if let Some(&id) = cand_id.get(name.as_str()) {
+                        if all_reads_strictly_after[id] {
+                            if let Some(lit) = SimpleLit::from_expr(rhs) {
+                                if is_lit_worth_inlining(&lit, cand_totals[id]) {
+                                    active_subst.insert(name.clone(), lit.to_expr());
+                                    drop_stmt = true;
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if !extracted.is_empty() {
-                let remove_set: HashSet<usize> = extracted.iter().map(|(k, _, _)| *k).collect();
-                for (_, name, lit) in &extracted {
-                    subst_ident_stmts(&mut stmts[i + 1..], name, &lit.to_expr());
-                }
-                if let Stmt::ExprStmt(Expr::Seq(items)) = &mut stmts[i] {
-                    let mut idx = 0usize;
-                    items.retain(|_| {
-                        let keep = !remove_set.contains(&idx);
-                        idx += 1;
-                        keep
-                    });
-                    if items.is_empty() {
-                        stmts.remove(i);
+                Stmt::ExprStmt(Expr::Seq(items)) => {
+                    let mut remove_mask: Vec<bool> = Vec::new();
+                    let mut any_extracted = false;
+                    for item in items.iter() {
+                        let mut extracted = false;
+                        if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
+                            if let Some(&id) = cand_id.get(name.as_str()) {
+                                if all_reads_strictly_after[id] {
+                                    if let Some(lit) = SimpleLit::from_expr(rhs) {
+                                        if is_lit_worth_inlining(&lit, cand_totals[id]) {
+                                            active_subst.insert(name.clone(), lit.to_expr());
+                                            extracted = true;
+                                            any_extracted = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        remove_mask.push(extracted);
+                    }
+                    if any_extracted {
+                        let mut idx = 0usize;
+                        items.retain(|_| {
+                            let keep = !remove_mask[idx];
+                            idx += 1;
+                            keep
+                        });
                         changed = true;
-                        continue;
-                    } else if items.len() == 1 {
-                        let sole = items.pop().expect("single item");
-                        stmts[i] = Stmt::ExprStmt(sole);
+                        if items.is_empty() {
+                            drop_stmt = true;
+                        } else if items.len() == 1 {
+                            let sole = items.pop().expect("single item");
+                            stmts[read_idx] = Stmt::ExprStmt(sole);
+                        }
                     }
                 }
-                changed = true;
-                continue;
+                _ => {}
             }
         }
-        i += 1;
+        if !drop_stmt {
+            if write_idx != read_idx {
+                stmts.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
     }
+    stmts.truncate(write_idx);
     changed
 }
 
@@ -351,7 +495,8 @@ pub(super) fn fold_constants_and_switches(
     body: &mut Vec<Stmt>,
     uninit_locals: &HashSet<String>,
     local_names: &HashSet<String>,
-) {
+) -> bool {
+    let mut any_changed = false;
     for _ in 0..3 {
         let pre = prescan_fold_targets(body, local_names);
         let strip_changed = if pre.has_any_zero_arg_slice || pre.has_arrow_iife {
@@ -396,7 +541,9 @@ pub(super) fn fold_constants_and_switches(
         if !changed {
             break;
         }
+        any_changed = true;
     }
+    any_changed
 }
 
 // =============================================================================================
@@ -947,17 +1094,23 @@ fn is_fresh_unaliased_array_alloc(expr: &Expr, local_names: &HashSet<String>) ->
     }
 }
 
+fn zero_arg_slice_ident(expr: &Expr) -> Option<&str> {
+    if let Expr::Call(callee, args) = expr {
+        if args.is_empty() {
+            if let Expr::Member(obj, prop) = callee.as_ref() {
+                if prop == "slice" {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        return Some(id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn is_zero_arg_ident_slice(expr: &Expr, ident: &str) -> bool {
-    matches!(
-        expr,
-        Expr::Call(callee, args)
-            if args.is_empty()
-                && matches!(
-                    callee.as_ref(),
-                    Expr::Member(obj, prop)
-                        if prop == "slice" && matches!(obj.as_ref(), Expr::Ident(id) if id == ident)
-                )
-    )
+    zero_arg_slice_ident(expr) == Some(ident)
 }
 
 fn is_flat_non_looping_stmt(stmt: &Stmt) -> bool {
@@ -1203,38 +1356,153 @@ fn elide_dead_source_slices(body: &mut Vec<Stmt>, local_names: &HashSet<String>)
 
     let mut changed = false;
     visit_local_blocks_mut(body, false, |stmts| {
-        for i in 0..stmts.len() {
-            let defined: Vec<String> =
-                stmt_defines_fresh_alloc_local(&stmts[i], &candidates, local_names)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
-            for name in defined {
-                let total_reads = rw.usage[&name].reads;
-                if count_ident_reads_stmts(&stmts[i..=i], &name) != 0 {
-                    continue;
+        changed |= elide_dead_source_slices_in_block(stmts, &candidates, local_names, &rw.usage);
+    });
+    changed
+}
+
+fn elide_dead_source_slices_in_block(
+    stmts: &mut [Stmt],
+    candidates: &HashSet<String>,
+    local_names: &HashSet<String>,
+    usage: &HashMap<String, super::super::ast_util::LocalRwUsage>,
+) -> bool {
+    struct SliceTrack {
+        name: String,
+        def_idx: usize,
+        reads_in_def: usize,
+        reads_between: usize,
+        slice_j: Option<usize>,
+        reads_in_slice: usize,
+    }
+    let mut tracks: Vec<SliceTrack> = Vec::new();
+    let mut def_id: HashMap<String, usize> = HashMap::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        for name in stmt_defines_fresh_alloc_local(stmt, candidates, local_names) {
+            if !def_id.contains_key(name) {
+                let id = tracks.len();
+                def_id.insert(name.to_owned(), id);
+                tracks.push(SliceTrack {
+                    name: name.to_owned(),
+                    def_idx: i,
+                    reads_in_def: 0,
+                    reads_between: 0,
+                    slice_j: None,
+                    reads_in_slice: 0,
+                });
+            }
+        }
+    }
+    if tracks.is_empty() {
+        return false;
+    }
+    let mut stmt_reads = vec![0usize; tracks.len()];
+    let mut stmt_has_slice = vec![false; tracks.len()];
+    let mut touched: Vec<usize> = Vec::new();
+    for (j, stmt) in stmts.iter().enumerate() {
+        let flat = is_flat_non_looping_stmt(stmt);
+        struct StmtScan<'a> {
+            def_id: &'a HashMap<String, usize>,
+            flat: bool,
+            in_closure: bool,
+            stmt_reads: &'a mut [usize],
+            stmt_has_slice: &'a mut [bool],
+            touched: &'a mut Vec<usize>,
+        }
+        impl StmtScan<'_> {
+            fn mark_read(&mut self, name: &str) {
+                if let Some(&id) = self.def_id.get(name) {
+                    if self.stmt_reads[id] == 0 && !self.stmt_has_slice[id] {
+                        self.touched.push(id);
+                    }
+                    self.stmt_reads[id] += 1;
                 }
-                let Some(slice_j) = (i + 1..stmts.len()).find(|&j| {
-                    is_flat_non_looping_stmt(&stmts[j])
-                        && any_local_expr_in_stmts(&stmts[j..=j], |e| {
-                            is_zero_arg_ident_slice(e, &name)
-                        })
-                }) else {
-                    continue;
-                };
-                if count_ident_reads_stmts(&stmts[slice_j..=slice_j], &name) != 1 {
-                    continue;
+            }
+        }
+        impl Visit for StmtScan<'_> {
+            fn visit_stmt(&mut self, s: &Stmt) {
+                if matches!(s, Stmt::FunctionDecl { .. }) {
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    jsast::walk_stmt(self, s);
+                    self.in_closure = prev;
+                } else {
+                    jsast::walk_stmt(self, s);
                 }
-                let mid_reads = count_ident_reads_stmts(&stmts[i + 1..slice_j], &name);
-                if mid_reads + 1 != total_reads {
-                    continue;
+            }
+            fn visit_expr(&mut self, expr: &Expr) {
+                if self.flat && !self.in_closure {
+                    if let Some(name) = zero_arg_slice_ident(expr) {
+                        if let Some(&id) = self.def_id.get(name) {
+                            if self.stmt_reads[id] == 0 && !self.stmt_has_slice[id] {
+                                self.touched.push(id);
+                            }
+                            self.stmt_has_slice[id] = true;
+                        }
+                    }
                 }
-                if replace_ident_slice_in_stmt(&mut stmts[slice_j], &name) {
+                match expr {
+                    Expr::Arrow(..) => {
+                        let prev = self.in_closure;
+                        self.in_closure = true;
+                        jsast::walk_expr(self, expr);
+                        self.in_closure = prev;
+                    }
+                    Expr::Ident(id) => self.mark_read(id),
+                    Expr::Assign(lhs, rhs) => {
+                        jsast::walk_assign_target(self, lhs);
+                        self.visit_expr(rhs);
+                    }
+                    Expr::CompoundAssign(_, lhs, rhs) => {
+                        if let AssignTarget::Ident(id) = lhs {
+                            self.mark_read(id);
+                        } else {
+                            jsast::walk_assign_target(self, lhs);
+                        }
+                        self.visit_expr(rhs);
+                    }
+                    _ => jsast::walk_expr(self, expr),
+                }
+            }
+        }
+        StmtScan {
+            def_id: &def_id,
+            flat,
+            in_closure: false,
+            stmt_reads: &mut stmt_reads,
+            stmt_has_slice: &mut stmt_has_slice,
+            touched: &mut touched,
+        }
+        .visit_stmt(stmt);
+        for id in touched.drain(..) {
+            let reads = stmt_reads[id];
+            let has_slice = stmt_has_slice[id];
+            stmt_reads[id] = 0;
+            stmt_has_slice[id] = false;
+            let tr = &mut tracks[id];
+            if j == tr.def_idx {
+                tr.reads_in_def += reads;
+            } else if j > tr.def_idx && tr.slice_j.is_none() {
+                if has_slice {
+                    tr.slice_j = Some(j);
+                    tr.reads_in_slice = reads;
+                } else {
+                    tr.reads_between += reads;
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for tr in tracks {
+        let total_reads = usage[&tr.name].reads;
+        if tr.reads_in_def == 0 && tr.reads_in_slice == 1 && tr.reads_between + 1 == total_reads {
+            if let Some(slice_j) = tr.slice_j {
+                if replace_ident_slice_in_stmt(&mut stmts[slice_j], &tr.name) {
                     changed = true;
                 }
             }
         }
-    });
+    }
     changed
 }
 
@@ -1256,8 +1524,25 @@ fn stmts_have_any_loop(stmts: &[Stmt]) -> bool {
 }
 
 fn stmts_have_nested_closure(stmts: &[Stmt]) -> bool {
-    any_local_stmt(stmts, |s| matches!(s, Stmt::FunctionDecl { .. }))
-        || any_local_expr_in_stmts(stmts, |e| matches!(e, Expr::Arrow(..)))
+    use mires_jsast::jsast::TryVisit;
+    use std::ops::ControlFlow;
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return ControlFlow::Break(());
+            }
+            jsast::try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if matches!(expr, Expr::Arrow(..)) {
+                return ControlFlow::Break(());
+            }
+            jsast::try_walk_expr(self, expr)
+        }
+    }
+    Finder.visit_stmts(stmts).is_break()
 }
 
 fn visit_in_loop_blocks_mut(
@@ -1300,26 +1585,30 @@ fn visit_in_loop_blocks_mut(
 
 /// Drops dead trivially-pure local assignments inside loops and propagates single-write
 /// local-to-local copies (`dst = src;`) across trailing statements where `src` is not rewritten.
-pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &HashSet<String>) {
+pub(super) fn cleanup_dead_local_assigns(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
     if !stmts_have_any_loop(body) {
-        return;
+        return false;
     }
+    let mut changed = false;
     // Round 1-2: drop unread pure local assignments inside loops (including inside `Expr::Seq`).
     for _ in 0..2 {
         let read_counts = tally_ident_reads_stmts(body);
         let mut removed_any = false;
         visit_in_loop_blocks_mut(body, false, &mut |stmts| {
-            let mut i = 0usize;
-            while i < stmts.len() {
-                match &mut stmts[i] {
+            let mut write_idx = 0usize;
+            for read_idx in 0..stmts.len() {
+                let mut drop_stmt = false;
+                match &mut stmts[read_idx] {
                     Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
                         if local_names.contains(name)
                             && read_counts.get(name).copied().unwrap_or(0) == 0
                             && is_trivially_pure_rhs(rhs)
                         {
-                            stmts.remove(i);
+                            drop_stmt = true;
                             removed_any = true;
-                            continue;
                         }
                     }
                     Stmt::ExprStmt(Expr::Seq(arms)) => {
@@ -1338,22 +1627,28 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
                         if arms.len() != before {
                             removed_any = true;
                             if arms.is_empty() {
-                                stmts.remove(i);
-                                continue;
+                                drop_stmt = true;
                             } else if arms.len() == 1 {
                                 let sole = arms.pop().expect("single arm");
-                                stmts[i] = Stmt::ExprStmt(sole);
+                                stmts[read_idx] = Stmt::ExprStmt(sole);
                             }
                         }
                     }
                     _ => {}
                 }
-                i += 1;
+                if !drop_stmt {
+                    if write_idx != read_idx {
+                        stmts.swap(write_idx, read_idx);
+                    }
+                    write_idx += 1;
+                }
             }
+            stmts.truncate(write_idx);
         });
         if !removed_any {
             break;
         }
+        changed = true;
     }
 
     // Propagate single-write local copy `dst = src;` within its block when `dst` is written once
@@ -1376,63 +1671,130 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
         }
     });
     if copy_candidates.is_empty() {
-        return;
+        return changed;
     }
     let rw = scan_local_rw_usage(body, Some(&copy_candidates));
     if rw.has_raw {
-        return;
+        return changed;
     }
     visit_in_loop_blocks_mut(body, false, &mut |stmts| {
-        let mut i = 0usize;
-        while i + 1 < stmts.len() {
-            let matched = match &stmts[i] {
-                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => match rhs.as_ref() {
-                    Expr::Ident(src)
-                        if dst != src
-                            && local_names.contains(dst)
-                            && local_names.contains(src)
-                            && rw
-                                .usage
-                                .get(dst)
-                                .is_some_and(|u| u.writes == 1 && !u.in_closure && !u.shadowed) =>
+        let n = stmts.len();
+        if n < 2 {
+            return;
+        }
+        // Pre-scan `stmts[..n - 1]` to index candidate copy destinations and sources in this block.
+        let mut cand_id: HashMap<String, usize> = HashMap::new();
+        let mut def_idx: Vec<usize> = Vec::new();
+        let mut total_reads_vec: Vec<usize> = Vec::new();
+        let mut block_srcs: HashSet<String> = HashSet::new();
+        for (i, stmt) in stmts[..n - 1].iter().enumerate() {
+            if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = stmt {
+                if let Expr::Ident(src) = rhs.as_ref() {
+                    if dst != src
+                        && local_names.contains(dst)
+                        && local_names.contains(src)
+                        && !cand_id.contains_key(dst)
                     {
-                        Some((dst.clone(), src.clone(), rw.usage[dst].reads))
+                        if let Some(u) = rw.usage.get(dst) {
+                            if u.writes == 1 && !u.in_closure && !u.shadowed {
+                                let id = def_idx.len();
+                                cand_id.insert(dst.clone(), id);
+                                def_idx.push(i);
+                                total_reads_vec.push(u.reads);
+                                block_srcs.insert(src.clone());
+                            }
+                        }
                     }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some((dst, src, total_reads)) = matched else {
-                i += 1;
-                continue;
-            };
-            if total_reads == 0 {
-                stmts.remove(i);
-                continue;
-            }
-            let mut last_read_excl = i + 1;
-            for j in i + 1..stmts.len() {
-                if count_ident_reads_stmts(&stmts[j..=j], &dst) > 0 {
-                    last_read_excl = j + 1;
                 }
             }
-            let window = &stmts[i + 1..last_read_excl];
-            if count_ident_reads_stmts(window, &dst) != total_reads
-                || stmts_have_nested_closure(window)
-            {
-                i += 1;
-                continue;
-            }
-            let mut src_written = HashSet::new();
-            collect_written_idents_stmts(window, &mut src_written);
-            if src_written.contains(&src) {
-                i += 1;
-                continue;
-            }
-            subst_ident_stmts(&mut stmts[i + 1..last_read_excl], &dst, &Expr::Ident(src));
-            stmts.remove(i);
         }
+        if cand_id.is_empty() {
+            return;
+        }
+
+        // Pass 1 (linear scan `0..n`): compute closure prefix sums, per-candidate trailing read
+        // counts + `last_read_excl`, and sorted per-source write positions in this block.
+        let mut has_closure_prefix = Vec::with_capacity(n + 1);
+        has_closure_prefix.push(0usize);
+        let mut reads_after = vec![0usize; def_idx.len()];
+        let mut last_read_excl: Vec<usize> = def_idx.iter().map(|&i| i + 1).collect();
+        let mut write_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        for (j, stmt) in stmts.iter().enumerate() {
+            let has_cl = stmts_have_nested_closure(std::slice::from_ref(stmt));
+            has_closure_prefix.push(has_closure_prefix[j] + usize::from(has_cl));
+            visit_ident_reads_stmt(stmt, |name| {
+                if let Some(&id) = cand_id.get(name) {
+                    if j > def_idx[id] {
+                        reads_after[id] += 1;
+                        last_read_excl[id] = j + 1;
+                    }
+                }
+            });
+            visit_local_writes_stmts(std::slice::from_ref(stmt), |name, _kind, ctx| {
+                if ctx.scope.targets_outer() && block_srcs.contains(name) {
+                    let entry = write_positions.entry(name.to_owned()).or_default();
+                    if entry.last().copied() != Some(j) {
+                        entry.push(j);
+                    }
+                }
+            });
+        }
+
+        // Pass 2 (linear forward scan + in-place compaction): apply active copy substitutions
+        // (resolving chains like `b = a; c = b;` so `c` checks `a`'s write window) and expire
+        // each copy at its `last_read_excl`.
+        let mut active_subst: HashMap<String, Expr> = HashMap::new();
+        let mut expire_at: Vec<Vec<String>> = vec![Vec::new(); n + 1];
+        let mut write_idx = 0usize;
+        for read_idx in 0..n {
+            for expired in std::mem::take(&mut expire_at[read_idx]) {
+                active_subst.remove(&expired);
+            }
+            apply_active_subst_stmt(&mut stmts[read_idx], &active_subst);
+            let mut drop_stmt = false;
+            if read_idx + 1 < n {
+                if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) =
+                    &stmts[read_idx]
+                {
+                    if let Expr::Ident(src) = rhs.as_ref() {
+                        if let Some(&id) = cand_id.get(dst.as_str()) {
+                            if def_idx[id] == read_idx && dst != src {
+                                let total_reads = total_reads_vec[id];
+                                if total_reads == 0 {
+                                    drop_stmt = true;
+                                    changed = true;
+                                } else {
+                                    let end = last_read_excl[id];
+                                    let no_closure =
+                                        has_closure_prefix[end] == has_closure_prefix[read_idx + 1];
+                                    let src_written =
+                                        write_positions.get(src.as_str()).is_some_and(|pos| {
+                                            let k = pos.partition_point(|&p| p <= read_idx);
+                                            k < pos.len() && pos[k] < end
+                                        });
+                                    if reads_after[id] == total_reads && no_closure && !src_written
+                                    {
+                                        active_subst.insert(dst.clone(), Expr::Ident(src.clone()));
+                                        expire_at[end].push(dst.clone());
+                                        drop_stmt = true;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !drop_stmt {
+                if write_idx != read_idx {
+                    stmts.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        stmts.truncate(write_idx);
     });
+    changed
 }
 
 // =============================================================================================
@@ -1443,7 +1805,7 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
 /// `off === 0 && buf.length === N ? buf : buf.subarray(off, off + N)` after inline pricing
 /// (`PostOptMode::SizeFirst` and `SpeedFirst`), avoiding per-access TypedArray view allocations
 /// on full-buffer window slots without inflating inline probe costs.
-pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
+pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) -> bool {
     fn is_pure_member_chain(mut expr: &Expr) -> bool {
         for _ in 0..8 {
             match expr {
@@ -1465,7 +1827,9 @@ pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
             )
     }
 
-    struct Rewriter;
+    struct Rewriter {
+        changed: bool,
+    }
     impl VisitMut for Rewriter {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
@@ -1522,6 +1886,7 @@ pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
                                                 )
                                             };
                                             *then_e.as_mut() = jsast::cond(guard, buf_c, orig_sub);
+                                            self.changed = true;
                                             self.visit_expr_mut(cond);
                                             self.visit_expr_mut(else_e);
                                             return;
@@ -1536,7 +1901,9 @@ pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
             jsast::walk_expr_mut(self, expr);
         }
     }
-    Rewriter.visit_stmts_mut(body);
+    let mut rw = Rewriter { changed: false };
+    rw.visit_stmts_mut(body);
+    rw.changed
 }
 
 fn is_unwindow_member(expr: &Expr, ident: &str, prop: &str) -> bool {
@@ -1650,21 +2017,22 @@ fn rewrite_unwindow_seq_fast(seq_expr: &mut Expr, expected_t: &str) {
 /// Inline zero-allocation `$w !== void 0` fast path for non-hoisted `($t = __rt.unwindow(p),
 /// $t.$b)[$t.$o + idx]` element accesses and split pair assignments (`d1 = ($t = __rt.unwindow(p),
 /// $t.$b); d2 = $t.$o + idx;`).
-pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
+pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) -> bool {
     let has_unwindow = any_local_expr_in_stmts(
         body,
         |e| matches!(e, Expr::Call(c, _) if rt_shim_member(c) == Some(ShimHelper::Unwindow)),
     );
     if !has_unwindow || any_local_expr_in_stmts(body, |e| matches!(e, Expr::Raw(_))) {
-        return;
+        return false;
     }
     let reads = tally_ident_reads_stmts(body);
 
     struct Rewriter<'a> {
         reads: &'a HashMap<String, usize>,
+        changed: bool,
     }
     impl Rewriter<'_> {
-        fn rewrite_pair_assigns(&self, first: &mut Expr, second: &Expr) {
+        fn rewrite_pair_assigns(&mut self, first: &mut Expr, second: &Expr) {
             let (
                 Expr::Assign(AssignTarget::Ident(d1), rhs1),
                 Expr::Assign(AssignTarget::Ident(d2), rhs2),
@@ -1681,6 +2049,7 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                 && key_starts_with_unwindow_off(rhs2, &t)
             {
                 rewrite_unwindow_seq_fast(rhs1, &t);
+                self.changed = true;
             }
         }
         fn rewrite_stmt_slice(&mut self, stmts: &mut [Stmt]) {
@@ -1734,6 +2103,7 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                         && key_starts_with_unwindow_off(key, &t)
                     {
                         rewrite_unwindow_seq_fast(base, &t);
+                        self.changed = true;
                     }
                 }
             }
@@ -1757,6 +2127,7 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                         && key_starts_with_unwindow_off(key, &t)
                     {
                         rewrite_unwindow_seq_fast(base, &t);
+                        self.changed = true;
                     }
                 }
             }
@@ -1764,8 +2135,12 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
         }
     }
 
-    let mut rw = Rewriter { reads: &reads };
+    let mut rw = Rewriter {
+        reads: &reads,
+        changed: false,
+    };
     rw.rewrite_stmt_slice(body);
+    rw.changed
 }
 
 // =============================================================================================
@@ -2340,6 +2715,195 @@ mod tests {
             js3.matches("__rt.unwindow(").count(),
             4,
             "property write, unknown call, and arg overwrite must each invalidate unwindow CSE:\n{js3}"
+        );
+    }
+
+    #[test]
+    fn linear_prop_local_lits_handles_chains_seq_and_soundness_barriers() {
+        // 1. Transitive literal chain + Seq extraction + self-read inside Seq stays intact.
+        let mut body = vec![
+            jsast::lets(vec![
+                ("a".into(), None),
+                ("b".into(), None),
+                ("c".into(), None),
+                ("s1".into(), None),
+                ("s2".into(), None),
+                ("seq_used".into(), None),
+                ("shadowed".into(), None),
+                ("captured".into(), None),
+            ]),
+            jsast::assign_stmt(AssignTarget::ident("a"), Expr::Num(7.0)),
+            jsast::assign_stmt(AssignTarget::ident("b"), jsast::id("a")),
+            jsast::assign_stmt(
+                AssignTarget::ident("c"),
+                jsast::unary(UnOp::Neg, jsast::id("b")),
+            ),
+            // Seq with two independent literals + one self-read in same Seq (must keep `seq_used`).
+            Stmt::ExprStmt(jsast::seq(vec![
+                jsast::assign(AssignTarget::ident("s1"), Expr::Num(10.0)),
+                jsast::assign(AssignTarget::ident("seq_used"), Expr::Num(20.0)),
+                jsast::call(jsast::id("sink"), vec![jsast::id("seq_used")]),
+                jsast::assign(AssignTarget::ident("s2"), Expr::Num(30.0)),
+            ])),
+            // Catch-shadowed local and closure-captured local must NOT propagate.
+            jsast::assign_stmt(AssignTarget::ident("shadowed"), Expr::Num(42.0)),
+            Stmt::TryCatch {
+                body: vec![jsast::expr_stmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![jsast::id("shadowed")],
+                ))],
+                binding: "shadowed".to_owned(),
+                handler: vec![jsast::expr_stmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![jsast::id("shadowed")],
+                ))],
+            },
+            jsast::assign_stmt(AssignTarget::ident("captured"), Expr::Num(99.0)),
+            jsast::expr_stmt(jsast::call(
+                jsast::id("sink"),
+                vec![Expr::Arrow(
+                    vec![],
+                    ArrowBody::Expr(Box::new(jsast::id("captured"))),
+                )],
+            )),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("c"),
+                jsast::id("s1"),
+                jsast::id("s2"),
+                jsast::id("seq_used"),
+            ]))),
+        ];
+        let uninit: HashSet<String> = [
+            "a", "b", "c", "s1", "s2", "seq_used", "shadowed", "captured",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let changed = fold_constants_and_switches(&mut body, &uninit, &uninit);
+        assert!(changed);
+        let js = jsast::stmt_to_string(&jsast::function("lit_linear", vec![], body));
+        assert!(
+            js.contains("return [-7, 10, 30, seq_used];"),
+            "transitive literal chain & independent Seq literals must fold:\n{js}"
+        );
+        assert!(
+            !js.contains("a =")
+                && !js.contains("b =")
+                && !js.contains("c =")
+                && !js.contains("s1 =")
+                && !js.contains("s2 ="),
+            "propagated literal assigns must be removed:\n{js}"
+        );
+        assert!(
+            js.contains("shadowed = 42;") && js.contains("captured = 99;"),
+            "catch-shadowed and closure-captured locals must NOT be propagated:\n{js}"
+        );
+    }
+
+    #[test]
+    fn linear_cleanup_dead_local_assigns_preserves_chains_overwrites_closures_and_try_catch() {
+        let mut body = vec![
+            jsast::lets(vec![
+                ("a".into(), None),
+                ("b".into(), None),
+                ("c".into(), None),
+                ("d".into(), None),
+                ("e".into(), None),
+                ("f".into(), None),
+                ("g".into(), None),
+                ("h".into(), None),
+                ("k".into(), None),
+                ("dead".into(), None),
+            ]),
+            jsast::loop_forever(
+                "L0",
+                vec![
+                    // 0. Dead pure assign dropped in Round 1.
+                    jsast::assign_stmt(AssignTarget::ident("dead"), Expr::Num(123.0)),
+                    // 1. Clean transitive chain `b = a; c = b; sink(c);` -> `sink(a);`.
+                    jsast::assign_stmt(AssignTarget::ident("b"), jsast::id("a")),
+                    jsast::assign_stmt(AssignTarget::ident("c"), jsast::id("b")),
+                    jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("c")])),
+                    // 2. Chained copy where original source `a` is overwritten BEFORE final read:
+                    //    `d = a; e = d; a = 99; sink(e);` -> `d` propagates into `e = a`,
+                    //    then `e = a` MUST stay because `a = 99` occurs before `sink(e)`!
+                    jsast::assign_stmt(AssignTarget::ident("d"), jsast::id("a")),
+                    jsast::assign_stmt(AssignTarget::ident("e"), jsast::id("d")),
+                    jsast::assign_stmt(AssignTarget::ident("a"), Expr::Num(99.0)),
+                    jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("e")])),
+                    // 3. Copy across a nested arrow must NOT propagate (`f = a; mk(() => {}); sink(f);`).
+                    jsast::assign_stmt(AssignTarget::ident("f"), jsast::id("a")),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id("mk"),
+                        vec![Expr::Arrow(
+                            vec![],
+                            ArrowBody::Expr(Box::new(Expr::Num(1.0))),
+                        )],
+                    )),
+                    jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("f")])),
+                    // 4. Copy whose source is shadowed by `catch (a)` in the window must NOT propagate.
+                    jsast::assign_stmt(AssignTarget::ident("g"), jsast::id("a")),
+                    Stmt::TryCatch {
+                        body: vec![jsast::expr_stmt(jsast::call(
+                            jsast::id("may_throw"),
+                            vec![],
+                        ))],
+                        binding: "a".to_owned(),
+                        handler: vec![jsast::expr_stmt(jsast::call(
+                            jsast::id("sink"),
+                            vec![jsast::id("g")],
+                        ))],
+                    },
+                    // 5. Copy whose source is overwritten inside a nested loop in the window must NOT propagate.
+                    jsast::assign_stmt(AssignTarget::ident("h"), jsast::id("a")),
+                    jsast::while_(
+                        jsast::id("cond"),
+                        vec![
+                            jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("h")])),
+                            jsast::assign_stmt(AssignTarget::ident("a"), Expr::Num(0.0)),
+                        ],
+                    ),
+                    // 6. Copy whose source is overwritten AFTER `last_read_excl` DOES propagate.
+                    jsast::assign_stmt(AssignTarget::ident("k"), jsast::id("a")),
+                    jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("k")])),
+                    jsast::assign_stmt(AssignTarget::ident("a"), Expr::Num(5.0)),
+                    jsast::break_("L0"),
+                ],
+            ),
+        ];
+        let locals: HashSet<String> = ["a", "b", "c", "d", "e", "f", "g", "h", "k", "dead", "cond"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let changed = cleanup_dead_local_assigns(&mut body, &locals);
+        assert!(changed);
+        let js = jsast::stmt_to_string(&jsast::function("copy_linear", vec!["cond".into()], body));
+        assert!(
+            !js.contains("dead ="),
+            "dead pure assign must be removed:\n{js}"
+        );
+        assert!(
+            !js.contains("b =")
+                && !js.contains("c =")
+                && !js.contains("d =")
+                && !js.contains("k ="),
+            "valid single-write copies (including expired k) must propagate:\n{js}"
+        );
+        assert!(
+            js.contains("e = a;") && js.contains("sink(e);"),
+            "chained copy before overwrite of root source `a` must keep `e = a;`:\n{js}"
+        );
+        assert!(
+            js.contains("f = a;") && js.contains("sink(f);"),
+            "copy across nested arrow must not propagate:\n{js}"
+        );
+        assert!(
+            js.contains("g = a;") && js.contains("sink(g);"),
+            "copy across catch-shadowed source must not propagate:\n{js}"
+        );
+        assert!(
+            js.contains("h = a;") && js.contains("sink(h);"),
+            "copy whose source is written in inner loop must not propagate:\n{js}"
         );
     }
 }

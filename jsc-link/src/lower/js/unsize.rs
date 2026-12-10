@@ -233,25 +233,51 @@ impl JsCx<'_> {
         Ok(Some(self.rebuild(&wrappers, scalar)))
     }
 
-    /// Lowers `transmute` whose destination is a 64-bit integer `(lo, hi)` pair.
-    pub(super) fn transmute_to_i64_pair(
+    /// Whether `ty` is proven to contain only normalized `u8` (`0..=255`) elements of length `len`,
+    /// allowing byte-pack lowering to omit redundant `& 255` masks.
+    pub(super) fn is_known_u8_byte_array(&self, ty: TypeId, len: u64) -> bool {
+        self.flat_byte_shape(ty) == Some((false, len))
+            && !self.byte_views.raw_byte_derefs()
+            && !self.table.crosses_transparent_union(ty)
+            && match value::kind(self.table, self.table.peeled(ty)) {
+                Some(TypeKind::Array { element, .. }) => {
+                    !self.table.crosses_transparent_union(*element)
+                }
+                _ => self.pod_flat_layout(ty).is_some(),
+            }
+    }
+
+    fn transmute_to_i64_pair_endian(
         &mut self,
         stmts: &mut Vec<Stmt>,
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
+        big_endian: bool,
     ) -> Res<(Expr, Expr)> {
+        if big_endian {
+            if let Some(pair) =
+                self.try_fold_byte_splat_to_i64_pair(stmts, from_ty, to_ty, operand)?
+            {
+                return Ok(pair);
+            }
+        }
         let table = self.table;
-        if from_ty == to_ty
-            || table.peeled(from_ty) == table.peeled(to_ty)
-            || self.is_i64_ty(from_ty)
+        if !big_endian
+            && (from_ty == to_ty
+                || table.peeled(from_ty) == table.peeled(to_ty)
+                || self.is_i64_ty(from_ty))
         {
             return self.pair_of(operand);
         }
-        if self.is_null_niche_i64_value(operand) && super::i64_pair::is_i64(table, to_ty) {
+        if !big_endian
+            && self.is_null_niche_i64_value(operand)
+            && super::i64_pair::is_i64(table, to_ty)
+        {
             return self.null_niche_pair_of(operand);
         }
-        if super::i64_pair::null_niche_i64_info(table, from_ty).is_some()
+        if !big_endian
+            && super::i64_pair::null_niche_i64_info(table, from_ty).is_some()
             && super::i64_pair::is_i64(table, to_ty)
         {
             let src = self.expr_of(operand)?;
@@ -260,6 +286,7 @@ impl JsCx<'_> {
             ));
         }
         if self.flat_byte_shape(from_ty) == Some((false, 8)) {
+            let known_u8 = self.is_known_u8_byte_array(from_ty, 8);
             if self.pod_flat_layout(from_ty).is_none() && self.is_inline(operand) {
                 if let Some(op) = self.def_of(operand) {
                     if let OpKind::Aggregate { fields, .. } = &op.kind {
@@ -268,48 +295,236 @@ impl JsCx<'_> {
                             for &v in fields {
                                 bytes.push(self.expr_of(v)?);
                             }
+                            if big_endian && bytes.iter().any(|e| !super::i64_pair::is_trivial(e)) {
+                                for byte in &mut bytes {
+                                    if !super::i64_pair::is_trivial(byte) {
+                                        let taken = std::mem::replace(byte, jsast::num(0.0));
+                                        *byte = super::i64_pair::materialize(self, stmts, taken);
+                                    }
+                                }
+                            }
                             let arr: [Expr; 8] = bytes
                                 .try_into()
                                 .expect("verified 8 elements for [u8; 8] transmute");
-                            return Ok(super::i64_pair::pack_8_bytes(arr));
+                            return Ok(super::i64_pair::pack_8_bytes_with(
+                                arr, known_u8, big_endian,
+                            ));
                         }
                     }
                 }
             }
             let arr = self.expr_of(operand)?;
-            return Ok(super::i64_pair::bytes_expr_to_i64_pair(self, stmts, arr));
+            return Ok(if big_endian {
+                super::i64_pair::bytes_expr_to_i64_pair_be(self, stmts, arr, known_u8)
+            } else {
+                super::i64_pair::bytes_expr_to_i64_pair_with(self, stmts, arr, known_u8, false)
+            });
         }
-        if let Some(info) = self.scalar_array_info(from_ty) {
-            if info.count == 2 && info.elem_bits == 32 {
-                if self.is_inline(operand) {
-                    if let Some(op) = self.def_of(operand) {
-                        if let OpKind::Aggregate { fields, .. } = &op.kind {
-                            if fields.len() == 2 {
-                                let f0 = self.expr_of(fields[0])?;
-                                let lo = self.scalar_elem_to_i32(info.elem_kind, f0);
-                                let f1 = self.expr_of(fields[1])?;
-                                let hi = self.scalar_elem_to_i32(info.elem_kind, f1);
-                                return Ok((lo, hi));
+        if !big_endian {
+            if let Some(info) = self.scalar_array_info(from_ty) {
+                if info.count == 2 && info.elem_bits == 32 {
+                    if self.is_inline(operand) {
+                        if let Some(op) = self.def_of(operand) {
+                            if let OpKind::Aggregate { fields, .. } = &op.kind {
+                                if fields.len() == 2 {
+                                    let f0 = self.expr_of(fields[0])?;
+                                    let lo = self.scalar_elem_to_i32(info.elem_kind, f0);
+                                    let f1 = self.expr_of(fields[1])?;
+                                    let hi = self.scalar_elem_to_i32(info.elem_kind, f1);
+                                    return Ok((lo, hi));
+                                }
                             }
                         }
                     }
+                    let arr_expr = self.expr_of(operand)?;
+                    let arr = super::i64_pair::materialize(self, stmts, arr_expr);
+                    let lo = self.scalar_elem_to_i32(
+                        info.elem_kind,
+                        jsast::index(arr.clone(), jsast::num(0)),
+                    );
+                    let hi =
+                        self.scalar_elem_to_i32(info.elem_kind, jsast::index(arr, jsast::num(1)));
+                    return Ok((lo, hi));
                 }
-                let arr_expr = self.expr_of(operand)?;
-                let arr = super::i64_pair::materialize(self, stmts, arr_expr);
-                let lo = self
-                    .scalar_elem_to_i32(info.elem_kind, jsast::index(arr.clone(), jsast::num(0)));
-                let hi = self.scalar_elem_to_i32(info.elem_kind, jsast::index(arr, jsast::num(1)));
-                return Ok((lo, hi));
             }
-        }
-        if value::float_bits(table, table.peeled(from_ty)) == Some(64) {
-            let val = self.expr_of(operand)?;
-            return Ok(super::i64_pair::f64_to_bits_pair(self, stmts, val));
+            if value::float_bits(table, table.peeled(from_ty)) == Some(64) {
+                let val = self.expr_of(operand)?;
+                return Ok(super::i64_pair::f64_to_bits_pair(self, stmts, val));
+            }
         }
         let op_expr = self.expr_of(operand)?;
         let expr = self.transmute(from_ty, to_ty, op_expr)?;
         let expr = super::i64_pair::materialize(self, stmts, expr);
-        Ok(super::i64_pair::unpack_bigint_exprs(expr))
+        let pair = super::i64_pair::unpack_bigint_exprs(expr);
+        Ok(if big_endian {
+            super::i64_pair::bit_permute_pair(self, stmts, "bswap", pair)
+        } else {
+            pair
+        })
+    }
+
+    /// Lowers `transmute` whose destination is a 64-bit integer `(lo, hi)` pair.
+    pub(super) fn transmute_to_i64_pair(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<(Expr, Expr)> {
+        self.transmute_to_i64_pair_endian(stmts, from_ty, to_ty, operand, false)
+    }
+
+    /// Lowers fused `bswap(transmute([u8; 8] -> u64|i64))` directly as a big-endian byte pack.
+    pub(super) fn transmute_to_i64_pair_be(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<(Expr, Expr)> {
+        self.transmute_to_i64_pair_endian(stmts, from_ty, to_ty, operand, true)
+    }
+
+    /// Lowers fused `transmute(bswap(u64|i64) -> [u8; 8])` directly as a big-endian byte unpack.
+    pub(super) fn transmute_from_i64_pair_be(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        to_ty: TypeId,
+        operand: ValueId,
+    ) -> Res<Expr> {
+        let pair = self.pair_of(operand)?;
+        let bytes = super::i64_pair::i64_pair_to_bytes_expr_be(self, stmts, pair);
+        if let Some(layout) = self.pod_flat_layout(to_ty) {
+            return Ok(jsast::new(jsast::id(layout.elem.ta_ctor()), vec![bytes]));
+        }
+        Ok(bytes)
+    }
+
+    /// Lowers fused `bswap(transmute([u8; 4] -> u32|i32))` directly as a big-endian 32-bit pack.
+    pub(super) fn lower_fused_be_bytes_32(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        from_ty: TypeId,
+        src_bytes: ValueId,
+        signed: bool,
+        int32_only: bool,
+        smi_i31: bool,
+    ) -> Res<Expr> {
+        let known_u8 = self.is_known_u8_byte_array(from_ty, 4);
+        let bytes: [Expr; 4] = 'extract: {
+            if self.pod_flat_layout(from_ty).is_none() && self.is_inline(src_bytes) {
+                if let Some(op) = self.def_of(src_bytes) {
+                    if let OpKind::Aggregate { fields, .. } = &op.kind {
+                        if fields.len() == 4 {
+                            let mut out = Vec::with_capacity(4);
+                            for &v in fields {
+                                out.push(self.expr_of(v)?);
+                            }
+                            break 'extract out
+                                .try_into()
+                                .expect("verified 4 elements for [u8; 4] transmute");
+                        }
+                    }
+                }
+            }
+            let can_peel = |elems: &[jsast::ArgOrElem]| -> bool {
+                elems.len() == 4
+                    && elems.iter().all(|e| {
+                        e.as_value()
+                            .is_some_and(super::ast_util::is_side_effect_free_expr)
+                    })
+            };
+            match self.expr_of(src_bytes)? {
+                Expr::Array(elems) if can_peel(&elems) => elems
+                    .into_iter()
+                    .map(|e| e.into_value().expect("verified non-spread"))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("verified 4 elements"),
+                Expr::Seq(mut items)
+                    if items.last().is_some_and(
+                        |tail| matches!(tail, Expr::Array(elems) if can_peel(elems)),
+                    ) =>
+                {
+                    let Some(Expr::Array(elems)) = items.pop() else {
+                        unreachable!()
+                    };
+                    for pre in items {
+                        stmts.push(jsast::expr_stmt(pre));
+                    }
+                    elems
+                        .into_iter()
+                        .map(|e| e.into_value().expect("verified non-spread"))
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .expect("verified 4 elements")
+                }
+                other => {
+                    let arr = super::i64_pair::materialize(self, stmts, other);
+                    let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
+                    [idx(0), idx(1), idx(2), idx(3)]
+                }
+            }
+        };
+        let mask_u8 = |e: Expr| -> Expr {
+            if let Some(c) = super::i64_pair::const_i32(&e) {
+                jsast::num(f64::from(c & 255))
+            } else if known_u8 {
+                e
+            } else {
+                jsast::binary(BinOp::BitAnd, e, jsast::num(255.0))
+            }
+        };
+        let [b0, b1, b2, b3] = bytes;
+        let hi2 = jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(BinOp::Shl, b0, jsast::num(24.0)),
+            jsast::binary(BinOp::Shl, mask_u8(b1), jsast::num(16.0)),
+        );
+        let lo2 = jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(BinOp::Shl, mask_u8(b2), jsast::num(8.0)),
+            mask_u8(b3),
+        );
+        let packed = jsast::binary(BinOp::BitOr, hi2, lo2);
+        Ok(if signed || int32_only || smi_i31 {
+            packed
+        } else {
+            value::mask(IntRepr::Number, false, 32, packed)
+        })
+    }
+
+    /// Lowers fused `transmute(bswap(u32|i32) -> [u8; 4])` directly as a big-endian byte unpack.
+    pub(super) fn lower_fused_to_be_bytes_32(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        to_ty: TypeId,
+        src_val: ValueId,
+    ) -> Res<Expr> {
+        let raw = value::strip_32bit_wrap(self.expr_of(src_val)?);
+        let x = super::i64_pair::materialize(self, stmts, raw);
+        let byte = |shift: f64, mask: bool| {
+            let shifted = if shift == 0.0 {
+                x.clone()
+            } else {
+                jsast::binary(BinOp::UShr, x.clone(), jsast::num(shift))
+            };
+            if mask {
+                jsast::binary(BinOp::BitAnd, shifted, jsast::num(255.0))
+            } else {
+                shifted
+            }
+        };
+        let bytes = jsast::array(vec![
+            byte(24.0, false),
+            byte(16.0, true),
+            byte(8.0, true),
+            byte(0.0, true),
+        ]);
+        if let Some(layout) = self.pod_flat_layout(to_ty) {
+            return Ok(jsast::new(jsast::id(layout.elem.ta_ctor()), vec![bytes]));
+        }
+        Ok(bytes)
     }
 
     /// Lowers `transmute` whose source is a 64-bit integer `(lo, hi)` pair and whose destination is
@@ -2474,7 +2689,7 @@ mod type_id_tests {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns,
             table: &interns.types,

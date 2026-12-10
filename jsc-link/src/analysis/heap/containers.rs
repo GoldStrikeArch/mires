@@ -177,7 +177,7 @@ pub fn is_string_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body().and_then(|b| b.semantic()) {
+    match item.jir.semantic() {
         Some(BodySemantic::Standard(
             rcgjs_object::jir::semantic::StandardOperation::StringDrop,
         )) => true,
@@ -448,7 +448,7 @@ pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<Typ
     if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
         return None;
     }
-    let BodySemantic::DropGlue { ty, .. } = item.jir.body()?.semantic()? else {
+    let BodySemantic::DropGlue { ty, .. } = item.jir.semantic()? else {
         return None;
     };
     let table = &item.jir.interns()?.types;
@@ -749,7 +749,7 @@ pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body().and_then(|b| b.semantic()) {
+    match item.jir.semantic() {
         Some(BodySemantic::DropGlue { ty, .. }) => item
             .jir
             .interns()
@@ -767,7 +767,7 @@ pub fn is_noop_global_vec_drop_glue(
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body().and_then(|b| b.semantic()) {
+    match item.jir.semantic() {
         Some(BodySemantic::DropGlue { ty, .. }) => item.jir.interns().is_some_and(|interns| {
             is_direct_global_vec_ty(&interns.types, ty)
                 && !ty_effectively_needs_drop(&interns.types, ty, native_string, native_vec_no_raw)
@@ -780,10 +780,7 @@ pub(super) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };
-    if !matches!(
-        item.jir.body().and_then(|b| b.semantic()),
-        Some(BodySemantic::DropGlue { .. })
-    ) {
+    if !matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. })) {
         return false;
     }
     item.debug_path.contains("raw_vec::RawVec") || item.name.as_str().contains("raw_vec$RawVec")

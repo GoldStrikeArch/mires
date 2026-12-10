@@ -139,7 +139,7 @@ impl PodFlatPlan {
     /// Locates the canonical `u8` or `i8` [`TypeId`] in `table` matching `elem`.
     pub fn find_byte_type_id(table: &TypeTable, elem: PodFlatElem) -> Option<TypeId> {
         let want_signed = elem.signed();
-        table.descriptors().iter().find_map(|d| {
+        table.iter().find_map(|d| {
             (d.js.peeled == d.id
                 && d.js.transparent.is_none()
                 && !d.js.crosses_transparent_union
@@ -369,7 +369,7 @@ fn merge_universes<'a>(universes: &[&'a Interns]) -> MergedUniverse<'a> {
     let mut disqualified = BTreeSet::new();
 
     for &interns in universes {
-        for desc in interns.types.descriptors() {
+        for desc in interns.types.iter() {
             if is_unsafe_cell_descriptor(desc, interns) {
                 unsafe_cells.insert(desc.id);
             }
@@ -774,7 +774,6 @@ fn check_universe_consistency(
         }
         let local_cells: BTreeSet<TypeId> = interns
             .types
-            .descriptors()
             .iter()
             .filter(|d| is_unsafe_cell_descriptor(d, interns))
             .map(|d| d.id)

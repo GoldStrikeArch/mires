@@ -114,7 +114,7 @@ pub(super) fn discover_candidates_with_pod_flat<F: std::borrow::Borrow<Func>, V>
         let key = InternsKey::of(interns);
         let vec_map = universe_vecs.entry(key).or_insert_with(|| {
             let mut map = HashMap::new();
-            for desc in types.descriptors() {
+            for desc in types.iter() {
                 if is_direct_global_vec_ty(types, desc.id) {
                     if let Some(raw_elem) = global_vec_elem_ty(types, desc.id) {
                         map.insert(desc.id, types.peeled(raw_elem));
@@ -273,8 +273,8 @@ fn compute_candidate_mentioning_types(
     interns: &Interns,
     candidates: &BTreeMap<TypeId, CandidateShape>,
 ) -> HashSet<TypeId> {
-    let descs = interns.types.descriptors();
-    let mut reverse_edges: HashMap<TypeId, Vec<TypeId>> = HashMap::with_capacity(descs.len());
+    let mut reverse_edges: HashMap<TypeId, Vec<TypeId>> =
+        HashMap::with_capacity(interns.types.len());
     let mut queue: Vec<TypeId> = Vec::with_capacity(candidates.len() * 4);
     let mut touching: HashSet<TypeId> = HashSet::with_capacity(candidates.len() * 4);
 
@@ -283,7 +283,7 @@ fn compute_candidate_mentioning_types(
             queue.push(cand);
         }
     }
-    for desc in descs {
+    for desc in interns.types.iter() {
         let id = desc.id;
         if candidates.contains_key(&desc.js.peeled) && touching.insert(id) {
             queue.push(id);
@@ -506,7 +506,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
             });
         if let Some(BodySemantic::Standard(
             StandardOperation::SliceSort | StandardOperation::SliceSortCmp,
-        )) = item.jir.body().and_then(Body::semantic)
+        )) = item.jir.semantic()
         {
             slice_sort_fns.push((name, func, &interns.types));
         } else {

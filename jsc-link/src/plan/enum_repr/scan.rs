@@ -253,7 +253,7 @@ impl<'a> EnumBoundaryScanner<'a> {
             if !seen_interns.insert(InternsKey::of(interns)) {
                 continue;
             }
-            for desc in interns.types.descriptors() {
+            for desc in interns.types.iter() {
                 if desc.boundary() != PinnedBoundary::Host {
                     continue;
                 }
@@ -323,7 +323,7 @@ impl<'a> EnumBoundaryScanner<'a> {
         // keys (`start`/`end`/`inner`/`value`) are matched by name in lowering, and mark
         // `UnsafeCell` descriptors mutated for deep-immutability analysis.
         if self.seen_interns.insert(InternsKey::of(interns)) {
-            for desc in local.descriptors() {
+            for desc in local.iter() {
                 let dflags = descriptor_escape_flags(desc, interns);
                 if dflags.contains(TypeEscapeFlags::REPR_C) {
                     self.audit.mark_direct(

@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use jsc_runtime::rt_helper::{RtSymbol, ShimHelper, SysrootOp};
-use mires_jsast::jsast::{ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase};
+use mires_jsast::jsast::{
+    walk_assign_target, walk_expr, ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase, Visit,
+};
 use rcgjs_object::item::JsName;
 
 use super::ast_util::TypedArrayKind;
@@ -102,7 +104,8 @@ pub struct VerifyConfig<'a> {
 
 /// Verifies a lowered top-level declaration (`Stmt::FunctionDecl`, `Stmt::Const`, etc.).
 pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVerifyError>> {
-    let mut verifier = AstVerifier::new(cfg);
+    let presence = scan_decl_scratch_presence(decl, cfg);
+    let mut verifier = AstVerifier::new(cfg, presence);
     let mut state = FlowScratch::default();
     verifier.check_stmt(decl, &mut state);
     if verifier.errors.is_empty() {
@@ -110,6 +113,75 @@ pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVer
     } else {
         Err(verifier.errors)
     }
+}
+
+struct ScratchPresence {
+    mentioned_cfg_spills: BTreeSet<String>,
+    has_spill_ref: bool,
+    has_i64_scratch: bool,
+    has_sentinel_ident: bool,
+}
+
+fn scan_decl_scratch_presence(decl: &Stmt, cfg: &VerifyConfig<'_>) -> ScratchPresence {
+    struct Scanner<'a> {
+        cfg_spills: BTreeSet<&'a str>,
+        spills_exact: bool,
+        sentinel_err: Option<&'a str>,
+        out: ScratchPresence,
+    }
+    impl Scanner<'_> {
+        #[inline]
+        fn check_ident(&mut self, name: &str) {
+            if name.starts_with('$') {
+                if I64Scratch::from_name(name).is_some() {
+                    self.out.has_i64_scratch = true;
+                }
+                if !self.spills_exact && is_default_spill_name(name) {
+                    self.out.has_spill_ref = true;
+                }
+            }
+            if !self.cfg_spills.is_empty() && self.cfg_spills.contains(name) {
+                self.out.has_spill_ref = true;
+                if !self.out.mentioned_cfg_spills.contains(name) {
+                    self.out.mentioned_cfg_spills.insert(name.to_owned());
+                }
+            }
+            if self.sentinel_err == Some(name) {
+                self.out.has_sentinel_ident = true;
+            }
+        }
+    }
+    impl Visit for Scanner<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Ident(name) = expr {
+                self.check_ident(name);
+            } else {
+                walk_expr(self, expr);
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.check_ident(name);
+            } else {
+                walk_assign_target(self, target);
+            }
+        }
+    }
+
+    let cfg_spills: BTreeSet<&str> = cfg.spills.iter().map(JsName::as_str).collect();
+    let mut scanner = Scanner {
+        cfg_spills,
+        spills_exact: cfg.spills_exact,
+        sentinel_err: cfg.sentinel_err,
+        out: ScratchPresence {
+            mentioned_cfg_spills: BTreeSet::new(),
+            has_spill_ref: false,
+            has_i64_scratch: false,
+            has_sentinel_ident: false,
+        },
+    };
+    scanner.visit_stmt(decl);
+    scanner.out
 }
 
 /// Formats a non-empty list of AST verification errors into a concise diagnostic summary.
@@ -405,20 +477,15 @@ fn clobber_spill_map_for_call(
     all_spill_names: &BTreeSet<String>,
     producer: Option<u32>,
 ) {
-    let tracked: Vec<String> = map
-        .keys()
-        .chain(all_spill_names.iter())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    for name in tracked {
-        let cur = map.get(&name).copied().unwrap_or(SpillState::Unavailable);
-        let next = match cur {
+    if map.is_empty() && (producer.is_none() || all_spill_names.is_empty()) {
+        return;
+    }
+    map.retain(|_, st| {
+        *st = match *st {
             SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
                 SpillState::ClobberedAfterSelfWrite
             }
-            _ => match producer {
+            cur => match producer {
                 Some(id) => SpillState::FromCall(id),
                 None => match cur {
                     SpillState::Unavailable => SpillState::Unavailable,
@@ -426,10 +493,13 @@ fn clobber_spill_map_for_call(
                 },
             },
         };
-        if next == SpillState::Unavailable {
-            map.remove(&name);
-        } else {
-            map.insert(name, next);
+        *st != SpillState::Unavailable
+    });
+    if let Some(id) = producer {
+        for name in all_spill_names {
+            if !map.contains_key(name) {
+                map.insert(name.clone(), SpillState::FromCall(id));
+            }
         }
     }
 }
@@ -529,12 +599,20 @@ impl LiveScratch {
         all_spill_names: &BTreeSet<String>,
         producer: Option<u32>,
     ) {
+        if self.spills.is_empty()
+            && self.sentinel_proof.is_empty()
+            && (producer.is_none() || all_spill_names.is_empty())
+        {
+            return;
+        }
         clobber_spill_map_for_call(&mut self.spills, all_spill_names, producer);
         // Any intervening call clobbers spills stored under `OnlyOnCallSpills` too (never
         // upgrading them to the new call's producer id, since the local still holds the OLD result!).
         for proof in self.sentinel_proof.values_mut() {
             if let SentinelSpillState::OnlyOnCallSpills(map) = proof {
-                clobber_spill_map_for_call(map, all_spill_names, None);
+                if !map.is_empty() {
+                    clobber_spill_map_for_call(map, all_spill_names, None);
+                }
             }
         }
     }
@@ -580,6 +658,8 @@ struct AstVerifier<'a> {
     spill_names: BTreeSet<String>,
     spills_exact: bool,
     sentinel_err: Option<&'a str>,
+    track_spills: bool,
+    track_i64: bool,
     scopes: Vec<BTreeMap<String, BindingKind>>,
     controls: Vec<ControlFrame>,
     errors: Vec<AstVerifyError>,
@@ -588,22 +668,32 @@ struct AstVerifier<'a> {
 }
 
 impl<'a> AstVerifier<'a> {
-    fn new(cfg: &VerifyConfig<'a>) -> Self {
-        let mut spill_names = BTreeSet::new();
-        for spill in cfg.spills {
-            spill_names.insert(spill.as_str().to_owned());
-        }
+    fn new(cfg: &VerifyConfig<'a>, presence: ScratchPresence) -> Self {
+        let track_spills = presence.has_spill_ref;
+        let track_i64 = presence.has_i64_scratch;
+        let sentinel_err = if (track_spills || track_i64) && presence.has_sentinel_ident {
+            cfg.sentinel_err
+        } else {
+            None
+        };
         Self {
             known_globals: cfg.known_globals.clone(),
-            spill_names,
+            spill_names: presence.mentioned_cfg_spills,
             spills_exact: cfg.spills_exact,
-            sentinel_err: cfg.sentinel_err,
+            sentinel_err,
+            track_spills,
+            track_i64,
             scopes: Vec::new(),
             controls: Vec::new(),
             errors: Vec::new(),
             emit_errors: true,
             next_call_id: 1,
         }
+    }
+
+    #[inline]
+    fn track_scratch(&self) -> bool {
+        self.track_spills || self.track_i64
     }
 
     fn record_error(&mut self, err: AstVerifyError) {
@@ -732,30 +822,44 @@ impl<'a> AstVerifier<'a> {
                 if let Some(expr) = expr {
                     self.check_expr(expr, state);
                 }
-                if let FlowScratch::Reachable(live) = state {
-                    for (name, st) in &live.spills {
-                        if *st == SpillState::ClobberedAfterSelfWrite {
-                            self.record_error(AstVerifyError::CrossCallScratchGlobal {
-                                name: name.clone(),
-                                detail: "written before an intervening call that clobbered it prior to `return`".to_owned(),
-                            });
+                if self.track_spills {
+                    if let FlowScratch::Reachable(live) = state {
+                        for (name, st) in &live.spills {
+                            if *st == SpillState::ClobberedAfterSelfWrite {
+                                self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                                    name: name.clone(),
+                                    detail: "written before an intervening call that clobbered it prior to `return`".to_owned(),
+                                });
+                            }
                         }
                     }
                 }
-                *state = FlowScratch::Unreachable;
+                if self.track_scratch() {
+                    *state = FlowScratch::Unreachable;
+                }
             }
             Stmt::Throw(expr) => {
                 self.check_expr(expr, state);
-                *state = FlowScratch::Unreachable;
+                if self.track_scratch() {
+                    *state = FlowScratch::Unreachable;
+                }
             }
             Stmt::If(test, then_body, else_body) => {
                 self.check_expr(test, state);
-                let (mut then_state, mut else_state) = self.refine_branch_for_sentinel(test, state);
-                self.check_scoped_block(then_body, &mut then_state);
-                if let Some(eb) = else_body {
-                    self.check_scoped_block(eb, &mut else_state);
+                if !self.track_scratch() {
+                    self.check_scoped_block(then_body, state);
+                    if let Some(eb) = else_body {
+                        self.check_scoped_block(eb, state);
+                    }
+                } else {
+                    let (mut then_state, mut else_state) =
+                        self.refine_branch_for_sentinel(test, state);
+                    self.check_scoped_block(then_body, &mut then_state);
+                    if let Some(eb) = else_body {
+                        self.check_scoped_block(eb, &mut else_state);
+                    }
+                    *state = then_state.join(&else_state);
                 }
-                *state = then_state.join(&else_state);
             }
             Stmt::Switch(disc, cases) => {
                 self.check_switch(disc, cases, state);
@@ -771,26 +875,38 @@ impl<'a> AstVerifier<'a> {
             }
             Stmt::Break(label) => {
                 self.check_break(label.as_deref(), state);
-                *state = FlowScratch::Unreachable;
+                if self.track_scratch() {
+                    *state = FlowScratch::Unreachable;
+                }
             }
             Stmt::Continue(label) => {
                 self.check_continue(label.as_deref(), state);
-                *state = FlowScratch::Unreachable;
+                if self.track_scratch() {
+                    *state = FlowScratch::Unreachable;
+                }
             }
             Stmt::TryCatch {
                 body,
                 binding,
                 handler,
             } => {
-                let pre_catch = state.clobber_for_catch();
-                let mut try_state = state.clone();
-                self.check_scoped_block(body, &mut try_state);
-                let mut catch_state = pre_catch.join(&try_state.clobber_for_catch());
-                self.push_scope();
-                self.declare(binding, BindingKind::Catch, "catch clause");
-                self.check_block_stmts(handler, &mut catch_state);
-                self.pop_scope();
-                *state = try_state.join(&catch_state);
+                if !self.track_scratch() {
+                    self.check_scoped_block(body, state);
+                    self.push_scope();
+                    self.declare(binding, BindingKind::Catch, "catch clause");
+                    self.check_block_stmts(handler, state);
+                    self.pop_scope();
+                } else {
+                    let pre_catch = state.clobber_for_catch();
+                    let mut try_state = state.clone();
+                    self.check_scoped_block(body, &mut try_state);
+                    let mut catch_state = pre_catch.join(&try_state.clobber_for_catch());
+                    self.push_scope();
+                    self.declare(binding, BindingKind::Catch, "catch clause");
+                    self.check_block_stmts(handler, &mut catch_state);
+                    self.pop_scope();
+                    *state = try_state.join(&catch_state);
+                }
             }
             Stmt::FunctionDecl { name, params, body } => {
                 // Note: inside a block, `predeclare_block_functions` already declared `name`.
@@ -806,6 +922,24 @@ impl<'a> AstVerifier<'a> {
 
     fn check_switch(&mut self, disc: &Expr, cases: &[SwitchCase], state: &mut FlowScratch) {
         self.check_expr(disc, state);
+        if !self.track_scratch() {
+            self.controls.push(ControlFrame::switch());
+            self.push_scope();
+            for case in cases {
+                self.predeclare_block_functions(case.body());
+            }
+            for case in cases {
+                for test in case.tests() {
+                    self.check_expr(test, state);
+                }
+                for stmt in case.body() {
+                    self.check_stmt(stmt, state);
+                }
+            }
+            self.pop_scope();
+            self.controls.pop().expect("balanced control stack");
+            return;
+        }
         let entry = state.clone();
         self.controls.push(ControlFrame::switch());
         // All `case` clauses of a `switch` share one lexical scope in JS.
@@ -872,37 +1006,89 @@ impl<'a> AstVerifier<'a> {
         body: &[Stmt],
         state: &mut FlowScratch,
     ) {
-        let pre_loop = state.clone();
-        let saved_emit = self.emit_errors;
-        let saved_call_id = self.next_call_id;
-
-        // Dry-run fixpoint to compute converged loop-header entry state across backedges.
-        self.emit_errors = false;
-        let mut header_state = pre_loop.clone();
-        for _ in 0..4 {
-            // Reset call IDs on each iteration so identical call sites get stable ProducerIds.
-            self.next_call_id = saved_call_id;
-            let mut iter_state = header_state.clone();
+        // When the declaration references neither spill registers nor `i64` scratch globals,
+        // dataflow state cannot affect any check; verify in one O(AST) pass without fixpoint
+        // re-walks.
+        if !self.track_scratch() {
             if let Some(cond_expr) = cond {
-                self.check_expr(cond_expr, &mut iter_state);
+                self.check_expr(cond_expr, state);
             }
             self.controls
                 .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
-            self.check_scoped_block(body, &mut iter_state);
-            let frame = self.controls.pop().expect("balanced control stack");
-            let mut next_header = pre_loop.join(&iter_state);
-            if let ControlKind::Loop {
-                continue_states, ..
-            } = &frame.kind
-            {
-                for cs in continue_states {
-                    next_header = next_header.join(cs);
+            self.check_scoped_block(body, state);
+            self.controls.pop().expect("balanced control stack");
+            return;
+        }
+
+        let pre_loop = state.clone();
+        let saved_emit = self.emit_errors;
+        let saved_call_id = self.next_call_id;
+        let saved_errors_len = self.errors.len();
+        let saved_spill_names_len = self.spill_names.len();
+
+        // Tentative iteration 0 with `saved_emit`: if header state and known spill set are
+        // unchanged across the backedges, the fixpoint converged immediately and we avoid
+        // repeating the entire loop subtree (turning O(2^D) converged nested loops into O(AST)).
+        let mut body_state = pre_loop.clone();
+        let cond_exit = if let Some(cond_expr) = cond {
+            self.check_expr(cond_expr, &mut body_state);
+            Some(body_state.clone())
+        } else {
+            None
+        };
+        self.controls
+            .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
+        self.check_scoped_block(body, &mut body_state);
+        let frame = self.controls.pop().expect("balanced control stack");
+        let mut next_header = pre_loop.join(&body_state);
+        if let ControlKind::Loop {
+            continue_states, ..
+        } = &frame.kind
+        {
+            for cs in continue_states {
+                next_header = next_header.join(cs);
+            }
+        }
+        if next_header == pre_loop && self.spill_names.len() == saved_spill_names_len {
+            let mut exit_state = cond_exit.unwrap_or(FlowScratch::Unreachable);
+            for bs in &frame.break_states {
+                exit_state = exit_state.join(bs);
+            }
+            *state = exit_state;
+            return;
+        }
+
+        // Backedge changed header state (or discovered a new spill name); discard tentative
+        // errors from iteration 0, finish dry-run fixpoint, and run the final verifying pass.
+        self.errors.truncate(saved_errors_len);
+        self.emit_errors = false;
+        let mut header_state = next_header;
+        if header_state != pre_loop {
+            for _ in 1..4 {
+                // Reset call IDs on each iteration so identical call sites get stable ProducerIds.
+                self.next_call_id = saved_call_id;
+                let mut iter_state = header_state.clone();
+                if let Some(cond_expr) = cond {
+                    self.check_expr(cond_expr, &mut iter_state);
                 }
+                self.controls
+                    .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
+                self.check_scoped_block(body, &mut iter_state);
+                let frame = self.controls.pop().expect("balanced control stack");
+                let mut iter_next = pre_loop.join(&iter_state);
+                if let ControlKind::Loop {
+                    continue_states, ..
+                } = &frame.kind
+                {
+                    for cs in continue_states {
+                        iter_next = iter_next.join(cs);
+                    }
+                }
+                if iter_next == header_state {
+                    break;
+                }
+                header_state = iter_next;
             }
-            if next_header == header_state {
-                break;
-            }
-            header_state = next_header;
         }
 
         // Final verifying pass with converged header state.
@@ -928,6 +1114,7 @@ impl<'a> AstVerifier<'a> {
     }
 
     fn check_break(&mut self, label: Option<&str>, state: &FlowScratch) {
+        let track = self.track_scratch();
         match label {
             None => {
                 if let Some(frame) = self
@@ -936,7 +1123,9 @@ impl<'a> AstVerifier<'a> {
                     .rev()
                     .find(|f| f.accepts_unlabeled_break())
                 {
-                    frame.break_states.push(state.clone());
+                    if track {
+                        frame.break_states.push(state.clone());
+                    }
                 } else {
                     self.record_error(AstVerifyError::InvalidBreak { label: None });
                 }
@@ -948,7 +1137,9 @@ impl<'a> AstVerifier<'a> {
                     .rev()
                     .find(|f| f.label() == Some(target))
                 {
-                    frame.break_states.push(state.clone());
+                    if track {
+                        frame.break_states.push(state.clone());
+                    }
                 } else {
                     self.record_error(AstVerifyError::UnknownLabel {
                         kind: "break",
@@ -960,6 +1151,7 @@ impl<'a> AstVerifier<'a> {
     }
 
     fn check_continue(&mut self, label: Option<&str>, state: &FlowScratch) {
+        let track = self.track_scratch();
         match label {
             None => {
                 if let Some(continue_states) = self
@@ -968,7 +1160,9 @@ impl<'a> AstVerifier<'a> {
                     .rev()
                     .find_map(ControlFrame::continue_states_mut)
                 {
-                    continue_states.push(state.clone());
+                    if track {
+                        continue_states.push(state.clone());
+                    }
                 } else {
                     self.record_error(AstVerifyError::InvalidContinue { label: None });
                 }
@@ -981,7 +1175,9 @@ impl<'a> AstVerifier<'a> {
                     .find(|f| f.label() == Some(target))
                 {
                     if let Some(continue_states) = frame.continue_states_mut() {
-                        continue_states.push(state.clone());
+                        if track {
+                            continue_states.push(state.clone());
+                        }
                     } else {
                         self.record_error(AstVerifyError::InvalidContinue {
                             label: Some(target.to_owned()),
@@ -1007,27 +1203,34 @@ impl<'a> AstVerifier<'a> {
             });
             return;
         }
+        if !self.track_scratch() {
+            return;
+        }
         let FlowScratch::Reachable(live) = state else {
             return;
         };
-        if let Some(scratch) = self.is_i64_scratch(name) {
-            match live.i64_state(scratch) {
-                I64State::Valid => {}
-                I64State::Clobbered => {
-                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
-                        name: scratch.name().to_owned(),
-                        detail: "read after an intervening call clobbered it".to_owned(),
-                    });
+        if self.track_i64 {
+            if let Some(scratch) = self.is_i64_scratch(name) {
+                match live.i64_state(scratch) {
+                    I64State::Valid => {}
+                    I64State::Clobbered => {
+                        self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                            name: scratch.name().to_owned(),
+                            detail: "read after an intervening call clobbered it".to_owned(),
+                        });
+                    }
+                    I64State::Unavailable => {
+                        self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                            name: scratch.name().to_owned(),
+                            detail: "read without a preceding producer on all reaching paths"
+                                .to_owned(),
+                        });
+                    }
                 }
-                I64State::Unavailable => {
-                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
-                        name: scratch.name().to_owned(),
-                        detail: "read without a preceding producer on all reaching paths"
-                            .to_owned(),
-                    });
-                }
+                return;
             }
-        } else if self.is_spill_register(name) {
+        }
+        if self.track_spills && self.is_spill_register(name) {
             let st = live
                 .spills
                 .get(name)
@@ -1069,12 +1272,19 @@ impl<'a> AstVerifier<'a> {
             });
             return;
         }
+        if !self.track_scratch() {
+            return;
+        }
         let FlowScratch::Reachable(live) = state else {
             return;
         };
-        if let Some(scratch) = self.is_i64_scratch(name) {
-            live.set_i64_valid(scratch);
-        } else if self.is_spill_register(name) {
+        if self.track_i64 {
+            if let Some(scratch) = self.is_i64_scratch(name) {
+                live.set_i64_valid(scratch);
+                return;
+            }
+        }
+        if self.track_spills && self.is_spill_register(name) {
             self.spill_names.insert(name.to_owned());
             if rhs_is_undefined {
                 live.spills.remove(name);
@@ -1092,7 +1302,7 @@ impl<'a> AstVerifier<'a> {
                     }
                 }
             }
-        } else {
+        } else if !live.sentinel_proof.is_empty() {
             live.sentinel_proof.remove(name);
         }
     }
@@ -1132,7 +1342,7 @@ impl<'a> AstVerifier<'a> {
             }
             Expr::Binary(op, lhs, rhs) => {
                 self.check_expr(lhs, state);
-                if matches!(op, BinOp::And | BinOp::Or) {
+                if matches!(op, BinOp::And | BinOp::Or) && self.track_scratch() {
                     let mut rhs_state = state.clone();
                     self.check_expr(rhs, &mut rhs_state);
                     *state = state.join(&rhs_state);
@@ -1142,10 +1352,16 @@ impl<'a> AstVerifier<'a> {
             }
             Expr::Cond(test, cons, alt) => {
                 self.check_expr(test, state);
-                let (mut cons_state, mut alt_state) = self.refine_branch_for_sentinel(test, state);
-                self.check_expr(cons, &mut cons_state);
-                self.check_expr(alt, &mut alt_state);
-                *state = cons_state.join(&alt_state);
+                if !self.track_scratch() {
+                    self.check_expr(cons, state);
+                    self.check_expr(alt, state);
+                } else {
+                    let (mut cons_state, mut alt_state) =
+                        self.refine_branch_for_sentinel(test, state);
+                    self.check_expr(cons, &mut cons_state);
+                    self.check_expr(alt, &mut alt_state);
+                    *state = cons_state.join(&alt_state);
+                }
             }
             Expr::Assign(lhs, rhs) => {
                 if let AssignTarget::Ident(name) = lhs {
@@ -1209,7 +1425,7 @@ impl<'a> AstVerifier<'a> {
     }
 
     fn apply_call_effect(&mut self, callee: &Expr, is_new: bool, state: &mut FlowScratch) {
-        if matches!(state, FlowScratch::Unreachable) {
+        if !self.track_scratch() || matches!(state, FlowScratch::Unreachable) {
             return;
         }
         if is_diverging_call(callee, is_new, &self.scopes) {
@@ -1226,7 +1442,9 @@ impl<'a> AstVerifier<'a> {
             if let Expr::Ident(name) = callee {
                 if let Some(helper) = I64Helper::from_name(name) {
                     if !helper.is_pure() {
-                        live.apply_i64_helper(helper);
+                        if self.track_i64 {
+                            live.apply_i64_helper(helper);
+                        }
                         return;
                     }
                 }
@@ -1234,15 +1452,19 @@ impl<'a> AstVerifier<'a> {
         }
         // Any other call may invoke compiled Rust code or helpers, clobbering all `i64_pair`
         // scratch globals and any self-written spill registers.
-        live.clobber_i64_all();
-        let spill_producer = if is_new || is_known_non_abi_call(callee) {
-            None
-        } else {
-            let id = self.next_call_id;
-            self.next_call_id = self.next_call_id.wrapping_add(1).max(1);
-            Some(id)
-        };
-        live.clobber_spills_for_call(&self.spill_names, spill_producer);
+        if self.track_i64 {
+            live.clobber_i64_all();
+        }
+        if self.track_spills {
+            let spill_producer = if is_new || is_known_non_abi_call(callee) {
+                None
+            } else {
+                let id = self.next_call_id;
+                self.next_call_id = self.next_call_id.wrapping_add(1).max(1);
+                Some(id)
+            };
+            live.clobber_spills_for_call(&self.spill_names, spill_producer);
+        }
     }
 
     fn update_local_sentinel_proof(
@@ -1251,6 +1473,9 @@ impl<'a> AstVerifier<'a> {
         proof: Option<SentinelSpillState>,
         state: &mut FlowScratch,
     ) {
+        if self.sentinel_err.is_none() {
+            return;
+        }
         let FlowScratch::Reachable(live) = state else {
             return;
         };
@@ -1297,7 +1522,11 @@ impl<'a> AstVerifier<'a> {
                     {
                         return matches!(
                             prop.as_str(),
-                            "bstr_of" | "bstr_char" | "bstr_bytes" | "bstr_from_bytes"
+                            "bstr_of"
+                                | "bstr_char"
+                                | "bstr_bytes"
+                                | "bstr_bytes_const"
+                                | "bstr_from_bytes"
                         );
                     }
                     if prop == "slice" {
@@ -2332,5 +2561,148 @@ mod tests {
             e,
             AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
         )));
+    }
+
+    #[test]
+    fn fast_loop_check_catches_all_spills_and_labels() {
+        let spills = [JsName::new("$r1".to_owned()), JsName::new("$r2".to_owned())];
+        let cfg = VerifyConfig {
+            spills: &spills,
+            spills_exact: true,
+            sentinel_err: Some("$se"),
+            known_globals: BTreeSet::from(["$se", "$r1", "$r2", "producer", "sink", "other_call"]),
+        };
+
+        // 1. Deeply nested spill-free / i64-free loops (depth 12 would be 5^12 without fast path)
+        //    still execute in O(AST) and catch bad labels, undeclared temps, and const reassigns.
+        let mut inner = vec![
+            jsast::const_("k", jsast::num(1.0)),
+            jsast::assign_stmt(AssignTarget::ident("k"), jsast::num(2.0)),
+            jsast::expr_stmt(jsast::id("$t42")),
+            jsast::break_("NO_SUCH_LABEL"),
+        ];
+        for depth in (0..12).rev() {
+            inner = vec![jsast::loop_forever(format!("L{depth}"), inner)];
+        }
+        let deep_spill_free = jsast::function("deep_spill_free", vec![], inner);
+        let errs = verify_decl(&deep_spill_free, &cfg)
+            .expect_err("fast-path deep loop must still catch all lexical and label errors");
+        assert!(errs.contains(&AstVerifyError::ConstReassignment {
+            name: "k".to_owned()
+        }));
+        assert!(errs.contains(&AstVerifyError::UndeclaredLocalTemp {
+            name: "$t42".to_owned()
+        }));
+        assert!(errs.contains(&AstVerifyError::UnknownLabel {
+            kind: "break",
+            label: "NO_SUCH_LABEL".to_owned(),
+        }));
+
+        // 2. Loop starting with EMPTY pre_loop spills where the body writes `$r1` and then a
+        //    clobbering call runs prior to loop exit / `return` MUST NOT treat empty `pre_loop`
+        //    as converged, and MUST catch both the `ClobberedAfterSelfWrite` spill error and
+        //    bad labels inside the loop.
+        let loop_self_write_clobber = jsast::function(
+            "loop_self_write_clobber",
+            vec!["flag".to_owned()],
+            vec![
+                jsast::while_(
+                    jsast::id("flag"),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("$r1"), jsast::num(7.0)),
+                        jsast::if_(
+                            jsast::id("flag"),
+                            vec![jsast::expr_stmt(jsast::call(
+                                jsast::id("other_call"),
+                                vec![],
+                            ))],
+                        ),
+                        jsast::if_(jsast::id("flag"), vec![jsast::continue_("MISSING_CONT")]),
+                    ],
+                ),
+                jsast::ret(jsast::num(0.0)),
+            ],
+        );
+        let errs = verify_decl(&loop_self_write_clobber, &cfg)
+            .expect_err("loop-carried spill clobber before return + bad continue must fail");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
+        assert!(errs.contains(&AstVerifyError::UnknownLabel {
+            kind: "continue",
+            label: "MISSING_CONT".to_owned(),
+        }));
+
+        // 3. Loop starting with EMPTY pre_loop i64 scratch where an i64 helper runs on iter 0
+        //    and gets clobbered across the backedge before being read on iter 1 MUST fail.
+        let loop_i64_clobber = jsast::function(
+            "loop_i64_clobber",
+            vec!["a".to_owned(), "b".to_owned(), "n".to_owned()],
+            vec![
+                jsast::let_("acc", jsast::num(0.0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(0.0)),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::num(1.0)),
+                            vec![jsast::assign_stmt(
+                                AssignTarget::ident("acc"),
+                                jsast::id(HELPER_HI),
+                            )],
+                        ),
+                        jsast::expr_stmt(jsast::call(
+                            jsast::id(HELPER_UDIV),
+                            vec![
+                                jsast::id("a"),
+                                jsast::num(0.0),
+                                jsast::id("b"),
+                                jsast::num(0.0),
+                            ],
+                        )),
+                        jsast::expr_stmt(jsast::call(jsast::id("other_call"), vec![])),
+                    ],
+                ),
+                jsast::ret(jsast::id("acc")),
+            ],
+        );
+        let i64_errs = verify_decl(&loop_i64_clobber, &cfg)
+            .expect_err("loop-carried i64 scratch clobber must fail");
+        assert!(i64_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == HELPER_HI
+        )));
+
+        // 4. Nested converged spill loop (producer + immediate read inside inner loop, no
+        //    cross-iteration clobber) passes cleanly AND catches invalid break inside inner loop.
+        let converged_nested_ok = jsast::function(
+            "converged_nested_ok",
+            vec!["n".to_owned()],
+            vec![
+                jsast::let_("out", jsast::num(0.0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(0.0)),
+                    vec![jsast::while_(
+                        jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(1.0)),
+                        vec![
+                            jsast::expr_stmt(jsast::call(jsast::id("producer"), vec![])),
+                            jsast::assign_stmt(AssignTarget::ident("out"), jsast::id("$r1")),
+                            jsast::assign_stmt(AssignTarget::ident("$r1"), Expr::Undefined),
+                            jsast::break_("NO_SUCH"),
+                        ],
+                    )],
+                ),
+                jsast::ret(jsast::id("out")),
+            ],
+        );
+        let nested_errs = verify_decl(&converged_nested_ok, &cfg)
+            .expect_err("converged nested spill loop must still catch unknown break label");
+        assert_eq!(
+            nested_errs,
+            vec![AstVerifyError::UnknownLabel {
+                kind: "break",
+                label: "NO_SUCH".to_owned(),
+            }]
+        );
     }
 }

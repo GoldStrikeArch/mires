@@ -546,7 +546,7 @@ fn lower_retargeted(
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body,
+        body: crate::item::BodyRef::Decoded(body),
         origins: None,
         interns,
         table: &interns.types,
@@ -1786,7 +1786,7 @@ fn a_hoisting_lowering_names_its_bigint_constants_and_widens_constant_shift_amou
         let input = LowerInput {
             name: &name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -2242,7 +2242,7 @@ fn if_and_while_regions_spell_tests_and_loops() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: Some(&origins),
         interns: &interns,
         table: &interns.types,
@@ -2271,7 +2271,9 @@ fn if_and_while_regions_spell_tests_and_loops() {
     let condition = mappings
         .iter()
         .find(|mapping| {
-            mapping.loc.file == "count.rs" && mapping.loc.line == 42 && mapping.loc.col == 4
+            mapping.loc.file.as_ref() == "count.rs"
+                && mapping.loc.line == 42
+                && mapping.loc.col == 4
         })
         .expect("the fused while condition retains its source");
     assert!(mapped
@@ -2524,7 +2526,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -3475,7 +3477,7 @@ fn asserts_call_the_panic_lang_item_with_a_location() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: Some(&origins),
         interns: &interns,
         table: &interns.types,
@@ -3516,7 +3518,7 @@ fn statics_and_vtables() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -3561,7 +3563,7 @@ fn statics_and_vtables() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -3611,7 +3613,7 @@ fn a_dyn_drop_calls_vtable_slot_zero_when_it_is_not_null() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -3653,7 +3655,7 @@ fn unsupported_ops_decline_with_a_class() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -3715,7 +3717,7 @@ fn lower_with(
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
-        body,
+        body: crate::item::BodyRef::Decoded(body),
         origins: None,
         interns,
         table: &interns.types,
@@ -5339,7 +5341,7 @@ fn flat_abi_i64_pair_param_with_param_cell_declares_box_instead_of_rebinding_mis
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -5747,7 +5749,7 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -6345,7 +6347,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
     let mut input1 = LowerInput {
         name: &JsName::new("direct_intr".to_owned()),
         summary: &summary(&[]),
-        body: &body1,
+        body: crate::item::BodyRef::Decoded(&body1),
         origins: Some(&origins),
         interns: &interns,
         table: &interns.types,
@@ -6411,7 +6413,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
     );
     input1.items = &items;
     let body2 = body_of(fn_body_kind(), f2.sig.clone());
-    input1.body = &body2;
+    input1.body = crate::item::BodyRef::Decoded(&body2);
     let js2 = jsast::stmt_to_string(
         &function::lower(&input1, &f2, &p2, straight(&f2))
             .expect("forwarding track_caller call lowers")
@@ -6478,7 +6480,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
     let input3 = LowerInput {
         name: &JsName::new("alloc_caller".to_owned()),
         summary: &summary(&[]),
-        body: &body3,
+        body: crate::item::BodyRef::Decoded(&body3),
         origins: Some(&origins),
         interns: &interns,
         table: &interns.types,
@@ -8518,7 +8520,7 @@ fn float_nan_payload_constants_preserve_bits_and_keep_canonical_nan_compact() {
     let input = LowerInput {
         name: &name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -9853,7 +9855,7 @@ fn release_speed_inlines_f2i_strips_int32_only_wraps_and_uses_typed_array_repeat
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -10065,7 +10067,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             let input = LowerInput {
                 name: &js_name,
                 summary: &sum,
-                body: &body,
+                body: crate::item::BodyRef::Decoded(&body),
                 origins: None,
                 interns: &interns,
                 table: &interns.types,
@@ -10363,7 +10365,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
         let input = LowerInput {
             name: &js_name,
             summary: &sum,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -10653,7 +10655,7 @@ fn smi_u32_struct_fields_store_and_compare_signed_i32_and_cast_back_to_u32() {
     let input = LowerInput {
         name: &js_name,
         summary: &sum,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -10859,7 +10861,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
     let input_u = LowerInput {
         name: &js_name_u,
         summary: &sum,
-        body: &body_u,
+        body: crate::item::BodyRef::Decoded(&body_u),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -10946,7 +10948,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
     let input_s = LowerInput {
         name: &js_name_s,
         summary: &sum,
-        body: &body_s,
+        body: crate::item::BodyRef::Decoded(&body_s),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -11419,7 +11421,7 @@ fn optimized_inline_overwrite_without_typed_heap_and_array_literal() {
         let input = LowerInput {
             name: &js_name,
             summary: &sum,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -11637,7 +11639,7 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
         let input = LowerInput {
             name: &js_name,
             summary: &sum,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -11927,7 +11929,7 @@ fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
         let input = LowerInput {
             name: &js_name,
             summary: &sum,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: interns_ref,
             table: &interns_ref.types,
@@ -12237,7 +12239,7 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
     let input = LowerInput {
         name: &js_name,
         summary: &sum,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns: &interns,
         table: &interns.types,
@@ -13254,7 +13256,7 @@ fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbou
         let input = LowerInput {
             name: &js_name,
             summary: &sum,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,

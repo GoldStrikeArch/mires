@@ -313,11 +313,29 @@ impl ImportBackend<'_, '_, '_> {
     pub(super) fn import_in_place(
         &mut self,
         caller: &mut WorkMeta<'_>,
-        provider: MetaRef<'_>,
+        mut provider: MetaRef<'_>,
         provider_delta: Option<&InternsDelta>,
         body: &Func,
         call: OriginId,
     ) -> Result<(Func, bool), InlineDecline> {
+        // Under workspace-only S5 decoding, workspace callers carry `Some(origins)` while
+        // external callees carry `None` (and vice versa). Normalize asymmetric pairs so
+        // cross-boundary inlining maps callee ops to `call` without failing `OriginUnavailable`
+        // or allocating origin tables on external callers.
+        static EMPTY_ORIGINS: std::sync::OnceLock<crate::jir::origin::OriginTable> =
+            std::sync::OnceLock::new();
+        match (&caller.origins, provider.origins) {
+            (Some(_), None) => {
+                provider.origins =
+                    Some(EMPTY_ORIGINS.get_or_init(|| {
+                        crate::jir::origin::OriginTable::empty(crate::jir::StrId(0))
+                    }));
+            }
+            (None, Some(_)) => {
+                provider.origins = None;
+            }
+            _ => {}
+        }
         match self {
             Self::Pool(pool) => {
                 debug_assert!(
@@ -913,14 +931,16 @@ impl<'a> InlineCx<'a> {
         let mut shared_interns: BTreeMap<usize, Arc<Interns>> = BTreeMap::new();
         if self.share_interns {
             for uk in self.committed_universes {
-                if let Some(interns) = self.pool.finalize_universe(uk) {
+                if let Some(mut interns) = self.pool.finalize_universe(uk) {
+                    interns.types.compact_base();
                     shared_interns.insert(uk.as_raw(), Arc::new(interns));
                 }
             }
         } else if !self.committed_universes.is_empty() {
             let mut finalized: BTreeMap<UniverseKey, Interns> = BTreeMap::new();
             for uk in self.committed_universes {
-                if let Some(interns) = self.pool.finalize_universe(uk) {
+                if let Some(mut interns) = self.pool.finalize_universe(uk) {
+                    interns.types.compact_base();
                     finalized.insert(uk, interns);
                 }
             }
@@ -2954,5 +2974,147 @@ mod tests {
             i1, i8,
             "multi-wave interns must be identical for workers=1 vs 8"
         );
+    }
+
+    #[test]
+    fn asymmetric_origins_inline_cleanly_across_workspace_boundary() {
+        use crate::jir::origin::{Origin, OriginKind, OriginTable};
+
+        let header_ws = make_header("ws_crate");
+        let header_ext = make_header("ext_crate");
+
+        let run_once = |workers: usize| -> (
+            InlineStats,
+            BTreeMap<JsName, Func>,
+            BTreeMap<JsName, Option<OriginTable>>,
+        ) {
+            let mut interns_ws = make_i32_interns();
+            let mut interns_ext = make_i32_interns();
+
+            // `ws_caller` (origins: Some) calls `ext_leaf` (origins: None).
+            // `ext_caller` (origins: None) calls `ws_leaf` (origins: Some).
+            let ws_caller_fn = make_caller(&mut interns_ws, 1, &[(2, "ext_leaf")]);
+            let ext_leaf_fn = make_leaf(2, 11);
+            let ext_caller_fn = make_caller(&mut interns_ext, 3, &[(4, "ws_leaf")]);
+            let ws_leaf_fn = make_leaf(4, 29);
+
+            let ws_path = interns_ws.intern_str("ws_crate::fn");
+            let ws_origins = OriginTable {
+                origins: IndexVec::from(vec![Origin {
+                    kind: OriginKind::Generated(ws_path),
+                    source: None,
+                    local_name: None,
+                    inline_stack: Vec::new(),
+                }]),
+                statements: Vec::new(),
+                terminators: IndexVec::new(),
+                locals: IndexVec::new(),
+                item_path: ws_path,
+                root: None,
+            };
+
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+                BTreeMap::new();
+            let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = BTreeMap::new();
+
+            for (name, func, is_ws, size) in [
+                ("ws_caller", ws_caller_fn, true, 160u64),
+                ("ext_leaf", ext_leaf_fn, false, 40u64),
+                ("ext_caller", ext_caller_fn, false, 160u64),
+                ("ws_leaf", ws_leaf_fn, true, 40u64),
+            ] {
+                let jname = JsName::new(name.to_owned());
+                let interns = if is_ws { &interns_ws } else { &interns_ext };
+                funcs.insert(
+                    jname.clone(),
+                    Ok(func
+                        .into_verified::<PreAbi>(&interns.types)
+                        .expect("valid test func")),
+                );
+                sizes.insert(jname.clone(), size);
+                metadata.insert(
+                    jname,
+                    Metadata {
+                        universe: interns,
+                        interns: Cow::Borrowed(interns),
+                        origins: is_ws.then(|| Cow::Owned(ws_origins.clone())),
+                        header: Some(if is_ws { &header_ws } else { &header_ext }),
+                        summary: None,
+                    },
+                );
+            }
+
+            let interns_map: BTreeMap<JsName, &Interns> = metadata
+                .iter()
+                .map(|(n, m)| (n.clone(), m.universe))
+                .collect();
+            let graph = crate::analysis::callgraph::build(&funcs, &interns_map);
+            let items = crate::lower::js::host::ItemIndex::new();
+            let (stats, _shared) = InlineCx::new(
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &|_, func, meta| {
+                        let calls = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                            .count() as u64;
+                        let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+                        let refs = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter_map(|op| match op.kind {
+                                OpKind::Call {
+                                    callee: RCallee::Direct { link_name, .. },
+                                    ..
+                                } => meta
+                                    .interns
+                                    .str(link_name)
+                                    .map(|s| JsName::new(s.to_owned())),
+                                _ => None,
+                            })
+                            .collect();
+                        Some((60 + ops * 4 + calls * 80, refs))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: 2_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: false,
+                    profile: None,
+                    call_retargets: None,
+                    fat_str: false,
+                },
+                true,
+                None,
+            )
+            .run_with_workers(&mut funcs, &mut metadata, workers);
+
+            let out_funcs = funcs
+                .into_iter()
+                .map(|(k, v)| (k, v.expect("ok").as_func().clone()))
+                .collect();
+            let out_origins = metadata
+                .into_iter()
+                .map(|(k, m)| (k, m.origins.map(Cow::into_owned)))
+                .collect();
+            (stats, out_funcs, out_origins)
+        };
+
+        let (s1, f1, o1) = run_once(1);
+        let (s4, f4, o4) = run_once(4);
+        assert_eq!(
+            s1.applied, 2,
+            "both workspace->external and external->workspace calls must inline without OriginUnavailable: {s1:?}"
+        );
+        assert_eq!(s1, s4);
+        assert_eq!(f1, f4);
+        assert_eq!(o1, o4);
+        assert!(o1[&JsName::new("ws_caller".to_owned())].is_some());
+        assert!(o1[&JsName::new("ext_caller".to_owned())].is_none());
     }
 }

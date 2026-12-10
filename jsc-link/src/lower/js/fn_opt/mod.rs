@@ -141,7 +141,7 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
                         match helper {
                             ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
                             ShimHelper::BstrOf => self.flags.set(FnOptPresence::RT_BYTES_STR),
-                            ShimHelper::BstrBytes => {
+                            ShimHelper::BstrBytes | ShimHelper::BstrBytesConst => {
                                 self.flags.set(FnOptPresence::RT_STR_VIEW);
                             }
                             ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
@@ -323,9 +323,16 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     }
 }
 
-/// Runs final post-speed cleanup inside [`super::function::finish`].
-pub(super) fn run_post_speed_cleanup(params: &[String], body: &mut Vec<Stmt>) {
-    run_post_sroa_passes(params, body);
+/// Runs final post-speed cleanup inside [`super::function::finish`] only when `post_opt`
+/// actually mutated the function body.
+pub(super) fn run_post_speed_cleanup_if_changed(
+    params: &[String],
+    body: &mut Vec<Stmt>,
+    post_opt_changed: bool,
+) {
+    if post_opt_changed {
+        run_post_sroa_passes(params, body);
+    }
 }
 
 #[cfg(test)]
@@ -405,5 +412,16 @@ mod tests {
                 && !js.contains("cell[0]"),
             "expected all gated post-SROA passes to run:\n{js}"
         );
+
+        let mut untouched = vec![
+            jsast::lets(vec![("dead".to_owned(), None)]),
+            jsast::assign_stmt(AssignTarget::ident("dead"), jsast::num(1.0)),
+            Stmt::Return(Some(jsast::num(0.0))),
+        ];
+        let before = untouched.clone();
+        run_post_speed_cleanup_if_changed(&[], &mut untouched, false);
+        assert_eq!(untouched, before);
+        run_post_speed_cleanup_if_changed(&[], &mut untouched, true);
+        assert!(!jsast::stmt_to_string(&Stmt::Block(untouched)).contains("dead ="));
     }
 }

@@ -13,6 +13,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use mires_jsast::jsast::{Loc, Mapping};
 use mires_jsast::sourcemap::item_map;
@@ -21,7 +22,7 @@ use rcgjs_object::ident::{
 };
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, ItemMap, JsName, LinkItem};
-use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::{CallerLocation, Origin, OriginTable, SourceFact};
 use rcgjs_object::jir::semantic::{
     AggregateKind, AssertMessage, BinaryOp, BodySemantic, Call, Callee, CastKind, ConstTree,
@@ -148,6 +149,7 @@ pub(super) struct Emitter<'a> {
     pub(super) temps: Vec<String>,
     pub(super) raw_maps: Vec<(usize, Loc, Option<String>)>,
     last_loc: Option<Loc>,
+    loc_files: BTreeMap<StrId, Arc<str>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -161,6 +163,7 @@ impl<'a> Emitter<'a> {
             temps: Vec::new(),
             raw_maps: Vec::new(),
             last_loc: None,
+            loc_files: BTreeMap::new(),
         }
     }
 
@@ -194,11 +197,13 @@ impl<'a> Emitter<'a> {
         if !self.input.opts.link.source_map {
             return;
         }
-        let Some(loc) = origin
+        let Some(fact) = origin
             .and_then(|o| o.source)
             .and_then(|id| self.input.interns.source_fact(id))
-            .and_then(|fact| self.fact_to_loc(fact))
         else {
+            return;
+        };
+        let Some(loc) = self.fact_to_loc(fact) else {
             return;
         };
         if self.last_loc.as_ref() == Some(&loc) {
@@ -208,13 +213,25 @@ impl<'a> Emitter<'a> {
         self.raw_maps.push((self.out.len(), loc, None));
     }
 
-    pub(super) fn fact_to_loc(&self, fact: &SourceFact) -> Option<Loc> {
-        let file = self.input.interns.str(fact.file)?;
+    pub(super) fn fact_to_loc(&mut self, fact: &SourceFact) -> Option<Loc> {
+        if let Some(cached) = self.loc_files.get(&fact.file) {
+            if cached.is_empty() {
+                return None;
+            }
+            return Some(Loc {
+                file: Arc::clone(cached),
+                line: fact.line,
+                col: fact.col,
+            });
+        }
+        let raw = self.input.interns.str(fact.file)?;
+        let file: Arc<str> = Arc::from(raw);
+        self.loc_files.insert(fact.file, Arc::clone(&file));
         if file.is_empty() {
             return None;
         }
         Some(Loc {
-            file: file.to_owned(),
+            file,
             line: fact.line,
             col: fact.col,
         })
@@ -3045,7 +3062,7 @@ fn find_unanimous_location_keys(table: &TypeTable, interns: &Interns) -> Option<
     let mut any_found: Option<LocationKeys> = None;
     let mut any_ambiguous = false;
 
-    for desc in table.descriptors() {
+    for desc in table.iter() {
         let TypeKind::Adt {
             kind: AdtKind::Struct { name, fields },
             ..

@@ -419,33 +419,33 @@ fn scan_live_item_for_cha<S>(
             // During post-repr Phase O, committed native stdlib bodies are temporarily lifted out
             // of `funcs`. They are standard container operations, not user trait implementations,
             // so verify their signature carries no unclosed `dyn` boundary and keep CHA active.
-            let (Some(func), Some(interns)) =
-                (item.jir.body().and_then(|b| b.as_fn()), item.jir.interns())
-            else {
+            let (Some(semantic), Some(sig), Some(interns)) = (
+                item.jir.semantic(),
+                item.jir.fn_signature(),
+                item.jir.interns(),
+            ) else {
                 return false;
             };
-            if !matches!(func.semantic, BodySemantic::Standard(_)) {
+            if !matches!(semantic, BodySemantic::Standard(_)) {
                 return false;
             }
-            for &arg_ty in &func.signature.arguments {
+            for &arg_ty in &sig.arguments {
                 if !memo.disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            memo.disqualify_dyn_principals(func.signature.result, &interns.types, slots)
+            memo.disqualify_dyn_principals(sig.result, &interns.types, slots)
         }
         ItemKind::Import => {
-            let (Some(func), Some(interns)) =
-                (item.jir.body().and_then(|b| b.as_fn()), item.jir.interns())
-            else {
+            let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
                 return false;
             };
-            for &arg_ty in &func.signature.arguments {
+            for &arg_ty in &sig.arguments {
                 if !memo.disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            memo.disqualify_dyn_principals(func.signature.result, &interns.types, slots)
+            memo.disqualify_dyn_principals(sig.result, &interns.types, slots)
         }
         ItemKind::Static => {
             let is_boundary =
@@ -469,9 +469,9 @@ fn is_js_boundary_item(item: &LinkItem) -> bool {
     item.linkage.is_exported()
         || item.linkage.is_root()
         || item.dts.is_some()
-        || item.jir.body().and_then(|b| b.as_fn()).is_some_and(|func| {
+        || item.jir.semantic().is_some_and(|semantic| {
             matches!(
-                func.semantic,
+                semantic,
                 BodySemantic::JsExport
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs

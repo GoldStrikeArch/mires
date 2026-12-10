@@ -1510,3 +1510,614 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         "post-inline prune_invoke must prune Invoke once inline empties wrapper$h2 (even with allow_std_post_repr=true)"
     );
 }
+
+#[test]
+fn evicted_fn_body_retry_redecodes_bit_for_bit() {
+    use crate::jir::origin::{CallerLocation, Origin, OriginKind, OriginTable};
+    use crate::jir::semantic::{
+        AbiSignature, AggregateKind, BasicBlock, BinaryOp, BlockId, Body, BodySemantic, Call,
+        CallSemantic, Callee, Constant, DefinitionId, DirectItemRef, FnBody, InlineHint, Local,
+        LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue, Signature, Statement,
+        StatementKind, Terminator, Unwind,
+    };
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    };
+    use crate::jir::{Interns, OriginId};
+    use crate::opts::{LinkOpts, OptimizerConfig, Opts};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{read_object, write_object, JirItem, LinkJir, ObjectIdentity};
+
+    const U32: TypeId = TypeId(1);
+    const PAIR: TypeId = TypeId(2);
+    const FN_FLAT: TypeId = TypeId(3);
+    const FN_HELPER: TypeId = TypeId(4);
+
+    let fn_item = |local_hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 0,
+            local_hash,
+        },
+        instantiation: u128::from(local_hash),
+    };
+    let caller_id = fn_item(1);
+    let flat_id = fn_item(2);
+    let helper_id = fn_item(3);
+
+    let mut interns = Interns::new();
+    let caller_name_str = interns.intern_str("caller$h1");
+    let flat_name = interns.intern_str("flat_callee$h2");
+    let helper_name = interns.intern_str("inline_helper$h3");
+    let empty_js_facts = |peeled: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let u32_desc = TypeDescriptor {
+        id: U32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W32,
+            }),
+            ..empty_js_facts(U32)
+        },
+    };
+    let pair_desc = TypeDescriptor {
+        id: PAIR,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, U32]),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            fields: vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: U32,
+                    offset: 4,
+                },
+            ],
+            ..empty_js_facts(PAIR)
+        },
+    };
+    let fn_desc = |id: TypeId, local_hash: u64, item: ItemId, link_name| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash,
+            },
+            sig: crate::jir::interns::SigId(0),
+            instance: Some(DirectItemRef { item, link_name }),
+        },
+        layout: LayoutFacts::zst(),
+        js: empty_js_facts(id),
+    };
+    for desc in [
+        u32_desc,
+        pair_desc,
+        fn_desc(FN_FLAT, 2, flat_id, flat_name),
+        fn_desc(FN_HELPER, 3, helper_id, helper_name),
+    ] {
+        interns.types.insert(desc);
+    }
+
+    let place = |local: u32, ty: TypeId, proj: Vec<Projection>| Place {
+        local: LocalId(local),
+        projection: proj,
+        ty,
+    };
+    let copy = |local: u32, ty: TypeId| Operand {
+        ty,
+        kind: OperandKind::Copy(place(local, ty, Vec::new())),
+    };
+    let u32_const = |v: u128| Operand {
+        ty: U32,
+        kind: OperandKind::Constant(Constant::Scalar { bits: v, bytes: 4 }),
+    };
+    let assign = |dest: u32, ty: TypeId, value: Rvalue| Statement {
+        kind: StatementKind::Assign {
+            destination: place(dest, ty, Vec::new()),
+            value,
+        },
+    };
+
+    // Tiny inlineable helper so Phase O inlines into `caller$h1` and displaces its `OriginTable`,
+    // exercising `OriginUndo::ReDecodeFromObject` alongside `LinkJir::EvictedFn` re-decode.
+    let helper_body = Body::Function(FnBody {
+        item: helper_id,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: U32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: U32,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![assign(
+                0,
+                U32,
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy(1, U32),
+                    right: u32_const(7),
+                },
+            )],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![U32],
+            result: U32,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::Always,
+            },
+        },
+    });
+
+    // `flat_callee$h2(p: (u32, u32)) -> u32`: large enough not to inline across 4 sites, eligible
+    // for `abi_flat` flattening, and targeted by `fault = Some("flat_callee")`.
+    let mut flat_stmts = vec![
+        assign(
+            2,
+            U32,
+            Rvalue::Use(Operand {
+                ty: U32,
+                kind: OperandKind::Copy(place(
+                    1,
+                    U32,
+                    vec![Projection::Field { field: 0, ty: U32 }],
+                )),
+            }),
+        ),
+        assign(
+            3,
+            U32,
+            Rvalue::Use(Operand {
+                ty: U32,
+                kind: OperandKind::Copy(place(
+                    1,
+                    U32,
+                    vec![Projection::Field { field: 1, ty: U32 }],
+                )),
+            }),
+        ),
+        assign(
+            4,
+            U32,
+            Rvalue::Binary {
+                op: BinaryOp::Add,
+                left: copy(2, U32),
+                right: copy(3, U32),
+            },
+        ),
+    ];
+    for step in 1..22u128 {
+        flat_stmts.push(assign(
+            4,
+            U32,
+            Rvalue::Binary {
+                op: BinaryOp::BitXor,
+                left: copy(4, U32),
+                right: u32_const(step),
+            },
+        ));
+    }
+    flat_stmts.push(assign(0, U32, Rvalue::Use(copy(4, U32))));
+    let flat_body = Body::Function(FnBody {
+        item: flat_id,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: U32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: PAIR,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: flat_stmts,
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![PAIR],
+            result: U32,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::Never,
+            },
+        },
+    });
+
+    // `caller$h1(x: u32) -> u32`: calls `flat_callee$h2` 4 times and `inline_helper$h3` once.
+    let mut blocks = Vec::new();
+    for call_idx in 0..4u32 {
+        let pair_local = 2 + call_idx * 2;
+        let res_local = 3 + call_idx * 2;
+        blocks.push(BasicBlock {
+            cleanup: false,
+            statements: vec![assign(
+                pair_local,
+                PAIR,
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    result: PAIR,
+                    operands: vec![copy(1, U32), u32_const(u128::from(call_idx) + 1)],
+                },
+            )],
+            terminator: Terminator::Call(Call {
+                callee: Callee::Direct(DirectItemRef {
+                    item: flat_id,
+                    link_name: flat_name,
+                }),
+                arguments: vec![copy(pair_local, PAIR)],
+                destination: place(res_local, U32, Vec::new()),
+                target: Some(BlockId(call_idx + 1)),
+                unwind: Unwind::Continue,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            }),
+        });
+    }
+    // Block 4: call `inline_helper$h3(x)` -> local 10, then block 5 sums results.
+    blocks.push(BasicBlock {
+        cleanup: false,
+        statements: Vec::new(),
+        terminator: Terminator::Call(Call {
+            callee: Callee::Direct(DirectItemRef {
+                item: helper_id,
+                link_name: helper_name,
+            }),
+            arguments: vec![copy(1, U32)],
+            destination: place(10, U32, Vec::new()),
+            target: Some(BlockId(5)),
+            unwind: Unwind::Continue,
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        }),
+    });
+    blocks.push(BasicBlock {
+        cleanup: false,
+        statements: vec![
+            assign(
+                11,
+                U32,
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy(3, U32),
+                    right: copy(5, U32),
+                },
+            ),
+            assign(
+                11,
+                U32,
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy(11, U32),
+                    right: copy(7, U32),
+                },
+            ),
+            assign(
+                11,
+                U32,
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy(11, U32),
+                    right: copy(9, U32),
+                },
+            ),
+            assign(
+                0,
+                U32,
+                Rvalue::Binary {
+                    op: BinaryOp::Add,
+                    left: copy(11, U32),
+                    right: copy(10, U32),
+                },
+            ),
+        ],
+        terminator: Terminator::Return,
+    });
+    let mut caller_locals = vec![
+        Local {
+            role: LocalRole::Return,
+            ty: U32,
+        },
+        Local {
+            role: LocalRole::Argument,
+            ty: U32,
+        },
+    ];
+    for _ in 0..4 {
+        caller_locals.push(Local {
+            role: LocalRole::Temporary,
+            ty: PAIR,
+        });
+        caller_locals.push(Local {
+            role: LocalRole::Temporary,
+            ty: U32,
+        });
+    }
+    caller_locals.push(Local {
+        role: LocalRole::Temporary,
+        ty: U32,
+    });
+    caller_locals.push(Local {
+        role: LocalRole::Temporary,
+        ty: U32,
+    });
+    let caller_body = Body::Function(FnBody {
+        item: caller_id,
+        locals: IndexVec::from(caller_locals),
+        blocks: IndexVec::from(blocks),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![U32],
+            result: U32,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    });
+
+    let body_origins = |item_path, body: &Body| {
+        let stmt_count: usize = body
+            .function_blocks()
+            .iter()
+            .map(|b| b.statements.len())
+            .sum();
+        let make_origin = |kind| Origin {
+            kind,
+            source: None,
+            local_name: None,
+            inline_stack: Vec::new(),
+        };
+        OriginTable {
+            origins: IndexVec::from(vec![
+                make_origin(OriginKind::Statement),
+                make_origin(OriginKind::Terminator),
+                make_origin(OriginKind::Local),
+            ]),
+            statements: vec![OriginId(0); stmt_count],
+            terminators: IndexVec::from(vec![OriginId(1); body.function_blocks().len()]),
+            locals: IndexVec::from(vec![OriginId(2); body.function_locals().len()]),
+            item_path,
+            root: None,
+        }
+    };
+    let caller_origins = body_origins(caller_name_str, &caller_body);
+    let flat_origins = body_origins(flat_name, &flat_body);
+    let helper_origins = body_origins(helper_name, &helper_body);
+
+    let js_items = vec![
+        rcgjs_object::item::JsItem::new_jir(
+            JsName::new("caller$h1".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::from([
+                JsName::new("flat_callee$h2".to_owned()),
+                JsName::new("inline_helper$h3".to_owned()),
+            ]),
+            Vec::new(),
+            Linkage::exported("caller$h1".into()),
+            "test::caller$h1".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: caller_body,
+                origins: caller_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
+            JsName::new("flat_callee$h2".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "test::flat_callee$h2".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: flat_body,
+                origins: flat_origins,
+            }),
+        ),
+        rcgjs_object::item::JsItem::new_jir(
+            JsName::new("inline_helper$h3".to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "test::inline_helper$h3".to_owned(),
+            rcgjs_object::item::JsItemPayload::encoded(JirItem {
+                body: helper_body,
+                origins: helper_origins,
+            }),
+        ),
+    ];
+
+    let obj_bytes = write_object(
+        &js_items,
+        "test",
+        &ObjectIdentity::default(),
+        interns,
+        &BTreeMap::new(),
+    );
+    let read = read_object(&obj_bytes)
+        .expect("valid object")
+        .expect("rcgjs object");
+    let mut pristine_table = BTreeMap::new();
+    for mut entry in read.items {
+        assert!(entry
+            .jir
+            .decode_with_origins(true)
+            .expect("decode jir + origins"));
+        assert!(entry.jir.object().is_some());
+        assert!(entry.jir.can_redecode_origins_from_object());
+        pristine_table.insert(entry.name.clone(), entry);
+    }
+
+    let reachable = vec![
+        JsName::new("caller$h1".to_owned()),
+        JsName::new("flat_callee$h2".to_owned()),
+        JsName::new("inline_helper$h3".to_owned()),
+    ];
+    let dcx = Sink::default();
+
+    // 1. Evicted + ABI-fault retry (re-decodes evicted `Body::Function` from S3 and displaced
+    //    `OriginTable` from S5 cleanly).
+    let opts_fault = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        flat_abi: true,
+        source_map: true,
+        ..LinkOpts::default()
+    });
+    let mut fault_table = pristine_table.clone();
+    let fault_run = run_with_opts(
+        &dcx,
+        &mut fault_table,
+        &reachable,
+        &opts_fault,
+        Some("flat_callee"),
+    );
+    assert_eq!(fault_run.plan_retries, 1);
+    assert!(
+        fault_run.passes.applied.inline >= 1,
+        "inline_helper$h3 must inline into caller$h1 before and after retry: {:?}",
+        fault_run.passes
+    );
+    for name in &reachable {
+        let jir = &fault_table[name].jir;
+        assert!(
+            jir.fn_header().is_some() && jir.body().is_none(),
+            "expected {name} to be in EvictedFn state after Phase A eviction"
+        );
+    }
+
+    // 2. Evicted + no-fault baseline (`flat_abi = false`).
+    let opts_off = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        flat_abi: false,
+        source_map: true,
+        ..LinkOpts::default()
+    });
+    let mut off_table = pristine_table.clone();
+    let off_run = run_with_opts(&dcx, &mut off_table, &reachable, &opts_off, None);
+    assert_eq!(off_run.plan_retries, 0);
+
+    // 3. Non-evicted + no-fault baseline (`object: None` keeps every `Body::Function` decoded
+    //    while sharing one `Arc<Interns>` universe just like items from one `Object`).
+    let mut non_evicted_table = pristine_table.clone();
+    let shared_interns = std::sync::Arc::new(
+        non_evicted_table
+            .values()
+            .next()
+            .and_then(|item| item.jir.interns())
+            .expect("interns")
+            .clone(),
+    );
+    for item in non_evicted_table.values_mut() {
+        let summary = item.jir.summary().expect("summary").clone();
+        let body = item.jir.body().expect("body").clone();
+        let origins = item.jir.origins().expect("origins").clone();
+        item.jir = LinkJir::from_decoded(
+            summary,
+            body,
+            origins,
+            std::sync::Arc::clone(&shared_interns),
+        );
+    }
+    let non_evicted_run = run_with_opts(&dcx, &mut non_evicted_table, &reachable, &opts_off, None);
+    assert_eq!(non_evicted_run.plan_retries, 0);
+    for name in &reachable {
+        let jir = &non_evicted_table[name].jir;
+        assert!(
+            jir.body().is_some() && jir.fn_header().is_none(),
+            "non-object baseline {name} must remain Decoded"
+        );
+    }
+
+    // 4. `!source_map` fast-render path (Track 4 A5) must match JS bit-for-bit with empty map.
+    let opts_no_map = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        flat_abi: false,
+        source_map: false,
+        ..LinkOpts::default()
+    });
+    let mut no_map_table = pristine_table;
+    let _ = run_with_opts(&dcx, &mut no_map_table, &reachable, &opts_no_map, None);
+
+    assert_eq!(
+        fault_table.keys().collect::<Vec<_>>(),
+        non_evicted_table.keys().collect::<Vec<_>>()
+    );
+    for (name, ref_item) in &non_evicted_table {
+        assert_eq!(
+            fault_table[name].js, ref_item.js,
+            "evicted retry JS diverged from non-evicted baseline for {name}"
+        );
+        assert_eq!(
+            fault_table[name].refs, ref_item.refs,
+            "evicted retry refs diverged from non-evicted baseline for {name}"
+        );
+        assert_eq!(
+            fault_table[name].map, ref_item.map,
+            "evicted retry source map diverged from non-evicted baseline for {name}"
+        );
+        assert_eq!(
+            off_table[name].js, ref_item.js,
+            "evicted no-fault JS diverged from non-evicted baseline for {name}"
+        );
+        assert_eq!(
+            no_map_table[name].js, ref_item.js,
+            "!source_map JS diverged from source_map=true baseline for {name}"
+        );
+        assert!(
+            no_map_table[name].map.segments.is_empty(),
+            "!source_map must leave ItemMap empty for {name}"
+        );
+    }
+}

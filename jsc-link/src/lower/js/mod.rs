@@ -210,7 +210,7 @@ pub(super) fn match_shim_member(expr: &Expr) -> Option<ShimHelper> {
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
 use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
-use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::{OriginId, OriginTable, SourceFact, SourceFactId};
 use rcgjs_object::jir::summary::ItemSummary;
 use rcgjs_object::jir::types::{TypeId, TypeTable};
@@ -545,6 +545,40 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
     }
 }
 
+/// Whole-program ZST-erasure facts attached to [`LowerEnv`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ErasedCastInfo<'a> {
+    /// Conservative default: assume any offset-0 prefix may be recovered and no ZST eraser is
+    /// proven non-arithmetic.
+    #[default]
+    Conservative,
+    /// Targets-only mode (selective `__rt.note_prefix` elision only; used by unit tests).
+    #[cfg(test)]
+    TargetsOnly(&'a BTreeSet<TypeId>),
+    /// Full whole-program facts (`erased_cast_targets` + `non_arith_zst_erasers`).
+    Facts(&'a ptr::cast_aggregate::ErasedCastFacts),
+}
+
+impl<'a> ErasedCastInfo<'a> {
+    pub(crate) fn erased_cast_targets(self) -> Option<&'a BTreeSet<TypeId>> {
+        match self {
+            Self::Conservative => None,
+            #[cfg(test)]
+            Self::TargetsOnly(targets) => Some(targets),
+            Self::Facts(facts) => Some(&facts.erased_cast_targets),
+        }
+    }
+
+    pub(crate) fn non_arith_zst_erasers(self) -> Option<&'a BTreeSet<TypeId>> {
+        match self {
+            Self::Conservative => None,
+            #[cfg(test)]
+            Self::TargetsOnly(_) => None,
+            Self::Facts(facts) => Some(&facts.non_arith_zst_erasers),
+        }
+    }
+}
+
 /// Optional whole-program driver and analysis plans passed into [`JsCx::with_plans`].
 ///
 /// Bundling these inputs into a single parameter struct eliminates the multi-call `.with_*()`
@@ -564,6 +598,7 @@ pub struct ProgramPlans<'a> {
     pub has_int_to_ptr: bool,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub str_repr: crate::lower::StrWireRepr,
@@ -596,6 +631,7 @@ impl Default for ProgramPlans<'_> {
             has_int_to_ptr: true,
             soa: None,
             pod_flat: None,
+            flat_i64_array: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
             str_repr: crate::lower::StrWireRepr::default(),
@@ -651,6 +687,8 @@ pub struct LowerEnv<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     /// Whole-program homogeneous-byte POD flattening plan (`Uint8Array` / `Int8Array` carriers).
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
+    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
@@ -665,6 +703,9 @@ pub struct LowerEnv<'a> {
     /// Whether `Stmt::Loc` source-map markers should be emitted (only during final emission or
     /// direct phase-less unit tests with `opts.link.source_map`).
     pub(super) emit_locs: bool,
+    /// Per-function cache mapping source-file [`StrId`]s to shared [`Arc<str>`]s so every
+    /// `Stmt::Loc` from the same source file shares one allocation.
+    loc_files: BTreeMap<StrId, Arc<str>>,
     /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
     /// [`ValueId`].
     pub(super) defs: IndexVec<ValueId, Option<(u32, u32)>>,
@@ -691,10 +732,9 @@ pub struct LowerEnv<'a> {
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
     /// the `[k]` box array to be elided completely.
     unboxed_map_keys: (BTreeSet<CellId>, BTreeMap<ValueId, CellId>),
-    /// Whole-program set of peeled non-ZST target pointee types cast out of ZST pointers
-    /// (`*const/mut () -> *const/mut T`), used to elide `__rt.note_prefix` when no strict
-    /// offset-0 prefix field type is ever recovered across the program (`None` = conservative).
-    pub(crate) erased_cast_targets: Option<&'a BTreeSet<TypeId>>,
+    /// Whole-program ZST-erasure facts (`erased_cast_targets` for selective `__rt.note_prefix`
+    /// elision and `non_arith_zst_erasers` for `pod_elem_view` elision on erased field pointers).
+    pub(crate) erased_cast_info: ErasedCastInfo<'a>,
     /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
     /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
     i64_analysis: i64_pair::I64FuncAnalysis,
@@ -760,6 +800,9 @@ pub(super) struct EmitState {
     /// Lazily-built set of `PodFlat` `SubBytes` `OpKind::Field` results whose uses are all
     /// read-only/cloned within a same-block write-free window, allowing zero-copy projection.
     pub(super) pod_flat_alias_fields: Option<BTreeSet<ValueId>>,
+    /// Per-block cached immutable `(lo16, hi16)` 16-bit split temps for `inline_mul_pair` operands,
+    /// keyed by canonical SSA [`ValueId`] and cleared at every block boundary.
+    pub(super) mul_u16_halves: BTreeMap<ValueId, (String, String)>,
 }
 
 impl EmitState {
@@ -1284,10 +1327,33 @@ impl<'a> LowerEnv<'a> {
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
     }
 
+    /// Whole-program peeled non-ZST target pointee types cast out of ZST pointers, if available.
+    pub(crate) fn erased_cast_targets(&self) -> Option<&'a BTreeSet<TypeId>> {
+        self.erased_cast_info.erased_cast_targets()
+    }
+
+    /// Whole-program peeled ZST pointee types proven non-arithmetic across the program, if available.
+    pub(crate) fn non_arith_zst_erasers(&self) -> Option<&'a BTreeSet<TypeId>> {
+        self.erased_cast_info.non_arith_zst_erasers()
+    }
+
     /// Returns the `PodFlatLayout` for `ty` (after peeling), if `ty` is flattened to a byte
     /// TypedArray under the active [`crate::plan::pod_flat::PodFlatPlan`].
     pub fn pod_flat_layout(&self, ty: TypeId) -> Option<&'a crate::plan::pod_flat::PodFlatLayout> {
         self.pod_flat?.get(self.table, ty)
+    }
+
+    pub(super) fn flat_i64_array(
+        &self,
+    ) -> Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan> {
+        self.flat_i64_array
+    }
+
+    pub(super) fn flat_i64_array_info(
+        &self,
+        ty: TypeId,
+    ) -> Option<crate::plan::flat_i64_array::FlatI64ArrayInfo> {
+        self.flat_i64_array()?.info(self.table, ty)
     }
 
     /// Returns `(elem_ty, len)` when `ty` is a fixed-length Rust array OR a flattened `PodFlat`
@@ -1303,7 +1369,7 @@ impl<'a> LowerEnv<'a> {
     }
 
     pub(super) fn clone_value(&self, ty: TypeId, val: Expr) -> Expr {
-        value::clone_expr_with_pod_flat(
+        value::clone_expr_with_plans(
             self.table,
             self.interns,
             ty,
@@ -1311,6 +1377,7 @@ impl<'a> LowerEnv<'a> {
             self.nested_clone,
             value::ClonePolicy::Speed,
             self.pod_flat,
+            self.flat_i64_array,
         )
     }
 
@@ -1320,7 +1387,7 @@ impl<'a> LowerEnv<'a> {
         val: Expr,
         policy: value::ClonePolicy,
     ) -> Expr {
-        value::clone_expr_with_pod_flat(
+        value::clone_expr_with_plans(
             self.table,
             self.interns,
             ty,
@@ -1328,20 +1395,22 @@ impl<'a> LowerEnv<'a> {
             self.nested_clone,
             policy,
             self.pod_flat,
+            self.flat_i64_array,
         )
     }
 
     pub(super) fn uninit_value(&self, ty: TypeId) -> Expr {
-        value::uninit_with_pod_flat(self.table, ty, self.pod_flat)
+        value::uninit_with_plans(self.table, ty, self.pod_flat, self.flat_i64_array)
     }
 
     pub(super) fn fresh_container_value(&self, ty: TypeId, optimized: bool) -> Option<Expr> {
-        value::fresh_container_for_with_pod_flat(
+        value::fresh_container_for_with_plans(
             self.table,
             self.interns,
             ty,
             optimized,
             self.pod_flat,
+            self.flat_i64_array,
         )
     }
 
@@ -1351,13 +1420,14 @@ impl<'a> LowerEnv<'a> {
         native_string: bool,
         native_vec: bool,
     ) -> Option<Expr> {
-        value::zero_value_for_heap_with_pod_flat(
+        value::zero_value_for_heap_with_plans(
             self.table,
             self.interns,
             ty,
             native_string,
             native_vec,
             self.pod_flat,
+            self.flat_i64_array,
         )
     }
 
@@ -1366,12 +1436,13 @@ impl<'a> LowerEnv<'a> {
         ty: TypeId,
         heap: &crate::analysis::heap::HeapPlan,
     ) -> Option<Expr> {
-        value::zero_value_for_heap_plan_with_pod_flat(
+        value::zero_value_for_heap_plan_with_plans(
             self.table,
             self.interns,
             ty,
             heap,
             self.pod_flat,
+            self.flat_i64_array,
         )
     }
 
@@ -1455,7 +1526,19 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// Whether `v`'s type is a 64-bit integer (`i64`/`u64` or transparent wrapper).
+    ///
+    /// Synthetic place views (`BorrowView`/`RawView`/`SliceView`) may carry their pointee type
+    /// (`u64`/`i64`) as a placeholder when no reference type exists in the `TypeTable`; they
+    /// always represent pointers/places, never 64-bit integer values.
     pub(super) fn is_i64_value(&self, v: ValueId) -> bool {
+        if self.def_of(v).is_some_and(|op| {
+            matches!(
+                op.kind,
+                OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
+            )
+        }) {
+            return false;
+        }
         self.func.ty(v).is_some_and(|ty| self.is_i64_ty(ty))
     }
 
@@ -1828,12 +1911,20 @@ impl<'a> LowerEnv<'a> {
             return None;
         }
         let fact = self.interns.source_fact(source)?;
-        let file = self.interns.str(fact.file)?;
-        if file.is_empty() {
-            return None;
-        }
+        let file = if let Some(cached) = self.loc_files.get(&fact.file) {
+            if cached.is_empty() {
+                return None;
+            }
+            Arc::clone(cached)
+        } else {
+            let file = self.interns.str(fact.file)?;
+            if file.is_empty() {
+                return None;
+            }
+            Arc::from(file)
+        };
         Some(Loc {
-            file: file.to_owned(),
+            file,
             line: fact.line,
             col: fact.col,
         })
@@ -2549,20 +2640,45 @@ impl<'a> JsCx<'a> {
             &carried_pairs,
         );
         let unboxed_map_keys = compute_unboxed_map_keys(func, plan, table, interns, opts);
-        let i64_analysis = i64_pair::analyze_i64_function(
+        let i64_analysis = i64_pair::analyze_i64_function_with_flat(
             func,
             plan,
             table,
+            interns,
             &defs,
             &carried_pairs,
             abi_plan,
             target_abi,
+            plans.flat_i64_array,
         );
         let has_non_baseline_carrier = func
             .values
             .iter()
             .any(|v| v.carrier != mires_jir_ssa::repr::Carrier::Baseline);
         let has_invoke = func.has_invoke();
+        let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
+        if emit_locs {
+            if let Some(origins) = plans.origins {
+                let mut cache_fact = |source: SourceFactId| {
+                    let Some(fact) = interns.source_fact(source) else {
+                        return;
+                    };
+                    loc_files.entry(fact.file).or_insert_with(|| {
+                        interns
+                            .str(fact.file)
+                            .map_or_else(|| Arc::from(""), Arc::from)
+                    });
+                };
+                if let Some(root) = origins.root {
+                    cache_fact(root);
+                }
+                for origin in &origins.origins {
+                    if let Some(source) = origin.source {
+                        cache_fact(source);
+                    }
+                }
+            }
+        }
         JsCx {
             env: LowerEnv {
                 func,
@@ -2584,12 +2700,14 @@ impl<'a> JsCx<'a> {
                 has_int_to_ptr: plans.has_int_to_ptr,
                 soa: plans.soa,
                 pod_flat: plans.pod_flat,
+                flat_i64_array: plans.flat_i64_array,
                 nested_clone,
                 ascii: plans.ascii,
                 str_repr: plans.str_repr,
                 track_alloc_origins: plans.track_alloc_origins,
                 track_panic_unwind: plans.track_panic_unwind,
                 emit_locs,
+                loc_files,
                 defs,
                 carried_pairs,
                 int32_only,
@@ -2598,7 +2716,7 @@ impl<'a> JsCx<'a> {
                 strict_i32_u32,
                 byte_string_views,
                 unboxed_map_keys,
-                erased_cast_targets: None,
+                erased_cast_info: ErasedCastInfo::Conservative,
                 i64_analysis,
                 has_non_baseline_carrier,
                 has_invoke,
@@ -2607,10 +2725,28 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Attaches whole-program ZST-erasure facts (`ErasedCastInfo`) to this lowering context.
+    pub(crate) fn set_erased_cast_info(&mut self, info: ErasedCastInfo<'a>) {
+        self.env.erased_cast_info = info;
+    }
+
     /// Attaches whole-program ZST-to-non-ZST cast targets for selective `__rt.note_prefix`
     /// elision (`None` restores the conservative default).
+    #[cfg(test)]
     pub(crate) fn set_erased_cast_targets(&mut self, targets: Option<&'a BTreeSet<TypeId>>) {
-        self.env.erased_cast_targets = targets;
+        self.env.erased_cast_info =
+            targets.map_or(ErasedCastInfo::Conservative, ErasedCastInfo::TargetsOnly);
+    }
+
+    /// Attaches full whole-program ZST-erasure facts (`erased_cast_targets` +
+    /// `non_arith_zst_erasers`, `None` restores the conservative default).
+    #[cfg(test)]
+    pub(crate) fn set_erased_cast_facts(
+        &mut self,
+        facts: Option<&'a ptr::cast_aggregate::ErasedCastFacts>,
+    ) {
+        self.env.erased_cast_info =
+            facts.map_or(ErasedCastInfo::Conservative, ErasedCastInfo::Facts);
     }
 
     #[cfg(test)]
@@ -3407,7 +3543,7 @@ mod phase_tests {
         let loc = final_cx
             .loc_of_fact(fact)
             .expect("Final phase with source_map=true must emit locs");
-        assert_eq!(loc.file, "probe.rs");
+        assert_eq!(loc.file.as_ref(), "probe.rs");
         assert_eq!(loc.line, 7);
         assert_eq!(loc.col, 2);
     }

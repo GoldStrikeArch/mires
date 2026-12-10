@@ -1070,6 +1070,29 @@ impl FlatSig {
         })
     }
 
+    /// Whether post-ABI JIR parameter `post_idx` carries a whole unsplit JS value across direct
+    /// calls (`None` or a scalarized field of `FlatParamKind::Aggregate`), preserving `$w` on
+    /// windowed chunk slices. Returns `false` (fail-closed) for Phase-C-split or non-slice flat
+    /// parameter forms (`Slice`, `Recursive`, `ByteStr`, `I64Pair`, `Tagged`, `MutEnum`,
+    /// `ScalarRef`) and out-of-range indices.
+    pub fn is_post_abi_param_unsplit_slice(&self, post_idx: usize) -> bool {
+        let mut cursor = 0usize;
+        for param in &self.params {
+            let arity = param.as_ref().map_or(1, FlatParam::jir_param_arity);
+            if post_idx < cursor + arity {
+                return matches!(
+                    param,
+                    None | Some(FlatParam {
+                        kind: FlatParamKind::Aggregate { .. },
+                        ..
+                    })
+                );
+            }
+            cursor += arity;
+        }
+        false
+    }
+
     /// Positions of 3-lane `(buf, off, len)` slice values after aggregate parameters have already
     /// expanded in JIR-R. Phase C uses these positions to expand only canonical 3-lane slices;
     /// zero-offset 2-lane slices (`is_off_zero_slice`) expand through
@@ -1373,7 +1396,7 @@ pub(super) fn slice_param(
             _ => None,
         })
         .or_else(|| {
-            table.descriptors().iter().find_map(|descriptor| {
+            table.iter().find_map(|descriptor| {
                 matches!(
                     descriptor.kind,
                     TypeKind::Integer {
@@ -2175,7 +2198,6 @@ fn flat_shape_with_opaque(
 fn reference_ty(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
     let of = |want: bool| {
         table
-            .descriptors()
             .iter()
             .find(|descriptor| {
                 matches!(&descriptor.kind, TypeKind::Reference { pointee: p, mutable: m }
@@ -2464,7 +2486,6 @@ fn enum_discr_type(
         }
     }
     if let Some((ty, bytes)) = table
-        .descriptors()
         .iter()
         .filter(|d| {
             matches!(
@@ -2480,7 +2501,6 @@ fn enum_discr_type(
         return Some((ty, bytes));
     }
     table
-        .descriptors()
         .iter()
         .find_map(|d| fits_discr_ty(table, d.id, variants).map(|bytes| (d.id, bytes)))
 }

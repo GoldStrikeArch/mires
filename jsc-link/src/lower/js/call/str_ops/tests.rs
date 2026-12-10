@@ -115,7 +115,7 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns,
         table: &interns.types,
@@ -831,7 +831,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,

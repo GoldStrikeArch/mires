@@ -1338,10 +1338,7 @@ pub(super) fn compute_safe_field_ref_params(
             }
             // Conservatively exclude body-tagged StandardOperation hooks whose runtime lowering
             // may intercept the call site instead of executing the JIR body.
-            if matches!(
-                item.jir.body().and_then(|b| b.semantic()),
-                Some(BodySemantic::Standard(_))
-            ) {
+            if matches!(item.jir.semantic(), Some(BodySemantic::Standard(_))) {
                 return None;
             }
             let table = &interns.types;

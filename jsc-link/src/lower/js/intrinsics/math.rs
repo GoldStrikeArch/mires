@@ -190,7 +190,14 @@ impl Intrinsic<'_, '_> {
             }
             "wrapping_mul" | "unchecked_mul" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(i64_pair::mul_pair(self.cx, &mut self.prelude, a, b))
+                Outcome::Pair(i64_pair::mul_pair_values(
+                    self.cx,
+                    &mut self.prelude,
+                    self.args[0],
+                    self.args[1],
+                    a,
+                    b,
+                ))
             }
             "unchecked_div" | "exact_div" => {
                 let b = self.pair_arg(1)?;

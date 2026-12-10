@@ -2089,7 +2089,7 @@ mod tests {
     #[test]
     fn pipeline_optimize_unifies_reloaded_slice_and_elides_bounds_check_with_witness() {
         let mut interns = Interns::new();
-        for desc in make_table().descriptors() {
+        for desc in make_table().iter() {
             interns.intern_type(desc.clone());
         }
         let table = &interns.types;
@@ -2428,7 +2428,7 @@ mod tests {
     #[test]
     fn readonly_effects_callee_preserves_loads_while_mutating_callee_invalidates() {
         let mut interns = Interns::new();
-        for desc in make_table().descriptors() {
+        for desc in make_table().iter() {
             interns.intern_type(desc.clone());
         }
         let ro_name = interns.intern_str("readonly_helper");
@@ -2722,7 +2722,7 @@ mod tests {
         const MUT_REF_TWO_PTRS: TypeId = TypeId(38);
 
         let mut interns = Interns::new();
-        for desc in make_table().descriptors() {
+        for desc in make_table().iter() {
             interns.intern_type(desc.clone());
         }
         let mut arr_js = base_js(ARR4_U32);

@@ -45,7 +45,6 @@ impl TypeLookupCache {
     fn find_unsigned_int_ty(&mut self, table: &TypeTable, bits: u32) -> Option<TypeId> {
         *self.unsigned_int.entry(bits).or_insert_with(|| {
             table
-                .descriptors()
                 .iter()
                 .find(|d| {
                     d.js.transparent.is_none()
@@ -68,7 +67,7 @@ impl TypeLookupCache {
         }
         if self.refs.len() >= 2 {
             let mut idx = HashMap::new();
-            for d in table.descriptors() {
+            for d in table.iter() {
                 if d.js.transparent.is_none() {
                     if let TypeKind::Reference {
                         pointee: p,
@@ -84,7 +83,6 @@ impl TypeLookupCache {
             return res;
         }
         let found = table
-            .descriptors()
             .iter()
             .find(|d| {
                 d.js.transparent.is_none()

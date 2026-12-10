@@ -11,7 +11,9 @@ use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{substitute_chained, Cfg};
-use super::super::copy_elide::elide_same_block_fresh_and_readonly_copies;
+use super::super::copy_elide::{
+    elide_same_block_fresh_and_readonly_copies_with_cache, FreshOwnedTypeCache,
+};
 use super::CfgCache;
 
 /// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
@@ -21,8 +23,9 @@ pub(super) fn elide_redundant_copies(
     func: &mut Func,
     table: &TypeTable,
     cfg: &mut CfgCache,
+    fresh_types: &mut FreshOwnedTypeCache,
 ) -> bool {
-    elide_same_block_fresh_and_readonly_copies(func, table, cfg)
+    elide_same_block_fresh_and_readonly_copies_with_cache(func, table, cfg, fresh_types)
 }
 
 /// Deduplicates dominated `UnaryOp::PtrMetadata` reads of the same fat-pointer SSA value.
@@ -1285,7 +1288,13 @@ mod tests {
             }]),
         };
         let mut cfg = CfgCache::new();
-        assert!(elide_redundant_copies(&mut f_pos, &tbl, &mut cfg));
+        let mut fresh_cache = super::FreshOwnedTypeCache::default();
+        assert!(elide_redundant_copies(
+            &mut f_pos,
+            &tbl,
+            &mut cfg,
+            &mut fresh_cache
+        ));
         assert!(matches!(
             f_pos.blocks[RBlockId(0)].plain_ops[3].kind,
             OpKind::Move(ValueId(3))
@@ -1399,7 +1408,12 @@ mod tests {
             }]),
         };
         let mut cfg = CfgCache::new();
-        assert!(!elide_redundant_copies(&mut f_neg, &tbl, &mut cfg));
+        assert!(!elide_redundant_copies(
+            &mut f_neg,
+            &tbl,
+            &mut cfg,
+            &mut fresh_cache
+        ));
 
         // 3. `elide_ref_raw_roundtrips`: `&Cell<Struct>` (`RawView([Deref, Field(0)]) -> Cast(PtrToPtr) -> BorrowView([Deref]) -> StoreThrough`).
         let mut f_cell = Func {

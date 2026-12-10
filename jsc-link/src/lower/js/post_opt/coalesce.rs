@@ -88,6 +88,31 @@ struct CandidateSet {
     candidates: Vec<String>,
     cand_idx: HashMap<String, usize>,
     unused_decls: HashSet<String>,
+    shadowed: BuiltinShadow,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BuiltinShadow {
+    math: bool,
+    number: bool,
+    boolean: bool,
+    bigint: bool,
+    int32_array: bool,
+    uint32_array: bool,
+}
+
+impl BuiltinShadow {
+    fn observe(&mut self, name: &str) {
+        match name {
+            "Math" => self.math = true,
+            "Number" => self.number = true,
+            "Boolean" => self.boolean = true,
+            "BigInt" => self.bigint = true,
+            "Int32Array" => self.int32_array = true,
+            "Uint32Array" => self.uint32_array = true,
+            _ => {}
+        }
+    }
 }
 
 fn collect_candidates(
@@ -185,11 +210,22 @@ fn collect_candidates(
     if unused_decls.is_empty() && (candidates.len() < min_coalesce || candidates.len() > 8192) {
         return None;
     }
+    let mut shadowed = BuiltinShadow::default();
+    for p in params {
+        shadowed.observe(p);
+    }
+    for n in decl_counts.keys() {
+        shadowed.observe(n);
+    }
+    for n in &scan.declared {
+        shadowed.observe(n);
+    }
     Some(CandidateSet {
         prefix_end,
         candidates,
         cand_idx,
         unused_decls,
+        shadowed,
     })
 }
 
@@ -598,16 +634,20 @@ impl<'a> LivenessScan<'a> {
 }
 
 // =============================================================================================
-// Coarse JS value-bucket classification
+// Type-aware JS value-bucket fixpoint classification
 // =============================================================================================
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ValueBucket {
     Unseen,
-    Bool,
+    Int32,
     Number,
+    BigInt,
+    Bool,
     String,
     SpillErr,
+    Int32Array,
+    Uint32Array,
     Other,
 }
 
@@ -617,45 +657,219 @@ impl ValueBucket {
             other
         } else if other == Self::Unseen || self == other {
             self
+        } else if matches!(
+            (self, other),
+            (Self::Int32, Self::Number) | (Self::Number, Self::Int32)
+        ) {
+            Self::Number
         } else {
             Self::Other
         }
     }
 }
 
-fn expr_bucket(expr: &Expr) -> ValueBucket {
+fn is_strict_i32_num(n: f64) -> bool {
+    n.is_finite()
+        && n >= f64::from(i32::MIN)
+        && n <= f64::from(i32::MAX)
+        && n.fract() == 0.0
+        && (n != 0.0 || !n.is_sign_negative())
+}
+
+fn const_ushr_positive_shift(e: &Expr) -> bool {
+    matches!(e, Expr::Num(n) if is_strict_i32_num(*n) && {
+        let s = (*n as i32) & 31;
+        s > 0
+    })
+}
+
+fn is_bigint_as_int_32(e: &Expr, shadow: BuiltinShadow) -> bool {
+    if shadow.bigint {
+        return false;
+    }
+    let Expr::Call(callee, args) = e else {
+        return false;
+    };
+    let Expr::Member(obj, method) = callee.as_ref() else {
+        return false;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt") || method != "asIntN" {
+        return false;
+    }
+    matches!(
+        args.first().and_then(|a| a.as_value()),
+        Some(Expr::Num(n)) if *n == 32.0
+    )
+}
+
+fn expr_bucket(
+    expr: &Expr,
+    lookup: &impl Fn(&str) -> ValueBucket,
+    shadow: BuiltinShadow,
+) -> ValueBucket {
     match expr {
         Expr::Bool(_) => ValueBucket::Bool,
-        Expr::Num(_) => ValueBucket::Number,
+        Expr::BigInt(_) => ValueBucket::BigInt,
+        Expr::Num(n) => {
+            if is_strict_i32_num(*n) {
+                ValueBucket::Int32
+            } else {
+                ValueBucket::Number
+            }
+        }
         Expr::Str(_) => ValueBucket::String,
-        Expr::Ident(n) if n.starts_with("$r") => ValueBucket::SpillErr,
+        Expr::Ident(n) => lookup(n),
         Expr::Unary(UnOp::Not, _) => ValueBucket::Bool,
         Expr::Unary(UnOp::TypeOf, _) => ValueBucket::String,
-        Expr::Unary(UnOp::Neg | UnOp::BitNot, _) => ValueBucket::Number,
+        Expr::Unary(UnOp::Neg, inner) => match expr_bucket(inner, lookup, shadow) {
+            ValueBucket::Unseen => ValueBucket::Unseen,
+            ValueBucket::BigInt => ValueBucket::BigInt,
+            ValueBucket::Int32 | ValueBucket::Number | ValueBucket::Bool => ValueBucket::Number,
+            _ => ValueBucket::Other,
+        },
+        Expr::Unary(UnOp::BitNot, inner) => match expr_bucket(inner, lookup, shadow) {
+            ValueBucket::Unseen => ValueBucket::Unseen,
+            ValueBucket::BigInt => ValueBucket::BigInt,
+            ValueBucket::Int32 | ValueBucket::Number | ValueBucket::Bool => ValueBucket::Int32,
+            _ => ValueBucket::Other,
+        },
         Expr::Binary(
-            BinOp::StrictEq | BinOp::StrictNe | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge,
             _,
             _,
         ) => ValueBucket::Bool,
-        Expr::Binary(
-            BinOp::Sub
-            | BinOp::Mul
-            | BinOp::Div
-            | BinOp::Rem
-            | BinOp::BitAnd
-            | BinOp::BitOr
-            | BinOp::BitXor
-            | BinOp::Shl
-            | BinOp::Shr
-            | BinOp::UShr,
-            _,
-            _,
-        ) => ValueBucket::Number,
-        Expr::Call(c, _) => {
-            if math_member(c).is_some() {
-                return ValueBucket::Number;
+        Expr::Binary(BinOp::UShr, _, r) => {
+            if const_ushr_positive_shift(r) {
+                ValueBucket::Int32
+            } else {
+                ValueBucket::Number
             }
-            if let Expr::Member(_, m) = c.as_ref() {
+        }
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            l,
+            r,
+        ) => {
+            let lb = expr_bucket(l, lookup, shadow);
+            let rb = expr_bucket(r, lookup, shadow);
+            let is_num = |b: ValueBucket| {
+                matches!(
+                    b,
+                    ValueBucket::Int32 | ValueBucket::Number | ValueBucket::Bool
+                )
+            };
+            if lb == ValueBucket::BigInt || rb == ValueBucket::BigInt {
+                if is_num(lb) || is_num(rb) {
+                    ValueBucket::Other
+                } else {
+                    ValueBucket::BigInt
+                }
+            } else if is_num(lb) || is_num(rb) {
+                ValueBucket::Int32
+            } else if lb == ValueBucket::Unseen || rb == ValueBucket::Unseen {
+                ValueBucket::Unseen
+            } else {
+                ValueBucket::Other
+            }
+        }
+        Expr::Binary(BinOp::Add, l, r) => {
+            let lb = expr_bucket(l, lookup, shadow);
+            let rb = expr_bucket(r, lookup, shadow);
+            if lb == ValueBucket::String || rb == ValueBucket::String {
+                return ValueBucket::String;
+            }
+            let is_num = |b: ValueBucket| {
+                matches!(
+                    b,
+                    ValueBucket::Int32 | ValueBucket::Number | ValueBucket::Bool
+                )
+            };
+            if lb == ValueBucket::BigInt || rb == ValueBucket::BigInt {
+                if is_num(lb) || is_num(rb) {
+                    ValueBucket::Other
+                } else {
+                    ValueBucket::BigInt
+                }
+            } else if is_num(lb) && is_num(rb) {
+                ValueBucket::Number
+            } else if (lb == ValueBucket::Unseen && (is_num(rb) || rb == ValueBucket::Unseen))
+                || (rb == ValueBucket::Unseen && is_num(lb))
+            {
+                ValueBucket::Unseen
+            } else {
+                ValueBucket::Other
+            }
+        }
+        Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
+            let lb = expr_bucket(l, lookup, shadow);
+            let rb = expr_bucket(r, lookup, shadow);
+            let is_num = |b: ValueBucket| {
+                matches!(
+                    b,
+                    ValueBucket::Int32 | ValueBucket::Number | ValueBucket::Bool
+                )
+            };
+            if lb == ValueBucket::BigInt || rb == ValueBucket::BigInt {
+                if is_num(lb) || is_num(rb) {
+                    ValueBucket::Other
+                } else {
+                    ValueBucket::BigInt
+                }
+            } else if is_num(lb) || is_num(rb) {
+                ValueBucket::Number
+            } else if lb == ValueBucket::Unseen || rb == ValueBucket::Unseen {
+                ValueBucket::Unseen
+            } else {
+                ValueBucket::Other
+            }
+        }
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            expr_bucket(l, lookup, shadow).join(expr_bucket(r, lookup, shadow))
+        }
+        Expr::New(ctor, _) => match ctor.as_ref() {
+            Expr::Ident(id) if id == "Int32Array" && !shadow.int32_array => ValueBucket::Int32Array,
+            Expr::Ident(id) if id == "Uint32Array" && !shadow.uint32_array => {
+                ValueBucket::Uint32Array
+            }
+            _ => ValueBucket::Other,
+        },
+        Expr::Index(base, _) => match expr_bucket(base, lookup, shadow) {
+            ValueBucket::Int32Array => ValueBucket::Int32,
+            ValueBucket::Uint32Array => ValueBucket::Number,
+            ValueBucket::Unseen => ValueBucket::Unseen,
+            _ => ValueBucket::Other,
+        },
+        Expr::Call(c, args) => {
+            if !shadow.math {
+                if let Some(m) = math_member(c) {
+                    return match m {
+                        "imul" | "clz32" => ValueBucket::Int32,
+                        _ => ValueBucket::Number,
+                    };
+                }
+            }
+            if let Expr::Member(obj, m) = c.as_ref() {
+                if !shadow.bigint
+                    && matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
+                    && (m == "asIntN" || m == "asUintN")
+                {
+                    return ValueBucket::BigInt;
+                }
+                if m == "slice" || m == "subarray" {
+                    return match expr_bucket(obj, lookup, shadow) {
+                        ValueBucket::Int32Array => ValueBucket::Int32Array,
+                        ValueBucket::Uint32Array => ValueBucket::Uint32Array,
+                        ValueBucket::Unseen => ValueBucket::Unseen,
+                        _ => ValueBucket::Other,
+                    };
+                }
                 if m == "charCodeAt" {
                     return ValueBucket::Number;
                 }
@@ -663,16 +877,30 @@ fn expr_bucket(expr: &Expr) -> ValueBucket {
                     return ValueBucket::Bool;
                 }
             } else if let Expr::Ident(id) = c.as_ref() {
-                if id == "Number" {
+                if id == "Number" && !shadow.number {
+                    if args.len() == 1
+                        && args[0]
+                            .as_value()
+                            .is_some_and(|arg| is_bigint_as_int_32(arg, shadow))
+                    {
+                        return ValueBucket::Int32;
+                    }
                     return ValueBucket::Number;
                 }
-                if id == "Boolean" {
+                if id == "BigInt" && !shadow.bigint {
+                    return ValueBucket::BigInt;
+                }
+                if id == "Boolean" && !shadow.boolean {
                     return ValueBucket::Bool;
                 }
             }
             ValueBucket::Other
         }
-        Expr::Cond(_, t, e) => expr_bucket(t).join(expr_bucket(e)),
+        Expr::Cond(_, t, e) => expr_bucket(t, lookup, shadow).join(expr_bucket(e, lookup, shadow)),
+        Expr::Seq(items) => items
+            .last()
+            .map_or(ValueBucket::Other, |e| expr_bucket(e, lookup, shadow)),
+        Expr::Assign(_, rhs) => expr_bucket(rhs, lookup, shadow),
         _ => ValueBucket::Other,
     }
 }
@@ -680,20 +908,87 @@ fn expr_bucket(expr: &Expr) -> ValueBucket {
 fn classify_buckets(
     cand_idx: &HashMap<String, usize>,
     n: usize,
+    prefix: &[Stmt],
     stmts: &[Stmt],
+    shadow: BuiltinShadow,
 ) -> Vec<ValueBucket> {
-    let mut buckets = vec![ValueBucket::Unseen; n];
+    let mut non_cand_written: HashSet<String> = HashSet::new();
     visit_local_writes_stmts_with(stmts, WriteScanMode::LOCAL_ONLY, |name, kind, _ctx| {
-        if let Some(&idx) = cand_idx.get(name) {
-            match kind {
-                LocalWrite::Assign(rhs) => buckets[idx] = buckets[idx].join(expr_bucket(rhs)),
-                LocalWrite::CompoundAssign => {
-                    buckets[idx] = buckets[idx].join(ValueBucket::Number);
-                }
-                _ => {}
-            }
+        if !cand_idx.contains_key(name) && !matches!(kind, LocalWrite::LetUninit) {
+            non_cand_written.insert(name.to_owned());
         }
     });
+
+    // Track immutable prefix `let x = ...` / `const x = ...` initializers (e.g., `new Int32Array(...)`)
+    // so reads like `arr[i]` inherit the array's element bucket cleanly.
+    let mut prefix_buckets: HashMap<&str, ValueBucket> = HashMap::new();
+    let empty_lookup = |name: &str| {
+        if name.starts_with("$r") {
+            ValueBucket::SpillErr
+        } else {
+            ValueBucket::Other
+        }
+    };
+    for stmt in prefix {
+        match stmt {
+            Stmt::Let(name, Some(init)) | Stmt::Const(name, init) => {
+                if !cand_idx.contains_key(name) && !non_cand_written.contains(name.as_str()) {
+                    let b = expr_bucket(init, &empty_lookup, shadow);
+                    if b != ValueBucket::Unseen && b != ValueBucket::Other {
+                        prefix_buckets.insert(name.as_str(), b);
+                    }
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(init) = init {
+                        if !cand_idx.contains_key(name) && !non_cand_written.contains(name.as_str())
+                        {
+                            let b = expr_bucket(init, &empty_lookup, shadow);
+                            if b != ValueBucket::Unseen && b != ValueBucket::Other {
+                                prefix_buckets.insert(name.as_str(), b);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut buckets = vec![ValueBucket::Unseen; n];
+    for _ in 0..=n.saturating_mul(3).max(8) {
+        let mut next = buckets.clone();
+        let lookup = |name: &str| -> ValueBucket {
+            if let Some(&src) = cand_idx.get(name) {
+                return buckets[src];
+            }
+            if name.starts_with("$r") {
+                return ValueBucket::SpillErr;
+            }
+            prefix_buckets
+                .get(name)
+                .copied()
+                .unwrap_or(ValueBucket::Other)
+        };
+        visit_local_writes_stmts_with(stmts, WriteScanMode::LOCAL_ONLY, |name, kind, _ctx| {
+            if let Some(&idx) = cand_idx.get(name) {
+                if next[idx] == ValueBucket::Other {
+                    return;
+                }
+                let b = match kind {
+                    LocalWrite::Assign(rhs) => expr_bucket(rhs, &lookup, shadow),
+                    LocalWrite::CompoundAssign => ValueBucket::Number,
+                    _ => return,
+                };
+                next[idx] = next[idx].join(b);
+            }
+        });
+        if next == buckets {
+            break;
+        }
+        buckets = next;
+    }
     for b in &mut buckets {
         if *b == ValueBucket::Unseen {
             *b = ValueBucket::Other;
@@ -770,6 +1065,45 @@ impl Coalescer<'_> {
     }
 }
 
+fn strip_self_assign_stmts(stmts: &mut Vec<Stmt>, targets: &HashSet<&str>) {
+    stmts.retain(|stmt| {
+        !matches!(
+            stmt,
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+                if matches!(rhs.as_ref(), Expr::Ident(r) if r == lhs)
+                    && targets.contains(lhs.as_str())
+        )
+    });
+    for stmt in stmts {
+        strip_self_assign_in_stmt(stmt, targets);
+    }
+}
+
+fn strip_self_assign_in_stmt(stmt: &mut Stmt, targets: &HashSet<&str>) {
+    match stmt {
+        Stmt::Block(inner) | Stmt::LoopForever(inner) | Stmt::While(_, inner) => {
+            strip_self_assign_stmts(inner, targets);
+        }
+        Stmt::If(_, then_b, else_b) => {
+            strip_self_assign_stmts(then_b, targets);
+            if let Some(eb) = else_b {
+                strip_self_assign_stmts(eb, targets);
+            }
+        }
+        Stmt::Labeled(_, inner) => strip_self_assign_in_stmt(inner, targets),
+        Stmt::Switch(_, cases) => {
+            for case in cases {
+                strip_self_assign_stmts(case.body_mut(), targets);
+            }
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            strip_self_assign_stmts(body, targets);
+            strip_self_assign_stmts(handler, targets);
+        }
+        _ => {}
+    }
+}
+
 fn apply_renames_and_prune(
     body: &mut Vec<Stmt>,
     mut prefix_end: usize,
@@ -778,6 +1112,10 @@ fn apply_renames_and_prune(
 ) {
     if !rename.is_empty() {
         rename_idents_local_stmts(&mut body[prefix_end..], rename);
+        let targets: HashSet<&str> = rename.values().map(String::as_str).collect();
+        let mut tail = body.split_off(prefix_end);
+        strip_self_assign_stmts(&mut tail, &targets);
+        body.extend(tail);
     }
     let mut i = 0;
     while i < prefix_end {
@@ -948,8 +1286,15 @@ fn coalesce_disjoint_locals_inner(
         if let Some((live_at_entry, graph)) =
             LivenessScan::analyze(&cands.cand_idx, n, &body[cands.prefix_end..])
         {
-            let buckets = respect_buckets
-                .then(|| classify_buckets(&cands.cand_idx, n, &body[cands.prefix_end..]));
+            let buckets = respect_buckets.then(|| {
+                classify_buckets(
+                    &cands.cand_idx,
+                    n,
+                    &body[..cands.prefix_end],
+                    &body[cands.prefix_end..],
+                    cands.shadowed,
+                )
+            });
             Coalescer {
                 candidates: &cands.candidates,
                 graph: &graph,

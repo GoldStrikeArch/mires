@@ -224,9 +224,10 @@ impl<'a> ByteViewFuncCx<'a> {
                 let dp = target.debug_path.as_str();
                 let target_is_std = target.crate_name == "core"
                     || target.crate_name == "alloc"
-                    || target.jir.body().is_some_and(|b| {
-                        self.std_crate_ids.contains(&b.item().definition.crate_id)
-                    });
+                    || target
+                        .jir
+                        .body_item_id()
+                        .is_some_and(|id| self.std_crate_ids.contains(&id.definition.crate_id));
                 if dp.starts_with("alloc::alloc::Global::deallocate")
                     || dp.starts_with("alloc::Global::deallocate")
                     || dp
@@ -395,9 +396,10 @@ impl<'a> ByteViewFuncCx<'a> {
                     };
                     let target_is_std = target.crate_name == "core"
                         || target.crate_name == "alloc"
-                        || target.jir.body().is_some_and(|b| {
-                            self.std_crate_ids.contains(&b.item().definition.crate_id)
-                        });
+                        || target
+                            .jir
+                            .body_item_id()
+                            .is_some_and(|id| self.std_crate_ids.contains(&id.definition.crate_id));
                     if !target_is_std {
                         return false;
                     }

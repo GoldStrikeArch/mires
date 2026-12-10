@@ -210,6 +210,18 @@ impl<'a> JsCx<'a> {
                 fields,
             } => self.emit_aggregate_op(*ty, *variant, *active_field, fields),
             OpKind::Repeat { v, count } => {
+                if let Some(info) = self.flat_i64_array_info(result_ty) {
+                    if *count != info.len as u64 {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            format!(
+                                "FlatI64Array repeat count mismatch: got {count}, expected {}",
+                                info.len
+                            ),
+                        ));
+                    }
+                    return self.lower_flat_i64_array_repeat(info, *v);
+                }
                 let element_ty = self.ty_of(*v)?;
                 let is_constant = self.is_inline(*v)
                     && self
@@ -262,7 +274,7 @@ impl<'a> JsCx<'a> {
                         _ => {}
                     }
                 }
-                self.raw_view(root, path, *mutable)
+                self.raw_view_for(Some(result), root, path, *mutable)
             }
             OpKind::SliceView { ptr: pointer, len } => {
                 self.emit_slice_view_op(*pointer, *len, result, result_ty)
@@ -368,6 +380,15 @@ impl<'a> JsCx<'a> {
         active_field: Option<u32>,
         fields: &[ValueId],
     ) -> Res<Expr> {
+        if self
+            .table
+            .get(ty)
+            .is_some_and(|d| d.js.transparent.is_none())
+        {
+            if let Some(info) = self.flat_i64_array_info(ty) {
+                return self.lower_flat_i64_array_aggregate(info, fields);
+            }
+        }
         let data_ty = fields.first().map(|field| self.ty_of(*field)).transpose()?;
         let values = fields
             .iter()

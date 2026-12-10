@@ -68,6 +68,8 @@ pub(crate) struct ReportInput<'a> {
     pub(crate) parents: &'a HashMap<JsName, JsName>,
     pub(crate) dedup: &'a crate::link_dedup::DedupSummary,
     pub(crate) lane: Option<&'a crate::link::lane::LaneRun>,
+    pub(crate) pruned_dropped_items: usize,
+    pub(crate) pruned_dropped_bytes: usize,
 }
 
 /// Writes the requested whole-program report.
@@ -85,6 +87,8 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         parents,
         dedup,
         lane,
+        pruned_dropped_items,
+        pruned_dropped_bytes,
     } = *input;
     let mut names: Vec<&JsName> = reachable.iter().collect();
     names.sort();
@@ -104,7 +108,9 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         .filter(|(name, _)| !reachable_set.contains(name))
         .map(|(_, item)| item)
         .collect();
-    let dropped_bytes: usize = dropped.iter().map(|item| item.js.len()).sum();
+    let dropped_count = dropped.len() + pruned_dropped_items;
+    let dropped_bytes: usize =
+        dropped.iter().map(|item| item.js.len()).sum::<usize>() + pruned_dropped_bytes;
 
     let mut out = String::new();
     out.push_str("{\n  \"version\": 6,\n  \"optimizer\": ");
@@ -153,8 +159,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         ",\n  \"program_bytes\": {program_bytes},\n  \"reachable_item_bytes\": \
          {reachable_item_bytes},\n  \"link_generated_item_bytes\": \
          {link_generated_item_bytes},\n  \"synthesized_bytes\": {synthesized_bytes},\n  \
-         \"dropped_items\": {},\n  \"dropped_pre_rename_bytes\": {dropped_bytes},\n",
-        dropped.len(),
+         \"dropped_items\": {dropped_count},\n  \"dropped_pre_rename_bytes\": {dropped_bytes},\n",
     ));
 
     out.push_str("  \"dedup\": [");

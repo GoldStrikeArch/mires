@@ -2013,9 +2013,9 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                         let is_core_same_type_swap =
                                             table.get(name).is_some_and(|item| {
                                                 let is_std_def = item.crate_name == "core"
-                                                    || item.jir.body().is_some_and(|b| {
+                                                    || item.jir.body_item_id().is_some_and(|id| {
                                                         std_crate_ids
-                                                            .contains(&b.item().definition.crate_id)
+                                                            .contains(&id.definition.crate_id)
                                                     });
                                                 let is_swap_path = item.debug_path.starts_with(
                                                     "core::ptr::swap_nonoverlapping",

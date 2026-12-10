@@ -168,29 +168,30 @@ fn commit(
 
     for group in groups {
         let mut bytes_saved = 0;
+        // Temporarily move the survivor out of `table` so each victim can be borrowed mutably
+        // in place without cloning `LinkItem` or its decoded `LinkJir` body.
+        let (winner_key, mut winner) = table
+            .remove_entry(&group.winner)
+            .expect("a merge group's surviving item is in the table");
         for victim in &group.victims {
-            let Some(duplicate) = table.get(victim).cloned() else {
+            debug_assert_ne!(victim, &winner_key);
+            let Some(duplicate) = table.get_mut(victim) else {
                 continue;
             };
             bytes_saved += duplicate.js.len();
-            let winner = table
-                .get_mut(&group.winner)
-                .expect("a merge group's surviving item is in the table");
             // These two are **not** one item: their type arguments differ, so their JIR bodies
             // differ for good reason, and the proof that merging them is sound is the printed text
             // this pass has already compared. Choose one deterministic alias body for the survivor
             // instead of running the same-name duplicate merge, which would treat distinct generic
             // instantiations as a conflict and drop late-IR availability.
-            choose_alias_body(winner, &duplicate, conflicts.as_deref_mut());
+            choose_alias_body(&mut winner, duplicate, conflicts.as_deref_mut());
             // The analyses that produced their metadata ran in two compilation contexts and may
             // have found different facts; the union is what is kept.
-            winner.merge_duplicate_metadata(&duplicate);
-            absorb_zombies(winner, &duplicate);
+            winner.merge_duplicate_metadata(duplicate);
+            absorb_zombies(&mut winner, duplicate);
         }
-        let winner = table
-            .get_mut(&group.winner)
-            .expect("a merge group's surviving item is in the table");
         winner.optimization.apply("link-dedup");
+        table.insert(winner_key, winner);
 
         let record = summary
             .records
@@ -248,24 +249,28 @@ fn commit(
 /// on the order the groups were built in, and the choice is recorded for the autopsy.
 fn choose_alias_body(
     winner: &mut LinkItem,
-    duplicate: &LinkItem,
+    duplicate: &mut LinkItem,
     conflicts: Option<&mut Vec<ConflictRecord>>,
 ) {
     let (Some(left), Some(right)) = (winner.jir.summary(), duplicate.jir.summary()) else {
         if !winner.jir.has_body() && duplicate.jir.has_body() {
-            winner.jir = duplicate.jir.clone();
+            winner.jir = std::mem::take(&mut duplicate.jir);
         }
         return;
     };
     match merge_aliases(left, right) {
-        MergeDecision::Merge | MergeDecision::Available(Side::Left) => {}
-        MergeDecision::Available(Side::Right) => winner.jir = duplicate.jir.clone(),
+        MergeDecision::Merge | MergeDecision::Available(Side::Left) => {
+            if !winner.jir.has_body() && duplicate.jir.has_body() {
+                winner.jir = std::mem::take(&mut duplicate.jir);
+            }
+        }
+        MergeDecision::Available(Side::Right) => winner.jir = std::mem::take(&mut duplicate.jir),
         MergeDecision::Choose { keep, .. } => {
             if let Some(conflicts) = conflicts {
                 conflicts.push(alias_conflict(winner, duplicate));
             }
             if keep == Side::Right {
-                winner.jir = duplicate.jir.clone();
+                winner.jir = std::mem::take(&mut duplicate.jir);
             }
         }
         // `merge_aliases` has no error case: two items with one text are never a name collision.
@@ -805,5 +810,70 @@ mod tests {
                 &rewritten_lines[segment.line as usize][col..]
             );
         }
+    }
+
+    #[test]
+    fn commit_moves_decoded_jir_body_from_victim_without_losing_victim_js() {
+        use crate::item::LinkJir;
+        use crate::jir::interns::{Interns, StrId};
+        use crate::jir::origin::OriginTable;
+        use crate::jir::semantic::{
+            AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+            Terminator,
+        };
+        use crate::jir::summary::ItemSummary;
+        use crate::jir::types::TypeId;
+        use rcgjs_object::index_vec::IndexVec;
+        use std::sync::Arc;
+
+        let shared = Arc::new(Interns::default());
+        let id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 7,
+            },
+            instantiation: 0,
+        };
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: TypeId(0),
+                abi: AbiSignature::default(),
+            },
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let summary = ItemSummary::synthetic_available(JsName::from("dup_b$h2"), Some(id))
+            .with_hashes(hash, hash);
+
+        let winner = item("dup_a$h1", "function dup_a$h1(x) { return x + 1; }\n");
+        let victim_js = "function dup_b$h2(x) { return x + 1; }\n";
+        let mut victim = item("dup_b$h2", victim_js);
+        victim.jir = LinkJir::from_decoded(summary, body, OriginTable::empty(StrId(0)), shared);
+
+        let mut table = table(vec![winner, victim]);
+        let mut live = live(&table);
+        let groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
+        let mut dedup_summary = DedupSummary::default();
+        commit(&mut table, &groups, &mut live, &mut dedup_summary, None);
+
+        let winner_after = &table[&JsName::new("dup_a$h1".to_owned())];
+        let victim_after = &table[&JsName::new("dup_b$h2".to_owned())];
+        assert!(winner_after.jir.body().is_some());
+        assert!(
+            victim_after.jir.body().is_none(),
+            "victim's decoded JIR body must be moved rather than cloned"
+        );
+        assert_eq!(
+            victim_after.js, victim_js,
+            "victim JS stays intact in table for dropped-bytes reporting"
+        );
     }
 }

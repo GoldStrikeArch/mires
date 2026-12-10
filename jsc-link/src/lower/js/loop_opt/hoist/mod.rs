@@ -13,8 +13,8 @@ use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, Visit};
 
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmts_with, stmts_definitely_diverge,
-    WriteScanMode,
+    collect_written_idents_expr, collect_written_idents_stmts, collect_written_idents_stmts_with,
+    stmts_definitely_diverge, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
     collect_any_prop_name_writes_stmts, stmts_have_loop, stmts_have_mutating_nested_fn,
@@ -142,6 +142,7 @@ pub(super) struct HoistPropsCx<'a> {
     readonly_callees: Option<&'a BTreeSet<JsName>>,
     fn_ident_reads: HashMap<String, usize>,
     pub(super) fn_has_raw: bool,
+    pub(super) changed: bool,
 }
 
 pub(super) struct LoopHoistAnalysis {
@@ -160,7 +161,7 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
-) {
+) -> bool {
     let active_readonly = crate::lower::js::active_readonly_callees();
     hoist_loop_invariant_props_with_readonly(
         stmts,
@@ -168,7 +169,7 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
         extra_decls,
         immutable_slices,
         active_readonly.as_deref(),
-    );
+    )
 }
 
 pub(in super::super) fn hoist_loop_invariant_props_with_readonly(
@@ -177,12 +178,12 @@ pub(in super::super) fn hoist_loop_invariant_props_with_readonly(
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
     readonly_callees: Option<&BTreeSet<JsName>>,
-) {
+) -> bool {
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
-        return;
+        return false;
     }
-    simplify_clean_bstr_slice_ops(stmts, local_names);
-    sink_speculative_loop_stmts(stmts, local_names);
+    let (did_split_seqs, bstr_changed) = simplify_clean_bstr_slice_ops(stmts, local_names);
+    let sink_changed = sink_speculative_loop_stmts(stmts, local_names, did_split_seqs);
     let mut escaped_locals: HashSet<String> = HashSet::new();
     collect_escaped_idents_stmts(stmts, local_names, &mut escaped_locals);
     let (fn_ident_reads, fn_has_raw) = count_all_ident_reads_in_fn(stmts);
@@ -196,8 +197,10 @@ pub(in super::super) fn hoist_loop_invariant_props_with_readonly(
         readonly_callees,
         fn_ident_reads,
         fn_has_raw,
+        changed: bstr_changed || sink_changed,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
+    cx.changed
 }
 
 pub(super) fn hoist_props_in_block(
@@ -517,21 +520,21 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 hoist_props_in_block(body, cx, &mut b_st);
             }
             let mut written = HashSet::new();
-            collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
+            collect_written_idents_stmts(body, &mut written);
             state.invalidate_effects(written, std::iter::empty(), true);
             if stmts_have_loop(handler) {
                 let mut h_st = state.clone();
                 hoist_props_in_block(handler, cx, &mut h_st);
             }
             let mut h_written = HashSet::new();
-            collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
+            collect_written_idents_stmts(handler, &mut h_written);
             state.invalidate_effects(h_written, std::iter::empty(), true);
         }
         Stmt::Labeled(_, inner) => match inner.as_mut() {
             Stmt::Block(b) => {
                 let mut written = HashSet::new();
                 let mut prop_w = HashSet::new();
-                collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
+                collect_written_idents_stmts(b, &mut written);
                 collect_any_prop_name_writes_stmts(b, &mut prop_w);
                 let has_call =
                     stmts_have_mutating_call(b, cx.local_names, cx.readonly_callees, false);

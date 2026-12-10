@@ -2613,7 +2613,7 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
     after.verify(&tbl).expect("post verify");
 
     let mut interns = crate::jir::interns::Interns::new();
-    for desc in tbl.descriptors() {
+    for desc in tbl.iter() {
         interns.intern_type(desc.clone());
     }
     const ARR_U8: TypeId = TypeId(99);

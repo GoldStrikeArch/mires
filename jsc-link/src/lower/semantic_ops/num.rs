@@ -38,7 +38,7 @@ pub(crate) fn lower_float_from_str(
     input: &LowerInput<'_>,
     is_f32: bool,
 ) -> Option<Result<LoweredItem, Decline>> {
-    let sig = &input.body.as_fn()?.signature;
+    let sig = input.body.fn_signature()?;
     if sig.abi.spread.is_some()
         || sig.abi.caller_location
         || sig.abi.parameters != 1

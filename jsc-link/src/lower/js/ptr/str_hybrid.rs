@@ -94,6 +94,10 @@ impl<'a> JsCx<'a> {
                 };
                 FatSliceExpr::from_expr(sequenced_vec(pre, slice.into_expr()))
             }
+            Err(tail) if matches!(tail, Expr::Str(_)) => FatSliceExpr::from_expr(sequenced_vec(
+                pre,
+                shim_call(ShimHelper::BstrBytesConst, vec![tail]),
+            )),
             Err(tail) => FatSliceExpr::from_expr(shim_call(
                 ShimHelper::BstrBytes,
                 vec![sequenced_vec(pre, tail)],
@@ -372,12 +376,16 @@ pub(in super::super) fn bstr_of_args(expr: Expr) -> Result<(Expr, Expr, Expr), E
     }
 }
 
-/// The string a `__rt.bstr_bytes(s)` call views, or the expression back when it is anything else.
+/// The string a `__rt.bstr_bytes(s)` or `__rt.bstr_bytes_const(s)` call views, or the expression
+/// back when it is anything else.
 fn bstr_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
     match expr {
         Expr::Call(callee, mut args)
             if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
-                && match_shim_member(&callee) == Some(ShimHelper::BstrBytes) =>
+                && matches!(
+                    match_shim_member(&callee),
+                    Some(ShimHelper::BstrBytes | ShimHelper::BstrBytesConst)
+                ) =>
         {
             Ok(args
                 .pop()
@@ -385,5 +393,100 @@ fn bstr_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
                 .expect("one value argument"))
         }
         other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::plan::Plan;
+    use mires_jir_ssa::repr::FuncBuilder;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use rcgjs_object::opts::Opts;
+
+    #[test]
+    fn const_str_uses_bstr_bytes_const_folds_len_and_direct_data_slot() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        interns.intern_type(TypeDescriptor {
+            id: unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: unit,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: unit,
+        };
+        let func = FuncBuilder::new(item, sig).finish();
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let js_name = JsName::new("f".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name, None);
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        let const_bytes = cx.str_to_bytes(jsast::string("abc"));
+        assert_eq!(
+            jsast::expr_to_string(&const_bytes),
+            "__rt.bstr_bytes_const(\"abc\")"
+        );
+        let folded_len = cx.slice_len(const_bytes);
+        assert_eq!(jsast::expr_to_string(&folded_len), "3");
+
+        let data_slot = cx.str_to_byte_ptr(jsast::string(" "));
+        assert_eq!(
+            jsast::expr_to_string(&data_slot),
+            "{ $b: __rt.bstr_bytes_const(\" \").$b, $o: 0 }"
+        );
+
+        let seq_data_slot = cx.str_to_byte_ptr(jsast::seq(vec![
+            jsast::call(jsast::id("tick"), Vec::new()),
+            jsast::string(" "),
+        ]));
+        assert_eq!(
+            jsast::expr_to_string(&seq_data_slot),
+            "tick(), { $b: __rt.bstr_bytes_const(\" \").$b, $o: 0 }"
+        );
+
+        let dyn_bytes = cx.str_to_bytes(jsast::id("s"));
+        assert_eq!(jsast::expr_to_string(&dyn_bytes), "__rt.bstr_bytes(s)");
     }
 }

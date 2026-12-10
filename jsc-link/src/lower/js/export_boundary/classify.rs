@@ -1494,7 +1494,7 @@ impl MapEntryOptionIndex {
     pub(super) fn build(table: &TypeTable, interns: &Interns) -> Self {
         let mut map_entry = BTreeMap::new();
         let mut fallback = BTreeMap::new();
-        for desc in table.descriptors() {
+        for desc in table.iter() {
             if desc.boundary() == PinnedBoundary::Host {
                 if let TypeKind::Adt {
                     args,

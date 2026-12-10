@@ -717,7 +717,6 @@ impl Opts {
         self.link.lane_sidecar
             || self.link.optimization_report.is_some()
             || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
-            || std::env::var_os("RCGJS_COST_PROFILE").is_some_and(|v| v == "1")
     }
 
     /// Whether `pass` is enabled in this compilation.
@@ -1389,9 +1388,7 @@ mod tests {
 
         assert!(!opts_of("js-lane-sidecar=off").link.lane_sidecar);
         assert!(opts_of("js-opt-report=/out/opt.json").needs_lane_telemetry());
-        if std::env::var_os("RCGJS_LANE_SIDECAR").as_deref() != Some(std::ffi::OsStr::new("1"))
-            && std::env::var_os("RCGJS_COST_PROFILE").as_deref() != Some(std::ffi::OsStr::new("1"))
-        {
+        if std::env::var_os("RCGJS_LANE_SIDECAR").as_deref() != Some(std::ffi::OsStr::new("1")) {
             assert!(!opts_of("").needs_lane_telemetry());
         }
 

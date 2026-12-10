@@ -145,7 +145,7 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -368,7 +368,7 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -546,7 +546,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -840,7 +840,7 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -1057,7 +1057,7 @@ fn lower_float_intrinsic_js(
     let input = LowerInput {
         name: &js_name,
         summary: &summary,
-        body: &body,
+        body: crate::item::BodyRef::Decoded(&body),
         origins: None,
         interns,
         table: &interns.types,
@@ -1440,7 +1440,7 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns,
             table: &interns.types,
@@ -1659,7 +1659,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -2126,7 +2126,7 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,
@@ -2462,7 +2462,7 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
         let input = LowerInput {
             name: &js_name,
             summary: &summary,
-            body: &body,
+            body: crate::item::BodyRef::Decoded(&body),
             origins: None,
             interns: &interns,
             table: &interns.types,

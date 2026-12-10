@@ -153,6 +153,60 @@ struct ProbedFunc {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum SliceViewMode {
+    Full,
+    Sub,
+}
+
+impl SliceViewMode {
+    #[inline]
+    const fn from_byte_view_mode(mode: ByteViewMode) -> Option<Self> {
+        match mode {
+            ByteViewMode::FullSlice => Some(Self::Full),
+            ByteViewMode::VarSlice => Some(Self::Sub),
+            ByteViewMode::ThinPtr => None,
+        }
+    }
+
+    #[inline]
+    const fn into_byte_view_mode(self) -> ByteViewMode {
+        match self {
+            Self::Full => ByteViewMode::FullSlice,
+            Self::Sub => ByteViewMode::VarSlice,
+        }
+    }
+}
+
+struct CandSafetySummary {
+    init_safety: BTreeMap<usize, ByteStrSafety>,
+    deps: BTreeSet<(ItemId, usize)>,
+}
+
+struct CanonMatchedSite {
+    site: CallSiteKey,
+    callee: ItemId,
+    ok_params: Vec<usize>,
+}
+
+enum CanonCallerSummary {
+    Inert,
+    Active {
+        deps: BTreeSet<(ItemId, usize)>,
+        demand_edges: BTreeSet<(ItemId, usize, SliceViewMode)>,
+        sites: Vec<CanonMatchedSite>,
+    },
+}
+
+/// Compact per-function summary extracted from a temporary [`ProbedFunc`] so cloned `Func`s and
+/// `fuse::Plan`s are dropped inside each worker instead of retained across the whole program.
+struct FuncSummary {
+    item: ItemId,
+    called_cands: BTreeSet<ItemId>,
+    cand_safety: Option<CandSafetySummary>,
+    canon_caller: CanonCallerSummary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct CallSiteKey {
     block: RBlockId,
     op_idx: usize,
@@ -166,12 +220,30 @@ struct DirectCallSite {
 
 type SelectedMap = BTreeMap<ItemId, BTreeMap<usize, ByteStrParam>>;
 
+struct ConsistencyMatches {
+    canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId>,
+    clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId>,
+    matched_by_callee_canon: BTreeMap<ItemId, BTreeSet<(JsName, CallSiteKey)>>,
+    matched_by_callee_spec: BTreeMap<ItemId, BTreeSet<(ItemId, CallSiteKey)>>,
+}
+
 struct ConsistencySolution {
     selected: SelectedMap,
     in_place_set: BTreeSet<ItemId>,
     all_sites_by_callee: BTreeMap<ItemId, Vec<DirectCallSite>>,
     canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId>,
     clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId>,
+}
+
+fn remove_selected_params(selected: &mut SelectedMap, drop_params: Vec<(ItemId, usize)>) {
+    for (item, pos) in drop_params {
+        if let Some(map) = selected.get_mut(&item) {
+            map.remove(&pos);
+            if map.is_empty() {
+                selected.remove(&item);
+            }
+        }
+    }
 }
 
 /// Augments `plan` with interprocedural read-only `ByteStrParam` specializations under
@@ -189,7 +261,7 @@ pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
     if planner.cands.is_empty() {
         return;
     }
-    planner.probe_funcs();
+    planner.scan_summaries();
 
     let safety = planner.solve_callee_safety_gfp();
     if safety.is_empty() {
@@ -211,22 +283,26 @@ pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
 
 struct BstrPlanner<'a, F> {
     cx: BstrAugmentCx<'a, F>,
+    probe_opts: Opts,
     name_to_item: BTreeMap<JsName, ItemId>,
     interns_map: BTreeMap<JsName, &'a Interns>,
     abi_clone_by_source: BTreeMap<JsName, JsName>,
     cands: BTreeMap<ItemId, Candidate<'a>>,
-    probed: BTreeMap<JsName, ProbedFunc>,
+    summaries: BTreeMap<JsName, FuncSummary>,
 }
 
 impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     fn new(cx: BstrAugmentCx<'a, F>, plan: &PlannedAbi) -> Self {
+        let mut probe_opts = cx.opts.clone();
+        probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
         let mut planner = Self {
             cx,
+            probe_opts,
             name_to_item: BTreeMap::new(),
             interns_map: BTreeMap::new(),
             abi_clone_by_source: BTreeMap::new(),
             cands: BTreeMap::new(),
-            probed: BTreeMap::new(),
+            summaries: BTreeMap::new(),
         };
         planner.collect_candidates(plan);
         planner
@@ -269,7 +345,7 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
             let Some(interns) = link_item.jir.interns() else {
                 continue;
             };
-            let semantic = link_item.jir.body().and_then(|b| b.semantic());
+            let semantic = link_item.jir.semantic();
             if !bstr_semantic_allowed(semantic) {
                 continue;
             }
@@ -318,15 +394,26 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         }
     }
 
-    /// Pre-run the lane's intra-procedural probe optimizer on every candidate and direct caller,
-    /// stamping each direct call to a candidate with its original `(block, op_idx)` in `op.origin`.
-    fn probe_funcs(&mut self) {
-        let mut probe_opts = self.cx.opts.clone();
-        probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
+    fn probe_one(&self, name: &JsName) -> Option<(ProbedFunc, &'a Interns)> {
+        let func: &Func = self.cx.funcs.get(name)?.as_ref().ok()?.borrow();
+        let &interns = self.interns_map.get(name)?;
+        Some((
+            probe_one_func(func, interns, &self.probe_opts, &self.cands),
+            interns,
+        ))
+    }
+
+    /// Streams each candidate and direct caller through the intra-procedural probe optimizer in
+    /// parallel, extracting only compact summary facts and dropping every cloned `Func` and
+    /// `fuse::Plan` immediately inside the worker.
+    fn scan_summaries(&mut self) {
         let mut work: Vec<(&JsName, &Func, &Interns)> = Vec::new();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &Func = func.borrow();
+            if func.sig.abi.caller_location {
+                continue;
+            }
             let Some(&interns) = self.interns_map.get(name) else {
                 continue;
             };
@@ -356,71 +443,74 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 .then_with(|| a.0.cmp(b.0))
         });
         let cands = &self.cands;
-        let probed_entries = crate::par::map(&work, |&(name, func, interns)| {
-            let mut scratch = func.clone();
-            let orig_sites = stamp_candidate_call_sites(&mut scratch, cands);
-            let mut stats = crate::opt::OptStats::default();
-            if crate::opt::optimize_for_probe(
-                &mut scratch,
-                &interns.types,
-                interns,
-                &probe_opts,
-                &mut stats,
-            )
-            .is_err()
-            {
-                // Fall back to stamped un-optimized copy + slice_iter if probe opt declined.
-                scratch = func.clone();
-                let _ = stamp_candidate_call_sites(&mut scratch, cands);
-                let _ = crate::opt::slice_iter::run(&mut scratch, &interns.types);
-            }
-            let probe_plan =
-                crate::lower::fuse::plan(&scratch, None, &interns.types, interns, &probe_opts);
-            (
-                name.clone(),
-                ProbedFunc {
-                    scratch,
-                    probe_plan,
-                    orig_sites,
-                },
-            )
+        let probe_opts = &self.probe_opts;
+        let entries = crate::par::map(&work, |&(name, func, interns)| {
+            let probed = probe_one_func(func, interns, probe_opts, cands);
+            let summary = summarize_probed_func(&probed, interns, cands);
+            drop(probed);
+            (name.clone(), summary)
         });
-        for (name, probed) in probed_entries {
-            self.probed.insert(name, probed);
+        for (name, summary) in entries {
+            self.summaries.insert(name, summary);
         }
     }
 
-    /// 2. Phase 1: Greatest fixpoint for callee safety (`ByteStrSafety`), propagated along the
-    ///    reverse candidate callgraph via a deterministic `BTreeSet` worklist.
+    /// 2. Phase 1: Greatest fixpoint for callee safety (`ByteStrSafety`), seeded from each
+    ///    candidate's optimistic Phase 0 summary and propagated along the reverse candidate
+    ///    callgraph via a deterministic `BTreeSet` worklist.
     fn solve_callee_safety_gfp(&self) -> SafetyMap {
         let mut safety: SafetyMap = BTreeMap::new();
         let mut cand_callers_of: BTreeMap<ItemId, BTreeSet<ItemId>> = BTreeMap::new();
+        for cand in self.cands.values() {
+            let summary = &self.summaries[&cand.name];
+            let cs = summary
+                .cand_safety
+                .as_ref()
+                .expect("invariant: candidate has safety summary");
+            for (&pos, &mode) in &cs.init_safety {
+                safety.insert((cand.item, pos), mode);
+            }
+            for &callee in &summary.called_cands {
+                cand_callers_of.entry(callee).or_default().insert(cand.item);
+            }
+        }
+
+        // Only re-probe candidates that still have safe params AND whose optimistic Phase 0
+        // `accepts` dependencies changed once initial per-candidate weakenings took effect.
         let mut dirty: BTreeSet<ItemId> = BTreeSet::new();
         for cand in self.cands.values() {
-            for &(pos, _) in &cand.byte_slice_params {
-                safety.insert((cand.item, pos), ByteStrSafety::Both);
+            let has_remaining = cand
+                .byte_slice_params
+                .iter()
+                .any(|&(pos, _)| safety.contains_key(&(cand.item, pos)));
+            if !has_remaining {
+                continue;
             }
-            dirty.insert(cand.item);
-            let cand_scratch = &self.probed[&cand.name].scratch;
-            for block in &cand_scratch.blocks {
-                for op in block.all_ops() {
-                    if let OpKind::Call {
-                        callee: RCallee::Direct { item, .. },
-                        semantic,
-                        ..
-                    } = &op.kind
-                    {
-                        if !semantic.is_host() && self.cands.contains_key(item) {
-                            cand_callers_of.entry(*item).or_default().insert(cand.item);
-                        }
-                    }
-                }
+            let cs = self.summaries[&cand.name]
+                .cand_safety
+                .as_ref()
+                .expect("invariant: candidate has safety summary");
+            if cs
+                .deps
+                .iter()
+                .any(|k| safety.get(k).map(|s| s.preferred_accept()) != Some(ByteStrParam::Sub))
+            {
+                dirty.insert(cand.item);
             }
         }
 
         while let Some(cand_item) = dirty.pop_first() {
             let cand = &self.cands[&cand_item];
-            let cand_probed = &self.probed[&cand.name];
+            if !cand
+                .byte_slice_params
+                .iter()
+                .any(|&(pos, _)| safety.contains_key(&(cand.item, pos)))
+            {
+                continue;
+            }
+            let (cand_probed, _) = self
+                .probe_one(&cand.name)
+                .expect("invariant: candidate func exists");
             let cand_scratch = &cand_probed.scratch;
             let cand_plan = Some(&cand_probed.probe_plan);
 
@@ -479,6 +569,7 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                     }
                 }
             }
+            drop(cand_probed);
 
             let mut changed_here = false;
             for (pos, mode) in weaken {
@@ -508,9 +599,53 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         safety
     }
 
+    fn apply_demand_edge(
+        &self,
+        callee: ItemId,
+        arg_idx: usize,
+        mode: SliceViewMode,
+        safety: &SafetyMap,
+        demand: &mut BTreeMap<(ItemId, usize), ByteStrParam>,
+        dirty: &mut BTreeSet<JsName>,
+    ) {
+        let Some(callee_cand) = self.cands.get(&callee) else {
+            return;
+        };
+        let key = (callee, arg_idx);
+        let Some(&param_safety) = safety.get(&key) else {
+            return;
+        };
+        let Some(desired) = param_safety.select_for_view(mode.into_byte_view_mode()) else {
+            return;
+        };
+        let changed = match demand.get_mut(&key) {
+            Some(cur) => {
+                let joined = cur.join(desired);
+                let next = if joined == ByteStrParam::Sub && !param_safety.supports_sub() {
+                    ByteStrParam::Full
+                } else {
+                    joined
+                };
+                if next != *cur {
+                    *cur = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                demand.insert(key, desired);
+                true
+            }
+        };
+        if changed {
+            dirty.insert(callee_cand.name.clone());
+        }
+    }
+
     /// 3. Phase 2: Least fixpoint for caller provenance & mode (`Full` vs `Sub`), using a
-    ///    deterministic `BTreeSet` dirty worklist so each caller is re-analyzed only when its own
-    ///    incoming parameter demand changes.
+    ///    deterministic `BTreeSet` dirty worklist and precomputed canonical summaries so inert
+    ///    and dependency-invariant callers avoid re-probing.
     fn solve_demand_lfp(&self, safety: &SafetyMap) -> SelectedMap {
         let mut demand: BTreeMap<(ItemId, usize), ByteStrParam> = BTreeMap::new();
         let accepts_safe = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
@@ -531,25 +666,66 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 .map(ByteStrSafety::preferred_accept)
         };
 
-        let mut dirty: BTreeSet<JsName> = self.probed.keys().cloned().collect();
+        // Callers with `CanonCallerSummary::Inert` cannot produce demand with empty seeds;
+        // candidate callers enter `dirty` on demand if a caller later seeds their parameters.
+        let mut dirty: BTreeSet<JsName> = self
+            .summaries
+            .iter()
+            .filter(|(_, summary)| {
+                matches!(summary.canon_caller, CanonCallerSummary::Active { .. })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+
         while let Some(caller_name) = dirty.pop_first() {
-            let Some(probed_caller) = self.probed.get(&caller_name) else {
+            let Some(summary) = self.summaries.get(&caller_name) else {
+                continue;
+            };
+            if summary.called_cands.is_empty() {
+                continue;
+            }
+            let caller_seeds: Vec<(usize, ByteStrParam)> = self
+                .cands
+                .get(&summary.item)
+                .map(|cand| {
+                    cand.byte_slice_params
+                        .iter()
+                        .filter_map(|&(pos, _)| {
+                            demand.get(&(summary.item, pos)).map(|&mode| (pos, mode))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if caller_seeds.is_empty() {
+                match &summary.canon_caller {
+                    CanonCallerSummary::Inert => continue,
+                    CanonCallerSummary::Active {
+                        deps, demand_edges, ..
+                    } if deps.iter().all(|k| {
+                        safety.get(k).map(|s| s.preferred_accept()) == Some(ByteStrParam::Sub)
+                    }) =>
+                    {
+                        for &(callee, arg_idx, mode) in demand_edges {
+                            self.apply_demand_edge(
+                                callee,
+                                arg_idx,
+                                mode,
+                                safety,
+                                &mut demand,
+                                &mut dirty,
+                            );
+                        }
+                        continue;
+                    }
+                    CanonCallerSummary::Active { .. } => {}
+                }
+            }
+
+            let Some((probed_caller, caller_interns)) = self.probe_one(&caller_name) else {
                 continue;
             };
             let caller_func = &probed_caller.scratch;
-            if caller_func.sig.abi.caller_location {
-                continue;
-            }
-            let Some(&caller_interns) = self.interns_map.get(&caller_name) else {
-                continue;
-            };
-            let caller_seeds: Vec<(usize, ByteStrParam)> = (0..caller_func.params().len())
-                .filter_map(|pos| {
-                    demand
-                        .get(&(caller_func.item, pos))
-                        .map(|&mode| (pos, mode))
-                })
-                .collect();
             let views = analyze_with(
                 caller_func,
                 Some(&probed_caller.probe_plan),
@@ -559,64 +735,41 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 false,
                 &accepts_safe,
             );
-            if views.is_empty() {
-                continue;
-            }
-            for block in &caller_func.blocks {
-                for op in block.all_ops() {
-                    let OpKind::Call {
-                        callee: RCallee::Direct { item: callee, .. },
-                        semantic,
-                        args,
-                        ..
-                    } = &op.kind
-                    else {
-                        continue;
-                    };
-                    if semantic.is_host() {
-                        continue;
-                    }
-                    let Some(callee_cand) = self.cands.get(callee) else {
-                        continue;
-                    };
-                    let mut callee_changed = false;
-                    for (arg_idx, &arg) in args.iter().enumerate() {
-                        let Some(bv) = views.get(&arg) else {
+            if !views.is_empty() {
+                for block in &caller_func.blocks {
+                    for op in block.all_ops() {
+                        let OpKind::Call {
+                            callee: RCallee::Direct { item: callee, .. },
+                            semantic,
+                            args,
+                            ..
+                        } = &op.kind
+                        else {
                             continue;
                         };
-                        let key = (*callee, arg_idx);
-                        let Some(&param_safety) = safety.get(&key) else {
+                        if semantic.is_host() {
                             continue;
-                        };
-                        let Some(desired) = param_safety.select_for_view(bv.mode()) else {
-                            continue;
-                        };
-                        match demand.get_mut(&key) {
-                            Some(cur) => {
-                                let joined = cur.join(desired);
-                                let next = if joined == ByteStrParam::Sub
-                                    && !param_safety.supports_sub()
-                                {
-                                    ByteStrParam::Full
-                                } else {
-                                    joined
-                                };
-                                if next != *cur {
-                                    *cur = next;
-                                    callee_changed = true;
-                                }
-                            }
-                            None => {
-                                demand.insert(key, desired);
-                                callee_changed = true;
-                            }
                         }
-                    }
-                    if callee_changed {
-                        dirty.insert(callee_cand.name.clone());
+                        for (arg_idx, &arg) in args.iter().enumerate() {
+                            let Some(mode) = views
+                                .get(&arg)
+                                .and_then(|bv| SliceViewMode::from_byte_view_mode(bv.mode()))
+                            else {
+                                continue;
+                            };
+                            self.apply_demand_edge(
+                                *callee,
+                                arg_idx,
+                                mode,
+                                safety,
+                                &mut demand,
+                                &mut dirty,
+                            );
+                        }
                     }
                 }
             }
+            drop(probed_caller);
         }
 
         let mut selected: SelectedMap = BTreeMap::new();
@@ -627,135 +780,34 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     }
 
     /// 4. Phase 3: Consistency fixpoint over selected callees, in-place vs clone decisions, and
-    ///    matched call sites.
+    ///    matched call sites, streaming on-demand probes across workers without retaining any
+    ///    `ProbedFunc` map.
     fn solve_consistency_fixpoint(&self, mut selected: SelectedMap) -> ConsistencySolution {
         let all_sites_by_callee = self.collect_all_direct_sites();
         let mut in_place_set: BTreeSet<ItemId>;
-        let mut canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId> = BTreeMap::new();
-        let mut clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId> = BTreeMap::new();
+        let mut canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId>;
+        let mut clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId>;
 
         loop {
             // 4a. Re-verify every selected callee's body under ONLY `selected` callees.
-            let sel_snap = selected.clone();
-            let accepts_sel = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
-                let OpKind::Call {
-                    callee: RCallee::Direct { item, .. },
-                    semantic,
-                    ..
-                } = &op.kind
-                else {
-                    return None;
-                };
-                if semantic.is_host() {
-                    return None;
-                }
-                sel_snap.get(item)?.get(&arg_idx).copied()
-            };
-
-            let mut to_remove_params: Vec<(ItemId, usize)> = Vec::new();
-            for (&item, params) in &sel_snap {
-                let cand = &self.cands[&item];
-                let cand_probed = &self.probed[&cand.name];
-                let cand_scratch = &cand_probed.scratch;
-                let seeds: Vec<(usize, ByteStrParam)> =
-                    params.iter().map(|(&p, &m)| (p, m)).collect();
-                let views = analyze_with(
-                    cand_scratch,
-                    Some(&cand_probed.probe_plan),
-                    &cand.interns.types,
-                    cand.interns,
-                    &seeds,
-                    false,
-                    &accepts_sel,
-                );
-                for &(pos, mode) in &seeds {
-                    let param = cand_scratch.params()[pos];
-                    let expected = match mode {
-                        ByteStrParam::Full => ByteViewMode::FullSlice,
-                        ByteStrParam::Sub => ByteViewMode::VarSlice,
-                    };
-                    if views.get(&param).map(|v| v.mode()) != Some(expected) {
-                        to_remove_params.push((item, pos));
-                    }
-                }
-            }
+            let to_remove_params = self.verify_selected_bodies(&selected);
             if !to_remove_params.is_empty() {
-                for (item, pos) in to_remove_params {
-                    if let Some(map) = selected.get_mut(&item) {
-                        map.remove(&pos);
-                        if map.is_empty() {
-                            selected.remove(&item);
-                        }
-                    }
-                }
+                remove_selected_params(&mut selected, to_remove_params);
                 continue;
             }
 
             // 4b. Compute matched call sites in canonical bodies (no seeded params) AND in
             // specialized bodies (with `selected[caller]` seeded).
-            canon_matches.clear();
-            clone_matches.clear();
-            let mut matched_by_callee_canon: BTreeMap<ItemId, BTreeSet<(JsName, CallSiteKey)>> =
-                BTreeMap::new();
-            let mut matched_by_callee_spec: BTreeMap<ItemId, BTreeSet<(ItemId, CallSiteKey)>> =
-                BTreeMap::new();
-
-            for (caller_name, probed_caller) in &self.probed {
-                let caller_func = &probed_caller.scratch;
-                if caller_func.sig.abi.caller_location {
-                    continue;
-                }
-                let Some(&caller_interns) = self.interns_map.get(caller_name) else {
-                    continue;
-                };
-                let canon_views = analyze_with(
-                    caller_func,
-                    Some(&probed_caller.probe_plan),
-                    &caller_interns.types,
-                    caller_interns,
-                    &[],
-                    false,
-                    &accepts_sel,
-                );
-                for (site, callee) in collect_matched_sites(probed_caller, &canon_views, &selected)
-                {
-                    canon_matches.insert((caller_name.clone(), site), callee);
-                    matched_by_callee_canon
-                        .entry(callee)
-                        .or_default()
-                        .insert((caller_name.clone(), site));
-                }
-
-                if let Some(caller_params) = selected.get(&caller_func.item) {
-                    let seeds: Vec<(usize, ByteStrParam)> =
-                        caller_params.iter().map(|(&p, &m)| (p, m)).collect();
-                    let spec_views = analyze_with(
-                        caller_func,
-                        Some(&probed_caller.probe_plan),
-                        &caller_interns.types,
-                        caller_interns,
-                        &seeds,
-                        false,
-                        &accepts_sel,
-                    );
-                    for (site, callee) in
-                        collect_matched_sites(probed_caller, &spec_views, &selected)
-                    {
-                        clone_matches.insert((caller_func.item, site), callee);
-                        matched_by_callee_spec
-                            .entry(callee)
-                            .or_default()
-                            .insert((caller_func.item, site));
-                    }
-                }
-            }
+            let matches = self.collect_consistency_matches(&selected);
+            canon_matches = matches.canon_matches;
+            clone_matches = matches.clone_matches;
 
             // 4c. Maximal in-place set (greatest fixpoint).
             in_place_set = self.solve_in_place_gfp(
                 &selected,
                 &all_sites_by_callee,
-                &matched_by_callee_canon,
-                &matched_by_callee_spec,
+                &matches.matched_by_callee_canon,
+                &matches.matched_by_callee_spec,
             );
 
             // 4d. Prune any selected callee that is neither in-place nor has >= 1 matched site.
@@ -764,10 +816,12 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 if in_place_set.contains(&callee) {
                     continue;
                 }
-                let has_canon_match = matched_by_callee_canon
+                let has_canon_match = matches
+                    .matched_by_callee_canon
                     .get(&callee)
                     .is_some_and(|s| !s.is_empty());
-                let has_spec_match = matched_by_callee_spec
+                let has_spec_match = matches
+                    .matched_by_callee_spec
                     .get(&callee)
                     .is_some_and(|s| !s.is_empty());
                 if !has_canon_match && !has_spec_match {
@@ -781,70 +835,12 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
                 continue;
             }
 
-            // 4e. Re-verify every selected callee under the exact sites Phase C will retarget
-            // (`in_place_set` or `clone_matches`), pruning any parameter whose byte-view
-            // survival depended on an unmatched call to a cloned callee.
-            let mut drop_params: Vec<(ItemId, usize)> = Vec::new();
-            for (&item, params) in &selected {
-                let cand = &self.cands[&item];
-                let cand_probed = &self.probed[&cand.name];
-                let cand_scratch = &cand_probed.scratch;
-                let accepts_actual = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
-                    let OpKind::Call {
-                        callee: RCallee::Direct { item: callee, .. },
-                        semantic,
-                        ..
-                    } = &op.kind
-                    else {
-                        return None;
-                    };
-                    if semantic.is_host() {
-                        return None;
-                    }
-                    let sidx = op.origin.0 as usize;
-                    let retargeted = in_place_set.contains(callee)
-                        || cand_probed
-                            .orig_sites
-                            .get(sidx)
-                            .is_some_and(|&(site, orig_callee)| {
-                                orig_callee == *callee && clone_matches.contains_key(&(item, site))
-                            });
-                    if !retargeted {
-                        return None;
-                    }
-                    selected.get(callee)?.get(&arg_idx).copied()
-                };
-                let seeds: Vec<(usize, ByteStrParam)> =
-                    params.iter().map(|(&p, &m)| (p, m)).collect();
-                let views = analyze_with(
-                    cand_scratch,
-                    Some(&cand_probed.probe_plan),
-                    &cand.interns.types,
-                    cand.interns,
-                    &seeds,
-                    false,
-                    &accepts_actual,
-                );
-                for &(pos, mode) in &seeds {
-                    let param = cand_scratch.params()[pos];
-                    let expected = match mode {
-                        ByteStrParam::Full => ByteViewMode::FullSlice,
-                        ByteStrParam::Sub => ByteViewMode::VarSlice,
-                    };
-                    if views.get(&param).map(|v| v.mode()) != Some(expected) {
-                        drop_params.push((item, pos));
-                    }
-                }
-            }
+            // 4e. Re-verify every selected callee that calls a cloned selected callee under the
+            // exact sites Phase C will retarget (`in_place_set` or `clone_matches`).
+            let drop_params =
+                self.verify_retargeted_bodies(&selected, &in_place_set, &clone_matches);
             if !drop_params.is_empty() {
-                for (item, pos) in drop_params {
-                    if let Some(map) = selected.get_mut(&item) {
-                        map.remove(&pos);
-                        if map.is_empty() {
-                            selected.remove(&item);
-                        }
-                    }
-                }
+                remove_selected_params(&mut selected, drop_params);
                 continue;
             }
             break;
@@ -857,6 +853,276 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
             canon_matches,
             clone_matches,
         }
+    }
+
+    fn verify_selected_bodies(&self, selected: &SelectedMap) -> Vec<(ItemId, usize)> {
+        let accepts_sel = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+            let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            if semantic.is_host() {
+                return None;
+            }
+            selected.get(item)?.get(&arg_idx).copied()
+        };
+        let sel_items: Vec<ItemId> = selected.keys().copied().collect();
+        crate::par::map(&sel_items, |&item| {
+            let params = &selected[&item];
+            let cand = &self.cands[&item];
+            let (cand_probed, _) = self
+                .probe_one(&cand.name)
+                .expect("invariant: selected candidate exists");
+            let cand_scratch = &cand_probed.scratch;
+            let seeds: Vec<(usize, ByteStrParam)> = params.iter().map(|(&p, &m)| (p, m)).collect();
+            let views = analyze_with(
+                cand_scratch,
+                Some(&cand_probed.probe_plan),
+                &cand.interns.types,
+                cand.interns,
+                &seeds,
+                false,
+                &accepts_sel,
+            );
+            let mut failed = Vec::new();
+            for &(pos, mode) in &seeds {
+                let param = cand_scratch.params()[pos];
+                let expected = match mode {
+                    ByteStrParam::Full => ByteViewMode::FullSlice,
+                    ByteStrParam::Sub => ByteViewMode::VarSlice,
+                };
+                if views.get(&param).map(|v| v.mode()) != Some(expected) {
+                    failed.push((item, pos));
+                }
+            }
+            drop(cand_probed);
+            failed
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn collect_consistency_matches(&self, selected: &SelectedMap) -> ConsistencyMatches {
+        let accepts_sel = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+            let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            if semantic.is_host() {
+                return None;
+            }
+            selected.get(item)?.get(&arg_idx).copied()
+        };
+
+        let mut canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId> = BTreeMap::new();
+        let mut clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId> = BTreeMap::new();
+        let mut matched_by_callee_canon: BTreeMap<ItemId, BTreeSet<(JsName, CallSiteKey)>> =
+            BTreeMap::new();
+        let mut matched_by_callee_spec: BTreeMap<ItemId, BTreeSet<(ItemId, CallSiteKey)>> =
+            BTreeMap::new();
+
+        let mut probe_tasks: Vec<(&JsName, ItemId, bool, bool)> = Vec::new();
+        for (caller_name, summary) in &self.summaries {
+            if summary.called_cands.is_empty() {
+                continue;
+            }
+            let need_canon = match &summary.canon_caller {
+                CanonCallerSummary::Inert => false,
+                CanonCallerSummary::Active { deps, sites, .. } => {
+                    let potential: Vec<(CallSiteKey, ItemId)> = sites
+                        .iter()
+                        .filter(|s| {
+                            selected
+                                .get(&s.callee)
+                                .is_some_and(|req| req.keys().all(|p| s.ok_params.contains(p)))
+                        })
+                        .map(|s| (s.site, s.callee))
+                        .collect();
+                    if potential.is_empty() {
+                        false
+                    } else if deps.iter().all(|(c, p)| {
+                        selected.get(c).and_then(|m| m.get(p)) == Some(&ByteStrParam::Sub)
+                    }) {
+                        for (site, callee) in potential {
+                            canon_matches.insert((caller_name.clone(), site), callee);
+                            matched_by_callee_canon
+                                .entry(callee)
+                                .or_default()
+                                .insert((caller_name.clone(), site));
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            let need_spec = selected.contains_key(&summary.item)
+                && summary
+                    .called_cands
+                    .iter()
+                    .any(|c| selected.contains_key(c));
+            if need_canon || need_spec {
+                probe_tasks.push((caller_name, summary.item, need_canon, need_spec));
+            }
+        }
+
+        let probe_results = crate::par::map(
+            &probe_tasks,
+            |&(caller_name, caller_item, need_canon, need_spec)| {
+                let Some((probed_caller, caller_interns)) = self.probe_one(caller_name) else {
+                    return (caller_name, caller_item, Vec::new(), Vec::new());
+                };
+                let caller_func = &probed_caller.scratch;
+                let canon = if need_canon {
+                    let canon_views = analyze_with(
+                        caller_func,
+                        Some(&probed_caller.probe_plan),
+                        &caller_interns.types,
+                        caller_interns,
+                        &[],
+                        false,
+                        &accepts_sel,
+                    );
+                    collect_matched_sites(&probed_caller, &canon_views, selected)
+                } else {
+                    Vec::new()
+                };
+                let spec = if need_spec {
+                    if let Some(caller_params) = selected.get(&caller_item) {
+                        let seeds: Vec<(usize, ByteStrParam)> =
+                            caller_params.iter().map(|(&p, &m)| (p, m)).collect();
+                        let spec_views = analyze_with(
+                            caller_func,
+                            Some(&probed_caller.probe_plan),
+                            &caller_interns.types,
+                            caller_interns,
+                            &seeds,
+                            false,
+                            &accepts_sel,
+                        );
+                        collect_matched_sites(&probed_caller, &spec_views, selected)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                drop(probed_caller);
+                (caller_name, caller_item, canon, spec)
+            },
+        );
+        for (caller_name, caller_item, canon, spec) in probe_results {
+            for (site, callee) in canon {
+                canon_matches.insert((caller_name.clone(), site), callee);
+                matched_by_callee_canon
+                    .entry(callee)
+                    .or_default()
+                    .insert((caller_name.clone(), site));
+            }
+            for (site, callee) in spec {
+                clone_matches.insert((caller_item, site), callee);
+                matched_by_callee_spec
+                    .entry(callee)
+                    .or_default()
+                    .insert((caller_item, site));
+            }
+        }
+
+        ConsistencyMatches {
+            canon_matches,
+            clone_matches,
+            matched_by_callee_canon,
+            matched_by_callee_spec,
+        }
+    }
+
+    fn verify_retargeted_bodies(
+        &self,
+        selected: &SelectedMap,
+        in_place_set: &BTreeSet<ItemId>,
+        clone_matches: &BTreeMap<(ItemId, CallSiteKey), ItemId>,
+    ) -> Vec<(ItemId, usize)> {
+        // Selected callees that only call in-place or unselected callees already see identical
+        // `accepts` behavior to step 4a.
+        let check_items: Vec<ItemId> = selected
+            .keys()
+            .copied()
+            .filter(|item| {
+                let cand = &self.cands[item];
+                self.summaries[&cand.name]
+                    .called_cands
+                    .iter()
+                    .any(|c| selected.contains_key(c) && !in_place_set.contains(c))
+            })
+            .collect();
+        crate::par::map(&check_items, |&item| {
+            let params = &selected[&item];
+            let cand = &self.cands[&item];
+            let (cand_probed, _) = self
+                .probe_one(&cand.name)
+                .expect("invariant: selected candidate exists");
+            let cand_scratch = &cand_probed.scratch;
+            let accepts_actual = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+                let OpKind::Call {
+                    callee: RCallee::Direct { item: callee, .. },
+                    semantic,
+                    ..
+                } = &op.kind
+                else {
+                    return None;
+                };
+                if semantic.is_host() {
+                    return None;
+                }
+                let sidx = op.origin.0 as usize;
+                let retargeted = in_place_set.contains(callee)
+                    || cand_probed
+                        .orig_sites
+                        .get(sidx)
+                        .is_some_and(|&(site, orig_callee)| {
+                            orig_callee == *callee && clone_matches.contains_key(&(item, site))
+                        });
+                if !retargeted {
+                    return None;
+                }
+                selected.get(callee)?.get(&arg_idx).copied()
+            };
+            let seeds: Vec<(usize, ByteStrParam)> = params.iter().map(|(&p, &m)| (p, m)).collect();
+            let views = analyze_with(
+                cand_scratch,
+                Some(&cand_probed.probe_plan),
+                &cand.interns.types,
+                cand.interns,
+                &seeds,
+                false,
+                &accepts_actual,
+            );
+            let mut failed = Vec::new();
+            for &(pos, mode) in &seeds {
+                let param = cand_scratch.params()[pos];
+                let expected = match mode {
+                    ByteStrParam::Full => ByteViewMode::FullSlice,
+                    ByteStrParam::Sub => ByteViewMode::VarSlice,
+                };
+                if views.get(&param).map(|v| v.mode()) != Some(expected) {
+                    failed.push((item, pos));
+                }
+            }
+            drop(cand_probed);
+            failed
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn collect_all_direct_sites(&self) -> BTreeMap<ItemId, Vec<DirectCallSite>> {
@@ -1096,6 +1362,309 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     }
 }
 
+/// Runs the lane's intra-procedural probe optimizer on one function, stamping each direct call to
+/// a candidate with its original `(block, op_idx)` in `op.origin`.
+fn probe_one_func(
+    func: &Func,
+    interns: &Interns,
+    probe_opts: &Opts,
+    cands: &BTreeMap<ItemId, Candidate<'_>>,
+) -> ProbedFunc {
+    let mut scratch = func.clone();
+    let orig_sites = stamp_candidate_call_sites(&mut scratch, cands);
+    let mut stats = crate::opt::OptStats::default();
+    if crate::opt::optimize_for_probe(
+        &mut scratch,
+        &interns.types,
+        interns,
+        probe_opts,
+        &mut stats,
+    )
+    .is_err()
+    {
+        // Fall back to stamped un-optimized copy + slice_iter if probe opt declined.
+        scratch = func.clone();
+        let _ = stamp_candidate_call_sites(&mut scratch, cands);
+        let _ = crate::opt::slice_iter::run(&mut scratch, &interns.types);
+    }
+    let probe_plan = crate::lower::fuse::plan(&scratch, None, &interns.types, interns, probe_opts);
+    ProbedFunc {
+        scratch,
+        probe_plan,
+        orig_sites,
+    }
+}
+
+fn summarize_probed_func(
+    probed: &ProbedFunc,
+    interns: &Interns,
+    cands: &BTreeMap<ItemId, Candidate<'_>>,
+) -> FuncSummary {
+    let mut called_cands: BTreeSet<ItemId> = BTreeSet::new();
+    for block in &probed.scratch.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic,
+                ..
+            } = &op.kind
+            {
+                if !semantic.is_host() && cands.contains_key(item) {
+                    called_cands.insert(*item);
+                }
+            }
+        }
+    }
+    let cand_safety = cands
+        .get(&probed.scratch.item)
+        .map(|cand| summarize_cand_safety(probed, cand, interns, cands));
+    let canon_caller = if called_cands.is_empty() {
+        CanonCallerSummary::Inert
+    } else {
+        summarize_canon_caller(probed, interns, cands)
+    };
+    FuncSummary {
+        item: probed.scratch.item,
+        called_cands,
+        cand_safety,
+        canon_caller,
+    }
+}
+
+/// Computes a candidate's optimistic local safety fixpoint under `accepts_all_cands` and records
+/// the exact `(callee, arg_idx)` pairs queried as accepted on the converged iteration.
+fn summarize_cand_safety(
+    probed: &ProbedFunc,
+    cand: &Candidate<'_>,
+    interns: &Interns,
+    cands: &BTreeMap<ItemId, Candidate<'_>>,
+) -> CandSafetySummary {
+    let mut local_safety: BTreeMap<usize, ByteStrSafety> = cand
+        .byte_slice_params
+        .iter()
+        .map(|&(pos, _)| (pos, ByteStrSafety::Both))
+        .collect();
+    let mut last_deps: BTreeSet<(ItemId, usize)>;
+    loop {
+        let deps_cell = std::cell::RefCell::new(BTreeSet::new());
+        let accepts_all = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+            let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                semantic,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            if semantic.is_host() {
+                return None;
+            }
+            let callee_cand = cands.get(item)?;
+            if callee_cand
+                .byte_slice_params
+                .iter()
+                .any(|&(p, _)| p == arg_idx)
+            {
+                deps_cell.borrow_mut().insert((*item, arg_idx));
+                Some(ByteStrParam::Sub)
+            } else {
+                None
+            }
+        };
+
+        let mut weaken: Vec<(usize, ByteStrParam)> = Vec::new();
+        for (mode, expected) in [
+            (ByteStrParam::Sub, ByteViewMode::VarSlice),
+            (ByteStrParam::Full, ByteViewMode::FullSlice),
+        ] {
+            let seeds: Vec<(usize, ByteStrParam)> = cand
+                .byte_slice_params
+                .iter()
+                .filter(|&&(pos, _)| {
+                    local_safety.get(&pos).is_some_and(|s| match mode {
+                        ByteStrParam::Sub => s.supports_sub(),
+                        ByteStrParam::Full => s.supports_full(),
+                    })
+                })
+                .map(|&(pos, _)| (pos, mode))
+                .collect();
+            if seeds.is_empty() {
+                continue;
+            }
+            let views = analyze_with(
+                &probed.scratch,
+                Some(&probed.probe_plan),
+                &interns.types,
+                interns,
+                &seeds,
+                false,
+                &accepts_all,
+            );
+            for &(pos, _) in &seeds {
+                let param = probed.scratch.params()[pos];
+                if views.get(&param).map(|v| v.mode()) != Some(expected) {
+                    weaken.push((pos, mode));
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (pos, mode) in weaken {
+            if let Some(&cur) = local_safety.get(&pos) {
+                let next = cur.without(mode);
+                if next != Some(cur) {
+                    match next {
+                        Some(updated) => {
+                            local_safety.insert(pos, updated);
+                        }
+                        None => {
+                            local_safety.remove(&pos);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        last_deps = deps_cell.into_inner();
+        if !changed || local_safety.is_empty() {
+            break;
+        }
+    }
+    if local_safety.is_empty() {
+        last_deps.clear();
+    }
+    CandSafetySummary {
+        init_safety: local_safety,
+        deps: last_deps,
+    }
+}
+
+/// Computes a caller's optimistic canonical (`seeds = &[]`) summary under `accepts_all_cands`.
+/// Because `analyze_with` is monotone in `call_accepts`, any caller with zero candidate-arg slice
+/// views under `accepts_all_cands` is permanently [`CanonCallerSummary::Inert`] across Phases 2–3.
+fn summarize_canon_caller(
+    probed: &ProbedFunc,
+    interns: &Interns,
+    cands: &BTreeMap<ItemId, Candidate<'_>>,
+) -> CanonCallerSummary {
+    let deps_cell = std::cell::RefCell::new(BTreeSet::new());
+    let accepts_all = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+        let OpKind::Call {
+            callee: RCallee::Direct { item, .. },
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        if semantic.is_host() {
+            return None;
+        }
+        let callee_cand = cands.get(item)?;
+        if callee_cand
+            .byte_slice_params
+            .iter()
+            .any(|&(p, _)| p == arg_idx)
+        {
+            deps_cell.borrow_mut().insert((*item, arg_idx));
+            Some(ByteStrParam::Sub)
+        } else {
+            None
+        }
+    };
+
+    let views = analyze_with(
+        &probed.scratch,
+        Some(&probed.probe_plan),
+        &interns.types,
+        interns,
+        &[],
+        false,
+        &accepts_all,
+    );
+    if views.is_empty() {
+        return CanonCallerSummary::Inert;
+    }
+
+    let mut demand_edges: BTreeSet<(ItemId, usize, SliceViewMode)> = BTreeSet::new();
+    let mut site_ok_params: Vec<Option<BTreeSet<usize>>> = vec![None; probed.orig_sites.len()];
+    for block in &probed.scratch.blocks {
+        for op in block.all_ops() {
+            let OpKind::Call {
+                callee: RCallee::Direct { item: callee, .. },
+                semantic,
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if semantic.is_host() {
+                continue;
+            }
+            let Some(callee_cand) = cands.get(callee) else {
+                continue;
+            };
+            for &(pos, _) in &callee_cand.byte_slice_params {
+                if let Some(mode) = args
+                    .get(pos)
+                    .and_then(|arg| views.get(arg))
+                    .and_then(|bv| SliceViewMode::from_byte_view_mode(bv.mode()))
+                {
+                    demand_edges.insert((*callee, pos, mode));
+                }
+            }
+            let sidx = op.origin.0 as usize;
+            let Some(&(_, orig_callee)) = probed.orig_sites.get(sidx) else {
+                continue;
+            };
+            if orig_callee != *callee {
+                continue;
+            }
+            let op_ok: BTreeSet<usize> = callee_cand
+                .byte_slice_params
+                .iter()
+                .filter_map(|&(pos, _)| {
+                    args.get(pos)
+                        .and_then(|arg| views.get(arg))
+                        .and_then(|bv| SliceViewMode::from_byte_view_mode(bv.mode()))
+                        .map(|_| pos)
+                })
+                .collect();
+            site_ok_params[sidx] = Some(match site_ok_params[sidx].take() {
+                None => op_ok,
+                Some(prev) => prev.intersection(&op_ok).copied().collect(),
+            });
+        }
+    }
+
+    let sites: Vec<CanonMatchedSite> = site_ok_params
+        .into_iter()
+        .enumerate()
+        .filter_map(|(sidx, opt_ok)| {
+            let ok = opt_ok?;
+            if ok.is_empty() {
+                return None;
+            }
+            let (site, callee) = probed.orig_sites[sidx];
+            Some(CanonMatchedSite {
+                site,
+                callee,
+                ok_params: ok.into_iter().collect(),
+            })
+        })
+        .collect();
+
+    if demand_edges.is_empty() && sites.is_empty() {
+        return CanonCallerSummary::Inert;
+    }
+    CanonCallerSummary::Active {
+        deps: deps_cell.into_inner(),
+        demand_edges,
+        sites,
+    }
+}
+
 /// Stamps every direct call to a candidate in `scratch` with its sequential index in `op.origin`
 /// (and `u32::MAX` on all other ops), returning the indexed `(CallSiteKey, callee_item)` table.
 fn stamp_candidate_call_sites(
@@ -1213,7 +1782,7 @@ fn bstr_semantic_allowed(semantic: Option<BodySemantic>) -> bool {
 }
 
 fn find_usize_ty(table: &TypeTable) -> Option<TypeId> {
-    table.descriptors().iter().find_map(|d| {
+    table.iter().find_map(|d| {
         matches!(
             d.kind,
             TypeKind::Integer {
@@ -1223,4 +1792,588 @@ fn find_usize_ty(table: &TypeTable) -> Option<TypeId> {
         )
         .then_some(d.id)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{ItemMap, LinkJir};
+    use mires_jir_ssa::repr::{FuncBuilder, Proj, RTerm, Root};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::interns::StrId;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginTable};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, BasicBlock, BinaryOp, Body, CallSemantic, CastKind, ConstTree, FnBody,
+        Signature, Terminator,
+    };
+    use rcgjs_object::jir::summary::{ItemClass, ItemSummary, PhysicalSummary};
+    use rcgjs_object::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
+
+    struct TestTypes {
+        interns: Interns,
+        t_u8: TypeId,
+        t_ref_slice_u8: TypeId,
+        t_ref_str: TypeId,
+        t_ref_u8: TypeId,
+    }
+
+    fn make_test_types() -> TestTypes {
+        let mut interns = Interns::default();
+        let t_u8 = TypeId(10);
+        let t_usize = TypeId(11);
+        let t_slice_u8 = TypeId(12);
+        let t_ref_slice_u8 = TypeId(13);
+        let t_str = TypeId(14);
+        let t_ref_str = TypeId(15);
+        let t_ref_u8 = TypeId(16);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_u8,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: true,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_usize,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_slice_u8,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_slice_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice_u8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_ref_slice_u8,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(PointerForm::FatSlice),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_str,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_ref_str,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(PointerForm::Thin),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_u8,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_u8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_ref_u8,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(PointerForm::Thin),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        TestTypes {
+            interns,
+            t_u8,
+            t_ref_slice_u8,
+            t_ref_str,
+            t_ref_u8,
+        }
+    }
+
+    fn item_id(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn mk_link_item(
+        name: &str,
+        id: ItemId,
+        sig: Signature,
+        exported: bool,
+        refs: &[&str],
+        shared: &std::sync::Arc<Interns>,
+    ) -> LinkItem {
+        let linkage = if exported {
+            Linkage::exported(name.into())
+        } else {
+            Linkage::internal()
+        };
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+            zombies: Vec::new(),
+            linkage,
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            synthesized: None,
+            jir: LinkJir::from_decoded(summary, body, OriginTable::empty(StrId(0)), shared.clone()),
+        }
+    }
+
+    fn mk_forward_fn(
+        id: ItemId,
+        sig: Signature,
+        param_ty: TypeId,
+        ret_ty: TypeId,
+        callee: ItemId,
+        callee_name: StrId,
+    ) -> Func {
+        let mut b = FuncBuilder::new(id, sig);
+        let s = b.param(param_ty, OriginId(0));
+        let v = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee,
+                    link_name: callee_name,
+                },
+                args: vec![s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            ret_ty,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        b.finish()
+    }
+
+    fn mk_str_bytes_call(
+        b: &mut FuncBuilder,
+        tt: &TestTypes,
+        lit: StrId,
+        callee: ItemId,
+        callee_name: StrId,
+    ) -> ValueId {
+        let s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(lit)))),
+            tt.t_ref_str,
+            OriginId(0),
+        );
+        let bs = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: tt.t_ref_str,
+                to: tt.t_ref_slice_u8,
+            },
+            tt.t_ref_slice_u8,
+            OriginId(0),
+        );
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee,
+                    link_name: callee_name,
+                },
+                args: vec![bs],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            tt.t_u8,
+            OriginId(0),
+        )
+    }
+
+    #[test]
+    fn streaming_summaries_propagate_multihop_safety_and_demand_fixpoints() {
+        let mut tt = make_test_types();
+        let s_leaf = tt.interns.intern_str("leaf");
+        let s_mid = tt.interns.intern_str("mid");
+        let s_top = tt.interns.intern_str("top");
+        let s_escape = tt.interns.intern_str("escape");
+        let s_bad_caller = tt.interns.intern_str("bad_caller");
+        let s_lit = tt.interns.intern_str("hello");
+
+        let id_leaf = item_id(1001);
+        let id_mid = item_id(1002);
+        let id_top = item_id(1003);
+        let id_escape = item_id(1004);
+        let id_bad_caller = item_id(1005);
+        let id_entry = item_id(1006);
+        let id_inert_caller = item_id(1007);
+
+        let sig_slice_u8 = Signature {
+            arguments: vec![tt.t_ref_slice_u8],
+            result: tt.t_u8,
+            abi: AbiSignature::default(),
+        };
+
+        // `leaf(s: &[u8]) -> u8`: reads `s[0]` (safe ByteStr leaf).
+        let f_leaf = {
+            let mut b = FuncBuilder::new(id_leaf, sig_slice_u8.clone());
+            let s = b.param(tt.t_ref_slice_u8, OriginId(0));
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                tt.t_ref_u8,
+                OriginId(0),
+            );
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(r), tt.t_u8, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+            b.finish()
+        };
+
+        // 3-hop safe chain: `top -> mid -> leaf`.
+        let f_mid = mk_forward_fn(
+            id_mid,
+            sig_slice_u8.clone(),
+            tt.t_ref_slice_u8,
+            tt.t_u8,
+            id_leaf,
+            s_leaf,
+        );
+        let f_top = mk_forward_fn(
+            id_top,
+            sig_slice_u8.clone(),
+            tt.t_ref_slice_u8,
+            tt.t_u8,
+            id_mid,
+            s_mid,
+        );
+
+        // `escape(s: &[u8]) -> &[u8]`: returns `s` directly (escapes, so unsafe in Phase 1).
+        let f_escape = {
+            let sig = Signature {
+                arguments: vec![tt.t_ref_slice_u8],
+                result: tt.t_ref_slice_u8,
+                abi: AbiSignature::default(),
+            };
+            let mut b = FuncBuilder::new(id_escape, sig);
+            let s = b.param(tt.t_ref_slice_u8, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+            b.finish()
+        };
+
+        // `bad_caller(s: &[u8]) -> u8`: forwards `s` to `escape(s)` (optimistically safe in
+        // Phase 0 until Phase 1 GFP weakens `escape` and propagates to `bad_caller`).
+        let f_bad_caller = {
+            let mut b = FuncBuilder::new(id_bad_caller, sig_slice_u8.clone());
+            let s = b.param(tt.t_ref_slice_u8, OriginId(0));
+            let _escaped = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_escape,
+                        link_name: s_escape,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                tt.t_ref_slice_u8,
+                OriginId(0),
+            );
+            let z = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                tt.t_u8,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+            b.finish()
+        };
+
+        // `entry() -> u8`: active non-candidate caller feeding `"hello".as_bytes()` to `top` and
+        // `bad_caller`.
+        let f_entry = {
+            let sig = Signature {
+                arguments: Vec::new(),
+                result: tt.t_u8,
+                abi: AbiSignature::default(),
+            };
+            let mut b = FuncBuilder::new(id_entry, sig);
+            let r1 = mk_str_bytes_call(&mut b, &tt, s_lit, id_top, s_top);
+            let r2 = mk_str_bytes_call(&mut b, &tt, s_lit, id_bad_caller, s_bad_caller);
+            let sum = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: r1,
+                    r: r2,
+                    ty: tt.t_u8,
+                },
+                tt.t_u8,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+
+        // `inert_caller(raw: &[u8]) -> u8`: exported caller with no `&str`-backed views calling
+        // `leaf(raw)`, forcing `leaf` to stay cloned while `top`/`mid` specialize in place.
+        let f_inert_caller = mk_forward_fn(
+            id_inert_caller,
+            sig_slice_u8,
+            tt.t_ref_slice_u8,
+            tt.t_u8,
+            id_leaf,
+            s_leaf,
+        );
+
+        let shared = std::sync::Arc::new(tt.interns);
+        let mut table = BTreeMap::new();
+        for (name, id, func, exported, refs) in [
+            ("leaf", id_leaf, &f_leaf, false, &[][..]),
+            ("mid", id_mid, &f_mid, false, &["leaf"][..]),
+            ("top", id_top, &f_top, false, &["mid"][..]),
+            ("escape", id_escape, &f_escape, false, &[][..]),
+            (
+                "bad_caller",
+                id_bad_caller,
+                &f_bad_caller,
+                false,
+                &["escape"][..],
+            ),
+            (
+                "entry",
+                id_entry,
+                &f_entry,
+                true,
+                &["top", "bad_caller"][..],
+            ),
+            (
+                "inert_caller",
+                id_inert_caller,
+                &f_inert_caller,
+                true,
+                &["leaf"][..],
+            ),
+        ] {
+            table.insert(
+                JsName::new(name.to_owned()),
+                mk_link_item(name, id, func.sig.clone(), exported, refs, &shared),
+            );
+        }
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        for (name, func) in [
+            ("leaf", f_leaf),
+            ("mid", f_mid),
+            ("top", f_top),
+            ("escape", f_escape),
+            ("bad_caller", f_bad_caller),
+            ("entry", f_entry),
+            ("inert_caller", f_inert_caller),
+        ] {
+            funcs.insert(JsName::new(name.to_owned()), Ok(func));
+        }
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+        let empty = BTreeSet::new();
+        // Exclude `inert_caller` from candidates so it exercises the non-candidate inert caller path.
+        let excluded = BTreeSet::from([id_inert_caller]);
+        let cx = BstrAugmentCx {
+            table: &table,
+            funcs: &funcs,
+            opts: &opts,
+            excluded: &excluded,
+            ineligible: &empty,
+            pinned_by_tracked_caller: &empty,
+            fat_str: false,
+        };
+
+        let mut planner = BstrPlanner::new(cx, &PlannedAbi::default());
+        planner.scan_summaries();
+        assert!(matches!(
+            planner.summaries[&JsName::new("inert_caller".to_owned())].canon_caller,
+            CanonCallerSummary::Inert
+        ));
+        assert!(matches!(
+            planner.summaries[&JsName::new("entry".to_owned())].canon_caller,
+            CanonCallerSummary::Active { .. }
+        ));
+
+        let safety = planner.solve_callee_safety_gfp();
+        assert!(safety.contains_key(&(id_leaf, 0)));
+        assert!(safety.contains_key(&(id_mid, 0)));
+        assert!(safety.contains_key(&(id_top, 0)));
+        assert!(!safety.contains_key(&(id_escape, 0)));
+        assert!(
+            !safety.contains_key(&(id_bad_caller, 0)),
+            "GFP must propagate safety weakening from `escape` to `bad_caller`"
+        );
+
+        let selected = planner.solve_demand_lfp(&safety);
+        assert!(selected.contains_key(&id_top));
+        assert!(selected.contains_key(&id_mid));
+        assert!(selected.contains_key(&id_leaf));
+        assert!(!selected.contains_key(&id_bad_caller));
+
+        let solution = planner.solve_consistency_fixpoint(selected);
+        assert!(solution.in_place_set.contains(&id_top));
+        assert!(solution.in_place_set.contains(&id_mid));
+        assert!(
+            !solution.in_place_set.contains(&id_leaf),
+            "`leaf` has an unmatched call from `inert_caller` so it must clone instead of specializing in place"
+        );
+
+        let mut pool = NamePool::from_table(&table);
+        let mut planned = PlannedAbi::default();
+        planner.commit_to_plan(solution, &mut pool, &mut planned);
+        assert!(planned.flat_map().contains_key(&id_top));
+        assert!(planned.flat_map().contains_key(&id_mid));
+        assert!(
+            !planned.flat_map().contains_key(&id_leaf),
+            "cloned `leaf` keeps its canonical ABI while allocating a synthetic clone"
+        );
+        assert!(planned.clones().values().any(|src| src.as_str() == "leaf"));
+    }
 }

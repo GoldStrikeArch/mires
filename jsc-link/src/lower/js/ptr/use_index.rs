@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{CallSemantic, CastKind, DropGlue, StandardOperation};
+use rcgjs_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, UnaryOp,
+};
 use rcgjs_object::jir::types::{
     AdtKind, BoundaryKind, FieldKey, PointerForm, TypeId, TypeKind, TypeTable,
 };
@@ -128,6 +130,33 @@ impl<'a> JsCx<'a> {
         idx.offset0_cast_modes.insert(key, mode);
         mode
     }
+
+    /// Classifies an `OpKind::RawView` result `result` to determine whether it only feeds
+    /// single-element dereferences/loads/stores/atomics (or proven non-arithmetic ZST erasers),
+    /// allowing `pod_elem_view` Proxy elision and—when unconditionally dereferenced in the same
+    /// block—`__rt.field_ptr` elision.
+    pub(in super::super) fn field_raw_view_mode(&mut self, result: ValueId) -> FieldRawViewMode {
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        if let Some(&cached) = idx.raw_view_modes.get(&result) {
+            return cached;
+        }
+        let mode = env.compute_field_raw_view_mode(idx, result);
+        idx.raw_view_modes.insert(result, mode);
+        mode
+    }
+}
+
+/// Result of per-function local use analysis on an `OpKind::RawView` result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) enum FieldRawViewMode {
+    /// General pointer: may participate in pointer arithmetic, slice construction, comparison,
+    /// address exposure, cross-type cast, or escape.
+    General,
+    /// Every use accesses at most this single field element (or erases through a proven
+    /// non-arithmetic ZST eraser), so `pod_elem_view` is unnecessary. `elide_field_ptr` is `true`
+    /// only when an unconditional same-block deref proves the parent slot is live and non-null.
+    SingleElementOnly { elide_field_ptr: bool },
 }
 
 /// Result of per-function non-arithmetic offset-0 `*Struct -> *Field0` cast analysis.
@@ -143,10 +172,19 @@ pub(super) enum Offset0CastMode {
 }
 
 /// Location of a single op within `Func::blocks` (`func.blocks[block].op(op_idx as usize)`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OpLoc {
-    block: RBlockId,
-    op_idx: u32,
+    pub(super) block: RBlockId,
+    pub(super) op_idx: u32,
+}
+
+impl OpLoc {
+    #[inline]
+    pub(super) fn op(self, func: &Func) -> &Op {
+        func.blocks[self.block]
+            .op(self.op_idx as usize)
+            .expect("indexed op loc")
+    }
 }
 
 /// Lifetime-free SSA use site recorded in [`PtrUseIndex`].
@@ -160,6 +198,13 @@ pub(super) enum StoredUseSite {
 /// Resolved SSA use site yielded when querying [`PtrUseIndex::uses_of`].
 pub(super) enum PtrUseSite<'a> {
     Op(&'a Op),
+    EdgeArg(ValueId),
+    Escape,
+}
+
+/// Resolved SSA use site with block location yielded when querying [`PtrUseIndex::uses_with_locs`].
+pub(super) enum PtrUseSiteWithLoc<'a> {
+    Op(OpLoc, &'a Op),
     EdgeArg(ValueId),
     Escape,
 }
@@ -181,6 +226,7 @@ pub(in super::super) struct PtrUseIndex {
     unscale_fresh_whole_store: BTreeMap<(TypeId, TypeId), bool>,
     unscale_scalar_intrinsic: BTreeMap<(TypeId, TypeId), bool>,
     offset0_cast_modes: BTreeMap<(TypeId, TypeId), Offset0CastMode>,
+    raw_view_modes: BTreeMap<ValueId, FieldRawViewMode>,
     pub(super) chunk_slices_windowed: BTreeMap<(TypeId, TypeId), bool>,
     pub(super) chunk_slice_val_windowed: BTreeMap<ValueId, bool>,
     pub(super) array_refs_identity_free: BTreeMap<TypeId, bool>,
@@ -334,6 +380,7 @@ impl PtrUseIndex {
             unscale_fresh_whole_store: BTreeMap::new(),
             unscale_scalar_intrinsic: BTreeMap::new(),
             offset0_cast_modes: BTreeMap::new(),
+            raw_view_modes: BTreeMap::new(),
             chunk_slices_windowed: BTreeMap::new(),
             chunk_slice_val_windowed: BTreeMap::new(),
             array_refs_identity_free: BTreeMap::new(),
@@ -356,6 +403,18 @@ impl PtrUseIndex {
             StoredUseSite::Op(loc) => PtrUseSite::Op(self.op(func, loc)),
             StoredUseSite::EdgeArg(param) => PtrUseSite::EdgeArg(param),
             StoredUseSite::Escape => PtrUseSite::Escape,
+        })
+    }
+
+    pub(super) fn uses_with_locs<'a>(
+        &'a self,
+        func: &'a Func,
+        v: ValueId,
+    ) -> impl Iterator<Item = PtrUseSiteWithLoc<'a>> + 'a {
+        self.uses[v].iter().map(move |site| match *site {
+            StoredUseSite::Op(loc) => PtrUseSiteWithLoc::Op(loc, self.op(func, loc)),
+            StoredUseSite::EdgeArg(param) => PtrUseSiteWithLoc::EdgeArg(param),
+            StoredUseSite::Escape => PtrUseSiteWithLoc::Escape,
         })
     }
 }
@@ -919,13 +978,505 @@ impl<'a> LowerEnv<'a> {
     }
 
     fn is_thin_sized_pointee(table: &TypeTable, pt: TypeId) -> bool {
-        let p = table.peeled(pt);
-        !table.is_zst(p)
-            && table.unsized_tail(p).is_none()
-            && !matches!(
-                value::kind(table, p),
-                Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. })
-            )
+        is_thin_sized_pointee(table, pt)
+    }
+
+    fn is_safe_zst_erasure_site(
+        &self,
+        index: &PtrUseIndex,
+        erased_res: Option<ValueId>,
+        zst: TypeId,
+        non_arith_zst: Option<&BTreeSet<TypeId>>,
+        safe_adt_fields: Option<&BTreeSet<(TypeId, u32, u32)>>,
+    ) -> bool {
+        if non_arith_zst.is_some_and(|set| set.contains(&zst)) {
+            return true;
+        }
+        let (Some(safe_fields), Some(res)) = (safe_adt_fields, erased_res) else {
+            return false;
+        };
+        collect_local_zst_adt_field_sinks(self.func, self.table, self.interns, index, res, zst)
+            .is_some_and(|sinks| !sinks.is_empty() && sinks.iter().all(|k| safe_fields.contains(k)))
+    }
+
+    fn compute_field_raw_view_mode(
+        &self,
+        index: &PtrUseIndex,
+        result: ValueId,
+    ) -> FieldRawViewMode {
+        let table = self.table;
+        let func = self.func;
+        let Some(res_ty) = func.ty(result) else {
+            return FieldRawViewMode::General;
+        };
+        let Some(seed_pt_raw) = value::pointee_of(table, table.peeled(res_ty)) else {
+            return FieldRawViewMode::General;
+        };
+        if table.crosses_transparent_union(seed_pt_raw)
+            || !is_thin_sized_pointee(table, seed_pt_raw)
+        {
+            return FieldRawViewMode::General;
+        }
+        let seed_pt = table.peeled(seed_pt_raw);
+        let def_block = self.def_loc(result).map(|(b, _)| RBlockId(b));
+        let non_arith_zst = self.non_arith_zst_erasers();
+        let safe_adt_fields = match self.erased_cast_info {
+            super::super::ErasedCastInfo::Facts(facts)
+                if !facts.safe_erased_adt_fields.is_empty() =>
+            {
+                Some(&facts.safe_erased_adt_fields)
+            }
+            _ => None,
+        };
+
+        let mut queue = vec![result];
+        let mut seen = BTreeSet::new();
+        let mut saw_deref = false;
+        let mut saw_zst_erase = false;
+        let mut crossed_cfg = false;
+
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let cur_pointee = func
+                .ty(cur)
+                .and_then(|ty| value::pointee_of(table, table.peeled(ty)))
+                .map(|pt| table.peeled(pt));
+            for site in index.uses_with_locs(func, cur) {
+                let op = match site {
+                    PtrUseSiteWithLoc::EdgeArg(param) => {
+                        crossed_cfg = true;
+                        queue.push(param);
+                        continue;
+                    }
+                    PtrUseSiteWithLoc::Escape => return FieldRawViewMode::General,
+                    PtrUseSiteWithLoc::Op(loc, op) => {
+                        if def_block != Some(loc.block) {
+                            crossed_cfg = true;
+                        }
+                        op
+                    }
+                };
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                        let Some(r) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v,
+                        ..
+                    } if *v == cur => {
+                        let Some(r) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        v,
+                        to,
+                        ..
+                    } if *v == cur => {
+                        let Some(cur_pt) = cur_pointee else {
+                            return FieldRawViewMode::General;
+                        };
+                        let peeled_to = table.peeled(*to);
+                        if let Some(z) = zst_raw_pointee(table, peeled_to) {
+                            if self.is_safe_zst_erasure_site(
+                                index,
+                                op.result,
+                                z,
+                                non_arith_zst,
+                                safe_adt_fields,
+                            ) {
+                                saw_zst_erase = true;
+                                continue;
+                            }
+                            return FieldRawViewMode::General;
+                        }
+                        if !matches!(
+                            value::kind(table, peeled_to),
+                            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+                        ) {
+                            return FieldRawViewMode::General;
+                        }
+                        let Some(to_pt_raw) = value::pointee_of(table, peeled_to) else {
+                            return FieldRawViewMode::General;
+                        };
+                        if table.crosses_transparent_union(to_pt_raw)
+                            || !is_thin_sized_pointee(table, to_pt_raw)
+                            || table.peeled(to_pt_raw) != cur_pt
+                        {
+                            return FieldRawViewMode::General;
+                        }
+                        let Some(r) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field,
+                        fields,
+                    } if is_single_non_zst_wrapper_aggregate(
+                        table,
+                        func,
+                        *ty,
+                        *variant,
+                        *active_field,
+                        fields,
+                    ) =>
+                    {
+                        let Some(r) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Field { base, .. } if *base == cur => {
+                        let Some(r) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        if func.ty(r).is_some_and(|ty| !table.is_zst(ty)) {
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Deref(p) if *p == cur => {
+                        saw_deref = true;
+                    }
+                    OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {
+                        saw_deref = true;
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.first() == Some(&cur) && !args[1..].contains(&cur) =>
+                    {
+                        let n = self.interns.str(*name);
+                        if is_single_element_intrinsic(n) {
+                            saw_deref = true;
+                        } else if matches!(n, Some("transmute" | "transmute_unchecked"))
+                            && args.len() == 1
+                        {
+                            let Some(z) = op
+                                .result
+                                .and_then(|r| func.ty(r))
+                                .and_then(|ty| zst_raw_pointee(table, ty))
+                            else {
+                                return FieldRawViewMode::General;
+                            };
+                            if self.is_safe_zst_erasure_site(
+                                index,
+                                op.result,
+                                z,
+                                non_arith_zst,
+                                safe_adt_fields,
+                            ) {
+                                saw_zst_erase = true;
+                            } else {
+                                return FieldRawViewMode::General;
+                            }
+                        } else {
+                            return FieldRawViewMode::General;
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == cur && path.as_slice() == [Proj::Deref] => {
+                        let Some(res) = op.result else {
+                            return FieldRawViewMode::General;
+                        };
+                        queue.push(res);
+                    }
+                    OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } if *r == cur
+                        && matches!(path.first(), Some(Proj::Deref))
+                        && !path
+                            .iter()
+                            .any(|pr| matches!(pr, Proj::Index(iv) if *iv == cur)) =>
+                    {
+                        let Some(cur_pt) = cur_pointee else {
+                            return FieldRawViewMode::General;
+                        };
+                        let start_pt =
+                            value::pointee_of(table, func.values[cur].ty).unwrap_or(cur_pt);
+                        match classify_raw_view_after_deref(table, start_pt, &path[1..]) {
+                            RawViewDerefStep::TransparentOnly => {
+                                let Some(res) = op.result else {
+                                    return FieldRawViewMode::General;
+                                };
+                                queue.push(res);
+                            }
+                            RawViewDerefStep::CrossedRealField if table.is_indirect(cur_pt) => {
+                                saw_deref = true;
+                            }
+                            RawViewDerefStep::CrossedRealField | RawViewDerefStep::Unsupported => {
+                                return FieldRawViewMode::General;
+                            }
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => return FieldRawViewMode::General,
+                }
+            }
+        }
+
+        if !saw_deref && !saw_zst_erase {
+            return FieldRawViewMode::General;
+        }
+        let elide_field_ptr = saw_deref
+            && !saw_zst_erase
+            && !crossed_cfg
+            && (self.is_inline_direct_deref(index, result, seed_pt)
+                || self.has_unconditional_same_block_deref(result, seed_pt));
+        FieldRawViewMode::SingleElementOnly { elide_field_ptr }
+    }
+
+    /// True iff `result` (and any single-use inline forwarding ops) is inlined directly into a
+    /// deref, store-through, or single-element load/store/atomic intrinsic.
+    fn is_inline_direct_deref(
+        &self,
+        index: &PtrUseIndex,
+        result: ValueId,
+        seed_pt: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let mut cur = result;
+        let mut seen = BTreeSet::new();
+        for _ in 0..16 {
+            if !self.is_inline(cur) || !seen.insert(cur) {
+                return false;
+            }
+            let mut uses = index.uses_of(func, cur);
+            let Some(PtrUseSite::Op(op)) = uses.next() else {
+                return false;
+            };
+            if uses.next().is_some() {
+                return false;
+            }
+            match &op.kind {
+                OpKind::Deref(p) if *p == cur => return true,
+                OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => return true,
+                OpKind::Intrinsic { name, args, .. }
+                    if args.first() == Some(&cur)
+                        && !args[1..].contains(&cur)
+                        && is_single_element_intrinsic(self.interns.str(*name)) =>
+                {
+                    return true;
+                }
+                OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                    let Some(r) = op.result else { return false };
+                    cur = r;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v,
+                    ..
+                } if *v == cur => {
+                    let Some(r) = op.result else { return false };
+                    cur = r;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v,
+                    to,
+                    ..
+                } if *v == cur => {
+                    let Some(to_pt_raw) = value::pointee_of(table, table.peeled(*to)) else {
+                        return false;
+                    };
+                    if table.crosses_transparent_union(to_pt_raw)
+                        || !is_thin_sized_pointee(table, to_pt_raw)
+                        || table.peeled(to_pt_raw) != seed_pt
+                    {
+                        return false;
+                    }
+                    let Some(r) = op.result else { return false };
+                    cur = r;
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant,
+                    active_field,
+                    fields,
+                } if is_single_non_zst_wrapper_aggregate(
+                    table,
+                    func,
+                    *ty,
+                    *variant,
+                    *active_field,
+                    fields,
+                ) =>
+                {
+                    let Some(r) = op.result else { return false };
+                    cur = r;
+                }
+                OpKind::Field { base, .. } if *base == cur => {
+                    let Some(r) = op.result else { return false };
+                    cur = r;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if *r == cur && path.as_slice() == [Proj::Deref] => {
+                    if table.is_indirect(seed_pt) {
+                        return true;
+                    }
+                    let Some(res) = op.result else { return false };
+                    cur = res;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True iff `result` (or a same-block copy/move/transparent-cast chain) reaches a direct
+    /// deref/store/load-store-intrinsic in `result`'s defining block with zero potentially
+    /// throwing or diverging ops in between.
+    fn has_unconditional_same_block_deref(&self, result: ValueId, seed_pt: TypeId) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let Some((block_idx, op_idx)) = self.def_loc(result) else {
+            return false;
+        };
+        let block = &func.blocks[RBlockId(block_idx)];
+        let idx = op_idx as usize;
+        if idx >= block.plain_ops.len() {
+            return false;
+        }
+        let mut aliases = BTreeSet::from([result]);
+        for next_op in &block.plain_ops[idx + 1..] {
+            match &next_op.kind {
+                OpKind::Deref(p) if aliases.contains(p) => return true,
+                OpKind::StoreThrough { ptr, v }
+                    if aliases.contains(ptr) && !aliases.contains(v) =>
+                {
+                    return true;
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if args.first().is_some_and(|a| aliases.contains(a))
+                        && !args[1..].iter().any(|a| aliases.contains(a))
+                        && is_single_element_intrinsic(self.interns.str(*name)) =>
+                {
+                    return true;
+                }
+                OpKind::Copy(src) | OpKind::Move(src) if aliases.contains(src) => {
+                    if let Some(r) = next_op.result {
+                        aliases.insert(r);
+                    }
+                    continue;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v,
+                    ..
+                } if aliases.contains(v) => {
+                    if let Some(r) = next_op.result {
+                        aliases.insert(r);
+                    }
+                    continue;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v,
+                    to,
+                    ..
+                } if aliases.contains(v) => {
+                    let Some(to_pt_raw) = value::pointee_of(table, table.peeled(*to)) else {
+                        return false;
+                    };
+                    if table.crosses_transparent_union(to_pt_raw)
+                        || !is_thin_sized_pointee(table, to_pt_raw)
+                        || table.peeled(to_pt_raw) != seed_pt
+                    {
+                        return false;
+                    }
+                    if let Some(r) = next_op.result {
+                        aliases.insert(r);
+                    }
+                    continue;
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant,
+                    active_field,
+                    fields,
+                } if fields.iter().any(|f| aliases.contains(f)) => {
+                    if !is_single_non_zst_wrapper_aggregate(
+                        table,
+                        func,
+                        *ty,
+                        *variant,
+                        *active_field,
+                        fields,
+                    ) {
+                        return false;
+                    }
+                    if let Some(r) = next_op.result {
+                        aliases.insert(r);
+                    }
+                    continue;
+                }
+                OpKind::Field { base, .. } if aliases.contains(base) => {
+                    if let Some(r) = next_op.result {
+                        if func.ty(r).is_some_and(|ty| !table.is_zst(ty)) {
+                            aliases.insert(r);
+                        }
+                    }
+                    continue;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if aliases.contains(r) && path.as_slice() == [Proj::Deref] => {
+                    if table.is_indirect(seed_pt) {
+                        return true;
+                    }
+                    if let Some(res) = next_op.result {
+                        aliases.insert(res);
+                    }
+                    continue;
+                }
+                OpKind::RawView {
+                    root: Root::Value(r),
+                    path,
+                    ..
+                } if aliases.contains(r)
+                    && matches!(path.first(), Some(Proj::Deref))
+                    && !path.iter().any(|pr| matches!(pr, Proj::Index(_))) =>
+                {
+                    let start_pt = value::pointee_of(table, func.values[*r].ty).unwrap_or(seed_pt);
+                    if classify_raw_view_after_deref(table, start_pt, &path[1..])
+                        == RawViewDerefStep::TransparentOnly
+                    {
+                        if let Some(res) = next_op.result {
+                            aliases.insert(res);
+                        }
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            if !is_guaranteed_non_throwing_op(table, next_op) {
+                return false;
+            }
+        }
+        false
     }
 
     fn compute_offset0_cast_mode(
@@ -1166,6 +1717,309 @@ impl<'a> LowerEnv<'a> {
         } else {
             Offset0CastMode::ReadOnly
         }
+    }
+}
+
+pub(super) fn is_thin_sized_pointee(table: &TypeTable, pt: TypeId) -> bool {
+    let p = table.peeled(pt);
+    !table.is_zst(p)
+        && table.get(p).is_some_and(|d| d.layout.is_sized())
+        && table.unsized_tail(p).is_none()
+        && !matches!(
+            value::kind(table, p),
+            Some(
+                TypeKind::Slice(_)
+                    | TypeKind::Str
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Foreign(_)
+            )
+        )
+}
+
+pub(super) fn zst_raw_pointee(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::RawPointer { pointee, .. }) = value::kind(table, peeled) {
+        let pt = table.peeled(*pointee);
+        if table.is_zst(pt) {
+            return Some(pt);
+        }
+    }
+    None
+}
+
+pub(super) fn is_single_element_intrinsic(name: Option<&str>) -> bool {
+    let Some(n) = name else {
+        return false;
+    };
+    matches!(
+        n,
+        "read_via_copy"
+            | "volatile_load"
+            | "unaligned_volatile_load"
+            | "write_via_move"
+            | "volatile_store"
+            | "unaligned_volatile_store"
+            | "nontemporal_store"
+    ) || n.starts_with("atomic_")
+}
+
+pub(super) fn is_single_non_zst_wrapper_aggregate(
+    table: &TypeTable,
+    func: &Func,
+    ty: TypeId,
+    variant: u32,
+    active_field: Option<u32>,
+    fields: &[ValueId],
+) -> bool {
+    variant == 0
+        && active_field.is_none()
+        && matches!(
+            table.get(ty).map(|d| &d.kind),
+            Some(
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+            )
+        )
+        && fields
+            .iter()
+            .filter(|&&f| func.ty(f).is_some_and(|t| !table.is_zst(t)))
+            .count()
+            == 1
+}
+
+/// Traces a ZST-erased pointer `erased_seed` (peeled ZST pointee `zst_pt`) forward within `func`
+/// through value-preserving ops (`Copy`, `Move`, `Cast(Subtype)`, same-ZST pointer casts or
+/// `transmute`s, single-non-ZST wrapper `Aggregate`s such as `NonNull<Z>`, transparent `Field`
+/// projections, block edges, and `DropGlue::None`).
+///
+/// Returns `Some(sinks)` iff EVERY terminal use is either `DropGlue::None` or a non-transparent
+/// multi-field `OpKind::Aggregate` slot `(peeled_adt_ty, variant, field_idx)`. Returns `None` on
+/// any escape, comparison, arithmetic, call, cross-pointee cast, or unsupported op.
+pub(super) fn collect_local_zst_adt_field_sinks(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    index: &PtrUseIndex,
+    erased_seed: ValueId,
+    zst_pt: TypeId,
+) -> Option<BTreeSet<(TypeId, u32, u32)>> {
+    let mut queue = vec![erased_seed];
+    let mut seen = BTreeSet::new();
+    let mut sinks = BTreeSet::new();
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        for site in index.uses_of(func, cur) {
+            match site {
+                PtrUseSite::EdgeArg(param) => queue.push(param),
+                PtrUseSite::Escape => return None,
+                PtrUseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v,
+                        ..
+                    } if *v == cur => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        v,
+                        to,
+                        ..
+                    } if *v == cur => {
+                        if zst_raw_pointee(table, *to) != Some(zst_pt) {
+                            return None;
+                        }
+                        queue.push(op.result?);
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if matches!(
+                            interns.str(*name),
+                            Some("transmute" | "transmute_unchecked")
+                        ) && args.as_slice() == [cur] =>
+                    {
+                        let r = op.result?;
+                        if func.ty(r).and_then(|ty| zst_raw_pointee(table, ty)) != Some(zst_pt) {
+                            return None;
+                        }
+                        queue.push(r);
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field,
+                        fields,
+                    } if is_single_non_zst_wrapper_aggregate(
+                        table,
+                        func,
+                        *ty,
+                        *variant,
+                        *active_field,
+                        fields,
+                    ) =>
+                    {
+                        let r = op.result?;
+                        if func.ty(r).and_then(|t| zst_raw_pointee(table, t)) != Some(zst_pt) {
+                            return None;
+                        }
+                        queue.push(r);
+                    }
+                    OpKind::Field { base, .. } if *base == cur => {
+                        let base_ty = func.ty(*base)?;
+                        table.transparent_field(base_ty)?;
+                        let r = op.result?;
+                        if func.ty(r).is_some_and(|t| !table.is_zst(t)) {
+                            if func.ty(r).and_then(|t| zst_raw_pointee(table, t)) != Some(zst_pt) {
+                                return None;
+                            }
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field: None,
+                        fields,
+                    } if table.transparent_field(*ty).is_none() => {
+                        let adt_ty = table.peeled(*ty);
+                        if !matches!(
+                            value::kind(table, adt_ty),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                                ..
+                            })
+                        ) {
+                            return None;
+                        }
+                        let mut matched_any = false;
+                        for (fidx, &f) in fields.iter().enumerate() {
+                            if f == cur {
+                                sinks.insert((adt_ty, *variant, fidx as u32));
+                                matched_any = true;
+                            }
+                        }
+                        if !matched_any {
+                            return None;
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    _ => return None,
+                },
+            }
+        }
+    }
+    Some(sinks)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RawViewDerefStep {
+    TransparentOnly,
+    CrossedRealField,
+    Unsupported,
+}
+
+pub(super) fn classify_raw_view_after_deref(
+    table: &TypeTable,
+    start_pt: TypeId,
+    rest: &[Proj],
+) -> RawViewDerefStep {
+    let mut cur_ty = start_pt;
+    let mut cur_variant: Option<u32> = None;
+    for pr in rest {
+        match pr {
+            Proj::Downcast { variant } => {
+                cur_variant = Some(*variant);
+            }
+            Proj::Field { field, ty } => {
+                if table
+                    .field(cur_ty, cur_variant, *field)
+                    .is_some_and(|f| f.key == FieldKey::Transparent)
+                {
+                    cur_ty = *ty;
+                    cur_variant = None;
+                } else {
+                    return RawViewDerefStep::CrossedRealField;
+                }
+            }
+            _ => return RawViewDerefStep::Unsupported,
+        }
+    }
+    RawViewDerefStep::TransparentOnly
+}
+
+/// Conservative allowlist of ops guaranteed not to throw or diverge in JavaScript, used to prove
+/// that a same-block deref executes unconditionally after a `RawView`.
+fn is_guaranteed_non_throwing_op(table: &TypeTable, op: &Op) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+            !path.iter().any(|p| matches!(p, Proj::Deref))
+        }
+        OpKind::Cast {
+            kind:
+                CastKind::Subtype | CastKind::IntToInt | CastKind::FloatToFloat | CastKind::IntToFloat,
+            ..
+        } => true,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+            from,
+            to,
+            ..
+        } => matches!(
+            (
+                value::pointee_of(table, table.peeled(*from)),
+                value::pointee_of(table, table.peeled(*to)),
+            ),
+            (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
+        ),
+        OpKind::Unary {
+            op: UnaryOp::Not | UnaryOp::Neg,
+            ..
+        } => true,
+        OpKind::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::AddUnchecked
+                | BinaryOp::Sub
+                | BinaryOp::SubUnchecked
+                | BinaryOp::Mul
+                | BinaryOp::MulUnchecked
+                | BinaryOp::BitXor
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::Shl
+                | BinaryOp::ShlUnchecked
+                | BinaryOp::Shr
+                | BinaryOp::ShrUnchecked
+                | BinaryOp::Eq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Ne
+                | BinaryOp::Ge
+                | BinaryOp::Gt
+                | BinaryOp::Cmp
+        ),
+        _ => false,
     }
 }
 

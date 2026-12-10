@@ -6,7 +6,7 @@ use crate::jir::repr::{Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation, TypeId,
 };
-use crate::jir::types::TypeKind;
+use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
@@ -261,7 +261,7 @@ impl Analysis {
                     }) = self.def_kind(func, base_canon)
                     {
                         if variant.unwrap_or(0) == *agg_v
-                            && !self.aggregate_base_is_mutated(func, base_canon)
+                            && !self.aggregate_field_is_mutated(func, table, base_canon, *field)
                         {
                             if let Some(&fval) = fields.get(*field as usize) {
                                 if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
@@ -544,7 +544,7 @@ impl Analysis {
                     }) = self.def_kind(func, base_canon)
                     {
                         if variant.unwrap_or(0) == *agg_v
-                            && !self.aggregate_base_is_mutated(func, base_canon)
+                            && !self.aggregate_field_is_mutated(func, table, base_canon, *field)
                         {
                             if let Some(&fval) = fields.get(*field as usize) {
                                 if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
@@ -574,22 +574,56 @@ impl Analysis {
             .saturating_sub(trim)
     }
 
-    /// True if `base_canon` (an `Aggregate` SSA value) is mutated anywhere in `func` via
-    /// `SetField`, mutable `BorrowView`, or `RawView` (so `Field` cannot soundly peel back to the
-    /// initial `Aggregate` operand).
-    pub(super) fn aggregate_base_is_mutated(&self, func: &Func, base_canon: ValueId) -> bool {
+    /// True if field `target_field` of `base_canon` (an `Aggregate` SSA value) may be mutated
+    /// anywhere in `func` via `SetField`, `SetDiscriminant`, mutable `BorrowView`, or `RawView`
+    /// (so `Field` cannot soundly peel back to the initial `Aggregate` operand).
+    ///
+    /// For non-union structs/tuples/enums, mutating a distinct sibling field (such as a loop's
+    /// drop-guard counter alongside an invariant slice field) leaves `target_field` intact.
+    pub(super) fn aggregate_field_is_mutated(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        base_canon: ValueId,
+        target_field: u32,
+    ) -> bool {
+        let is_union = matches!(
+            table
+                .get(table.peeled(func.values[base_canon].ty))
+                .map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        );
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::SetField { base, .. } if self.canon(*base) == base_canon => {
+                    OpKind::SetField { base, field, .. } if self.canon(*base) == base_canon => {
+                        if is_union || *field == target_field {
+                            return true;
+                        }
+                    }
+                    OpKind::SetDiscriminant { base, .. } if self.canon(*base) == base_canon => {
                         return true;
                     }
                     OpKind::BorrowView {
                         root: Root::Value(v),
+                        path,
                         mutable: true,
-                        ..
+                    } if self.canon(*v) == base_canon => {
+                        if is_union {
+                            return true;
+                        }
+                        let sibling_field_only = matches!(
+                            path.first(),
+                            Some(Proj::Field { field, .. }) if *field != target_field
+                        );
+                        if !sibling_field_only {
+                            return true;
+                        }
                     }
-                    | OpKind::RawView {
+                    OpKind::RawView {
                         root: Root::Value(v),
                         ..
                     } if self.canon(*v) == base_canon => {
@@ -602,7 +636,8 @@ impl Analysis {
         false
     }
 
-    /// Joins slice-length intervals across incoming edges of an acyclic non-entry block param.
+    /// Joins slice-length intervals across incoming edges of a non-entry block param, allowing
+    /// loop headers whose backedges are strictly self-looping (`self.canon(arg) == pointer`).
     pub(super) fn metadata_param_interval(
         &self,
         ctx: RangeInputs<'_>,
@@ -614,16 +649,23 @@ impl Analysis {
     ) -> Option<Iv> {
         let (blk_id, pos) = find_non_entry_param(ctx.func, pointer)?;
         let preds = &self.preds[blk_id];
-        if preds.is_empty() || preds.iter().any(|&p| self.doms.dominates(blk_id, p)) {
+        if preds.is_empty() {
             return None;
         }
         let mut joined: Option<Iv> = None;
         for &pred in preds {
+            let is_backedge = self.doms.dominates(blk_id, pred);
             for (target, args) in ctx.func.blocks[pred].term.edges() {
                 if target != blk_id {
                     continue;
                 }
                 let &arg = args.get(pos)?;
+                if self.canon(arg) == pointer {
+                    continue;
+                }
+                if is_backedge {
+                    return None;
+                }
                 let iv = self.metadata_interval_at(ctx, pred, arg, bits, depth + 1);
                 joined = Some(match joined {
                     None => iv,

@@ -14,7 +14,7 @@ use mires_jsast::artifact::{
 
 use crate::diag::Sink;
 use crate::item::{prologue, ItemKind, ItemMap, JsName, LinkItem, Linkage, FORMAT_VERSION};
-use crate::jir::semantic::{Body, BodySemantic, CallSemantic, HostPayload, Terminator};
+use crate::jir::semantic::{BodySemantic, CallSemantic, HostPayload, Terminator};
 use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
@@ -641,26 +641,32 @@ pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'
         if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
             return BoxSymMode::NonEnumerable;
         }
-        if let Some(body) = item.jir.body() {
+        if let Some(body_ref) = item.jir.body_ref() {
             if matches!(
-                body.semantic(),
+                body_ref.semantic(),
                 Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
             ) {
                 return BoxSymMode::NonEnumerable;
             }
-            if let Some(fn_body) = body.as_fn() {
-                if fn_body.blocks.iter().any(|block| {
-                    matches!(
-                        &block.terminator,
-                        Terminator::Call(call)
-                            if matches!(
-                                call.semantic,
-                                CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
-                            )
-                    )
-                }) {
-                    return BoxSymMode::NonEnumerable;
-                }
+            let has_host_block_or_extern = match body_ref {
+                crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
+                crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
+                    fn_body.blocks.iter().any(|block| {
+                        matches!(
+                            &block.terminator,
+                            Terminator::Call(call)
+                                if matches!(
+                                    call.semantic,
+                                    CallSemantic::Host(
+                                        HostPayload::Block(_) | HostPayload::Extern(_)
+                                    )
+                                )
+                        )
+                    })
+                }),
+            };
+            if has_host_block_or_extern {
+                return BoxSymMode::NonEnumerable;
             }
         }
         let is_entry = item.linkage.is_exported()
@@ -681,51 +687,51 @@ pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'
         {
             return BoxSymMode::NonEnumerable;
         }
-        let (fn_body, interns, is_wrapped_js_export) = if let (Some(fn_body), Some(interns)) =
-            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
-        {
-            (fn_body, interns, false)
-        } else if item.debug_path.ends_with("(js_export wrapper)") {
-            let lookup = by_name.get_or_insert_with(|| {
-                unit.items
+        let (fn_sig, interns, is_wrapped_js_export) =
+            if let (Some(fn_sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) {
+                (fn_sig, interns, false)
+            } else if item.debug_path.ends_with("(js_export wrapper)") {
+                let lookup = by_name.get_or_insert_with(|| {
+                    unit.items
+                        .iter()
+                        .map(|item| (item.name.as_str(), *item))
+                        .collect()
+                });
+                let prefix = format!("{}$rs", item.name.as_str());
+                let mut inner_matches = item
+                    .refs
                     .iter()
-                    .map(|item| (item.name.as_str(), *item))
-                    .collect()
-            });
-            let prefix = format!("{}$rs", item.name.as_str());
-            let mut inner_matches = item
-                .refs
-                .iter()
-                .filter(|r| r.as_str().starts_with(&prefix))
-                .filter_map(|r| lookup.get(r.as_str()).copied());
-            let Some(inner) = inner_matches.next() else {
+                    .filter(|r| r.as_str().starts_with(&prefix))
+                    .filter_map(|r| lookup.get(r.as_str()).copied());
+                let Some(inner) = inner_matches.next() else {
+                    return BoxSymMode::NonEnumerable;
+                };
+                if inner_matches.next().is_some() {
+                    return BoxSymMode::NonEnumerable;
+                }
+                let (Some(inner_semantic), Some(inner_sig), Some(interns)) = (
+                    inner.jir.semantic(),
+                    inner.jir.fn_signature(),
+                    inner.jir.interns(),
+                ) else {
+                    return BoxSymMode::NonEnumerable;
+                };
+                if inner_semantic != BodySemantic::JsExport {
+                    return BoxSymMode::NonEnumerable;
+                }
+                (inner_sig, interns, true)
+            } else {
                 return BoxSymMode::NonEnumerable;
             };
-            if inner_matches.next().is_some() {
-                return BoxSymMode::NonEnumerable;
-            }
-            let (Some(fn_body), Some(interns)) =
-                (inner.jir.body().and_then(Body::as_fn), inner.jir.interns())
-            else {
-                return BoxSymMode::NonEnumerable;
-            };
-            if fn_body.semantic != BodySemantic::JsExport {
-                return BoxSymMode::NonEnumerable;
-            }
-            (fn_body, interns, true)
-        } else {
-            return BoxSymMode::NonEnumerable;
-        };
-        if fn_body.signature.abi.spread.is_some() {
+        if fn_sig.abi.spread.is_some() {
             return BoxSymMode::NonEnumerable;
         }
         let types = &interns.types;
-        let all_safe = fn_body
-            .signature
+        let all_safe = fn_sig
             .arguments
             .iter()
             .copied()
-            .chain(std::iter::once(fn_body.signature.result))
+            .chain(std::iter::once(fn_sig.result))
             .all(|ty| is_box_sym_safe_boundary_ty(types, ty, is_wrapped_js_export));
         if !all_safe {
             return BoxSymMode::NonEnumerable;
@@ -2262,6 +2268,7 @@ mod tests {
 
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
+    use crate::jir::Body;
     use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {

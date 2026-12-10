@@ -1562,6 +1562,7 @@ fn light_interns_shell(item: &LinkItem, override_interns: Option<&Arc<Interns>>)
         (
             Some(arc),
             LinkJir::Decoded { summary, .. }
+            | LinkJir::EvictedFn { summary, .. }
             | LinkJir::Encoded { summary, .. }
             | LinkJir::SummaryOnly { summary, .. },
         ) => LinkJir::SummaryOnly {
@@ -1573,6 +1574,12 @@ fn light_interns_shell(item: &LinkItem, override_interns: Option<&Arc<Interns>>)
             LinkJir::Decoded {
                 summary,
                 object: Some(obj),
+                linked_interns,
+                ..
+            }
+            | LinkJir::EvictedFn {
+                summary,
+                object: obj,
                 linked_interns,
                 ..
             },
@@ -1893,6 +1900,10 @@ fn run_partition_devirt(
                     ..
                 }
                 | LinkJir::Decoded {
+                    linked_interns: Some(arc),
+                    ..
+                }
+                | LinkJir::EvictedFn {
                     linked_interns: Some(arc),
                     ..
                 } => {

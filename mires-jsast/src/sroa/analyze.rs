@@ -8,7 +8,7 @@ use crate::jsast::{
 };
 
 /// Maximum fixed array literal length eligible for JS-AST SROA (`[T; 1..=10]`).
-const MAX_ARRAY_LEN: usize = 10;
+pub(super) const MAX_ARRAY_LEN: usize = 10;
 
 /// Maximum fixed array length for copied array components (`x = y`).
 const MAX_EXTENDED_ARRAY_COPY_LEN: usize = 4;
@@ -277,63 +277,71 @@ pub(super) fn split_shapes(
         return BTreeMap::new();
     }
     let mut buf_writes: Option<BufWriteSummary> = None;
-    let aliased: BTreeSet<&String> = uses
+    let aliased: BTreeSet<&str> = uses
         .iter()
         .flat_map(|(name, use_)| {
             use_.copies
                 .iter()
                 .filter(|source| uses.contains_key(*source))
-                .flat_map(move |source| [name, source])
+                .flat_map(move |source| [name.as_str(), source.as_str()])
         })
         .collect();
-    let mut graph: BTreeMap<String, BTreeSet<String>> = uses
-        .keys()
-        .map(|name| (name.clone(), BTreeSet::new()))
-        .collect();
+    let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, use_) in uses {
         for peer in use_.peers() {
             if !uses.contains_key(peer) {
                 continue;
             }
-            graph.entry(name.clone()).or_default().insert(peer.clone());
-            graph.entry(peer.clone()).or_default().insert(name.clone());
+            graph.entry(name.as_str()).or_default().push(peer.as_str());
+            graph.entry(peer.as_str()).or_default().push(name.as_str());
         }
     }
 
     let mut out = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for root in uses.keys() {
-        if !seen.insert(root.clone()) {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (root, root_use) in uses {
+        let root_str = root.as_str();
+        // Fast path for isolated opaque locals (the common scalar case): no peers means a
+        // singleton component that is immediately skipped without allocating or touching `seen`.
+        if !graph.contains_key(root_str) && (root_use.is_opaque() || !root_use.has_literal_writes())
+        {
             continue;
         }
-        let mut component = Vec::new();
-        let mut work = vec![root.clone()];
+        if !seen.insert(root_str) {
+            continue;
+        }
+        let mut component: Vec<&str> = Vec::new();
+        let mut work = vec![root_str];
         while let Some(name) = work.pop() {
-            component.push(name.clone());
-            for peer in &graph[&name] {
-                if seen.insert(peer.clone()) {
-                    work.push(peer.clone());
+            component.push(name);
+            if let Some(peers) = graph.get(name) {
+                for &peer in peers {
+                    if seen.insert(peer) {
+                        work.push(peer);
+                    }
                 }
             }
         }
-        if component.iter().any(|name| uses[name].is_opaque())
+        if component.iter().any(|&name| uses[name].is_opaque())
             || component
                 .iter()
-                .any(|name| uses[name].stores_lane() && aliased.contains(name))
+                .any(|&name| uses[name].stores_lane() && aliased.contains(name))
         {
             continue;
         }
         let has_object = component
             .iter()
-            .any(|name| uses[name].as_object().is_some());
-        let has_array = component.iter().any(|name| uses[name].as_array().is_some());
+            .any(|&name| uses[name].as_object().is_some());
+        let has_array = component
+            .iter()
+            .any(|&name| uses[name].as_array().is_some());
         if has_object && has_array {
             continue;
         }
         if has_array {
             let mut agreed_len: Option<usize> = None;
             let mut mixed_len = false;
-            for name in &component {
+            for &name in &component {
                 let Some(arr) = uses[name].as_array() else {
                     continue;
                 };
@@ -357,7 +365,7 @@ pub(super) fn split_shapes(
             if mixed_len || len == 0 || len > MAX_ARRAY_LEN {
                 continue;
             }
-            if component.iter().any(|name| {
+            if component.iter().any(|&name| {
                 uses[name]
                     .as_array()
                     .is_some_and(|arr| arr.indices.iter().any(|&idx| idx >= len))
@@ -365,8 +373,8 @@ pub(super) fn split_shapes(
                 continue;
             }
             let historical = component.len() == 1
-                && uses[&component[0]].copies.is_empty()
-                && uses[&component[0]]
+                && uses[component[0]].copies.is_empty()
+                && uses[component[0]]
                     .as_array()
                     .is_some_and(|arr| !arr.self_update);
             let extended_ok =
@@ -375,11 +383,11 @@ pub(super) fn split_shapes(
                 continue;
             }
             for name in component {
-                out.insert(name, RawShape::Array(len));
+                out.insert(name.to_owned(), RawShape::Array(len));
             }
             continue;
         }
-        if !component.iter().any(|name| {
+        if !component.iter().any(|&name| {
             uses[name]
                 .as_object()
                 .is_some_and(|obj| !obj.written.is_empty())
@@ -387,7 +395,7 @@ pub(super) fn split_shapes(
             continue;
         }
         let mut fields = BTreeSet::new();
-        for name in &component {
+        for &name in &component {
             let Some(obj) = uses[name].as_object() else {
                 continue;
             };
@@ -401,8 +409,8 @@ pub(super) fn split_shapes(
         }
         let fields: Vec<String> = fields.into_iter().collect();
         let historical = component.len() == 1
-            && uses[&component[0]].copies.is_empty()
-            && uses[&component[0]].as_object().is_some_and(|obj| {
+            && uses[component[0]].copies.is_empty()
+            && uses[component[0]].as_object().is_some_and(|obj| {
                 obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
             });
         if !historical
@@ -412,7 +420,7 @@ pub(super) fn split_shapes(
             continue;
         }
         for name in component {
-            out.insert(name, RawShape::Object(fields.clone()));
+            out.insert(name.to_owned(), RawShape::Object(fields.clone()));
         }
     }
     out
@@ -533,13 +541,13 @@ impl BufWriteSummary {
 }
 
 fn pointer_eq_buffers_safe(
-    component: &[String],
+    component: &[&str],
     uses: &BTreeMap<String, LocalUse>,
     summary: &BufWriteSummary,
 ) -> bool {
-    let comp_set: BTreeSet<&str> = component.iter().map(String::as_str).collect();
+    let comp_set: BTreeSet<&str> = component.iter().copied().collect();
     let mut external_buf: Option<(String, Option<String>)> = None;
-    for name in component {
+    for &name in component {
         let Some(obj) = uses[name].as_object() else {
             continue;
         };
@@ -583,7 +591,7 @@ fn pointer_eq_buffers_safe(
 /// broad records on the historical path and avoids trading one allocation for large amounts of
 /// repeated lane code.
 fn small_extended_shape(
-    component: &[String],
+    component: &[&str],
     fields: &[String],
     uses: &BTreeMap<String, LocalUse>,
     body: &[Stmt],
@@ -604,13 +612,13 @@ fn small_extended_shape(
         // `__rt.ptr_eq` into `$b === $b && $o === $o && $s === $s` is sound only when no `$s` is
         // present and every non-component `$b` across the component provably comes from the exact
         // same immutable backing object.
-        let has_pointer_eq = component.iter().any(|name| {
+        let has_pointer_eq = component.iter().any(|&name| {
             uses[name]
                 .as_object()
                 .is_some_and(|obj| !obj.pointer_eq.is_empty())
         });
         if has_pointer_eq {
-            let written_has_sc = component.iter().any(|name| {
+            let written_has_sc = component.iter().any(|&name| {
                 uses[name].as_object().is_some_and(|obj| {
                     obj.written
                         .iter()
@@ -632,7 +640,7 @@ fn small_extended_shape(
     }
 
     let tagged = fields.iter().any(|field| field == "TAG");
-    component.iter().all(|name| {
+    component.iter().all(|&name| {
         uses[name].as_object().is_none_or(|obj| {
             obj.written.iter().all(|written| {
                 if tagged {
@@ -669,43 +677,59 @@ pub(super) fn declared_locals(body: &[Stmt]) -> BTreeSet<String> {
 }
 
 pub(super) fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
-    struct BindingCollector<'a>(&'a mut BTreeSet<String>);
-    impl Visit for BindingCollector<'_> {
+    struct IdentAndBindingCollector<'a>(&'a mut BTreeSet<String>);
+    impl IdentAndBindingCollector<'_> {
+        #[inline]
+        fn record(&mut self, name: &str) {
+            if !self.0.contains(name) {
+                self.0.insert(name.to_owned());
+            }
+        }
+    }
+    impl Visit for IdentAndBindingCollector<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::Let(name, _) | Stmt::Const(name, _) => {
-                    self.0.insert(name.clone());
-                }
+                Stmt::Let(name, _) | Stmt::Const(name, _) => self.record(name),
                 Stmt::Lets(decls) => {
                     for (name, _) in decls {
-                        self.0.insert(name.clone());
+                        self.record(name);
                     }
                 }
-                Stmt::TryCatch { binding, .. } => {
-                    self.0.insert(binding.clone());
-                }
+                Stmt::TryCatch { binding, .. } => self.record(binding),
                 Stmt::FunctionDecl { name, params, .. } => {
-                    self.0.insert(name.clone());
-                    self.0.extend(params.iter().cloned());
+                    self.record(name);
+                    for p in params {
+                        self.record(p);
+                    }
                 }
                 _ => {}
             }
             walk_stmt(self, stmt);
         }
+
         fn visit_expr(&mut self, expr: &Expr) {
-            if let Expr::Arrow(params, _) = expr {
-                self.0.extend(params.iter().cloned());
+            match expr {
+                Expr::Ident(name) => self.record(name),
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.record(p);
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
             }
-            walk_expr(self, expr);
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.record(name);
+            } else {
+                walk_assign_target(self, target);
+            }
         }
     }
     let mut names = BTreeSet::new();
-    for stmt in body {
-        jsast::visit_idents(stmt, &mut |ident| {
-            names.insert(ident.to_owned());
-        });
-    }
-    BindingCollector(&mut names).visit_stmts(body);
+    IdentAndBindingCollector(&mut names).visit_stmts(body);
     names
 }
 
@@ -1063,14 +1087,64 @@ fn mark_writes_read_after_opaque(
 }
 
 fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
-    for stmt in stmts {
-        jsast::visit_idents(stmt, &mut |ident| {
-            out.insert(ident.to_owned());
-        });
-        jsast::visit_bindings(stmt, &mut |binding| {
-            out.insert(binding.to_owned());
-        });
+    struct AllCollector<'a>(&'a mut BTreeSet<String>);
+    impl AllCollector<'_> {
+        #[inline]
+        fn record(&mut self, name: &str) {
+            if !self.0.contains(name) {
+                self.0.insert(name.to_owned());
+            }
+        }
     }
+    impl Visit for AllCollector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(name, _) | Stmt::Const(name, _) => self.record(name),
+                Stmt::Lets(decls) => {
+                    for (name, _) in decls {
+                        self.record(name);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => self.record(binding),
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.record(name);
+                    for p in params {
+                        self.record(p);
+                    }
+                }
+                Stmt::Import { specifiers, .. } => match specifiers {
+                    jsast::ImportSpecifiers::Namespace(name) => self.record(name),
+                    jsast::ImportSpecifiers::Named(items) => {
+                        for (_, local) in items {
+                            self.record(local);
+                        }
+                    }
+                },
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(name) => self.record(name),
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.record(p);
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                self.record(name);
+            } else {
+                walk_assign_target(self, target);
+            }
+        }
+    }
+    AllCollector(out).visit_stmts(stmts);
 }
 
 fn walk_try_catch_target<'a>(

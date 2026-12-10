@@ -434,8 +434,7 @@ impl Analysis {
                 ty,
             }) => Some((*l, *r, *ty)),
             Some(OpKind::Intrinsic { name, args, .. })
-                if self.mode.is_smi()
-                    && args.len() == 2
+                if args.len() == 2
                     && ctx
                         .interns
                         .and_then(|i| i.str(*name))
@@ -570,21 +569,20 @@ impl Analysis {
                 let Some(iname) = ctx.interns.and_then(|i| i.str(*name)) else {
                     return top;
                 };
-                if matches!(iname, "wrapping_mul" | "unchecked_mul")
-                    && args.len() == 2
+                if args.len() == 2
                     && self.widths[args[0]] == Some(bits)
                     && self.widths[args[1]] == Some(bits)
                 {
-                    return self.transfer_unsigned_binary(
-                        func,
-                        table,
-                        block,
-                        BinaryOp::Mul,
-                        args[0],
-                        args[1],
-                        bits,
-                        max,
-                    );
+                    let bin_op = match iname {
+                        "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
+                        "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
+                        _ => None,
+                    };
+                    if let Some(op) = bin_op {
+                        return self.transfer_unsigned_binary(
+                            func, table, block, op, args[0], args[1], bits, max,
+                        );
+                    }
                 }
                 if !self.mode.is_smi() {
                     return top;

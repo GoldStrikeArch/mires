@@ -341,20 +341,71 @@ pub(crate) fn active_cache_dir_for_thin_lto(opts: &Opts) -> Option<PathBuf> {
     configured_cache_dir(opts)
 }
 
-/// Whether JIR decoding for `opts` requires S5 origin tables (`OriginTable`).
+/// Policy controlling which objects must decode and retain S5 origin tables (`OriginTable`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OriginPolicy<'a> {
+    /// No S5 origin tables are needed for any object.
+    None,
+    /// Only objects whose S1 `source_facts` may lie inside `workspace_root` need S5 origins
+    /// (minified release builds where only workspace `optimization_warnings` request origins).
+    WorkspaceOnly(&'a str),
+    /// Every reachable object needs S5 origins (unminified output, source maps, lane sidecars,
+    /// or optimization reports).
+    All,
+}
+
+impl OriginPolicy<'_> {
+    /// Whether `object` needs its S5 `OriginTable` decoded or retained under this policy.
+    pub(crate) fn needs_for_object(self, object: &Object) -> bool {
+        match self {
+            Self::None => false,
+            Self::WorkspaceOnly(root) => object.may_have_workspace_sources(root),
+            Self::All => true,
+        }
+    }
+
+    /// Whether `jir` needs its S5 `OriginTable` decoded under this policy.
+    ///
+    /// Fails closed (`true`) under [`Self::WorkspaceOnly`] when no backing [`Object`] is attached.
+    pub(crate) fn needs_for_jir(self, jir: &LinkJir) -> bool {
+        match self {
+            Self::None => false,
+            Self::WorkspaceOnly(root) => jir
+                .object()
+                .is_none_or(|obj| obj.may_have_workspace_sources(root)),
+            Self::All => true,
+        }
+    }
+}
+
+/// Computes the S5 origin-table decoding policy for `opts`.
 ///
 /// Unminified output uses `OriginTable::locals` for readable local names; minified builds only
-/// need origins when emitting source maps, lane sidecars/optimization reports, or workspace
-/// optimization warnings.
-pub(crate) fn needs_origins(opts: &Opts) -> bool {
-    !opts.link.minify.is_enabled()
+/// need origins across all objects for source maps, lane sidecars, or optimization reports, and
+/// only for workspace-bearing objects when `optimization_warnings` alone requests origins.
+pub(crate) fn origin_policy(opts: &Opts) -> OriginPolicy<'_> {
+    if !opts.link.minify.is_enabled()
         || opts.link.source_map
         || opts.link.lane_sidecar
         || opts.link.optimization_report.is_some()
         || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
-        || (opts.is_optimized()
-            && opts.optimization_warnings()
-            && opts.link.workspace_root.is_some())
+    {
+        return OriginPolicy::All;
+    }
+    if opts.is_optimized() && opts.optimization_warnings() {
+        if let Some(root) = opts.link.workspace_root.as_deref() {
+            return match root.to_str() {
+                Some(ws) => OriginPolicy::WorkspaceOnly(ws),
+                None => OriginPolicy::All,
+            };
+        }
+    }
+    OriginPolicy::None
+}
+
+/// Whether JIR decoding for `opts` requires S5 origin tables (`OriginTable`) for any object.
+pub(crate) fn needs_origins(opts: &Opts) -> bool {
+    !matches!(origin_policy(opts), OriginPolicy::None)
 }
 
 /// Extracts up to the first two `::`-separated path segments of `debug_path` (e.g.
@@ -564,7 +615,9 @@ fn section_checksum(object: &Object, section: SectionId) -> Option<Hash128> {
 
 pub(crate) fn backing_object(jir: &LinkJir) -> Option<&Object> {
     match jir {
-        LinkJir::Encoded { object, .. } => Some(object.as_ref()),
+        LinkJir::Encoded { object, .. } | LinkJir::EvictedFn { object, .. } => {
+            Some(object.as_ref())
+        }
         LinkJir::Decoded {
             object: Some(object),
             ..
@@ -3130,7 +3183,7 @@ pub(crate) fn decode_name_set(
     names: &[JsName],
     opts: &Opts,
 ) {
-    let load_origins = needs_origins(opts);
+    let origin_policy = origin_policy(opts);
     let mut to_decode_names: Vec<JsName> = Vec::new();
     let mut seen: BTreeSet<JsName> = BTreeSet::new();
     for name in names {
@@ -3139,7 +3192,10 @@ pub(crate) fn decode_name_set(
         };
         let needs_decode = match &item.jir {
             LinkJir::Encoded { summary, .. } => summary.has_body(),
-            LinkJir::Decoded { origins, .. } => load_origins && origins.is_none(),
+            LinkJir::Decoded { origins, .. } => {
+                origin_policy.needs_for_jir(&item.jir) && origins.is_none()
+            }
+            LinkJir::EvictedFn { .. } => true,
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => false,
         };
         if needs_decode && seen.insert(name.clone()) {
@@ -3158,6 +3214,7 @@ pub(crate) fn decode_name_set(
             })
             .collect();
         let decoded = crate::par::map_owned(to_decode, |(name, mut jir)| {
+            let load_origins = origin_policy.needs_for_jir(&jir);
             let res = jir.decode_with_origins(load_origins);
             (name, jir, res)
         });
@@ -3177,6 +3234,7 @@ pub(crate) fn decode_name_set(
             let Some(item) = table.get_mut(&name) else {
                 continue;
             };
+            let load_origins = origin_policy.needs_for_jir(&item.jir);
             if let Err(err) = item.jir.decode_with_origins(load_origins) {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
@@ -4266,22 +4324,30 @@ mod tests {
         assert!(rf.is_optimized());
         assert!(rf.optimization_warnings());
         assert!(!needs_origins(&rf));
+        assert_eq!(origin_policy(&rf), OriginPolicy::None);
 
         let mut rf_ws = rf.clone();
         rf_ws.link.workspace_root = Some(PathBuf::from("/workspace"));
         assert!(needs_origins(&rf_ws));
+        assert_eq!(
+            origin_policy(&rf_ws),
+            OriginPolicy::WorkspaceOnly("/workspace")
+        );
 
         let mut rf_sm = rf.clone();
         rf_sm.link.source_map = true;
         assert!(needs_origins(&rf_sm));
+        assert_eq!(origin_policy(&rf_sm), OriginPolicy::All);
 
         let mut rf_unmin = rf.clone();
         rf_unmin.link.minify = MinifyMode::Off;
         assert!(needs_origins(&rf_unmin));
+        assert_eq!(origin_policy(&rf_unmin), OriginPolicy::All);
 
         let mut rf_sidecar = rf;
         rf_sidecar.link.lane_sidecar = true;
         assert!(needs_origins(&rf_sidecar));
+        assert_eq!(origin_policy(&rf_sidecar), OriginPolicy::All);
 
         // Unoptimized (`dev`) with minification enabled and `workspace_root` set never runs
         // `report::warn_misses`, so origins are not required.
@@ -4290,6 +4356,7 @@ mod tests {
         dev_min.link.source_map = false;
         dev_min.link.workspace_root = Some(PathBuf::from("/workspace"));
         assert!(!needs_origins(&dev_min));
+        assert_eq!(origin_policy(&dev_min), OriginPolicy::None);
     }
 
     #[test]

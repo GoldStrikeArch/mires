@@ -30,7 +30,10 @@ enum StrViewCall {
 }
 
 fn str_view_call_target(expr: &Expr) -> Option<(StrViewCall, &str)> {
-    if let Some((ShimHelper::BstrBytes, [ArgOrElem::Value(Expr::Ident(arg))])) = rt_shim_call(expr)
+    if let Some((
+        ShimHelper::BstrBytes | ShimHelper::BstrBytesConst,
+        [ArgOrElem::Value(Expr::Ident(arg))],
+    )) = rt_shim_call(expr)
     {
         return Some((StrViewCall::StrBytes, arg.as_str()));
     }
@@ -420,22 +423,27 @@ pub(in super::super) fn fuse_local_bytes_str_with(
 // ---------------------------------------------------------------------------
 
 /// Folds nested `__rt.str_bytes(__rt.bstr_in(x))` and `__rt.bstr_bytes(__rt.bstr_in(x))` into
-/// `__rt.bstr_utf8_bytes(x)` under `js-str=bytes`.
-pub(crate) fn fold_bstr_in_bytes_decl(decl: &mut Stmt) {
+/// `__rt.bstr_utf8_bytes(x)` under `js-str=bytes`. Returns `true` iff any expression was folded.
+pub(crate) fn fold_bstr_in_bytes_decl(decl: &mut Stmt) -> bool {
     match decl {
         Stmt::FunctionDecl { body, .. } | Stmt::Block(body) => fold_bstr_in_bytes_stmts(body),
-        _ => {}
+        _ => false,
     }
 }
 
-pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
-    struct Folder;
+pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) -> bool {
+    struct Folder {
+        changed: bool,
+    }
     impl VisitMut for Folder {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             walk_expr_mut(self, expr);
             if !matches!(
                 rt_shim_call(expr),
-                Some((ShimHelper::BstrBytes, [ArgOrElem::Value(_)]))
+                Some((
+                    ShimHelper::BstrBytes | ShimHelper::BstrBytesConst,
+                    [ArgOrElem::Value(_)]
+                ))
             ) {
                 return;
             }
@@ -456,6 +464,7 @@ pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
                         unreachable!()
                     };
                     *expr = call_rt(ShimHelper::BstrUtf8Bytes, vec![arg]);
+                    self.changed = true;
                 }
                 Expr::Seq(mut items) => {
                     if let Some(last) = items.pop() {
@@ -464,6 +473,7 @@ pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
                         {
                             items.push(call_rt(ShimHelper::BstrUtf8Bytes, vec![arg.clone()]));
                             *expr = jsast::seq(items);
+                            self.changed = true;
                             return;
                         }
                         items.push(last);
@@ -474,7 +484,9 @@ pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
             }
         }
     }
-    Folder.visit_stmts_mut(stmts);
+    let mut folder = Folder { changed: false };
+    folder.visit_stmts_mut(stmts);
+    folder.changed
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,15 +1307,17 @@ mod tests {
         let ujs = jsast::stmt_to_string(&Stmt::Block(unbox_body));
         assert!(ujs.contains("m = a1;") && !ujs.contains("m[0]") && ujs.contains("esc = []"));
 
-        let mut decl = Stmt::FunctionDecl {
-            name: "f".to_owned(),
-            params: vec!["x".to_owned()],
-            body: vec![Stmt::Return(Some(call_rt(
-                ShimHelper::BstrBytes,
-                vec![call_rt(ShimHelper::BstrIn, vec![jsast::id("x")])],
-            )))],
-        };
-        fold_bstr_in_bytes_decl(&mut decl);
-        assert!(jsast::stmt_to_string(&decl).contains("__rt.bstr_utf8_bytes(x)"));
+        for helper in [ShimHelper::BstrBytes, ShimHelper::BstrBytesConst] {
+            let mut decl = Stmt::FunctionDecl {
+                name: "f".to_owned(),
+                params: vec!["x".to_owned()],
+                body: vec![Stmt::Return(Some(call_rt(
+                    helper,
+                    vec![call_rt(ShimHelper::BstrIn, vec![jsast::id("x")])],
+                )))],
+            };
+            fold_bstr_in_bytes_decl(&mut decl);
+            assert!(jsast::stmt_to_string(&decl).contains("__rt.bstr_utf8_bytes(x)"));
+        }
     }
 }

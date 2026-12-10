@@ -190,7 +190,7 @@ console.log(checks);
 #[test]
 fn catch_visitors_and_maps_include_both_scopes_and_the_binding() {
     let loc = |line| Loc {
-        file: "cleanup.rs".to_owned(),
+        file: "cleanup.rs".into(),
         line,
         col: 0,
     };

@@ -1728,7 +1728,7 @@ pub fn synthesize_converters_for(
         let mut cx = ConvCx::new(types, &interns, native_vec, mode);
         let mut expanded: BTreeSet<(ConvTarget, Crossing)> = BTreeSet::new();
 
-        for desc in types.descriptors() {
+        for desc in types.iter() {
             if needed.is_empty() {
                 break;
             }
