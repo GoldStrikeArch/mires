@@ -1040,6 +1040,39 @@ fn the_sidecar_block_names_every_flat_and_declined_item() {
          \"declined\":[{\"item\":\"keep\",\"reason\":\"boundary.param-escapes\"}]}"
     );
     assert!(AbiPlan::default().json(true).is_none());
+
+    // Multi-partition merge: takes max registers, sorts flat & declined deterministically, and
+    // drops any declined entry superseded by a surviving flat item.
+    let mut plan_b = AbiPlan {
+        spill_names: allocate_spill_names(3, &BTreeMap::new()).expect("spill names"),
+        ..AbiPlan::default()
+    };
+    plan_b.flat.insert(item(2), flat_sig());
+    plan_b
+        .names
+        .insert(item(2), JsName::new("alpha$n1".to_owned()));
+    plan_b.clones.insert(
+        JsName::new("alpha$n1".to_owned()),
+        JsName::new("alpha".to_owned()),
+    );
+    plan_b.declined.insert(
+        JsName::new("step".to_owned()),
+        Decline::Boundary(BoundaryDecline::ParamEscapes),
+    );
+    plan_b.declined.insert(
+        JsName::new("beta".to_owned()),
+        Decline::Boundary(BoundaryDecline::ParamEscapes),
+    );
+    assert_eq!(
+        AbiPlan::json_merged([&plan, &plan_b], true).expect("merged plan"),
+        "{\"applied\":true,\"registers\":3,\"flat\":[\
+         {\"item\":\"alpha$n1\",\"params\":[2],\"result\":0,\"spill\":1,\"canonical_wrapper\":true},\
+         {\"item\":\"step\",\"params\":[2],\"result\":0,\"spill\":1,\"canonical_wrapper\":false}],\
+         \"declined\":[\
+         {\"item\":\"beta\",\"reason\":\"boundary.param-escapes\"},\
+         {\"item\":\"keep\",\"reason\":\"boundary.param-escapes\"}]}"
+    );
+    assert!(AbiPlan::json_merged([&AbiPlan::default(), &AbiPlan::default()], true).is_none());
 }
 
 #[test]

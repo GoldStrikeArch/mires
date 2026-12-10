@@ -89,6 +89,7 @@ pub(crate) struct ThinLtoRunResult {
     pub(crate) range_comparisons: u64,
     pub(crate) witnesses_recorded: u64,
     pub(crate) witnesses_failed: u64,
+    pub(crate) abi_json: Option<String>,
     pub(crate) added_items: bool,
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: HeapPlan,
@@ -205,6 +206,7 @@ pub(crate) struct ThinLtoLowerBatchOutput {
     pub(crate) hoisted_consts_by_item: BTreeMap<JsName, Vec<JsName>>,
     pub(crate) item_witnesses: BTreeMap<JsName, (u32, u32)>,
     pub(crate) part_abi_summary: BTreeMap<usize, PartitionAbiSummary>,
+    pub(crate) abi_json: Option<String>,
     pub(crate) added_items: bool,
 }
 
@@ -549,6 +551,7 @@ pub(crate) fn run_thin_lto_with_cgu(
             range_comparisons: stats.range_comparisons,
             witnesses_recorded: stats.witnesses_recorded,
             witnesses_failed: stats.witnesses_failed,
+            abi_json: stats.abi_json,
             added_items: spliced.added_items,
             byte_views,
             heap,
@@ -565,6 +568,7 @@ struct ThinLtoAccumulatedStats {
     range_comparisons: u64,
     witnesses_recorded: u64,
     witnesses_failed: u64,
+    abi_json: Option<String>,
 }
 
 struct ThinLtoMissCtx<'a> {
@@ -1209,6 +1213,7 @@ fn run_thin_lto_misses(
         spliced.max_spills = spliced.max_spills.max(abi_summary.spills_used);
         spliced.any_sentinel_err |= abi_summary.uses_sentinel_err;
     }
+    stats.abi_json = miss_out.abi_json.clone();
 
     for outcome in miss_out.outcomes.values() {
         if let ThinLtoItemOutcome::Applied {

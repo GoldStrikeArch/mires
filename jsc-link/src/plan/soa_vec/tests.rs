@@ -3293,3 +3293,177 @@ fn nested_flat_struct_fails_closed_on_escaping_sub_borrow_depth_and_column_limit
         "flattened column count > MAX_SOA_FIELDS must be rejected"
     );
 }
+
+#[test]
+fn non_intercepted_standard_vec_call_delegates_to_audited_callee_body() {
+    let mut f = build_node_fixture();
+    let s_with_cap = f.interns.intern_str("alloc$vec$with_capacity");
+    let s_native_with_cap = f.interns.intern_str("rcgjs_vec_with_capacity");
+    let s_typed_alloc = f.interns.intern_str("rcgjs_typed_alloc");
+
+    // Caller invokes `alloc$vec$with_capacity` tagged `Standard(VecWithCapacity)` (not intercepted).
+    let mut b_caller = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![f.t_u32],
+            result: f.t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let cap_in = b_caller.param(f.t_u32, OriginId(0));
+    let _v = b_caller.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_with_cap,
+            },
+            args: vec![cap_in],
+            track_caller: crate::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::VecWithCapacity),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b_caller.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let caller_fn = b_caller.finish();
+
+    // Safe callee body: calls `NativeVecWithCapacity`.
+    let mut b_safe = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![f.t_u32],
+            result: f.t_vec,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let cap_p = b_safe.param(f.t_u32, OriginId(0));
+    let vec_res = b_safe.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_native_with_cap,
+            },
+            args: vec![cap_p],
+            track_caller: crate::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b_safe.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(vec_res)));
+    let safe_callee = b_safe.finish();
+
+    let caller_name = JsName::new("caller".to_owned());
+    let callee_name = JsName::new("alloc$vec$with_capacity".to_owned());
+
+    let mut table = BTreeMap::new();
+    let mut caller_item = make_link_item("caller", f.interns.clone(), true);
+    caller_item.refs.insert(callee_name.clone());
+    table.insert(caller_name.clone(), caller_item);
+    table.insert(
+        callee_name.clone(),
+        make_link_item("alloc$vec$with_capacity", f.interns.clone(), false),
+    );
+
+    let live: BTreeSet<JsName> = [caller_name.clone(), callee_name.clone()].into();
+    let empty_repr: BTreeMap<JsName, ()> = BTreeMap::new();
+    let heap = enabled_heap(None);
+    let opts = speed_opts();
+
+    // 1. Safe callee in `live` + `funcs`: `Node` survives Phase 2 SoA audit.
+    let mut funcs = BTreeMap::new();
+    funcs.insert(caller_name.clone(), Ok(caller_fn));
+    funcs.insert(callee_name.clone(), Ok(safe_callee));
+    let soa_ok = plan(&table, &funcs, &empty_repr, &live, &opts, &heap);
+    assert!(
+        soa_ok.get(&f.interns.types, f.t_node).is_some(),
+        "non-intercepted Standard(VecWithCapacity) with SoA-safe callee body must qualify for SoA"
+    );
+
+    // 2. Unsafe callee body (e.g. calls `TypedAlloc` mentioning `Vec<Node>`): must disqualify.
+    let mut b_unsafe = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![f.t_u32],
+            result: f.t_vec,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let cap_u = b_unsafe.param(f.t_u32, OriginId(0));
+    let bad_res = b_unsafe.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_typed_alloc,
+            },
+            args: vec![cap_u],
+            track_caller: crate::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b_unsafe.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad_res)));
+    funcs.insert(callee_name, Ok(b_unsafe.finish()));
+    let soa_unsafe = plan(&table, &funcs, &empty_repr, &live, &opts, &heap);
+    assert!(
+        soa_unsafe.get(&f.interns.types, f.t_node).is_none(),
+        "unsafe callee body behind non-intercepted Standard(VecWithCapacity) must disqualify SoA"
+    );
+
+    // 3. Missing / un-audited callee (not in `live`): must still disqualify fail-closed.
+    let live_caller_only: BTreeSet<JsName> = [caller_name].into();
+    let soa_missing = plan(&table, &funcs, &empty_repr, &live_caller_only, &opts, &heap);
+    assert!(
+        soa_missing.get(&f.interns.types, f.t_node).is_none(),
+        "callee missing from effective_live must disqualify fail-closed"
+    );
+}
