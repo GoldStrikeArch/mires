@@ -537,7 +537,7 @@ impl Response {
     /// Returns [`JsError`] if reading, JSON parsing, or [`FromJs`] decoding fails.
     pub async fn json<T: FromJs>(self) -> Result<T, JsError> {
         let value = self.json_value().await?;
-        T::from_js(value).map_err(JsError::from)
+        T::from_js(value)
     }
 
     /// Fails with a descriptive [`JsError`] including status code and body text if `!self.ok()`.

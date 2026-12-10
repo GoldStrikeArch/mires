@@ -1,48 +1,5 @@
-//! Writes a JavaScript expression into a Rust one, with explicit `#{expr}` interpolation holes for
-//! every Rust value crossing into JavaScript.
-//!
-//! ```ignore
-//! let obj = mires::js!({
-//!     onClick: #{cb},
-//!     class: #{cls},
-//!     count: #{n + 1},
-//! });
-//! ```
-//!
-//! Every identifier outside `#{...}` stays verbatim JavaScript — `document`, `console`, `Math`,
-//! `class`, `default`, `onClick`, and private fields like `obj.#priv` need no `globalThis.` prefix
-//! and never accidentally capture Rust bindings. Every `#{expr}` hole parses as a Rust expression
-//! and fills an ordered capture slot (`_$js0`, `_$js1`, ...), lowered by `rustc_codegen_js` with
-//! no extra backend machinery.
-//!
-//! # Token mode and raw-string verbatim mode
-//!
-//! Ordinarily the block is written directly as Rust tokens and reconstructed into JavaScript while
-//! preserving punctuation adjacency (`?.`, `===`, `a - -b`, `obj.#priv`).
-//!
-//! Because Rust's lexer runs first, JavaScript syntax that Rust's lexer rejects — such as backtick
-//! template literals, single-quoted multi-character strings, or JavaScript comments — can be
-//! written as a single raw string literal instead:
-//!
-//! ```ignore
-//! let text = mires::js!(r#"`${#{a}} of ${#{b}}`"#);
-//! ```
-//!
-//! In raw-string mode, `#{expr}` holes are recognized in JavaScript code positions (including
-//! inside template `${ ... }` substitutions) and ignored inside quoted strings, comments, regular
-//! expression literals, and literal template text. A plain `"..."` string literal is an ordinary
-//! JavaScript string expression, not the verbatim form.
-//!
-//! # Two entry points
-//!
-//! * [`js!`] is the standalone raw proc macro for `#![no_std]` / `mini_core` / low-level backend
-//!   tests that do not depend on `mires-js`. Its marker function is generic over capture and return
-//!   types.
-//! * [`__js_checked!`] is the internal entry point behind `mires::js!`. It takes `<rt_path>; <js>`
-//!   (for example `$crate::__export; ...`), coerces every `#{expr}` hole via
-//!   `::core::convert::Into::<#rt::JsValue>::into(#expr)`, and returns `#rt::JsValue` directly so
-//!   call sites infer `JsValue` without type annotations and cannot leak owning Rust values like
-//!   `String` or `Vec<T>`.
+//! Inline `js!{}` expression macro (`__js_checked`) with explicit `#{expr}` Rust interpolation
+//! holes, type-checked via `Into<JsValue>` and returning `JsValue`.
 
 mod lexer;
 
@@ -59,26 +16,7 @@ use syn::spanned::Spanned;
 /// Must contain no `{}` braces because `::core::unreachable!` parses it as a format string.
 const UNREACHABLE_MSG: &str = "a `js!` block is only available on the mires JS target";
 
-/// Writes a raw JavaScript expression with explicit `#{expr}` interpolation holes.
-///
-/// Prefer `mires::js!` in application code: it delegates to [`__js_checked!`] so every capture is
-/// type-checked via `Into<JsValue>` and the expression's return type infers as `JsValue`.
-#[proc_macro]
-pub fn js(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    match Js::parse(input.into()) {
-        Ok(js) => js.expand_raw().into(),
-        Err(error) => error.to_compile_error().into(),
-    }
-}
-
-/// Internal type-checked entry point invoked by `mires::js!`.
-///
-/// Expects `<rt_path>; <js_tokens>` where `<rt_path>` re-exports `JsValue`. Every `#{expr}` hole
-/// is converted through `::core::convert::Into::<#rt::JsValue>::into(#expr)` and the block returns
-/// `#rt::JsValue`.
-#[doc(hidden)]
-#[proc_macro]
-pub fn __js_checked(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+pub(crate) fn expand_checked_macro(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match syn::parse::<CheckedInput>(input).and_then(|checked| {
         let js = Js::parse(checked.body)?;
         Ok(js.expand_checked(&checked.rt))
@@ -88,7 +26,7 @@ pub fn __js_checked(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     }
 }
 
-/// Parsed input to [`__js_checked!`]: `<rt_path>; <js_tokens>`.
+/// Parsed input to `__js_checked!`: `<rt_path>; <js_tokens>`.
 struct CheckedInput {
     rt: syn::Path,
     body: TokenStream,
@@ -191,38 +129,7 @@ impl Js {
         .encode()
     }
 
-    /// Expands the standalone raw [`js!`] marker block (generic over captures and return type).
-    pub(crate) fn expand_raw(&self) -> TokenStream {
-        let section = self.section();
-        let types: Vec<syn::Ident> = (0..self.captures.len())
-            .map(|index| format_ident!("__JsCapture{index}"))
-            .collect();
-        let parameters: Vec<syn::Ident> = (0..self.captures.len())
-            .map(|index| format_ident!("__js_capture{index}"))
-            .collect();
-        let captures = &self.captures;
-        let unreachable = UNREACHABLE_MSG;
-
-        quote! {{
-            #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-            mod __mires_js_block_mod {
-                #[cfg_attr(mires, unsafe(link_section = #section))]
-                #[inline(never)]
-                #[allow(
-                    unused_variables,
-                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
-                )]
-                pub(super) fn __mires_js_block<__JsBlock #(, #types)*>(
-                    #(#parameters: #types),*
-                ) -> __JsBlock {
-                    ::core::unreachable!(#unreachable)
-                }
-            }
-            __mires_js_block_mod::__mires_js_block(#(#captures),*)
-        }}
-    }
-
-    /// Expands the type-checked [`__js_checked!`] marker block (`Into<JsValue>` captures and
+    /// Expands the type-checked `__js_checked!` marker block (`Into<JsValue>` captures and
     /// `JsValue` return type).
     pub(crate) fn expand_checked(&self, rt: &syn::Path) -> TokenStream {
         let section = self.section();
@@ -315,11 +222,6 @@ struct CaptureSlot {
 
 /// Reconstructs JavaScript source text from Rust tokens while substituting every explicit
 /// `#{expr}` hole with its ordered slot name (`_$js0`, `_$js1`, ...).
-///
-/// Punctuation adjacency is preserved via [`Spacing::Joint`], so `?.`, `===`, and `obj.#priv` stay
-/// intact while `a - -b` stays separated. Because `#{expr}` represents a value slot rather than a
-/// punctuation character, a preceding `Spacing::Alone` punctuation mark does not emit an extra
-/// space before `#{expr}`, whereas a preceding word does (`return #{x}` -> `return _$js0`).
 struct SourceBuilder {
     out: String,
     slots: Vec<CaptureSlot>,
@@ -457,7 +359,6 @@ mod tests {
         assert_eq!(source("a-- - b"), "a-- -b");
         assert_eq!(source("a.$x"), "a.$x");
         assert_eq!(source("typeof x"), "typeof x");
-        // No implicit captures: host globals and JS identifiers stay verbatim with 0 slots.
         assert_eq!(
             section("document.getElementById(id)"),
             "rcgjs.js.1.0.document.getElementById(id)"
@@ -491,7 +392,6 @@ mod tests {
             ),
             r#"rcgjs.js.1.3.fetch(_$js0,{method:"POST",headers:{"content-type":_$js1},body:_$js2})"#,
         );
-        // Arbitrary Rust expressions inside `#{...}`.
         let js = Js::parse(tokens(
             "{ onClick: #{cb}, class: #{class}, count: #{a + b} }",
         ))
@@ -522,57 +422,18 @@ mod tests {
             section(r##"r#"`${#{a + 1}} of ${#{format!("{b}")}}`"#"##),
             "rcgjs.js.1.2.`${_$js0} of ${_$js1}`"
         );
-        // Plain `"..."` is an ordinary JS string expression, not verbatim mode.
         assert_eq!(source(r#""a + b""#), "\"a + b\"");
         assert_eq!(section(r#""a + b""#), "rcgjs.js.1.0.\"a + b\"");
-        // Literal `#{...}` inside quoted JS strings inside raw-string mode is untouched.
         assert_eq!(
             section(r###"r##""#{not_a_hole}" + #{real}"##"###),
             r##"rcgjs.js.1.1."#{not_a_hole}" + _$js0"##
         );
-        // Comments survive verbatim mode and ignore `#{...}` inside comments.
         assert_eq!(
             section(
                 r##"r#"#{a} // #{ignored}
 + #{b}"#"##
             ),
             "rcgjs.js.1.2._$js0 // #{ignored}\\n+ _$js1"
-        );
-    }
-
-    #[test]
-    fn raw_expansion_uses_outer_allow_on_mod_not_inner_block_attribute() {
-        let text = Js::parse(tokens("Math.max(#{a}, #{b + 1})"))
-            .expect("it parses")
-            .expand_raw()
-            .to_string();
-        assert!(
-            !text.contains("# ! [allow"),
-            "must never emit unstable inner block attribute:\n{text}"
-        );
-        assert!(
-            !text.contains("allow (unsafe_code"),
-            "must never emit allow(unsafe_code), which breaks #![forbid(unsafe_code)]:\n{text}"
-        );
-        assert!(text.contains("allow (unexpected_cfgs"), "{text}");
-        assert!(text.contains("mod __mires_js_block_mod"), "{text}");
-        assert!(
-            text.contains("__mires_js_block_mod :: __mires_js_block (a , b + 1)"),
-            "{text}"
-        );
-        assert!(text.contains("__JsCapture0"), "{text}");
-        assert!(text.contains("__JsCapture1"), "{text}");
-        assert!(!text.contains("__JsCapture2"), "{text}");
-        assert!(text.contains("inline (never)"), "{text}");
-        assert!(
-            text.contains(
-                r#"cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.2.Math.max(_$js0,_$js1)"))"#
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("a `js!` block is only available on the mires JS target"),
-            "{text}"
         );
     }
 
@@ -614,16 +475,6 @@ mod tests {
 
     #[test]
     fn block_with_no_holes_takes_no_arguments() {
-        let raw = Js::parse(tokens("1 + 1"))
-            .expect("it parses")
-            .expand_raw()
-            .to_string();
-        assert!(
-            raw.contains("__mires_js_block_mod :: __mires_js_block ()"),
-            "{raw}"
-        );
-        assert!(!raw.contains("__JsCapture0"), "{raw}");
-
         let rt: syn::Path = syn::parse_str("crate::__export").expect("path parses");
         let checked = Js::parse(tokens("1 + 1"))
             .expect("it parses")

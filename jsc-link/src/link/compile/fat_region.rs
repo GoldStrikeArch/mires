@@ -454,10 +454,8 @@ pub(super) fn install_fat_region_and_bodies<S>(
     region_plan: &FatStrRegion,
     mut table_undo: Option<&mut TableUndoLog>,
 ) -> (InstalledFatRegion, FatStrOptCtx) {
-    if !env.fat_str
-        || !env.opts.is_optimized()
-        || crate::lower::js::PassGroup::BstrOpt.is_disabled()
-    {
+    let passes = crate::opt::pass_config::PassConfig::from_opts(env.opts);
+    if !env.fat_str || !passes.is_optimized() || !passes.bstr_opt() {
         return (InstalledFatRegion::default(), FatStrOptCtx::default());
     }
 

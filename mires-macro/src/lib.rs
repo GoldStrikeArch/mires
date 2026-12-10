@@ -23,6 +23,7 @@ mod attr_common;
 mod codec;
 mod export;
 mod interface;
+mod js_block;
 mod opaque;
 mod type_bindings;
 
@@ -56,13 +57,11 @@ pub fn js_bindings(input: TokenStream) -> TokenStream {
 ///   marshaling.
 /// - `#[js_export(rename_all = "camelCase")]` — converts snake_case function or `impl` method
 ///   names to camelCase (`new` remains the constructor; method-level `name = ".."` overrides).
-/// - `#[js_export(chunk = "counter")]` / `#[js_export(chunk = "counter", role = "island")]` —
-///   declares an attribute-discovered code-split chunk (`role` is `"main"`, `"island"`, `"worker"`,
-///   or `"procedure"`, defaulting to `"main"`).
+/// - `#[js_export(chunk = "counter")]` — declares an attribute-discovered code-split chunk.
 /// - `#[js_export(raw)]` — exports a synchronous function using the raw internal ABI without
-///   boundary marshaling (combinable with `name = ".."` and `chunk = ".."` / `role = ".."`).
+///   boundary marshaling (combinable with `name = ".."` and `chunk = ".."`).
 /// - `#[js_export(skip)]` — skips exporting a `pub fn` method inside a `#[js_export] impl` block.
-/// - `#[js_export(crate = mires_js)]` — overrides the support crate path (defaults to `::mires`).
+/// - `#[js_export(crate = my_mires)]` — overrides the support crate path (defaults to `::mires`).
 ///
 /// On native host targets (`not(mires)`), no symbol-export or `link_section` attributes are
 /// emitted so exported items can be tested normally with `cargo test` without symbol collisions.
@@ -80,7 +79,7 @@ pub fn js_export(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// - `#[js_opaque]` — emits a distinct branded opaque TypeScript type (`__MIRES_TS_TYPE = ""`).
 /// - `#[js_opaque(ts = "JSX.Element")]` — maps the handle to the given TypeScript type spelling.
-/// - `#[js_opaque(ts = "Signal<T>", crate = mires_js)]` — overrides the support crate path
+/// - `#[js_opaque(ts = "Signal<T>", crate = my_mires)]` — overrides the support crate path
 ///   (defaults to `::mires`).
 #[proc_macro_attribute]
 pub fn js_opaque(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -117,6 +116,13 @@ pub fn derive_to_js(item: TokenStream) -> TokenStream {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
+}
+
+/// Internal type-checked entry point invoked by `mires::js!`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __js_checked(input: TokenStream) -> TokenStream {
+    js_block::expand_checked_macro(input)
 }
 
 /// Derives zero-`serde` `mires::FromJs` decoding from native JavaScript values.

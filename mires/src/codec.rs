@@ -12,97 +12,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
 
-use crate::{js_bindings, HostHandle, HostValue, JsArray, JsString, JsValue};
-
-/// Error produced when decoding a JavaScript value via [`FromJs`] or parsing/stringifying JSON.
-///
-/// Field and index path prefixes are assembled without `core::fmt`, keeping browser bundles free
-/// of Rust formatting machinery unless the caller formats the error explicitly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsDecodeError {
-    message: String,
-}
-
-impl JsDecodeError {
-    /// Creates a decode error from any string-like message.
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    /// Returns the human-readable error message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    /// Prefixes this error with a struct field or variant name (`"<field>: <msg>"`) without
-    /// pulling `core::fmt`.
-    #[must_use]
-    pub fn with_field(field: &str, err: Self) -> Self {
-        let mut out = String::with_capacity(field.len() + 2 + err.message.len());
-        out.push_str(field);
-        out.push_str(": ");
-        out.push_str(&err.message);
-        Self { message: out }
-    }
-
-    /// Prefixes this error with an array/tuple element index (`"[<index>]: <msg>"`) without
-    /// pulling `core::fmt`.
-    #[must_use]
-    pub fn with_index(index: usize, err: Self) -> Self {
-        let mut out = String::with_capacity(24 + err.message.len());
-        out.push('[');
-        push_usize_decimal(&mut out, index);
-        out.push_str("]: ");
-        out.push_str(&err.message);
-        Self { message: out }
-    }
-
-    /// Builds a decode error from an opaque JavaScript exception value (`Error` or string).
-    #[must_use]
-    pub fn from_js_exception(fallback_prefix: &str, err: JsValue) -> Self {
-        let detail = js_exception_message(err);
-        if detail.is_empty() {
-            return Self::new(fallback_prefix);
-        }
-        let mut out = String::with_capacity(fallback_prefix.len() + 2 + detail.len());
-        out.push_str(fallback_prefix);
-        out.push_str(": ");
-        out.push_str(&detail);
-        Self { message: out }
-    }
-}
-
-impl fmt::Display for JsDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl core::error::Error for JsDecodeError {}
-
-impl From<String> for JsDecodeError {
-    fn from(message: String) -> Self {
-        Self { message }
-    }
-}
-
-impl From<&str> for JsDecodeError {
-    fn from(message: &str) -> Self {
-        Self::new(message)
-    }
-}
-
-impl From<JsDecodeError> for String {
-    fn from(err: JsDecodeError) -> Self {
-        err.message
-    }
-}
+use crate::{js_bindings, HostHandle, HostValue, JsArray, JsDecodeError, JsString, JsValue};
 
 /// Extracts a readable message from a thrown JavaScript exception without pulling `core::fmt`.
 #[must_use]
@@ -122,7 +33,7 @@ pub fn js_exception_message(err: JsValue) -> String {
     JsString::from_js_value(err).to_rust_string()
 }
 
-fn push_usize_decimal(out: &mut String, mut value: usize) {
+pub(crate) fn push_usize_decimal(out: &mut String, mut value: usize) {
     let mut digits = [0u8; 20];
     let mut len = 0usize;
     loop {

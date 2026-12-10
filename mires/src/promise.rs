@@ -136,7 +136,7 @@ impl<T> TypedPromise<T> {
     /// resolved Rust value matches `T` (`()` or any [`HostValue`]).
     ///
     /// ```compile_fail
-    /// use mires_js::{JsValue, TypedPromise};
+    /// use mires::{JsValue, TypedPromise};
     ///
     /// // Mismatched future output (`JsValue` instead of `i32`) is rejected at compile time.
     /// let _bad: TypedPromise<i32> =

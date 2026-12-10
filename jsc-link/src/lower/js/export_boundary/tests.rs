@@ -37,12 +37,12 @@ fn wrap_js_export(
 ) -> HashSet<String> {
     let mut recorder = MarshalRecorder::new();
     if func.sig.abi.spread.is_none() {
-        let in_mode = ConvertMode::export_in(false, false);
+        let in_mode = ConvertMode::export_in(false);
         for &arg_ty in &func.sig.arguments {
             recorder.record_type(cx, arg_ty, in_mode);
         }
     }
-    let out_mode = ConvertMode::export_out(false);
+    let out_mode = ConvertMode::export_out();
     match classify_return(cx, func.sig.result) {
         ReturnPlan::Result(res) => {
             if !cx.table.is_zst(res.ok_ty) {
@@ -59,7 +59,7 @@ fn wrap_js_export(
     let mut pool = recorder.finalize();
     let mut reassigned = HashSet::new();
     {
-        let mut emitter = MarshalEmitter::new_in_place(cx, &mut pool);
+        let mut emitter = MarshalEmitter::new_wrapper(cx, &mut pool);
 
         if func.sig.abi.spread.is_none() {
             let mut prelude = Vec::new();
@@ -3035,13 +3035,11 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
-    let in_utf16 = ConvertMode::export_in(false, false);
-    let in_bstr = ConvertMode::export_in(true, false);
-    let out_bstr = ConvertMode::export_out(true);
+    let in_bstr = ConvertMode::export_in(false);
+    let out_bstr = ConvertMode::export_out();
 
-    assert!(classify(&cx, unit, in_utf16).1.is_identity());
-    assert!(classify(&cx, id_struct, in_utf16).1.is_identity());
-    assert!(classify(&cx, str_ref, in_utf16).1.is_identity());
+    assert!(classify(&cx, unit, in_bstr).1.is_identity());
+    assert!(classify(&cx, id_struct, in_bstr).1.is_identity());
     assert!(matches!(
         classify(&cx, str_ref, in_bstr).1,
         MarshalPlan::StrRef
@@ -5992,15 +5990,15 @@ fn marshal_recorder_typestate_and_transparent_disposable_callback() {
     };
 
     // Unchecked Export: DisposableCallback is pure Identity in both directions.
-    assert!(classify(&cx, cb_ty, ConvertMode::export_in(true, false))
+    assert!(classify(&cx, cb_ty, ConvertMode::export_in(false))
         .1
         .is_identity());
-    assert!(classify(&cx, cb_ty, ConvertMode::export_out(true))
+    assert!(classify(&cx, cb_ty, ConvertMode::export_out())
         .1
         .is_identity());
     // Checked Export input: validates `typeof v === "function"`.
     assert!(matches!(
-        classify(&cx, cb_ty, ConvertMode::export_in(true, true)).1,
+        classify(&cx, cb_ty, ConvertMode::export_in(true)).1,
         MarshalPlan::CodecHostCheck(CodecHostKind::Fn)
     ));
 

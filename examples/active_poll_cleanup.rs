@@ -2,7 +2,7 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use mires_js::{await_promise, js_bindings, js_export, JsValue};
+use mires::{await_promise, js_bindings, js_export, JsValue};
 
 js_bindings! {
     #[js(call = "activePollNote")]
@@ -66,7 +66,7 @@ pub fn start(case: u32, token: JsValue) -> JsValue {
         }
         Ok(token)
     };
-    mires_js::future_to_promise(future)
+    mires::future_to_promise(future)
 }
 
 #[panic_handler]

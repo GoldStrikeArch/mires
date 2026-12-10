@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 
-use mires_js::{js_bindings, js_export};
+use mires::{js_bindings, js_export};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -16,10 +16,10 @@ mod lookalike {
 
 js_bindings! {
     #[js(get = "length", fallible)]
-    fn bad(value: mires_js::JsValue) -> Result<usize, lookalike::JsValue>;
+    fn bad(value: mires::JsValue) -> Result<usize, lookalike::JsValue>;
 }
 
 #[js_export]
 pub fn rust_entry() {
-    let _ = bad(mires_js::JsValue::undefined());
+    let _ = bad(mires::JsValue::undefined());
 }

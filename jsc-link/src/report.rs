@@ -24,7 +24,7 @@ pub(crate) struct ReportInput<'a> {
     pub(crate) reachable: &'a [JsName],
     pub(crate) parents: &'a HashMap<JsName, JsName>,
     pub(crate) dedup: &'a crate::link_dedup::DedupSummary,
-    pub(crate) lane: Option<&'a crate::link::lane::LaneRun>,
+    pub(crate) lane: Option<&'a crate::link::compile::LaneRun>,
 }
 
 /// Writes the requested whole-program report.
@@ -279,7 +279,7 @@ fn actually_applied_passes(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     dedup: &crate::link_dedup::DedupSummary,
-    lane: Option<&crate::link::lane::LaneRun>,
+    lane: Option<&crate::link::compile::LaneRun>,
     opts: &crate::opts::Opts,
 ) -> Vec<crate::opts::OptimizerPass> {
     use crate::opts::OptimizerPass;

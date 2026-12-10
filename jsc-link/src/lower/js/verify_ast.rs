@@ -2146,7 +2146,7 @@ mod tests {
 
     #[test]
     fn parse_disabled_passes_accepts_all_groups_and_normalizes_separators() {
-        use super::super::PassGroup;
+        use crate::opt::pass_config::PassGroup;
 
         let joined = PassGroup::ALL
             .iter()

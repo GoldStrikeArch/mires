@@ -33,7 +33,7 @@ fn test_run(opts: Opts, items: Vec<(&str, Stmt)>) -> TestRunOutput {
     let mut lowered = Vec::new();
     for (name, decl) in items {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         defined.insert(js_name.clone());
         live.insert(js_name.clone());
         lowered.push((
@@ -333,7 +333,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         ("escape_other", escape_fn),
     ] {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         defined.insert(js_name.clone());
         live.insert(js_name.clone());
         lowered.push((
@@ -452,7 +452,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     let mut defined = BTreeSet::new();
     let mut live = BTreeSet::new();
     let js_name = JsName::new("use_internal".to_owned());
-    let refs = super::super::lane::refs_of(&fn_a, &js_name);
+    let refs = super::super::compile::refs_of(&fn_a, &js_name);
     defined.insert(js_name.clone());
     live.insert(js_name.clone());
     let mut lowered = vec![(
@@ -1466,7 +1466,7 @@ fn make_link_item(name: &str, kind: ItemKind, js: &str) -> LinkItem {
 
 fn make_lowered_row(name: &str, decl: Stmt) -> LoweredRow {
     let js_name = JsName::new(name.to_owned());
-    let refs = super::super::lane::refs_of(&decl, &js_name);
+    let refs = super::super::compile::refs_of(&decl, &js_name);
     (
         js_name,
         Ok(LoweredItem {
@@ -2618,7 +2618,7 @@ fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mu
                           lowered: &mut Vec<LoweredRow>| {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         if exported {
             item.linkage = Linkage::exported(js_name.clone());
         }
@@ -3231,7 +3231,7 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
     ] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);
@@ -3405,7 +3405,7 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
     let mut add_item = |name: &str, kind: ItemKind, decl: Stmt, exported: bool, jir: LinkJir| {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         if exported {
             item.linkage = Linkage::exported(js_name.clone());
         }
@@ -3684,7 +3684,7 @@ fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_ded
     ] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);
@@ -3978,7 +3978,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
         let user_fn = jsast::function("use_slices", vec![], stmts);
         let u_name = JsName::new("use_slices".to_owned());
         let mut u_item = make_link_item("use_slices", ItemKind::Fn, "");
-        u_item.refs = super::super::lane::refs_of(&user_fn, &u_name);
+        u_item.refs = super::super::compile::refs_of(&user_fn, &u_name);
         table.insert(u_name.clone(), u_item);
         defined.insert(u_name.clone());
         live.insert(u_name);
@@ -4150,7 +4150,7 @@ fn hoists_and_deduplicates_pod_dag_literals_across_helpers_and_functions() {
     for (name, decl) in [("f1", fn1), ("f2", fn2)] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, ItemKind::Fn, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);

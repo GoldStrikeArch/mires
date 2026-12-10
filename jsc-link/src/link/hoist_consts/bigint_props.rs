@@ -903,7 +903,7 @@ pub(super) fn split_bigint_props(lowered: &mut [LoweredRow], exclusions: &Progra
         };
         rewriter.visit_stmt_mut(&mut item.decl);
         if rewriter.changed {
-            item.refs = super::super::lane::refs_of(&item.decl, item_name);
+            item.refs = super::super::compile::refs_of(&item.decl, item_name);
         }
     });
 }
@@ -2885,7 +2885,7 @@ pub(super) fn fold_readonly_bigint_tables(
         let fn_name = fn_name.to_owned();
         let params = params.to_vec();
         if rewrite_fn_bigint_table_reads(&fn_name, &params, body, &cand_tables) {
-            item.refs = super::super::lane::refs_of(&item.decl, item_name);
+            item.refs = super::super::compile::refs_of(&item.decl, item_name);
         }
     });
 }

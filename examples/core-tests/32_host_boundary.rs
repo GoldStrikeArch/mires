@@ -4,7 +4,7 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use mires_js::{js_bindings, js_export, JsArray, JsString, JsUint8Array, JsValue};
+use mires::{js_bindings, js_export, JsArray, JsString, JsUint8Array, JsValue};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -165,7 +165,7 @@ pub fn rust_entry() {
         matches!(bytes.copy_from(bytes, 1), Err(value) if value.is_error()),
     );
 
-    let getter = mires_js::callback(|| {
+    let getter = mires::callback(|| {
         report("lazy-getter", true);
         JsValue::erase("lazy-value")
     });

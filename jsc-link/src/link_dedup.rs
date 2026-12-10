@@ -51,7 +51,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
 use crate::jir::summary::{merge_aliases, MergeDecision, Side};
-use crate::opts::OptimizerPass;
+use crate::opt::pass_config::PassConfig;
 
 /// Fast fixed-key 64-bit hasher for ephemeral in-memory dedup lookup tables (never serialized).
 #[derive(Default)]
@@ -386,7 +386,7 @@ pub(crate) fn merge_duplicates(
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> DedupSummary {
     let mut summary = DedupSummary::default();
-    if !opts.applies(OptimizerPass::LinkDedup) || reachable.len() < 2 {
+    if !PassConfig::from_opts(opts).link_dedup() || reachable.len() < 2 {
         return summary;
     }
 

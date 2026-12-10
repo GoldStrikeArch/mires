@@ -35,8 +35,8 @@ use crate::link::partition::cache::{exe_fingerprint, PartitionCache};
 use crate::link::partition::{
     self, needs_origins, partition_id_for_with_cgu, CguPartitionMap, PartitionId,
 };
-use crate::lower::js::PassGroup;
-use crate::opts::{EcmaTarget, OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::{EcmaTarget, Opts};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::partition_facts::{
     self, PartitionReprFacts, PARTITION_REPR_FACTS_SCHEMA,
@@ -496,11 +496,9 @@ fn solve_stage1_full_with_mode(
         .map(|&(name, _)| name.clone())
         .collect();
 
+    let passes = PassConfig::from_opts(opts);
     // 1a. Cached & parallel `PartitionReprFacts` (`EnumReprPlan` + `PodFlatPlan` + `SmiFields`).
-    let need_repr = opts.is_optimized()
-        && !PassGroup::EnumRepr.is_disabled()
-        && !has_missing_table_item
-        && !scan.any_missing_summary;
+    let need_repr = passes.enum_repr() && !has_missing_table_item && !scan.any_missing_summary;
     let repr_probe = if need_repr {
         crate::profile::time("thin_lto.stage1_repr", || {
             Some(probe_partition_repr_facts_s2(
@@ -797,13 +795,13 @@ fn solve_stage1_full_with_mode(
     }
 
     // Bounded whole-program B1 eligibility (`native_types`, `FatStrRegion`, `SoaPlan`).
-    let may_run_native_types = opts.applies(OptimizerPass::NativeRepresentations)
+    let may_run_native_types = passes.native_representations()
         && part_heap_facts
             .as_deref()
             .is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
-    let may_run_fat_region = globals.fat_str && !PassGroup::BstrOpt.is_disabled();
+    let may_run_fat_region = globals.fat_str && passes.bstr_opt();
     let may_run_soa = globals.heap.native_vec_enabled
-        && !PassGroup::SoaVec.is_disabled()
+        && passes.soa_vec()
         && part_heap_facts
             .as_deref()
             .is_some_and(|facts| facts.iter().any(|f| !f.referenced_arr_vec_types.is_empty()));
@@ -3304,14 +3302,15 @@ fn repr_facts_opts_digest(opts: &Opts) -> Hash128 {
         DiscoverChunks::Auto => 2,
         DiscoverChunks::On => 3,
     };
+    let passes = PassConfig::from_opts(opts);
     hasher.write(&[
-        u8::from(opts.is_optimized()),
-        u8::from(opts.applies(OptimizerPass::AstDce)),
-        u8::from(opts.applies(OptimizerPass::NativeRepresentations)),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(passes.native_representations()),
         u8::from(opts.chunks().is_empty()),
         discover_tag,
-        u8::from(PassGroup::PodFlat.is_disabled()),
-        u8::from(PassGroup::EnumRepr.is_disabled()),
+        u8::from(!passes.pod_flat()),
+        u8::from(!passes.enum_repr()),
     ]);
     hasher.finish()
 }
@@ -4390,11 +4389,12 @@ fn heap_facts_opts_digest(opts: &Opts, std_crate_ids: &BTreeSet<u64>) -> Hash128
     hasher.write(b"mires.thin_lto.heap_opts.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&PARTITION_HEAP_FACTS_SCHEMA.to_le_bytes());
+    let passes = PassConfig::from_opts(opts);
     hasher.write(&[
-        u8::from(opts.is_optimized()),
-        u8::from(opts.applies(OptimizerPass::AstDce)),
-        u8::from(PassGroup::PodFlat.is_disabled()),
-        u8::from(PassGroup::EnumRepr.is_disabled()),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(!passes.pod_flat()),
+        u8::from(!passes.enum_repr()),
     ]);
     hasher.write(&(std_crate_ids.len() as u64).to_le_bytes());
     for &cid in std_crate_ids {
@@ -4831,7 +4831,7 @@ fn finish_heap_facts_with_misses(
 
             let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
             if any_miss_panic_hook {
-                let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+                let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
                     table,
                     all_custom_panic_hook_names,
                     prebuilt_funcs,
@@ -5013,7 +5013,7 @@ fn run_stage1_tier_a_isolation(
 
     let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
     if !scan.hook_install_reachable && !all_custom_panic_hook_names.is_empty() {
-        let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+        let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
             table,
             all_custom_panic_hook_names,
             prebuilt_funcs,

@@ -13,7 +13,7 @@ mod prelude;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
-use mires_js::{throw_value, try_host, JsValue};
+use mires::{throw_value, try_host, JsValue};
 use prelude::{print_bool, print_usize};
 
 struct Tracked {

@@ -739,9 +739,9 @@ impl JsCx<'_> {
         // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
         // an argument reaches is decoded to the host text it encodes and every `str` the result
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
-        let mode = self.str_host_mode();
+        let mode = self.str_repr;
         for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
-            if mode == crate::lower::bstr::StrHostMode::Bytes && self.is_known_ascii(*arg) {
+            if mode.is_bytes() && self.is_known_ascii(*arg) {
                 continue;
             }
             *argument = host::crossing(

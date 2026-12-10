@@ -22,7 +22,8 @@ use crate::analysis::type_escape::{
     ChildTypeMode, InternsKey, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
-use crate::opts::{OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::Opts;
 use crate::plan::smi_fields::{SmiEscapeSink, SmiFuncScanner, SmiScanState};
 
 use super::analyze::{is_zst_global, single_non_zst_field};
@@ -630,7 +631,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         // 3. Scan reachable MIR blocks for calls, drops, and constant trees crossing boundaries.
         let reachable_blocks = reachable_mir_blocks(
             body,
-            item_is_offered && self.ctx.opts.applies(OptimizerPass::AstDce),
+            item_is_offered && PassConfig::from_opts(self.ctx.opts).fold_runtime_checks(),
         );
         let Some(fn_body) = body.as_fn() else {
             return;

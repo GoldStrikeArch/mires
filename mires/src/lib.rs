@@ -25,20 +25,116 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(all(not(mires), test))]
+extern crate std;
 
-mod error;
-pub mod prelude;
-#[forbid(unsafe_code)]
-pub mod random;
-
-pub use error::JsError;
-#[doc(hidden)]
-pub use js_macro::__js_checked;
-/// Raw, unchecked inline JavaScript macro escape hatch.
+/// One transparent word representing an opaque host-managed JavaScript value.
 ///
-/// Prefer [`js!`] for safe application code: [`js!`] enforces `Into<JsValue>` on every `#{expr}`
-/// hole and infers a [`JsValue`] return type.
-pub use js_macro::js as js_raw;
+/// Every handle wrapper in this crate — and every framework handle annotated with [`js_opaque`] —
+/// is `#[repr(transparent)]` over `HostHandle`. The backend peels transparent layers down to the
+/// inner `u32` (never constructed or read directly by user Rust code) while keeping each outer
+/// type's host-handle identity.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct HostHandle(u32);
+
+impl HostHandle {
+    /// Erases this opaque host handle to a [`JsValue`].
+    #[must_use]
+    pub fn as_value(self) -> JsValue {
+        #[cfg(mires)]
+        {
+            JsValue::erase(self)
+        }
+        #[cfg(not(mires))]
+        {
+            JsValue::from_handle(self)
+        }
+    }
+
+    /// Consumes this opaque host handle and returns it as a [`JsValue`].
+    #[must_use]
+    pub fn into_value(self) -> JsValue {
+        self.as_value()
+    }
+
+    /// Wraps a [`JsValue`] as an opaque [`HostHandle`] without performing runtime type checks.
+    #[must_use]
+    pub fn from_value(value: JsValue) -> Self {
+        #[cfg(mires)]
+        {
+            value.read()
+        }
+        #[cfg(not(mires))]
+        {
+            value.into_handle()
+        }
+    }
+}
+
+impl From<HostHandle> for JsValue {
+    fn from(handle: HostHandle) -> Self {
+        handle.as_value()
+    }
+}
+
+impl From<JsValue> for HostHandle {
+    fn from(value: JsValue) -> Self {
+        Self::from_value(value)
+    }
+}
+
+#[cfg(not(mires))]
+impl HostHandle {
+    /// Constructs a synthetic host handle for native (`cfg(not(mires))`) unit tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __host_stub(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+#[cfg(test)]
+impl HostHandle {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+mod codec;
+pub mod collections;
+mod error;
+mod executor;
+mod host;
+mod host_box;
+mod host_value;
+mod map_entries;
+mod marshal;
+mod module_ops;
+pub mod prelude;
+mod promise;
+pub mod random;
+pub mod typed_array;
+
+pub use codec::*;
+pub use error::{JsDecodeError, JsError};
+pub use executor::*;
+pub use host::*;
+pub use host_box::*;
+pub use host_value::*;
+pub use map_entries::{JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries};
+pub use marshal::*;
+#[doc(hidden)]
+pub use mires_macro::__js_checked;
+pub use mires_macro::{js_bindings, js_export, js_interface, js_opaque, FromJs, ToJs};
+pub use module_ops::*;
+pub use promise::*;
+pub use random::fill_random_bytes;
+pub use typed_array::*;
 
 /// Embeds a JavaScript expression with explicit `#{expr}` Rust interpolation holes.
 ///
@@ -72,36 +168,26 @@ macro_rules! js {
         $crate::__js_checked!($crate::__export; $($tt)*)
     };
 }
-pub use mires_js::{
-    abort, await_promise, callback, callback_mut, callback_once, collections, construct,
-    from_json_js, from_json_str, future_to_promise, import_chunk, import_chunk_typed, invoke,
-    js_bindings, js_exception_message, js_export, js_init, js_interface, js_once, js_opaque,
-    json_parse, json_parse_js, json_stringify, marshal_from_js, marshal_from_js_unchecked,
-    marshal_from_json, marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js,
-    spawn_local, spawn_local_catch, throw_value, to_json_js, to_json_string, try_host, web,
-    with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once, yield_task, DisposableCallback,
-    DisposableFn, FromJs, HostBox, HostBoxError, HostCallReturn, HostHandle, HostReturn, HostValue,
-    IntoJsCallback, IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback,
-    IntoScopedJsMutCallback, IntoScopedJsOnceCallback, JsArray, JsArrayGetError, JsBTreeMapEntries,
-    JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries,
-    JsString, JsUint8Array, JsValue, Promise, PromiseFuture, ToJs, TypedPromise,
-    TypedPromiseFuture, YieldTask,
-};
 
-/// Fast pure-AST JS object/array/slot/property and raw opaque value primitives lowered directly by
-/// `jsc-link` without `Expr::Raw`.
+/// Internal runtime support items referenced by `#[js_export]`, `#[js_opaque]`, `#[js_interface]`,
+/// `#[derive(ToJs, FromJs)]`, and `js!{}` macro expansions.
 #[doc(hidden)]
-pub use mires_js::{
-    js_arr0, js_arr1, js_arr10, js_arr11, js_arr12, js_arr13, js_arr14, js_arr15, js_arr16,
-    js_arr2, js_arr3, js_arr4, js_arr5, js_arr6, js_arr7, js_arr8, js_arr9, js_obj0, js_obj1,
-    js_obj10, js_obj11, js_obj12, js_obj2, js_obj3, js_obj4, js_obj5, js_obj6, js_obj7, js_obj8,
-    js_obj9, js_prop_get, js_prop_set, js_slot_get, js_slot_set, raw_from_js, raw_into_js,
-    vec_into_js_array,
-};
+pub mod __export {
+    pub use alloc::string::String;
 
-/// Internal runtime support items referenced by `#[js_export]` and `#[js_opaque]` macro expansions.
-#[doc(hidden)]
-pub use mires_js::__export;
+    pub use crate::codec::{FromJs, IsNoneCheck, JsObject, ToJs};
+    pub use crate::error::JsDecodeError;
+    pub use crate::host::sealed::Sealed as HostSealed;
+    pub use crate::host::{HostValue, IntoJsCallback, JsFn, JsValue};
+    pub use crate::host_box::HostBox;
+    pub use crate::host_value::JsArray;
+    pub use crate::js_bindings;
+    pub use crate::map_entries::{
+        JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries,
+    };
+    pub use crate::promise::TypedPromise;
+    pub use crate::HostHandle;
+}
 
 #[cfg(test)]
 extern crate self as mires;
@@ -685,9 +771,6 @@ mod tests {
                 // Nested `js!` expression inside a `#{...}` hole.
                 let nested = js!({ inner: #{js!({ val: #{a} })} });
                 expect_js_value(nested);
-
-                // Escape hatch raw macro remains available.
-                let _: i32 = crate::js_raw!(1 + 1);
             }
             let _keep: fn(JsFn<(), ()>, &str, i32, i32, Node, JsValue) = check_js_blocks;
         }
@@ -707,7 +790,7 @@ mod tests {
         let caught: Rc<RefCell<Option<JsError>>> = Rc::new(RefCell::new(None));
         let caught_clone = Rc::clone(&caught);
         crate::spawn_local_catch(
-            async { Err(JsError::from(crate::JsDecodeError::new("bad payload"))) },
+            async { Err(crate::JsDecodeError::new("bad payload")) },
             move |err| {
                 *caught_clone.borrow_mut() = Some(err);
             },

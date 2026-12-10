@@ -47,109 +47,6 @@ pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
-
-/// The eleven link-time JS-AST / representation optimization groups toggleable via
-/// `JSC_DISABLE_PASSES` (comma/whitespace-separated).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum PassGroup {
-    LoopOpt,
-    PostOpt,
-    Sroa,
-    FnOpt,
-    EnumRepr,
-    SoaVec,
-    PodFlat,
-    I64Pair,
-    BstrOpt,
-    HoistConsts,
-    AbiFlat,
-}
-
-impl PassGroup {
-    /// Every canonical [`PassGroup`] in declaration order.
-    pub const ALL: &'static [Self] = &[
-        Self::LoopOpt,
-        Self::PostOpt,
-        Self::Sroa,
-        Self::FnOpt,
-        Self::EnumRepr,
-        Self::SoaVec,
-        Self::PodFlat,
-        Self::I64Pair,
-        Self::BstrOpt,
-        Self::HoistConsts,
-        Self::AbiFlat,
-    ];
-
-    /// Canonical snake_case identifier accepted by `JSC_DISABLE_PASSES`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "canonical snake_case spelling exercised by PassGroup parser tests"
-        )
-    )]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LoopOpt => "loop_opt",
-            Self::PostOpt => "post_opt",
-            Self::Sroa => "sroa",
-            Self::FnOpt => "fn_opt",
-            Self::EnumRepr => "enum_repr",
-            Self::SoaVec => "soa_vec",
-            Self::PodFlat => "pod_flat",
-            Self::I64Pair => "i64_pair",
-            Self::BstrOpt => "bstr_opt",
-            Self::HoistConsts => "hoist_consts",
-            Self::AbiFlat => "abi_flat",
-        }
-    }
-
-    /// Parses one raw or normalized `JSC_DISABLE_PASSES` token (case-insensitive, `-` or `_`).
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
-        Some(match norm.as_str() {
-            "loop_opt" => Self::LoopOpt,
-            "post_opt" => Self::PostOpt,
-            "sroa" => Self::Sroa,
-            "fn_opt" => Self::FnOpt,
-            "enum_repr" => Self::EnumRepr,
-            "soa_vec" => Self::SoaVec,
-            "pod_flat" => Self::PodFlat,
-            "i64_pair" => Self::I64Pair,
-            "bstr_opt" => Self::BstrOpt,
-            "hoist_consts" => Self::HoistConsts,
-            "abi_flat" => Self::AbiFlat,
-            _ => return None,
-        })
-    }
-
-    /// Parses a comma/whitespace-separated `JSC_DISABLE_PASSES` string into typed [`PassGroup`]s.
-    #[must_use]
-    pub fn parse_disabled_set(raw: &str) -> BTreeSet<Self> {
-        raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
-            .filter_map(Self::parse)
-            .collect()
-    }
-
-    /// Returns `true` when this pass group is disabled via `JSC_DISABLE_PASSES`.
-    #[must_use]
-    pub fn is_disabled(self) -> bool {
-        disabled_pass_groups().contains(&self)
-    }
-}
-
-fn disabled_pass_groups() -> &'static BTreeSet<PassGroup> {
-    static DISABLED: OnceLock<BTreeSet<PassGroup>> = OnceLock::new();
-    DISABLED.get_or_init(|| {
-        std::env::var("JSC_DISABLE_PASSES")
-            .map(|raw| PassGroup::parse_disabled_set(&raw))
-            .unwrap_or_default()
-    })
-}
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
@@ -1229,11 +1126,6 @@ impl<'a> LowerEnv<'a> {
     pub(super) fn is_fat_str_ptr(&self, ty: TypeId) -> bool {
         value::is_mut_str_ptr(self.table, ty)
             || (self.is_fat_str() && value::is_const_str_ptr(self.table, ty))
-    }
-
-    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript.
-    pub(super) const fn str_host_mode(&self) -> crate::lower::bstr::StrHostMode {
-        self.str_repr.host_mode()
     }
 
     pub fn is_smi_u32_field(&self, struct_ty: TypeId, field: u32) -> bool {
@@ -2662,7 +2554,8 @@ impl<'a> JsCx<'a> {
         // Fused `defs` + per-op feature pass over `func.blocks`.
         let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
         let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
-        let bstr_check = plans.str_repr.is_bytes() && !PassGroup::BstrOpt.is_disabled();
+        let bstr_check = plans.str_repr.is_bytes()
+            && crate::opt::pass_config::PassConfig::from_opts(opts).bstr_opt();
         let check_map_keys = opts.is_optimized() && has_boxed_cell;
         let mut defs = IndexVec::from_elem(None, func.values.len());
         let mut has_invoke = false;

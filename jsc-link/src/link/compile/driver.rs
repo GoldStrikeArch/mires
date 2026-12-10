@@ -21,12 +21,12 @@ use crate::jsast;
 use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
-use crate::lower::js::PassGroup;
 use crate::lower::{
     lower_item_with_pod_flat, ActiveAbi, LowerInput, LoweredItem, LoweringPhase, StrWireRepr,
 };
+use crate::opt::pass_config::PassConfig;
 use crate::opt::OptStats;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::native_types::{NativeBody, ReprOutcome};
@@ -121,7 +121,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
             } => {
                 let mut host_args = stats.host_args.clone();
                 let mut slice_iterator_final_emitted = 0;
-                if opts.applies(OptimizerPass::AstDce) {
+                if PassConfig::from_opts(opts).ast_dce() {
                     host_args.final_emitted = stats.host_args.would_lower;
                     slice_iterator_final_emitted = stats.slice_iterator_loops_would_lower;
                 }
@@ -402,6 +402,218 @@ fn insert_partition_hoist_items(
     }
 }
 
+fn make_generated_link_item(
+    name: JsName,
+    kind: ItemKind,
+    refs: BTreeSet<JsName>,
+    debug_path: &str,
+) -> LinkItem {
+    LinkItem {
+        name,
+        kind,
+        js: String::new(),
+        refs,
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: debug_path.to_owned(),
+        crate_name: "generated".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: Default::default(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Stage 6 large-enum clone helper synthesis across monolithic, ThinLTO, and baseline lowering"
+)]
+fn install_enum_clone_helpers<'a>(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    lowered: &mut Vec<Lowered>,
+    scan_items: impl IntoIterator<Item = &'a JsName>,
+    clone_referenced: &BTreeSet<JsName>,
+    pod_flat: Option<&PodFlatPlan>,
+    mut synthesized_names: Option<&mut BTreeSet<JsName>>,
+) -> bool {
+    if clone_referenced.is_empty() {
+        return false;
+    }
+    let mut added = false;
+    for (helper_name, helper_lowering) in
+        crate::lower::js::value::needed_enum_clone_lowerings_for_table(
+            table,
+            scan_items,
+            clone_referenced,
+            pod_flat,
+        )
+    {
+        defined.insert(helper_name.clone());
+        live.insert(helper_name.clone());
+        if let Some(synth) = synthesized_names.as_deref_mut() {
+            synth.insert(helper_name.clone());
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper_name.clone()) {
+            slot.insert(make_generated_link_item(
+                helper_name.clone(),
+                ItemKind::Fn,
+                helper_lowering.refs.clone(),
+                "large enum clone helper",
+            ));
+            lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
+            added = true;
+        }
+    }
+    added
+}
+
+fn wrap_es2018_bigint_const(expr: jsast::Expr, es2018_target: bool) -> jsast::Expr {
+    if !es2018_target || !expr_contains_bigint(&expr) {
+        return expr;
+    }
+    let fallback = match &expr {
+        jsast::Expr::Array(_) => jsast::array(Vec::new()),
+        jsast::Expr::Object(_) => jsast::object(Vec::new()),
+        _ => jsast::undefined(),
+    };
+    let has_bigint = jsast::binary(
+        jsast::BinOp::StrictEq,
+        jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
+        jsast::string("function"),
+    );
+    jsast::cond(has_bigint, expr, fallback)
+}
+
+fn install_hoisted_const_refs(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    lowered: &mut Vec<Lowered>,
+    const_refs: BTreeMap<JsName, jsast::Expr>,
+    es2018_target: bool,
+    mut synthesized_names: Option<&mut BTreeSet<JsName>>,
+) -> bool {
+    let mut added = false;
+    for (const_name, expr) in const_refs {
+        defined.insert(const_name.clone());
+        live.insert(const_name.clone());
+        if let Some(synth) = synthesized_names.as_deref_mut() {
+            synth.insert(const_name.clone());
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(const_name.clone()) {
+            let expr = wrap_es2018_bigint_const(expr, es2018_target);
+            let decl = jsast::const_(const_name.as_str(), expr);
+            let refs = refs_of(&decl, &const_name);
+            slot.insert(make_generated_link_item(
+                const_name.clone(),
+                ItemKind::Const,
+                refs.clone(),
+                "hoisted constant reference",
+            ));
+            lowered.push((
+                const_name,
+                Ok(LoweredItem {
+                    decl,
+                    refs,
+                    names: Vec::new(),
+                    loc: None,
+                    dts: None,
+                    zombies: Vec::new(),
+                    js_alloc_origins: Vec::new(),
+                    bigints: BTreeSet::new(),
+                    hoisted_consts: BTreeMap::new(),
+                }),
+                OptStats::default(),
+                None,
+            ));
+            added = true;
+        }
+    }
+    added
+}
+
+fn hoist_bigints_in_lowered(
+    lowered: &mut [Lowered],
+    names: &crate::lower::bigint::BigIntNames,
+    allow_parallel: bool,
+) {
+    let hoist_one = |(item_name, result, _, _): &mut Lowered| {
+        let Ok(lowering) = result else { return };
+        if !matches!(lowering.decl, jsast::Stmt::FunctionDecl { .. }) {
+            return;
+        }
+        crate::lower::bigint::hoist(&mut lowering.decl, names, &mut lowering.bigints);
+        if !lowering.bigints.is_empty() {
+            lowering.refs = refs_of(&lowering.decl, item_name);
+        }
+    };
+    if allow_parallel && lowered.len() > 256 && crate::par::num_threads() > 1 {
+        crate::par::for_each_mut(lowered, hoist_one);
+    } else {
+        for row in lowered {
+            hoist_one(row);
+        }
+    }
+}
+
+fn install_bigint_support_items<'a>(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    names: &crate::lower::bigint::BigIntNames,
+    digits: impl IntoIterator<Item = &'a str>,
+    opts: &Opts,
+) -> bool {
+    let digits: Vec<&'a str> = digits.into_iter().collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let mut added = false;
+    for constant in names
+        .support(opts)
+        .into_iter()
+        .chain(digits.into_iter().filter_map(|d| names.item(d, opts)))
+    {
+        defined.insert(constant.name.clone());
+        live.insert(constant.name.clone());
+        match table.entry(constant.name.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(constant);
+                added = true;
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                dcx.err(format!(
+                    "rustc_codegen_js: the BigInt constant hoist allocated the name `{}`, \
+                     which the program already defines; this is a compiler bug, please report it",
+                    slot.key().as_str()
+                ));
+            }
+        }
+    }
+    added
+}
+
+fn emit_lowering_declined_diag(
+    dcx: &Sink,
+    name: &JsName,
+    decline: Option<&Decline>,
+    debug_path: Option<&str>,
+) {
+    let mut diag = dcx.struct_err(format!(
+        "rustc_codegen_js: JIR lowering of `{}` failed ({decline:?})",
+        name.as_str(),
+    ));
+    if let Some(path) = debug_path {
+        diag.note(format!("in `{path}`"));
+    }
+    diag.emit();
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "runs partition-scoped content-hashed constant hoisting across disjoint miss groups and deduplicates synthesized items"
@@ -419,11 +631,7 @@ fn run_thin_lto_partition_hoist_consts(
     synthesized_names: &mut BTreeSet<JsName>,
     added_items: &mut bool,
 ) {
-    if !opts.is_optimized()
-        || PassGroup::HoistConsts.is_disabled()
-        || lowered.is_empty()
-        || num_groups == 0
-    {
+    if !PassConfig::from_opts(opts).hoist_consts() || lowered.is_empty() || num_groups == 0 {
         return;
     }
 
@@ -875,49 +1083,18 @@ fn lower_thin_lto_batch(
                 }
 
                 let clone_referenced = collect_missing_enum_clone_refs(&lowered, table);
-                if !clone_referenced.is_empty() {
-                    for (helper_name, helper_lowering) in
-                        crate::lower::js::value::needed_enum_clone_lowerings_for_table(
-                            table,
-                            miss_offered
-                                .iter()
-                                .chain(miss_groups.iter().flat_map(|g| g.abi_clones.iter())),
-                            &clone_referenced,
-                            Some(env.pod_flat),
-                        )
-                    {
-                        defined.insert(helper_name.clone());
-                        live.insert(helper_name.clone());
-                        synthesized_names.insert(helper_name.clone());
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            table.entry(helper_name.clone())
-                        {
-                            slot.insert(LinkItem {
-                                name: helper_name.clone(),
-                                kind: ItemKind::Fn,
-                                js: String::new(),
-                                refs: helper_lowering.refs.clone(),
-                                zombies: Vec::new(),
-                                linkage: Linkage::internal(),
-                                debug_path: "large enum clone helper".to_owned(),
-                                crate_name: "generated".to_owned(),
-                                synthesized: None,
-                                map: ItemMap::default(),
-                                dts: None,
-                                optimization: Default::default(),
-                                allocator_provider: Default::default(),
-                                jir: Default::default(),
-                            });
-                            lowered.push((
-                                helper_name,
-                                Ok(helper_lowering),
-                                OptStats::default(),
-                                None,
-                            ));
-                            added_items = true;
-                        }
-                    }
-                }
+                added_items |= install_enum_clone_helpers(
+                    table,
+                    defined,
+                    live,
+                    &mut lowered,
+                    miss_offered
+                        .iter()
+                        .chain(miss_groups.iter().flat_map(|g| g.abi_clones.iter())),
+                    &clone_referenced,
+                    Some(env.pod_flat),
+                    Some(&mut synthesized_names),
+                );
 
                 let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
                 for (_, res, _, _) in lowered.iter_mut() {
@@ -929,8 +1106,8 @@ fn lower_thin_lto_batch(
                         }
                     }
                 }
-                let collect_fat_str_consts =
-                    fat_str && opts.is_optimized() && !PassGroup::BstrOpt.is_disabled();
+                let passes = PassConfig::from_opts(opts);
+                let collect_fat_str_consts = fat_str && passes.is_optimized() && passes.bstr_opt();
                 let mut fat_str_opt = fat_str_opt_base.clone();
                 if collect_fat_str_consts {
                     for (_, res, _, _) in &lowered {
@@ -957,10 +1134,8 @@ fn lower_thin_lto_batch(
                             }
                         }
                     }
-                }
-                for (const_name, mut expr) in const_refs {
-                    if collect_fat_str_consts {
-                        if let jsast::Expr::Call(callee, args) = &expr {
+                    for (const_name, expr) in &const_refs {
+                        if let jsast::Expr::Call(callee, args) = expr {
                             if args.len() == 1
                                 && matches!(
                                     callee.as_ref(),
@@ -978,62 +1153,16 @@ fn lower_thin_lto_batch(
                             }
                         }
                     }
-                    defined.insert(const_name.clone());
-                    live.insert(const_name.clone());
-                    synthesized_names.insert(const_name.clone());
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        table.entry(const_name.clone())
-                    {
-                        if es2018_target && expr_contains_bigint(&expr) {
-                            let fallback = match &expr {
-                                jsast::Expr::Array(_) => jsast::array(Vec::new()),
-                                jsast::Expr::Object(_) => jsast::object(Vec::new()),
-                                _ => jsast::undefined(),
-                            };
-                            let has_bigint = jsast::binary(
-                                jsast::BinOp::StrictEq,
-                                jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
-                                jsast::string("function"),
-                            );
-                            expr = jsast::cond(has_bigint, expr, fallback);
-                        }
-                        let decl = jsast::const_(const_name.as_str(), expr);
-                        let refs = refs_of(&decl, &const_name);
-                        slot.insert(LinkItem {
-                            name: const_name.clone(),
-                            kind: ItemKind::Const,
-                            js: String::new(),
-                            refs: refs.clone(),
-                            zombies: Vec::new(),
-                            linkage: Linkage::internal(),
-                            debug_path: "hoisted constant reference".to_owned(),
-                            crate_name: "generated".to_owned(),
-                            synthesized: None,
-                            map: ItemMap::default(),
-                            dts: None,
-                            optimization: Default::default(),
-                            allocator_provider: Default::default(),
-                            jir: Default::default(),
-                        });
-                        lowered.push((
-                            const_name,
-                            Ok(LoweredItem {
-                                decl,
-                                refs,
-                                names: Vec::new(),
-                                loc: None,
-                                dts: None,
-                                zombies: Vec::new(),
-                                js_alloc_origins: Vec::new(),
-                                bigints: BTreeSet::new(),
-                                hoisted_consts: BTreeMap::new(),
-                            }),
-                            OptStats::default(),
-                            None,
-                        ));
-                        added_items = true;
-                    }
                 }
+                added_items |= install_hoisted_const_refs(
+                    table,
+                    defined,
+                    live,
+                    &mut lowered,
+                    const_refs,
+                    es2018_target,
+                    Some(&mut synthesized_names),
+                );
                 (hoisted_consts_by_item, fat_str_opt)
             },
         );
@@ -1043,7 +1172,7 @@ fn lower_thin_lto_batch(
         // per-partition content-hashed hoisting for large incremental builds.
         crate::profile::time("thin_lto.stage6.hoist", || {
             if whole_program_b1_active {
-                if opts.is_optimized() && !PassGroup::HoistConsts.is_disabled() {
+                if PassConfig::from_opts(opts).hoist_consts() {
                     let pre_hoist_keys: BTreeSet<JsName> = table.keys().cloned().collect();
                     let hoisted_any = crate::profile::time("thin_lto.hoist_consts", || {
                         crate::link::hoist_consts::run(
@@ -1089,27 +1218,7 @@ fn lower_thin_lto_batch(
         let bigints_by_item = crate::profile::time("thin_lto.stage6.bigint", || {
             if opts.is_optimized() {
                 if let Some(names) = bigint_names {
-                    let hoist_one = |(item_name, result, _, _): &mut Lowered| {
-                        let Ok(lowering) = result else { return };
-                        if !matches!(lowering.decl, jsast::Stmt::FunctionDecl { .. }) {
-                            return;
-                        }
-                        crate::lower::bigint::hoist(
-                            &mut lowering.decl,
-                            names,
-                            &mut lowering.bigints,
-                        );
-                        if !lowering.bigints.is_empty() {
-                            lowering.refs = refs_of(&lowering.decl, item_name);
-                        }
-                    };
-                    if lowered.len() > 256 && crate::par::num_threads() > 1 {
-                        crate::par::for_each_mut(&mut lowered, hoist_one);
-                    } else {
-                        for row in &mut lowered {
-                            hoist_one(row);
-                        }
-                    }
+                    hoist_bigints_in_lowered(&mut lowered, names, true);
                 }
             }
 
@@ -1142,30 +1251,15 @@ fn lower_thin_lto_batch(
             }
 
             if let Some(names) = bigint_names {
-                if !all_bigints.is_empty() {
-                    for constant in names.support(opts).into_iter().chain(
-                        all_bigints
-                            .iter()
-                            .filter_map(|digits| names.item(digits, opts)),
-                    ) {
-                        defined.insert(constant.name.clone());
-                        live.insert(constant.name.clone());
-                        match table.entry(constant.name.clone()) {
-                            std::collections::btree_map::Entry::Vacant(slot) => {
-                                slot.insert(constant);
-                                added_items = true;
-                            }
-                            std::collections::btree_map::Entry::Occupied(slot) => {
-                                dcx.err(format!(
-                                    "rustc_codegen_js: the BigInt constant hoist allocated the \
-                                     name `{}`, which the program already defines; this is a \
-                                     compiler bug, please report it",
-                                    slot.key().as_str()
-                                ));
-                            }
-                        }
-                    }
-                }
+                added_items |= install_bigint_support_items(
+                    dcx,
+                    table,
+                    defined,
+                    live,
+                    names,
+                    all_bigints.iter().map(String::as_str),
+                    opts,
+                );
             }
             bigints_by_item
         });
@@ -1188,9 +1282,10 @@ fn lower_thin_lto_batch(
     // active spill/sentinel verification config.
     let ordered_commits: Vec<ThinLtoPreparedCommit> =
         crate::profile::time("thin_lto.phase_c.prepare_apply", || {
+            let passes = PassConfig::from_opts(opts);
             let needs_telemetry = opts.needs_lane_telemetry();
-            let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
-            let run_post_opt = !PassGroup::PostOpt.is_disabled();
+            let run_bstr_opt = passes.bstr_opt();
+            let run_post_opt = passes.post_opt();
             let ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
                 collect_ascii_statics_for_lowered(table, &lowered)
             } else {
@@ -1527,64 +1622,16 @@ fn lower_thin_lto_batch(
                             }
                         }
                     }
-                    for (const_name, mut expr) in retry_const_refs {
-                        if es2018_target && expr_contains_bigint(&expr) {
-                            let fallback = match &expr {
-                                jsast::Expr::Array(_) => jsast::array(Vec::new()),
-                                jsast::Expr::Object(_) => jsast::object(Vec::new()),
-                                _ => jsast::undefined(),
-                            };
-                            let has_bigint = jsast::binary(
-                                jsast::BinOp::StrictEq,
-                                jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
-                                jsast::string("function"),
-                            );
-                            expr = jsast::cond(has_bigint, expr, fallback);
-                        }
-                        let decl = jsast::const_(const_name.as_str(), expr);
-                        let refs = refs_of(&decl, &const_name);
-                        defined.insert(const_name.clone());
-                        live.insert(const_name.clone());
-                        synthesized_names.insert(const_name.clone());
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            table.entry(const_name.clone())
-                        {
-                            slot.insert(LinkItem {
-                                name: const_name.clone(),
-                                kind: ItemKind::Const,
-                                js: String::new(),
-                                refs: refs.clone(),
-                                zombies: Vec::new(),
-                                linkage: Linkage::internal(),
-                                debug_path: "hoisted constant reference".to_owned(),
-                                crate_name: "generated".to_owned(),
-                                synthesized: None,
-                                map: ItemMap::default(),
-                                dts: None,
-                                optimization: Default::default(),
-                                allocator_provider: Default::default(),
-                                jir: Default::default(),
-                            });
-                            retry_lowered.push((
-                                const_name,
-                                Ok(LoweredItem {
-                                    decl,
-                                    refs,
-                                    names: Vec::new(),
-                                    loc: None,
-                                    dts: None,
-                                    zombies: Vec::new(),
-                                    js_alloc_origins: Vec::new(),
-                                    bigints: BTreeSet::new(),
-                                    hoisted_consts: BTreeMap::new(),
-                                }),
-                                OptStats::default(),
-                                None,
-                            ));
-                            added_items = true;
-                        }
-                    }
-                    if opts.is_optimized() && !PassGroup::HoistConsts.is_disabled() {
+                    added_items |= install_hoisted_const_refs(
+                        table,
+                        defined,
+                        live,
+                        &mut retry_lowered,
+                        retry_const_refs,
+                        es2018_target,
+                        Some(&mut synthesized_names),
+                    );
+                    if PassConfig::from_opts(opts).hoist_consts() {
                         let reserved_names: BTreeSet<JsName> = defined
                             .iter()
                             .filter(|name| {
@@ -1610,18 +1657,7 @@ fn lower_thin_lto_batch(
                     }
                     if opts.is_optimized() {
                         if let Some(names) = bigint_names {
-                            for (item_name, result, _, _) in retry_lowered.iter_mut() {
-                                let Ok(lowering) = result else { continue };
-                                if !matches!(lowering.decl, jsast::Stmt::FunctionDecl { .. }) {
-                                    continue;
-                                }
-                                crate::lower::bigint::hoist(
-                                    &mut lowering.decl,
-                                    names,
-                                    &mut lowering.bigints,
-                                );
-                                lowering.refs = refs_of(&lowering.decl, item_name);
-                            }
+                            hoist_bigints_in_lowered(&mut retry_lowered, names, false);
                         }
                     }
                     for (name, res, _, _) in &retry_lowered {
@@ -1838,13 +1874,12 @@ fn lower_thin_lto_batch(
                     if rec > 0 || fail > 0 {
                         item_witnesses.insert(prepared.name.clone(), (rec, fail));
                     }
-                    let mut diag = dcx.struct_err(format!(
-                        "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
-                        prepared.name.as_str(),
+                    emit_lowering_declined_diag(
+                        dcx,
+                        &prepared.name,
                         Some(&decline),
-                    ));
-                    diag.note(format!("in `{}`", item.debug_path));
-                    diag.emit();
+                        Some(&item.debug_path),
+                    );
                     if is_miss_offered || is_abi_clone {
                         declined_items.insert(prepared.name.clone());
                     }
@@ -1868,13 +1903,12 @@ fn lower_thin_lto_batch(
                         item_witnesses.insert(prepared.name.clone(), (rec, fail));
                     }
                     dcx.err(message);
-                    let mut diag = dcx.struct_err(format!(
-                        "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
-                        prepared.name.as_str(),
+                    emit_lowering_declined_diag(
+                        dcx,
+                        &prepared.name,
                         Some(&decline),
-                    ));
-                    diag.note(format!("in `{}`", item.debug_path));
-                    diag.emit();
+                        Some(&item.debug_path),
+                    );
                     if is_miss_offered || is_abi_clone {
                         declined_items.insert(prepared.name.clone());
                     }
@@ -2196,11 +2230,8 @@ fn lower_partition_miss_batch(
     }
 
     let mut fast_dev_hits: Vec<(JsName, FastDevItem, ItemMetaFacts)> = Vec::new();
-    let allow_fast_dev = opts.use_fast_dev()
-        && !opts.lane_sidecar
-        && opts.optimization_report.is_none()
-        && !std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
-        && !crate::opt::witness::enabled();
+    let allow_fast_dev =
+        opts.use_fast_dev() && !opts.needs_lane_telemetry() && !crate::opt::witness::enabled();
     let fallback_offered: Vec<JsName> = if allow_fast_dev && !miss_offered.is_empty() {
         let pre_built_ref = pre_built_funcs.as_ref();
         let results: Vec<Option<(FastDevItem, ItemMetaFacts)>> =
@@ -2448,48 +2479,22 @@ fn lower_partition_miss_batch(
         }
     }
 
-    // Stage 6 synthesis for MISS items (large-enum clone helpers, promoted const refs, ES2018
-    // BigInt bindings, and `bs$h*` byte-string consts).
+    // Stage 6 synthesis for MISS items (large-enum clone helpers, promoted const refs, and ES2018
+    // BigInt bindings).
     let mut added_items = false;
     let mut synthesized_names: BTreeSet<JsName> = BTreeSet::new();
 
     let clone_referenced = collect_missing_enum_clone_refs(&lowered, table);
-    if !clone_referenced.is_empty() {
-        for (helper_name, helper_lowering) in
-            crate::lower::js::value::needed_enum_clone_lowerings_for_table(
-                table,
-                miss_offered,
-                &clone_referenced,
-                Some(&empty_pod_flat),
-            )
-        {
-            defined.insert(helper_name.clone());
-            live.insert(helper_name.clone());
-            synthesized_names.insert(helper_name.clone());
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                table.entry(helper_name.clone())
-            {
-                slot.insert(LinkItem {
-                    name: helper_name.clone(),
-                    kind: ItemKind::Fn,
-                    js: String::new(),
-                    refs: helper_lowering.refs.clone(),
-                    zombies: Vec::new(),
-                    linkage: Linkage::internal(),
-                    debug_path: "large enum clone helper".to_owned(),
-                    crate_name: "generated".to_owned(),
-                    synthesized: None,
-                    map: ItemMap::default(),
-                    dts: None,
-                    optimization: Default::default(),
-                    allocator_provider: Default::default(),
-                    jir: Default::default(),
-                });
-                lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
-                added_items = true;
-            }
-        }
-    }
+    added_items |= install_enum_clone_helpers(
+        table,
+        defined,
+        live,
+        &mut lowered,
+        miss_offered,
+        &clone_referenced,
+        Some(&empty_pod_flat),
+        Some(&mut synthesized_names),
+    );
 
     let mut const_refs: BTreeMap<JsName, jsast::Expr> = BTreeMap::new();
     for (_, res, _, _) in lowered.iter_mut() {
@@ -2500,61 +2505,15 @@ fn lower_partition_miss_batch(
         }
     }
     let es2018_target = !opts.ecma_target.supports_bigint_literals();
-    for (const_name, mut expr) in const_refs {
-        if es2018_target && expr_contains_bigint(&expr) {
-            let fallback = match &expr {
-                jsast::Expr::Array(_) => jsast::array(Vec::new()),
-                jsast::Expr::Object(_) => jsast::object(Vec::new()),
-                _ => jsast::undefined(),
-            };
-            let has_bigint = jsast::binary(
-                jsast::BinOp::StrictEq,
-                jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
-                jsast::string("function"),
-            );
-            expr = jsast::cond(has_bigint, expr, fallback);
-        }
-        let decl = jsast::const_(const_name.as_str(), expr);
-        let refs = refs_of(&decl, &const_name);
-        defined.insert(const_name.clone());
-        live.insert(const_name.clone());
-        synthesized_names.insert(const_name.clone());
-        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(const_name.clone()) {
-            slot.insert(LinkItem {
-                name: const_name.clone(),
-                kind: ItemKind::Const,
-                js: String::new(),
-                refs: refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "hoisted constant reference".to_owned(),
-                crate_name: "generated".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            });
-            lowered.push((
-                const_name,
-                Ok(LoweredItem {
-                    decl,
-                    refs,
-                    names: Vec::new(),
-                    loc: None,
-                    dts: None,
-                    zombies: Vec::new(),
-                    js_alloc_origins: Vec::new(),
-                    bigints: BTreeSet::new(),
-                    hoisted_consts: BTreeMap::new(),
-                }),
-                OptStats::default(),
-                None,
-            ));
-            added_items = true;
-        }
-    }
+    added_items |= install_hoisted_const_refs(
+        table,
+        defined,
+        live,
+        &mut lowered,
+        const_refs,
+        es2018_target,
+        Some(&mut synthesized_names),
+    );
 
     for (_, fast_item, _) in &fast_dev_hits {
         if !fast_item.bigints.is_empty() {
@@ -2563,30 +2522,15 @@ fn lower_partition_miss_batch(
     }
 
     if let Some(names) = bigint_names {
-        if !all_bigints.is_empty() {
-            for constant in names.support(opts).into_iter().chain(
-                all_bigints
-                    .iter()
-                    .filter_map(|digits| names.item(digits, opts)),
-            ) {
-                defined.insert(constant.name.clone());
-                live.insert(constant.name.clone());
-                match table.entry(constant.name.clone()) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(constant);
-                        added_items = true;
-                    }
-                    std::collections::btree_map::Entry::Occupied(slot) => {
-                        dcx.err(format!(
-                            "rustc_codegen_js: the BigInt constant hoist allocated the name \
-                             `{}`, which the program already defines; this is a compiler bug, \
-                             please report it",
-                            slot.key().as_str()
-                        ));
-                    }
-                }
-            }
-        }
+        added_items |= install_bigint_support_items(
+            dcx,
+            table,
+            defined,
+            live,
+            names,
+            all_bigints.iter().map(String::as_str),
+            opts,
+        );
     }
 
     let prepared_commits = prepare_commits(
@@ -2688,13 +2632,12 @@ fn lower_partition_miss_batch(
                 );
             }
             CommitAction::Declined(decline) => {
-                let mut diag = dcx.struct_err(format!(
-                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
-                    prepared.name.as_str(),
+                emit_lowering_declined_diag(
+                    dcx,
+                    &prepared.name,
                     Some(&decline),
-                ));
-                diag.note(format!("in `{}`", item.debug_path));
-                diag.emit();
+                    Some(&item.debug_path),
+                );
                 if is_miss_offered {
                     declined_items.insert(prepared.name.clone());
                 }
@@ -2709,13 +2652,12 @@ fn lower_partition_miss_batch(
             }
             CommitAction::Refused { message, decline } => {
                 dcx.err(message);
-                let mut diag = dcx.struct_err(format!(
-                    "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
-                    prepared.name.as_str(),
+                emit_lowering_declined_diag(
+                    dcx,
+                    &prepared.name,
                     Some(&decline),
-                ));
-                diag.note(format!("in `{}`", item.debug_path));
-                diag.emit();
+                    Some(&item.debug_path),
+                );
                 if is_miss_offered {
                     declined_items.insert(prepared.name.clone());
                 }
@@ -3400,7 +3342,7 @@ impl<'a> LaneSession<'a> {
         // runs BEFORE Phase A `build_funcs` when optimizing so SSA cell boxing, `SetDiscriminant`,
         // `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one
         // consistent `TypeTable`. Skipped completely under `Off`.
-        let allow_enum_repr = opts.is_optimized() && !PassGroup::EnumRepr.is_disabled();
+        let allow_enum_repr = PassConfig::from_opts(opts).enum_repr();
         let enum_plan = allow_enum_repr.then(|| {
             let empty_excluded = BTreeSet::new();
             let plan = crate::profile::time("lane.A.enum_repr", || {
@@ -3543,10 +3485,8 @@ impl<'a> PhaseABuilt<'a> {
             });
             self.core
                 .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
-            self.core.indexes.pod_flat = if POD_FLAT_LOWERING_READY
-                && self.core.opts.is_optimized()
-                && !PassGroup::PodFlat.is_disabled()
-            {
+            let passes = PassConfig::from_opts(self.core.opts);
+            self.core.indexes.pod_flat = if POD_FLAT_LOWERING_READY && passes.pod_flat() {
                 crate::profile::time("lane.B1.pod_flat", || {
                     PodFlatPlan::analyze(
                         self.core.table,
@@ -3574,7 +3514,7 @@ impl<'a> PhaseABuilt<'a> {
 
             // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision
             // and order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
-            let mut repr = if self.core.opts.applies(OptimizerPass::NativeRepresentations) {
+            let mut repr = if passes.native_representations() {
                 let repr_live = crate::analysis::heap::filter_live_for_repr(
                     self.core.table,
                     &self.funcs,
@@ -3604,40 +3544,39 @@ impl<'a> PhaseABuilt<'a> {
             };
             let pre_prune_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
             let mut had_pre_o_pruned_drops = false;
-            let (effects, o_range_asserts, o_range_comparisons) =
-                if self.core.opts.applies(OptimizerPass::AstDce) {
-                    if allow_pre_o_prune_drops {
-                        let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                            crate::opt::prune_drops::run(
-                                self.core.table,
-                                &mut self.funcs,
-                                self.core.indexes.heap(),
-                            )
-                        });
-                        had_pre_o_pruned_drops = !pruned_drops.is_empty();
-                        if let Some(cache) = o_cache.as_mut() {
-                            cache.mark_dirty(pruned_drops);
-                        }
-                    }
-                    let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
-                    let ctx = self.core.indexes.o_group_ctx();
-                    let post_o = crate::profile::time("lane.O.post_repr", || {
-                        o_group_with_cache(
+            let (effects, o_range_asserts, o_range_comparisons) = if passes.o_group() {
+                if allow_pre_o_prune_drops {
+                    let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
+                        crate::opt::prune_drops::run(
                             self.core.table,
                             &mut self.funcs,
-                            &ctx,
-                            &self.core.live,
-                            true,
-                            &mut o_cache,
-                            self.core.opts.is_optimized().then_some(&mut table_undo),
+                            self.core.indexes.heap(),
                         )
                     });
-                    merge_o_stats(&mut o_stats, post_o);
-                    self.funcs.extend(excluded);
-                    EffectsState::from_cache(o_cache)
-                } else {
-                    EffectsState::from_cache(o_cache)
-                };
+                    had_pre_o_pruned_drops = !pruned_drops.is_empty();
+                    if let Some(cache) = o_cache.as_mut() {
+                        cache.mark_dirty(pruned_drops);
+                    }
+                }
+                let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+                let ctx = self.core.indexes.o_group_ctx();
+                let post_o = crate::profile::time("lane.O.post_repr", || {
+                    o_group_with_cache(
+                        self.core.table,
+                        &mut self.funcs,
+                        &ctx,
+                        &self.core.live,
+                        true,
+                        &mut o_cache,
+                        self.core.opts.is_optimized().then_some(&mut table_undo),
+                    )
+                });
+                merge_o_stats(&mut o_stats, post_o);
+                self.funcs.extend(excluded);
+                EffectsState::from_cache(o_cache)
+            } else {
+                EffectsState::from_cache(o_cache)
+            };
             self.core
                 .refresh_str_prov_string_obs(&self.funcs, &repr.outcome().bodies);
             let post_o_snapshot = if repr.can_upgrade_modes() {
@@ -3757,7 +3696,8 @@ impl<'a> PhaseABuilt<'a> {
             break (o_stats, effects, o_range_asserts, o_range_comparisons, repr);
         };
         let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
-        if self.core.opts.applies(OptimizerPass::AstDce) {
+        let passes = PassConfig::from_opts(self.core.opts);
+        if passes.o_group() {
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
             let post_pruned_drops = crate::profile::time("lane.B1.post_prune_drops", || {
                 crate::opt::prune_drops::run(
@@ -3768,7 +3708,7 @@ impl<'a> PhaseABuilt<'a> {
             });
             if !post_pruned_drops.is_empty() {
                 effects.mark_stale();
-                if crate::opt::pipeline::OPass::Dce.enabled() {
+                if passes.ssa_dce() {
                     let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
                         crate::opt::prune_invoke::run_checked(
                             self.core.table,
@@ -3819,9 +3759,7 @@ impl<'a> PhaseABuilt<'a> {
             });
             if !fmt_touched.is_empty() {
                 effects.mark_stale();
-                if self.core.opts.applies(OptimizerPass::AstDce)
-                    && crate::opt::pipeline::OPass::Dce.enabled()
-                {
+                if passes.ssa_dce() {
                     let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
                     let pruned = crate::profile::time("lane.B1.fmt_prune_invoke", || {
                         crate::opt::prune_invoke::run_checked(
@@ -3938,7 +3876,7 @@ impl<'a> PhaseB1Planned<'a> {
             Some(&abi_opaque_types)
         };
         let precomputed_effects = self.stage_b1.effects.fresh();
-        let mut plan = if PassGroup::AbiFlat.is_disabled() {
+        let mut plan = if !PassConfig::from_opts(self.core.opts).flat_abi() {
             AbiPlan::default()
         } else {
             crate::profile::time("lane.B2.abi_flat", || {
@@ -3993,7 +3931,7 @@ impl<'a> PhaseB2Ready<'a> {
         let emitting_plans = self.core.opts.is_optimized();
         let mut funcs = self.funcs;
         let mut plan_retries = 0u32;
-        let mut soa_allowed = !PassGroup::SoaVec.is_disabled();
+        let mut soa_allowed = PassConfig::from_opts(self.core.opts).soa_vec();
         let mut active_soa_helpers = ActiveSoaHelpers::default();
 
         let result = loop {
@@ -4178,19 +4116,6 @@ impl LaneCore<'_> {
         self.live.remove(name);
     }
 
-    /// Registers a generated item in `defined` and `live` and inserts it into `table` if absent,
-    /// returning `true` iff a new table entry was created.
-    fn try_insert_generated_item(&mut self, item: LinkItem) -> bool {
-        self.register_name(item.name.clone());
-        match self.table.entry(item.name.clone()) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(item);
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        }
-    }
-
     /// Registers a freshly allocated compiler-generated item in `defined` and `live` and inserts
     /// it into `table`, emitting a compiler bug diagnostic if the allocated name collides with an
     /// existing program item.
@@ -4217,7 +4142,7 @@ impl LaneCore<'_> {
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
         undo: Option<&mut TableUndoLog>,
     ) -> (OGroup, Option<OGroupCache>) {
-        if self.opts.applies(OptimizerPass::AstDce) {
+        if PassConfig::from_opts(self.opts).o_group() {
             let ctx = self.indexes.o_group_ctx();
             o_group(self.table, funcs, &ctx, &self.live, undo)
         } else {
@@ -4248,7 +4173,8 @@ impl LaneCore<'_> {
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
         repr_bodies: &BTreeMap<JsName, NativeBody>,
     ) -> crate::analysis::str_provenance::FatStrRegion {
-        if self.indexes.fat_str() && self.opts.is_optimized() && !PassGroup::BstrOpt.is_disabled() {
+        let passes = PassConfig::from_opts(self.opts);
+        if self.indexes.fat_str() && passes.is_optimized() && passes.bstr_opt() {
             crate::analysis::str_provenance::compute_fat_region(
                 self.table,
                 funcs,
@@ -4398,7 +4324,7 @@ impl LaneCore<'_> {
             self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
         );
         stage_b1.o_stats = retry_o;
-        if self.opts.applies(OptimizerPass::AstDce) {
+        if PassConfig::from_opts(self.opts).o_group() {
             let ctx = self.indexes.o_group_ctx();
             let post_o = o_group_with_cache(
                 self.table,
@@ -4469,37 +4395,16 @@ impl LaneCore<'_> {
                 }
             }
         }
-        if !clone_referenced.is_empty() {
-            for (helper_name, helper_lowering) in
-                crate::lower::js::value::needed_enum_clone_lowerings_for_table(
-                    self.table,
-                    self.reachable,
-                    &clone_referenced,
-                    Some(self.indexes.pod_flat()),
-                )
-            {
-                let inserted = self.try_insert_generated_item(LinkItem {
-                    name: helper_name.clone(),
-                    kind: ItemKind::Fn,
-                    js: String::new(),
-                    refs: helper_lowering.refs.clone(),
-                    zombies: Vec::new(),
-                    linkage: Linkage::internal(),
-                    debug_path: "large enum clone helper".to_owned(),
-                    crate_name: "generated".to_owned(),
-                    synthesized: None,
-                    map: ItemMap::default(),
-                    dts: None,
-                    optimization: Default::default(),
-                    allocator_provider: Default::default(),
-                    jir: Default::default(),
-                });
-                if inserted {
-                    lowered.push((helper_name, Ok(helper_lowering), OptStats::default(), None));
-                    added_items = true;
-                }
-            }
-        }
+        added_items |= install_enum_clone_helpers(
+            self.table,
+            &mut self.defined,
+            &mut self.live,
+            lowered,
+            self.reachable,
+            &clone_referenced,
+            Some(self.indexes.pod_flat()),
+            None,
+        );
         // Synthesize shared module-level `const` bindings for pure immutable promoted constant
         // references (`ConstTree::Reference`, e.g. `&RawWakerVTable::new(...)`) BEFORE
         // `hoist_consts::run` so internal tag encoding and `apply` process them in lockstep.
@@ -4512,60 +4417,18 @@ impl LaneCore<'_> {
             }
         }
         let es2018_target = !self.opts.ecma_target.supports_bigint_literals();
-        for (const_name, mut expr) in const_refs {
-            if es2018_target && expr_contains_bigint(&expr) {
-                let fallback = match &expr {
-                    jsast::Expr::Array(_) => jsast::array(Vec::new()),
-                    jsast::Expr::Object(_) => jsast::object(Vec::new()),
-                    _ => jsast::undefined(),
-                };
-                let has_bigint = jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
-                    jsast::string("function"),
-                );
-                expr = jsast::cond(has_bigint, expr, fallback);
-            }
-            let decl = jsast::const_(const_name.as_str(), expr);
-            let refs = refs_of(&decl, &const_name);
-            let inserted = self.try_insert_generated_item(LinkItem {
-                name: const_name.clone(),
-                kind: ItemKind::Const,
-                js: String::new(),
-                refs: refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "hoisted constant reference".to_owned(),
-                crate_name: "generated".to_owned(),
-                synthesized: None,
-                map: ItemMap::default(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            });
-            if inserted {
-                lowered.push((
-                    const_name,
-                    Ok(LoweredItem {
-                        decl,
-                        refs,
-                        names: Vec::new(),
-                        loc: None,
-                        dts: None,
-                        zombies: Vec::new(),
-                        js_alloc_origins: Vec::new(),
-                        bigints: BTreeSet::new(),
-                        hoisted_consts: BTreeMap::new(),
-                    }),
-                    OptStats::default(),
-                    None,
-                ));
-                added_items = true;
-            }
-        }
-        if self.opts.is_optimized() {
-            if !PassGroup::HoistConsts.is_disabled() {
+        added_items |= install_hoisted_const_refs(
+            self.table,
+            &mut self.defined,
+            &mut self.live,
+            lowered,
+            const_refs,
+            es2018_target,
+            None,
+        );
+        let passes = PassConfig::from_opts(self.opts);
+        if passes.is_optimized() {
+            if passes.hoist_consts() {
                 added_items |= crate::profile::time("lane.S6.hoist_consts", || {
                     crate::link::hoist_consts::run(
                         self.table,
@@ -4578,14 +4441,7 @@ impl LaneCore<'_> {
                 });
             }
             if let Some(names) = &synth.bigint_names {
-                for (item_name, result, _, _) in lowered.iter_mut() {
-                    let Ok(lowering) = result else { continue };
-                    if !matches!(lowering.decl, jsast::Stmt::FunctionDecl { .. }) {
-                        continue;
-                    }
-                    crate::lower::bigint::hoist(&mut lowering.decl, names, &mut lowering.bigints);
-                    lowering.refs = refs_of(&lowering.decl, item_name);
-                }
+                hoist_bigints_in_lowered(lowered, names, false);
             }
         }
         for spill in spills {
@@ -4600,25 +4456,23 @@ impl LaneCore<'_> {
         // lowering against `defined` and `live`, and never over an item the program defines (the
         // prefix was allocated around all of them). A binding no installed item ends up naming is
         // unreachable and is not printed.
-        let constants: BTreeSet<&String> = lowered
+        let constants: BTreeSet<&str> = lowered
             .iter()
             .filter_map(|(_, result, _, _)| result.as_ref().ok())
-            .flat_map(|lowering| &lowering.bigints)
+            .flat_map(|lowering| lowering.bigints.iter().map(String::as_str))
             .collect();
-        let mut added_bigints = false;
-        let support = match &synth.bigint_names {
-            Some(names) if !constants.is_empty() => names.support(self.opts).to_vec(),
-            _ => Vec::new(),
+        let added_bigints = match &synth.bigint_names {
+            Some(names) => install_bigint_support_items(
+                self.dcx,
+                self.table,
+                &mut self.defined,
+                &mut self.live,
+                names,
+                constants,
+                self.opts,
+            ),
+            None => false,
         };
-        let hoisted = constants.into_iter().filter_map(|digits| {
-            synth
-                .bigint_names
-                .as_ref()
-                .and_then(|names| names.item(digits, self.opts))
-        });
-        for constant in support.into_iter().chain(hoisted) {
-            added_bigints |= self.insert_fresh_item_or_err(constant, "the BigInt constant hoist");
-        }
         added_items || added_bigints
     }
 
@@ -4673,7 +4527,7 @@ impl LaneCore<'_> {
                 },
                 CommitAction::Applied(ready) => {
                     let applied = ready.install(item);
-                    if self.opts.applies(OptimizerPass::AstDce) {
+                    if PassConfig::from_opts(self.opts).ast_dce() {
                         host_args.final_emitted = prepared.stats.host_args.would_lower;
                         slice_iterator_final_emitted =
                             prepared.stats.slice_iterator_loops_would_lower;
@@ -4715,15 +4569,14 @@ impl LaneCore<'_> {
 
         // JIR is the only lowering lane: any offered item that fails to lower is a hard link error.
         for outcome in outcomes.values().filter(|o| !o.is_jir()) {
-            let mut diag = self.dcx.struct_err(format!(
-                "rustc_codegen_js: JIR lowering of `{}` failed ({:?})",
-                outcome.name.as_str(),
-                outcome.decline()
-            ));
-            if let Some(item) = self.table.get(&outcome.name) {
-                diag.note(format!("in `{}`", item.debug_path));
-            }
-            diag.emit();
+            emit_lowering_declined_diag(
+                self.dcx,
+                &outcome.name,
+                outcome.decline(),
+                self.table
+                    .get(&outcome.name)
+                    .map(|item| item.debug_path.as_str()),
+            );
         }
 
         let referenced: BTreeSet<JsName> = self
@@ -4748,7 +4601,7 @@ impl LaneCore<'_> {
         }
 
         // When region-scoped `fat_str` kept every root/export outside `R`, report `fat_str = false`
-        // to `link.rs` so host export facades use fast `StrHostMode::Bytes`.
+        // to `link.rs` so host export facades use fast `StrWireRepr::Bytes`.
         let final_fat_str = if stage_b1.fat_region.is_enabled() {
             false
         } else {
@@ -4787,20 +4640,19 @@ fn record_applied_passes(
 ) {
     // What `js-opt-report`'s `passes.applied` reads: a pass is applied to an item only when it
     // changed the item AND that item's lowering is what was printed.
-    if stats.sroa_changed && opts.applies(OptimizerPass::Sroa) {
+    let pass_cfg = PassConfig::from_opts(opts);
+    if stats.sroa_changed && pass_cfg.sroa_ast() {
         passes.applied.sroa += 1;
         item.optimization.applied.insert("sroa".to_owned());
     }
-    if (stats.ast_dce_changed || o_stats.dce_items.contains(name))
-        && opts.applies(OptimizerPass::AstDce)
-    {
+    if (stats.ast_dce_changed || o_stats.dce_items.contains(name)) && pass_cfg.ast_dce() {
         passes.applied.ast_dce += 1;
         item.optimization.applied.insert("ast-dce".to_owned());
     }
-    if o_stats.inline.items.contains(name) && opts.applies(OptimizerPass::AstDce) {
+    if o_stats.inline.items.contains(name) && pass_cfg.o_group() {
         passes.applied.inline += 1;
     }
-    if o_stats.devirt.items.contains(name) && opts.applies(OptimizerPass::AstDce) {
+    if o_stats.devirt.items.contains(name) && pass_cfg.o_group() {
         passes.applied.devirt += 1;
     }
 }
@@ -7436,9 +7288,10 @@ fn prepare_commits(
     if lowered.is_empty() {
         return Vec::new();
     }
+    let pass_cfg = PassConfig::from_opts(opts);
     let needs_telemetry = opts.needs_lane_telemetry();
-    let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
-    let run_post_opt = !PassGroup::PostOpt.is_disabled();
+    let run_bstr_opt = pass_cfg.bstr_opt();
+    let run_post_opt = pass_cfg.post_opt();
     let mut fat_str_opt = fat_str_opt_base.clone();
     if run_bstr_opt && fat_str && opts.is_optimized() {
         for (_, res, _, _) in &lowered {
@@ -7611,9 +7464,10 @@ fn prepare_apply(
             ));
         }
     }
-    let run_bstr_opt = !PassGroup::BstrOpt.is_disabled();
-    let run_fn_opt = !PassGroup::FnOpt.is_disabled();
-    let run_post_opt = !PassGroup::PostOpt.is_disabled();
+    let pass_cfg = PassConfig::from_opts(opts);
+    let run_bstr_opt = pass_cfg.bstr_opt();
+    let run_fn_opt = pass_cfg.fn_opt();
+    let run_post_opt = pass_cfg.post_opt();
     let has_rt = lowered.refs.contains(crate::link::SHIM_NAMESPACE);
     let mut rewrote_decl = false;
     if !fat_str {

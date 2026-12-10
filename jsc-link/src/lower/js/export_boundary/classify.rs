@@ -54,25 +54,6 @@ pub(super) enum OutputStyle {
     JsonCodec,
 }
 
-/// Canonical `(direction, valid_style)` key for helper-pool deduplication.
-///
-/// Makes the invalid `(RustToJs, ExportChecked)` combination unrepresentable in pool keys.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum ModeKey {
-    JsToRust(InputStyle),
-    RustToJs(OutputStyle),
-}
-
-impl ModeKey {
-    #[inline]
-    pub(super) const fn dir(self) -> Dir {
-        match self {
-            Self::JsToRust(_) => Dir::JsToRust,
-            Self::RustToJs(_) => Dir::RustToJs,
-        }
-    }
-}
-
 /// Paired JS↔Rust style carried by [`super::helpers::MarshalEmitter`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EmitterStyle {
@@ -123,16 +104,10 @@ impl EmitterStyle {
     }
 
     #[inline]
-    pub(super) const fn mode_for(self, dir: Dir, convert_str_refs: bool) -> ConvertMode {
+    pub(super) const fn mode_for(self, dir: Dir) -> ConvertMode {
         match dir {
-            Dir::JsToRust => ConvertMode::JsToRust {
-                style: self.input_style(),
-                convert_str_refs,
-            },
-            Dir::RustToJs => ConvertMode::RustToJs {
-                style: self.output_style(),
-                convert_str_refs,
-            },
+            Dir::JsToRust => ConvertMode::JsToRust(self.input_style()),
+            Dir::RustToJs => ConvertMode::RustToJs(self.output_style()),
         }
     }
 }
@@ -171,100 +146,46 @@ impl InputStyle {
     }
 }
 
-/// Directional conversion mode and `&str` representation flag for a boundary conversion query.
+/// Canonical `(direction, valid_style)` conversion mode and helper-pool deduplication key.
 ///
 /// Pairing [`InputStyle`] strictly with `JsToRust` and [`OutputStyle`] strictly with `RustToJs`
 /// makes impossible combinations like `(RustToJs, ExportChecked)` unrepresentable at compile time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ConvertMode {
-    JsToRust {
-        style: InputStyle,
-        /// Convert `&str` (`PointerForm::Str`) via `__rt.bstr_in` / `__rt.str_bytes`.
-        convert_str_refs: bool,
-    },
-    RustToJs {
-        style: OutputStyle,
-        /// Convert `&str` (`PointerForm::Str`) via `__rt.bstr_out` / `__rt.fstr_out`.
-        convert_str_refs: bool,
-    },
+    JsToRust(InputStyle),
+    RustToJs(OutputStyle),
 }
 
 impl ConvertMode {
     #[inline]
-    pub(super) const fn export_in(convert_str_refs: bool, boundary_checks: bool) -> Self {
-        Self::JsToRust {
-            style: if boundary_checks {
-                InputStyle::ExportChecked
-            } else {
-                InputStyle::Export
-            },
-            convert_str_refs,
-        }
+    pub(super) const fn export_in(boundary_checks: bool) -> Self {
+        Self::JsToRust(if boundary_checks {
+            InputStyle::ExportChecked
+        } else {
+            InputStyle::Export
+        })
     }
 
     #[inline]
-    pub(super) const fn export_out(convert_str_refs: bool) -> Self {
-        Self::RustToJs {
-            style: OutputStyle::Export,
-            convert_str_refs,
-        }
+    pub(super) const fn export_out() -> Self {
+        Self::RustToJs(OutputStyle::Export)
     }
 
     #[inline]
-    pub(super) const fn json_codec_in(convert_str_refs: bool) -> Self {
-        Self::JsToRust {
-            style: InputStyle::JsonCodec,
-            convert_str_refs,
-        }
+    pub(super) const fn json_codec_in() -> Self {
+        Self::JsToRust(InputStyle::JsonCodec)
     }
 
     #[inline]
-    pub(super) const fn json_codec_out(convert_str_refs: bool) -> Self {
-        Self::RustToJs {
-            style: OutputStyle::JsonCodec,
-            convert_str_refs,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn from_key(key: ModeKey, convert_str_refs: bool) -> Self {
-        match key {
-            ModeKey::JsToRust(style) => Self::JsToRust {
-                style,
-                convert_str_refs,
-            },
-            ModeKey::RustToJs(style) => Self::RustToJs {
-                style,
-                convert_str_refs,
-            },
-        }
-    }
-
-    #[inline]
-    pub(super) const fn key(self) -> ModeKey {
-        match self {
-            Self::JsToRust { style, .. } => ModeKey::JsToRust(style),
-            Self::RustToJs { style, .. } => ModeKey::RustToJs(style),
-        }
+    pub(super) const fn json_codec_out() -> Self {
+        Self::RustToJs(OutputStyle::JsonCodec)
     }
 
     #[inline]
     pub(super) const fn dir(self) -> Dir {
         match self {
-            Self::JsToRust { .. } => Dir::JsToRust,
-            Self::RustToJs { .. } => Dir::RustToJs,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn convert_str_refs(self) -> bool {
-        match self {
-            Self::JsToRust {
-                convert_str_refs, ..
-            }
-            | Self::RustToJs {
-                convert_str_refs, ..
-            } => convert_str_refs,
+            Self::JsToRust(_) => Dir::JsToRust,
+            Self::RustToJs(_) => Dir::RustToJs,
         }
     }
 
@@ -272,13 +193,8 @@ impl ConvertMode {
     pub(super) const fn is_export(self) -> bool {
         matches!(
             self,
-            Self::JsToRust {
-                style: InputStyle::Export | InputStyle::ExportChecked,
-                ..
-            } | Self::RustToJs {
-                style: OutputStyle::Export,
-                ..
-            }
+            Self::JsToRust(InputStyle::Export | InputStyle::ExportChecked)
+                | Self::RustToJs(OutputStyle::Export)
         )
     }
 
@@ -286,13 +202,7 @@ impl ConvertMode {
     pub(super) const fn is_unchecked_export(self) -> bool {
         matches!(
             self,
-            Self::JsToRust {
-                style: InputStyle::Export,
-                ..
-            } | Self::RustToJs {
-                style: OutputStyle::Export,
-                ..
-            }
+            Self::JsToRust(InputStyle::Export) | Self::RustToJs(OutputStyle::Export)
         )
     }
 
@@ -300,35 +210,20 @@ impl ConvertMode {
     pub(super) const fn is_json_codec(self) -> bool {
         matches!(
             self,
-            Self::JsToRust {
-                style: InputStyle::JsonCodec,
-                ..
-            } | Self::RustToJs {
-                style: OutputStyle::JsonCodec,
-                ..
-            }
+            Self::JsToRust(InputStyle::JsonCodec) | Self::RustToJs(OutputStyle::JsonCodec)
         )
     }
 
     #[inline]
     pub(super) const fn is_export_checked_in(self) -> bool {
-        matches!(
-            self,
-            Self::JsToRust {
-                style: InputStyle::ExportChecked,
-                ..
-            }
-        )
+        matches!(self, Self::JsToRust(InputStyle::ExportChecked))
     }
 
     #[inline]
     pub(super) const fn checks_js_inputs(self) -> bool {
         matches!(
             self,
-            Self::JsToRust {
-                style: InputStyle::ExportChecked | InputStyle::JsonCodec,
-                ..
-            }
+            Self::JsToRust(InputStyle::ExportChecked | InputStyle::JsonCodec)
         )
     }
 }
@@ -361,7 +256,7 @@ pub(super) enum MarshalPlan<'a> {
     /// identity aggregates, `&str` in UTF-16 mode, or Rust→JS-only `mires-std` maps/sets in
     /// JS→Rust mode).
     Identity,
-    /// `&str` (`PointerForm::Str`) when `convert_str_refs` is active.
+    /// `&str` (`PointerForm::Str`).
     StrRef,
     /// `alloc::string::String` (`BoundaryKind::String`).
     String { ty: TypeId },
@@ -1085,9 +980,7 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                     _ => MarshalPlan::Identity,
                 }
             }
-            Some(PointerForm::Str) if mode.convert_str_refs() || mode.checks_js_inputs() => {
-                MarshalPlan::StrRef
-            }
+            Some(PointerForm::Str) => MarshalPlan::StrRef,
             _ => MarshalPlan::Identity,
         },
         TypeKind::Tuple(elems) => {

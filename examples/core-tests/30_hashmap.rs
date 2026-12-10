@@ -1,4 +1,4 @@
-//! `mires_js::collections::{HashMap, HashSet}`: the host's own hash table, as Rust types.
+//! `mires::collections::{HashMap, HashSet}`: the host's own hash table, as Rust types.
 //!
 //! `std`'s `HashMap` is `hashbrown`, and `hashbrown` cannot be compiled by this backend: its group
 //! scan reads sixteen control bytes as one wide integer and punnes the result back to a bitmask,
@@ -28,7 +28,7 @@ mod prelude;
 use prelude::*;
 
 use alloc::string::{String, ToString};
-use mires_js::collections::{HashMap, HashSet};
+use mires::collections::{HashMap, HashSet};
 
 /// An aggregate value, so that `get_mut` has something with fields to write into.
 struct Tally {

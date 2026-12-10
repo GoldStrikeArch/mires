@@ -15,7 +15,7 @@ use crate::jir::repr::{Func, OpKind, PassResult, PreAbi, RAssertMessage, RTerm, 
 use crate::jir::summary::ItemSummary;
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
-use crate::opt::pipeline::OPass;
+use crate::opt::pass_config::{JirPass, PassConfig};
 use crate::plan::ir_cost::estimate_inline_cost;
 
 use super::driver::{Ctx, TableUndoLog};
@@ -675,7 +675,8 @@ fn run_pre_prune_range(
     group: &mut OGroup,
     cache: &mut OGroupCache,
 ) -> BTreeSet<JsName> {
-    let no_constant_params = !OPass::Constprop.enabled();
+    let no_constant_params =
+        !crate::opt::pass_config::JirPassMask::from_env().contains(JirPass::Constprop);
     let check_witnesses = crate::opt::witness::enabled();
     let fault = check_witnesses
         .then(crate::opt::witness::env_witness_fault)
@@ -839,10 +840,10 @@ fn run_post_inline_passes(
 ) -> (bool, u32, BTreeSet<JsName>) {
     let mut dirty = BTreeSet::new();
     let has_inlined = !inlined_callers.is_empty();
+    let passes = PassConfig::from_opts(ocx.ctx.opts);
     if ocx.run_dce
         && has_inlined
-        && ocx.ctx.opts.is_optimized()
-        && OPass::Range.enabled()
+        && passes.ssa_range()
         && funcs
             .values()
             .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))
@@ -922,7 +923,8 @@ fn run_summary_pure_call_dce(
     summaries: &Summaries,
     group: &mut OGroup,
 ) -> BTreeSet<JsName> {
-    let no_constant_params = !OPass::Constprop.enabled();
+    let no_constant_params =
+        !crate::opt::pass_config::JirPassMask::from_env().contains(JirPass::Constprop);
     let check_witnesses = crate::opt::witness::enabled();
     let outcomes: Vec<PassOutcome> = {
         let work: Vec<(&JsName, &Func, &Interns)> = funcs
@@ -1054,13 +1056,14 @@ pub(super) fn o_group_with_cache(
     mut undo: Option<&mut TableUndoLog>,
 ) -> OGroup {
     let mut group = OGroup::default();
+    let passes = PassConfig::from_opts(ctx.opts);
     let ocx = OGroupCx {
         ctx,
         live,
         allow_std_post_repr,
-        run_inline: OPass::Inline.enabled(),
-        run_devirt: OPass::Devirt.enabled(),
-        run_dce: OPass::Dce.enabled(),
+        run_inline: passes.jir_pass(JirPass::Inline),
+        run_devirt: passes.jir_pass(JirPass::Devirt),
+        run_dce: passes.jir_pass(JirPass::Dce),
     };
     if !(ocx.run_inline || ocx.run_devirt || ocx.run_dce) {
         return group;
@@ -1178,8 +1181,7 @@ pub(super) fn o_group_with_cache(
             run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group)
         });
         active_cache.mark_dirty(dce_dirty);
-        if ctx.opts.is_optimized()
-            && OPass::Range.enabled()
+        if passes.ssa_range()
             && funcs
                 .values()
                 .any(|res| res.as_ref().is_ok_and(|f| f.has_invoke()))

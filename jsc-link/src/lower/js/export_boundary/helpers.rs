@@ -9,13 +9,13 @@ use rcgjs_object::jir::types::{EnumRepr, FieldKey, TypeId, VariantDescriptor};
 
 use super::classify::{
     classify, classify_return, field_key_str, is_nominal_adt, needs_conversion, option_info,
-    ConvertMode, Dir, EmitterStyle, InputPolicy, MapEntryOptionIndex, MarshalPlan, ModeKey,
-    OptionInfo, ReturnPlan,
+    ConvertMode, Dir, EmitterStyle, InputPolicy, MapEntryOptionIndex, MarshalPlan, OptionInfo,
+    ReturnPlan,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
 
-type PoolKey = (TypeId, ModeKey);
+type PoolKey = (TypeId, ConvertMode);
 
 /// Phase 1 of cross-export boundary marshaling helper hoisting: records exported signatures and
 /// types to detect cyclic ADTs and shared non-trivial types.
@@ -58,7 +58,7 @@ impl MarshalRecorder {
         if sig.abi.spread.is_some() {
             return;
         }
-        let in_mode = ConvertMode::export_in(cx.converts_str_refs(), self.boundary_checks);
+        let in_mode = ConvertMode::export_in(self.boundary_checks);
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
         }
@@ -67,7 +67,7 @@ impl MarshalRecorder {
 
     /// Records a return type (unwrapping top-level `Result<T, E>` into `T` and `E`) for Pass 1.
     pub fn record_return(&mut self, cx: &BoundaryCx<'_>, ret_ty: TypeId) {
-        let out_mode = ConvertMode::export_out(cx.converts_str_refs());
+        let out_mode = ConvertMode::export_out();
         match classify_return(cx, ret_ty) {
             ReturnPlan::Result(res) => {
                 if !cx.table.is_zst(res.ok_ty) {
@@ -98,16 +98,15 @@ impl MarshalRecorder {
         if plan.is_identity() {
             return;
         }
-        let key = (key_ty, mode.key());
+        let key = (key_ty, mode);
         *self.uses.entry(key).or_insert(0) += 1;
         if let Some(pos) = stack.iter().position(|k| *k == key) {
             let mut marked_nominal = false;
-            for &(cyc_ty, cyc_key) in &stack[pos..] {
+            for &(cyc_ty, cyc_mode) in &stack[pos..] {
                 if is_nominal_adt(cx.table, cyc_ty) {
-                    self.cyclic.insert((cyc_ty, cyc_key));
+                    self.cyclic.insert((cyc_ty, cyc_mode));
                     marked_nominal = true;
                 } else {
-                    let cyc_mode = ConvertMode::from_key(cyc_key, mode.convert_str_refs());
                     let (_, cyc_plan) = classify(cx, cyc_ty, cyc_mode);
                     if matches!(
                         cyc_plan,
@@ -117,7 +116,7 @@ impl MarshalRecorder {
                             | MarshalPlan::StdHashMap(_)
                             | MarshalPlan::StdHashSet(_)
                     ) {
-                        self.cyclic.insert((cyc_ty, cyc_key));
+                        self.cyclic.insert((cyc_ty, cyc_mode));
                     }
                 }
             }
@@ -193,13 +192,13 @@ impl FinalizedMarshalPool {
         cx: &BoundaryCx<'_>,
         key_ty: TypeId,
         plan: &MarshalPlan<'_>,
-        mode_key: ModeKey,
+        mode: ConvertMode,
     ) -> bool {
-        let key = (key_ty, mode_key);
+        let key = (key_ty, mode);
         if self.cyclic.contains(&key) {
             return true;
         }
-        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, mode_key.dir())
+        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, mode.dir())
     }
 
     fn alloc_name(&mut self, dir: Dir) -> String {
@@ -277,7 +276,6 @@ pub(super) struct MarshalEmitter<'a, 'p> {
     pub(super) cx: &'a BoundaryCx<'a>,
     pool: &'p mut FinalizedMarshalPool,
     next_id: usize,
-    pub(super) convert_str_refs: bool,
     pub(super) style: EmitterStyle,
     map_entry_options: Option<MapEntryOptionIndex>,
 }
@@ -286,29 +284,15 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     fn new_with(
         cx: &'a BoundaryCx<'a>,
         pool: &'p mut FinalizedMarshalPool,
-        convert_str_refs: bool,
         style: EmitterStyle,
     ) -> Self {
         Self {
             cx,
             pool,
             next_id: 0,
-            convert_str_refs,
             style,
             map_entry_options: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_in_place(cx: &'a BoundaryCx<'a>, pool: &'p mut FinalizedMarshalPool) -> Self {
-        Self::new_with(
-            cx,
-            pool,
-            false,
-            EmitterStyle::Export {
-                boundary_checks: false,
-            },
-        )
     }
 
     pub(super) fn new_wrapper(cx: &'a BoundaryCx<'a>, pool: &'p mut FinalizedMarshalPool) -> Self {
@@ -320,12 +304,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         pool: &'p mut FinalizedMarshalPool,
         boundary_checks: bool,
     ) -> Self {
-        Self::new_with(
-            cx,
-            pool,
-            cx.converts_str_refs(),
-            EmitterStyle::Export { boundary_checks },
-        )
+        Self::new_with(cx, pool, EmitterStyle::Export { boundary_checks })
     }
 
     pub(super) fn new_export_out(
@@ -335,7 +314,6 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         Self::new_with(
             cx,
             pool,
-            cx.converts_str_refs(),
             EmitterStyle::Export {
                 boundary_checks: false,
             },
@@ -346,7 +324,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         cx: &'a BoundaryCx<'a>,
         pool: &'p mut FinalizedMarshalPool,
     ) -> Self {
-        Self::new_with(cx, pool, cx.converts_str_refs(), EmitterStyle::JsonCodec)
+        Self::new_with(cx, pool, EmitterStyle::JsonCodec)
     }
 
     #[inline]
@@ -375,19 +353,11 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn needs_js_to_rust_value(&self, ty: TypeId) -> bool {
-        needs_conversion(
-            self.cx,
-            ty,
-            self.style.mode_for(Dir::JsToRust, self.convert_str_refs),
-        )
+        needs_conversion(self.cx, ty, self.style.mode_for(Dir::JsToRust))
     }
 
     pub(super) fn needs_rust_to_js_value(&self, ty: TypeId) -> bool {
-        needs_conversion(
-            self.cx,
-            ty,
-            self.style.mode_for(Dir::RustToJs, self.convert_str_refs),
-        )
+        needs_conversion(self.cx, ty, self.style.mode_for(Dir::RustToJs))
     }
 
     pub(super) fn fresh(&mut self, prefix: &str) -> String {
@@ -436,14 +406,13 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn convert(&mut self, expr: Expr, ty: TypeId, dir: Dir) -> Expr {
-        let mode = self.style.mode_for(dir, self.convert_str_refs);
+        let mode = self.style.mode_for(dir);
         let (key_ty, plan) = classify(self.cx, ty, mode);
         if plan.is_identity() {
             return expr;
         }
-        let mode_key = mode.key();
-        let key = (key_ty, mode_key);
-        if self.pool.should_hoist(self.cx, key_ty, &plan, mode_key) {
+        let key = (key_ty, mode);
+        if self.pool.should_hoist(self.cx, key_ty, &plan, mode) {
             if let Some(existing) = self.pool.names.get(&key).cloned() {
                 return jsast::call(jsast::id(existing), vec![expr]);
             }
@@ -452,10 +421,12 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             // direct calls `$m_in_N(field)` / `$m_out_N(field)` with zero depth ceiling.
             self.pool.names.insert(key, helper_name.clone());
             let saved_next_id = std::mem::replace(&mut self.next_id, 0);
-            let helper_style = match mode_key {
-                ModeKey::RustToJs(_) if self.style.is_export_checked() => EmitterStyle::Export {
-                    boundary_checks: false,
-                },
+            let helper_style = match mode {
+                ConvertMode::RustToJs(_) if self.style.is_export_checked() => {
+                    EmitterStyle::Export {
+                        boundary_checks: false,
+                    }
+                }
                 _ => self.style,
             };
             let saved_style = std::mem::replace(&mut self.style, helper_style);

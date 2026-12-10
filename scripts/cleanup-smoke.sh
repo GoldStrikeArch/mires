@@ -6,10 +6,10 @@ cd "$root"
 work="$root/build/cleanup-smoke"
 mkdir -p "$work/proc-macro"
 if [ "${SKIP_BUILD:-0}" != 1 ]; then bash scripts/build.sh --locked; fi
-cargo build -p js-extern-macro --locked >"$work/macro.log" 2>&1
+cargo build -p mires-macro --locked >"$work/macro.log" 2>&1
 case "$(uname -s)" in Darwin) ext=dylib ;; *) ext=so ;; esac
-macro="$root/target/debug/libjs_extern_macro.$ext"
-ln -sf "$macro" "$work/proc-macro/libjs_extern_macro.$ext"
+macro="$root/target/debug/libmires_macro.$ext"
+ln -sf "$macro" "$work/proc-macro/libmires_macro.$ext"
 jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
 "$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
 cat >"$work/zst-shim.mjs" <<'EOF'
@@ -22,10 +22,10 @@ EOF
   --mires-root "$root" >"$work/sysroot.log" 2>&1
 for mode in on off; do
   export JS_EXTRA_ARGS="js-profile=release-speed js-opt=$mode"
-  bash scripts/compile_core.sh mires-js/src/lib.rs "$work/libmires_js-$mode.rlib" --crate-type rlib --crate-name mires_js --extern "js_extern_macro=$macro" >"$work/lib-$mode.log" 2>&1
+  bash scripts/compile_core.sh mires/src/lib.rs "$work/libmires-$mode.rlib" --crate-type rlib --crate-name mires --extern "mires_macro=$macro" >"$work/lib-$mode.log" 2>&1
   JS_EXTRA_ARGS="$JS_EXTRA_ARGS js-shim-module=./shim.mjs js-source-map=on" \
     bash scripts/compile_core.sh examples/active_poll_cleanup.rs "$work/program-$mode.mjs" \
-      --extern "mires_js=$work/libmires_js-$mode.rlib" --search "$work/proc-macro" >"$work/compile-$mode.log" 2>&1
+      --extern "mires=$work/libmires-$mode.rlib" --search "$work/proc-macro" >"$work/compile-$mode.log" 2>&1
   node scripts/active-poll-cleanup-check.mjs "$work/program-$mode.mjs" >"$work/result-$mode.json"
   node scripts/check-sourcemap.js "$work/program-$mode.mjs" >"$work/map-$mode.log"
   echo "cleanup enabled / optimizer $mode: 20 active-call/drop cases passed"

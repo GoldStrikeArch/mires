@@ -1,4 +1,4 @@
-//! `mires_js::collections::HashMap` + `&str` (`js-str=bytes` & utf16) + `Vec<u32>` inside a
+//! `mires::collections::HashMap` + `&str` (`js-str=bytes` & utf16) + `Vec<u32>` inside a
 //! function holding a live `Drop` guard must prune ALL unnecessary `try/catch` blocks under
 //! `RCGJS_WITNESS_CHECK=1` and preserve exact runtime semantics.
 
@@ -12,8 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use mires_js::abort;
-use mires_js::collections::HashMap;
+use mires::abort;
+use mires::collections::HashMap;
 
 unsafe extern "C-unwind" {
     fn js_log_i32(x: i32);

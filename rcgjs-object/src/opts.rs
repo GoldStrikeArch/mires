@@ -22,9 +22,8 @@
 //! -Cllvm-args=js-fast-dev=on      on|off             fast dev lowering path (link-only)
 //! -Cllvm-args=js-dev-modules=off  on|off             unbundled per-partition ESM dev output (link-only)
 //! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
-//! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer report
+//! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer & lane report
 //! -Cllvm-args=js-cache-dir=PATH   a directory        persistent linker cache directory
-//! -Cllvm-args=js-lane-sidecar=off on|off             write the `.lane.json` sidecar beside output
 //! -Cllvm-args=js-jir-flat-abi=on  on|off             plan the JIR lane's flat direct-call ABI
 //! -Cllvm-args=js-opt-weight-alloc=24 an integer      the representation cost model's bytes per allocation site
 //! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
@@ -448,9 +447,6 @@ pub struct Opts {
     /// Persistent linker cache directory across incremental links.
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
-    /// Whether the link step writes the `.lane.json` sidecar alongside the output.
-    #[serde(default)]
-    pub lane_sidecar: bool,
     /// Whether the JIR lane plans the flat direct-call ABI.
     pub flat_abi: bool,
     /// Where the link step writes the autopsy of the items two objects defined differently.
@@ -483,7 +479,6 @@ impl Default for Opts {
             dev_modules: false,
             optimization_report: None,
             cache_dir: None,
-            lane_sidecar: false,
             flat_abi: true,
             jir_dump_conflicts: None,
             boundary_checks: false,
@@ -570,12 +565,9 @@ impl Opts {
         self.is_optimized() && matches!(self.profile, Some(Profile::ReleaseSpeed))
     }
 
-    /// Whether per-item lane telemetry should be collected and written.
-    pub fn needs_lane_telemetry(&self) -> bool {
-        self.lane_sidecar
-            || self.optimization_report.is_some()
-            || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
-            || std::env::var_os("RCGJS_COST_PROFILE").is_some_and(|v| v == "1")
+    /// Whether per-item compile/lane telemetry should be collected for `js-opt-report`.
+    pub const fn needs_lane_telemetry(&self) -> bool {
+        self.optimization_report.is_some()
     }
 
     /// Whether `pass` is enabled in this compilation.
@@ -627,7 +619,6 @@ pub struct RawOpts {
     pub optimizer_passes: OptimizerPassMask,
     pub optimization_report: Option<String>,
     pub cache_dir: Option<PathBuf>,
-    pub lane_sidecar: bool,
     pub flat_abi: bool,
     pub weight_alloc: u64,
     pub jir_dump_conflicts: Option<String>,
@@ -658,7 +649,6 @@ impl Default for RawOpts {
             optimizer_passes: OptimizerPassMask::default(),
             optimization_report: None,
             cache_dir: None,
-            lane_sidecar: false,
             flat_abi: true,
             weight_alloc: DEFAULT_WEIGHT_ALLOC,
             jir_dump_conflicts: None,
@@ -796,7 +786,6 @@ impl RawOpts {
             dev_modules: self.dev_modules,
             optimization_report: self.optimization_report,
             cache_dir: self.cache_dir,
-            lane_sidecar: self.lane_sidecar,
             flat_abi: self.flat_abi,
             jir_dump_conflicts: self.jir_dump_conflicts,
             boundary_checks: self.boundary_checks,
@@ -945,7 +934,6 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
             Some(path) if !path.is_empty() => opts.cache_dir = Some(PathBuf::from(path)),
             other => bad_value(dcx, key, other, "a directory path"),
         },
-        "js-lane-sidecar" => set_on_off(dcx, key, value, &mut opts.lane_sidecar),
         "js-jir-flat-abi" => set_on_off(dcx, key, value, &mut opts.flat_abi),
         "js-opt-weight-alloc" => match value.and_then(|value| value.parse().ok()) {
             Some(weight) => opts.weight_alloc = weight,
@@ -1107,38 +1095,23 @@ mod tests {
         assert!(opts.use_fast_dev());
         assert!(!opts.dev_modules);
         assert!(!opts.use_dev_modules());
-        assert!(!opts.lane_sidecar);
+        assert!(!opts.needs_lane_telemetry());
         assert_eq!(opts.jir_dump_conflicts, None);
         assert_eq!(opts.profile, None);
     }
 
     #[test]
     fn every_lane_option_is_parsed_and_validated() {
-        let opts = opts_of("js-lane-sidecar=on js-jir-dump-conflicts=/out/conflicts.json");
-        assert!(opts.lane_sidecar);
+        let opts = opts_of("js-opt-report=/out/opt.json js-jir-dump-conflicts=/out/conflicts.json");
         assert!(opts.needs_lane_telemetry());
         assert_eq!(
             opts.jir_dump_conflicts.as_deref(),
             Some("/out/conflicts.json")
         );
-
-        assert!(!opts_of("js-lane-sidecar=off").lane_sidecar);
-        assert!(opts_of("js-opt-report=/out/opt.json").needs_lane_telemetry());
-        if std::env::var_os("RCGJS_LANE_SIDECAR").as_deref() != Some(std::ffi::OsStr::new("1"))
-            && std::env::var_os("RCGJS_COST_PROFILE").as_deref() != Some(std::ffi::OsStr::new("1"))
-        {
-            assert!(!opts_of("").needs_lane_telemetry());
-        }
+        assert!(!opts_of("").needs_lane_telemetry());
 
         for (line, expected) in [
-            (
-                "js-lane-sidecar=maybe",
-                "`maybe` is not a valid `js-lane-sidecar`",
-            ),
-            (
-                "js-lane-sidecar",
-                "`-Cllvm-args=js-lane-sidecar` needs a value",
-            ),
+            ("js-opt-report", "`-Cllvm-args=js-opt-report` needs a value"),
             (
                 "js-jir-dump-conflicts",
                 "`-Cllvm-args=js-jir-dump-conflicts` needs a value",
@@ -1500,7 +1473,7 @@ mod tests {
     fn jir_lane_and_chunks_work_together() {
         let (_, collected) = parse_line("js-modules=esm js-chunk=main:rust_entry");
         assert!(collected.errors.borrow().is_empty());
-        let (_, collected) = parse_line("js-lane-sidecar=on");
+        let (_, collected) = parse_line("js-opt-report=/out/opt.json");
         assert_eq!(collected.warnings.borrow().as_slice(), [] as [String; 0]);
     }
 

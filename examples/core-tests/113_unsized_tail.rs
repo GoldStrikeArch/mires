@@ -8,7 +8,7 @@ use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use mires_js::{js_bindings, js_export};
+use mires::{js_bindings, js_export};
 
 js_bindings! {
     #[js(call = "console.log")]
@@ -23,12 +23,16 @@ struct Record<T: ?Sized> {
 #[inline(never)]
 fn update(record: &mut Record<[u32]>) {
     record.header += 1;
-    for value in &mut record.tail { *value += record.header; }
+    for value in &mut record.tail {
+        *value += record.header;
+    }
 }
 
 struct Guard<'a>(&'a Cell<u32>, u32);
 impl Drop for Guard<'_> {
-    fn drop(&mut self) { self.0.set(self.0.get() * 10 + self.1); }
+    fn drop(&mut self) {
+        self.0.set(self.0.get() * 10 + self.1);
+    }
 }
 
 #[js_export]
@@ -40,34 +44,52 @@ pub fn rust_entry() {
         let alias = bytes.clone();
         assert!(Rc::ptr_eq(&bytes, &alias));
         assert!(core::ptr::eq(bytes.as_ptr(), alias.as_ptr()));
-        assert_eq!(alias.iter().map(|n| u32::from(*n)).sum::<u32>(), length * length.saturating_sub(1) / 2);
+        assert_eq!(
+            alias.iter().map(|n| u32::from(*n)).sum::<u32>(),
+            length * length.saturating_sub(1) / 2
+        );
         assert!(Rc::get_mut(&mut bytes).is_none());
         drop(alias);
         drop(weak);
-        if length != 0 { Rc::get_mut(&mut bytes).unwrap()[0] = 99; }
-        if length != 0 { assert_eq!(bytes[0], 99); }
+        if length != 0 {
+            Rc::get_mut(&mut bytes).unwrap()[0] = 99;
+        }
+        if length != 0 {
+            assert_eq!(bytes[0], 99);
+        }
         let weak = Rc::downgrade(&bytes);
         drop(bytes);
         assert!(weak.upgrade().is_none());
 
         let values: Rc<[Cell<u32>]> = (0..length).map(Cell::new).collect::<Vec<_>>().into();
         let alias = values.clone();
-        for value in alias.iter() { value.set(value.get() + 10); }
-        for (i, value) in values.iter().enumerate() { assert_eq!(value.get(), i as u32 + 10); }
+        for value in alias.iter() {
+            value.set(value.get() + 10);
+        }
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(value.get(), i as u32 + 10);
+        }
 
         let mut words: Arc<[u32]> = (0..length).collect::<Vec<_>>().into();
-        if length != 0 { Arc::get_mut(&mut words).unwrap()[0] = 77; }
+        if length != 0 {
+            Arc::get_mut(&mut words).unwrap()[0] = 77;
+        }
         let alias = words.clone();
         assert!(Arc::ptr_eq(&words, &alias));
         assert!(core::ptr::eq(words.as_ptr(), alias.as_ptr()));
-        if length != 0 { assert_eq!(alias[0], 77); }
+        if length != 0 {
+            assert_eq!(alias[0], 77);
+        }
         let weak = Arc::downgrade(&words);
         drop(words);
         assert!(weak.upgrade().is_some());
         drop(alias);
         assert!(weak.upgrade().is_none());
     }
-    let mut record = Record { header: 3, tail: [10, 20, 30] };
+    let mut record = Record {
+        header: 3,
+        tail: [10, 20, 30],
+    };
     update(&mut record);
     assert_eq!(record.header, 4);
     assert_eq!(record.tail, [14, 24, 34]);
@@ -95,4 +117,6 @@ pub fn rust_entry() {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {}
+}

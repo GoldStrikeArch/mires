@@ -10,12 +10,13 @@ use crate::jir::semantic::{BodySemantic, Callee, Terminator};
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
 use crate::jir::{Body, DefinitionId, Interns};
 use crate::jsast;
-use crate::lower::bstr::{self, Crossing, StrHostMode};
+use crate::lower::bstr::{self, Crossing};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
 use crate::lower::js::export_boundary::{
     needs_js_export_wrapper_with_checks, BoundaryCx, MarshalRecorder,
 };
 use crate::lower::js::value;
+use crate::lower::StrWireRepr;
 use crate::opts::Opts;
 
 use super::SHIM_NAMESPACE;
@@ -125,7 +126,7 @@ fn panic_location_field_keys(
 /// The emitted expression defaults omitted/`null` arguments to a synthetic `<host>:0:1` location
 /// and converts plain host string filenames into the target Rust representation while leaving
 /// already-converted Rust `Location` objects untouched.
-fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrHostMode) -> (String, jsast::Expr) {
+fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrWireRepr) -> (String, jsast::Expr) {
     let loc_param = "a_loc".to_owned();
     let loc_id = jsast::id(loc_param.clone());
     let file_member = jsast::member(loc_id.clone(), keys.file.clone());
@@ -151,7 +152,7 @@ fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrHostMode) -> (Str
         )
     };
     let (default_file, wrapped_loc) = match (mode, keys.file_is_mut_str) {
-        (StrHostMode::Bytes, true) | (StrHostMode::FatSlice, _) => {
+        (StrWireRepr::Bytes, true) | (StrWireRepr::FatSlice, _) => {
             let default_file = bstr::ByteStrExpr::literal("<host>")
                 .into_fat_slice()
                 .into_expr();
@@ -160,7 +161,7 @@ fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrHostMode) -> (Str
                 .into_expr();
             (default_file, wrap_string_field(converted_file, file_member))
         }
-        (StrHostMode::Bytes, false) => {
+        (StrWireRepr::Bytes, false) => {
             let default_file = bstr::ByteStrExpr::literal("<host>").into_expr();
             let loc_spec = jsast::object_of(vec![
                 ("k", jsast::string("o")),
@@ -200,8 +201,8 @@ pub(super) fn js_export_facades(
     opts: &Opts,
     fat_str: bool,
 ) -> Vec<(JsName, JsName)> {
-    let str_repr = crate::lower::StrWireRepr::from_fat(fat_str);
-    let loc_mode = str_repr.host_mode();
+    let str_repr = StrWireRepr::from_fat(fat_str);
+    let loc_mode = str_repr;
     let mut recorder = MarshalRecorder::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
         .with_boundary_checks(opts.boundary_checks);
     let mut eligible = Vec::new();
@@ -360,10 +361,10 @@ pub(super) fn byte_string_facades(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
-    mode: StrHostMode,
+    mode: StrWireRepr,
     opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
-    let is_fat = mode == StrHostMode::FatSlice;
+    let is_fat = mode.is_fat();
     let loc_mode = mode;
     let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
     let mut facades = Vec::new();

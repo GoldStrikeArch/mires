@@ -11,11 +11,11 @@ use rcgjs_object::item::JsName;
 use rcgjs_object::jir::semantic::{BodySemantic, VtableMethod};
 use structurizer::Region;
 
-use crate::opts::OptimizerPass;
+use crate::opt::pass_config::PassConfig;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
 use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem};
-use super::{decline, emit, fn_opt, value, JsCx, PassGroup, ProgramPlans};
+use super::{decline, emit, fn_opt, value, JsCx, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 #[expect(
@@ -767,15 +767,16 @@ fn lower_body_regions(
 }
 
 fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
-    if !PassGroup::FnOpt.is_disabled() {
+    let passes = PassConfig::from_opts(input.opts);
+    if passes.fn_opt() {
         fn_opt::run_local_passes(
             &mut lowered_body.body,
             &mut lowered_body.declarations,
             &mut lowered_body.local_names,
             fn_opt::LocalOptConfig {
-                ast_dce: input.opts.applies(OptimizerPass::AstDce),
+                ast_dce: passes.ast_dce(),
                 needs_byte_slice_ref: cx.needs_byte_slice_ref(),
-                bstr_enabled: cx.bstr_enabled() && !PassGroup::BstrOpt.is_disabled(),
+                bstr_enabled: cx.bstr_enabled() && passes.bstr_opt(),
             },
         );
     }
@@ -1662,7 +1663,8 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let decl = if input.opts.applies(OptimizerPass::Sroa) && !PassGroup::Sroa.is_disabled() {
+    let passes = PassConfig::from_opts(input.opts);
+    let decl = if passes.sroa_ast() {
         let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
             mires_jsast::sroa::optimize_jir_for_speed_tracked(
@@ -1676,23 +1678,21 @@ fn finish(
     } else {
         decl
     };
-    let mut decl = if input.opts.applies(OptimizerPass::AstDce) {
+    let mut decl = if passes.ast_dce() {
         crate::profile::time("finish.ast_opt", || {
             mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
         })
     } else {
         decl
     };
-    if input.opts.applies(OptimizerPass::AstDce) {
-        let run_fn_opt = !PassGroup::FnOpt.is_disabled();
-        let run_post_opt = !PassGroup::PostOpt.is_disabled();
-        if run_fn_opt {
+    if passes.ast_dce() {
+        if passes.fn_opt() {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
         let is_size_profile = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
-        if run_post_opt {
+        if passes.post_opt() {
             let mode = if is_size_profile {
                 super::post_opt::PostOptMode::SizeFirst
             } else {
@@ -1705,12 +1705,16 @@ fn finish(
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
-        if input.phase.is_final() && run_fn_opt {
+        if input.phase.is_final() && passes.fn_opt() {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup(params, body);
             }
         }
-        if run_post_opt && input.phase.is_final() && input.opts.is_optimized() && !is_size_profile {
+        if passes.post_opt()
+            && input.phase.is_final()
+            && input.opts.is_optimized()
+            && !is_size_profile
+        {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms(
                     &mut decl,

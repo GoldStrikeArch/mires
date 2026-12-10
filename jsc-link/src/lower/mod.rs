@@ -193,7 +193,7 @@ impl<'a> LoweringPhase<'a> {
 ///
 /// Mutually exclusive between default Latin-1 byte strings (`Bytes`) and selective provenance-promoted
 /// `{ $b, $o, $l }` fat UTF-8 slices (`FatSlice`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum StrWireRepr {
     /// `&str` is a byte-string JavaScript `string` (one UTF-8 byte per code unit).
     #[default]
@@ -223,15 +223,6 @@ impl StrWireRepr {
     #[must_use]
     pub const fn is_fat(self) -> bool {
         matches!(self, Self::FatSlice)
-    }
-
-    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript.
-    #[must_use]
-    pub const fn host_mode(self) -> bstr::StrHostMode {
-        match self {
-            Self::Bytes => bstr::StrHostMode::Bytes,
-            Self::FatSlice => bstr::StrHostMode::FatSlice,
-        }
     }
 }
 
@@ -360,7 +351,8 @@ pub fn lower_item_with_pod_flat(
 /// is what a whole-program pass (`plan::abi_flat`) and a per-function one (`opt::optimize`) run
 /// between the two halves. `lower_item` still runs both back to back.
 pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Decline> {
-    let fold_runtime_checks = input.opts.applies(crate::opts::OptimizerPass::AstDce);
+    let fold_runtime_checks =
+        crate::opt::pass_config::PassConfig::from_opts(input.opts).fold_runtime_checks();
     ssa::build_with(
         input.body,
         input.origins,
@@ -499,7 +491,6 @@ mod tests {
 
     #[test]
     fn lowering_phase_active_abi_and_str_wire_repr_enforce_invariants() {
-        use crate::lower::bstr::StrHostMode;
         use crate::plan::abi_flat::AbiPlan;
 
         let build = LoweringPhase::BuildOnly;
@@ -526,7 +517,5 @@ mod tests {
         assert_eq!(StrWireRepr::from_fat(true), StrWireRepr::FatSlice);
         assert!(StrWireRepr::Bytes.is_bytes() && !StrWireRepr::Bytes.is_fat());
         assert!(!StrWireRepr::FatSlice.is_bytes() && StrWireRepr::FatSlice.is_fat());
-        assert_eq!(StrWireRepr::Bytes.host_mode(), StrHostMode::Bytes);
-        assert_eq!(StrWireRepr::FatSlice.host_mode(), StrHostMode::FatSlice);
     }
 }

@@ -374,7 +374,7 @@ fn slot_pointer_and_slice_pointer_emit_distinct_descriptors() {
         ref_slice,
     ]);
 
-    let mut cx = ConvCx::new(&table, &interns, false, super::StrHostMode::Bytes);
+    let mut cx = ConvCx::new(&table, &interns, false, crate::lower::StrWireRepr::Bytes);
     let slot_stmt = cx
         .build_decl(
             &JsName::new("slot_fn".to_owned()),

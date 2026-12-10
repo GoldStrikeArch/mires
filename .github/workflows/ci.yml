@@ -30,7 +30,7 @@ jobs:
           cargo doc --manifest-path ecosystem/Cargo.toml --workspace --no-deps
       - name: Check publishable crate package lists
         run: |
-          for pkg in mires-marker-abi js-macro js-extern-macro mires-js mires mires-build cargo-mires; do
+          for pkg in mires-marker-abi mires-macro mires mires-build cargo-mires; do
             cargo package --list -p "$pkg" >/dev/null
           done
       - name: Lint shell scripts

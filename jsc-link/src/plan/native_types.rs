@@ -43,7 +43,7 @@ use rcgjs_object::jir::types::{
 
 use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
-use crate::link::lane::{ReprBlock, ReprDecision};
+use crate::link::compile::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 

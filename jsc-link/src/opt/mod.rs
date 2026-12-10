@@ -1,21 +1,15 @@
 //! The JIR-R optimizer: the SSA passes `js-opt=on` runs before JavaScript emission.
 //!
-//! The optimizer maps the five [`crate::opts::OptimizerPass`] names reported by diagnostics as
-//! follows:
+//! All pass-control surfaces (`js-opt-passes`, `js-jir-flat-abi`, `RCGJS_JIR_PASSES`, and
+//! `JSC_DISABLE_PASSES`) converge in [`pass_config::PassConfig`].
 //!
 //! * `sroa` ⇒ [`partial_escape`], partial escape analysis and scalar replacement (including
 //!   copy-of-literal and literal-into-`bytes_to_int` folding).
 //! * `ast-dce` ⇒ `ssa::build_with`'s `fold_runtime_checks` (wired in `lower/mod.rs`) plus [`dce`]
 //!   (constant folds, discriminant jump-threading, dead code and trivial parameter elimination) and
 //!   [`range`] (bounds-check elision).
-//! * `future-poller` ⇒ `lower/js/host.rs` intercepts the async markers when the pass applies so
-//!   the monomorphic poller runs under `js-opt=on`.
-//! * `native-representations` ⇒ registered pass name retained for CLI/report compatibility (native
-//!   representation planning runs in `plan::native_types` and `plan::enum_repr`).
+//! * `native-representations` ⇒ whole-type native container lowering in `plan::native_types`.
 //! * `link-dedup` ⇒ runs at link time on emitted JavaScript items (`link_dedup.rs`).
-//!
-//! `js-opt=report` runs no rewrite at all: every `Opts::applies` is false, so [`optimize`] is a
-//! no-op and the sidecar reports what the analyses would have found.
 
 pub mod candidates;
 pub(crate) mod cfg;
@@ -26,6 +20,7 @@ pub mod gvn;
 pub mod host_args;
 pub mod inline;
 pub mod partial_escape;
+pub mod pass_config;
 pub mod pipeline;
 pub mod projection;
 pub mod prune_drops;

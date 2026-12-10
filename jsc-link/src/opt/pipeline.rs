@@ -29,15 +29,14 @@
 //! corrupts every recorded witness before the check. `RCGJS_WITNESS_FAULT=slice-iterator`
 //! corrupts only the exact slice-cursor witness.
 
-use std::sync::OnceLock;
-
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::{Func, PassResult, VerifiedFunc};
 use crate::jir::TypeTable;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opts::Opts;
 
+use super::pass_config::{JirPass, PassConfig};
 use super::witness::{self, Witness, WitnessFaultTarget, WitnessedPass};
 use super::{dce, partial_escape::PeaStats, range};
 
@@ -68,141 +67,6 @@ impl OptStats {
     #[inline]
     pub const fn range_changed(&self) -> bool {
         self.asserts_removed > 0 || self.range_comparisons_folded > 0
-    }
-}
-
-/// Canonical JIR optimizer pass identifier unifying `RCGJS_JIR_PASSES` selection, [`OPass`]
-/// toggles, and step verification diagnostics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-enum JirPass {
-    Constprop = 0,
-    Pea = 1,
-    Dce = 2,
-    SliceIter = 3,
-    Range = 4,
-    Inline = 5,
-    Devirt = 6,
-    HostArgs = 7,
-    SliceForward = 8,
-    Gvn = 9,
-    InlineProbe = 10,
-}
-
-impl JirPass {
-    /// Passes selectable by `RCGJS_JIR_PASSES`.
-    const ENV_SELECTABLE: [Self; 8] = [
-        Self::Constprop,
-        Self::Pea,
-        Self::Dce,
-        Self::SliceIter,
-        Self::Range,
-        Self::Inline,
-        Self::Devirt,
-        Self::HostArgs,
-    ];
-
-    const fn bit(self) -> u16 {
-        1u16 << (self as u8)
-    }
-
-    const fn env_name(self) -> Option<&'static str> {
-        match self {
-            Self::Constprop => Some("constprop"),
-            Self::Pea => Some("pea"),
-            Self::Dce => Some("dce"),
-            Self::SliceIter => Some("slice-iter"),
-            Self::Range => Some("range"),
-            Self::Inline => Some("inline"),
-            Self::Devirt => Some("devirt"),
-            Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe => None,
-        }
-    }
-
-    const fn step_name(self) -> &'static str {
-        match self {
-            Self::Constprop => "constprop",
-            Self::Pea => "sroa",
-            Self::Dce => "ast-dce",
-            Self::SliceIter => "slice-iterator-cursor",
-            Self::Range => "range",
-            Self::Inline => "inline",
-            Self::Devirt => "devirt",
-            Self::HostArgs => "host-arguments",
-            Self::SliceForward => "slice-forward",
-            Self::Gvn => "gvn",
-            Self::InlineProbe => "inline-probe",
-        }
-    }
-}
-
-/// Bitset of [`JirPass`] toggles parsed once from `RCGJS_JIR_PASSES`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PassMask(u16);
-
-impl PassMask {
-    const ALL: Self = {
-        let mut bits = 0u16;
-        let mut i = 0;
-        while i < JirPass::ENV_SELECTABLE.len() {
-            bits |= JirPass::ENV_SELECTABLE[i].bit();
-            i += 1;
-        }
-        Self(bits)
-    };
-
-    const fn contains(self, pass: JirPass) -> bool {
-        (self.0 & pass.bit()) != 0
-    }
-
-    fn parse(names: &str) -> Self {
-        let mut bits = 0u16;
-        for part in names.split(',').map(str::trim) {
-            for pass in JirPass::ENV_SELECTABLE {
-                if pass.env_name() == Some(part) {
-                    bits |= pass.bit();
-                }
-            }
-        }
-        Self(bits)
-    }
-}
-
-/// Reads `RCGJS_JIR_PASSES` once per process: the env cannot change mid-link, and reading it per
-/// function would let it.
-fn pass_mask() -> PassMask {
-    static MASK: OnceLock<PassMask> = OnceLock::new();
-    *MASK.get_or_init(|| match std::env::var("RCGJS_JIR_PASSES") {
-        Err(_) => PassMask::ALL,
-        Ok(names) => PassMask::parse(&names),
-    })
-}
-
-/// O-group interprocedural pass toggle read from `RCGJS_JIR_PASSES`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OPass {
-    Inline,
-    Devirt,
-    Dce,
-    Constprop,
-    Range,
-}
-
-impl OPass {
-    const fn as_jir_pass(self) -> JirPass {
-        match self {
-            Self::Inline => JirPass::Inline,
-            Self::Devirt => JirPass::Devirt,
-            Self::Dce => JirPass::Dce,
-            Self::Constprop => JirPass::Constprop,
-            Self::Range => JirPass::Range,
-        }
-    }
-
-    /// Whether this pass is selected by `RCGJS_JIR_PASSES`.
-    pub fn enabled(self) -> bool {
-        pass_mask().contains(self.as_jir_pass())
     }
 }
 
@@ -569,16 +433,12 @@ fn run<T: PipelineTarget>(
 ) -> Result<(T, bool), Decline> {
     let table = cx.table;
     let interns = cx.interns;
-    let opts = cx.opts;
-    let passes = pass_mask();
+    let passes = PassConfig::from_opts(cx.opts);
     let mut any_changed = false;
-    let dce_options = dce::Options::with_policy(
-        passes.contains(JirPass::Constprop),
-        passes.contains(JirPass::Dce),
-        None,
-    );
-    let runs_dce = opts.applies(OptimizerPass::AstDce);
-    if runs_dce && passes.contains(JirPass::Dce) && passes.contains(JirPass::HostArgs) {
+    let dce_options =
+        dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
+    let runs_dce = passes.ast_dce();
+    if passes.ssa_host_args() {
         let (next, host_args) =
             target.run_step(cx, JirPass::HostArgs, &mut any_changed, |func| {
                 let res = super::host_args::run(func, table, interns);
@@ -597,7 +457,7 @@ fn run<T: PipelineTarget>(
 
     // PEA keeps admitted native roots opaque and preserves their copies and borrows while
     // virtualizing unrelated baseline products. All active carriers are admitted.
-    let runs_pea = opts.applies(OptimizerPass::Sroa) && passes.contains(JirPass::Pea);
+    let runs_pea = passes.ssa_pea();
 
     // `dce` then the escape analysis, to a short fixpoint: the first `dce` threads the
     // variant-per-path merges the escape analysis then scalarizes, and a scalarized outer object
@@ -696,7 +556,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if runs_dce && passes.contains(JirPass::SliceIter) {
+    if passes.ssa_slice_iter() {
         let (next, lowered) = run_slice_iter(target, cx, &dce_options, stats, &mut any_changed)?;
         target = next;
         if lowered {
@@ -726,7 +586,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if cx.mode.runs_gvn_and_range() && runs_dce && passes.contains(JirPass::Dce) {
+    if cx.mode.runs_gvn_and_range() && passes.ssa_gvn() {
         let (epoch, gvn_changed) = WitnessedTarget::begin(target).run_step(
             cx,
             JirPass::Gvn,
@@ -758,7 +618,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if cx.mode.runs_gvn_and_range() && runs_dce && passes.contains(JirPass::Range) {
+    if cx.mode.runs_gvn_and_range() && passes.ssa_range() {
         let (epoch, range) = WitnessedTarget::begin(target).run_step(
             cx,
             JirPass::Range,

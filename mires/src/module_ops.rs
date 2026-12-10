@@ -43,14 +43,7 @@ pub fn js_init<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
             "mires::js_init initializer must not capture local variables"
         );
     }
-    #[cfg(mires)]
-    {
-        host_init(init)
-    }
-    #[cfg(not(mires))]
-    {
-        init()
-    }
+    init()
 }
 
 /// Lazily evaluates `init` at most once per JavaScript module and caches its result for all
@@ -84,14 +77,7 @@ pub fn js_once<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
             "mires::js_once initializer must not capture local variables"
         );
     }
-    #[cfg(mires)]
-    {
-        host_once(init)
-    }
-    #[cfg(not(mires))]
-    {
-        init()
-    }
+    init()
 }
 
 /// Dynamically loads a code-split chunk by name via JavaScript `import("./<chunk>.<ext>")`.
@@ -114,15 +100,8 @@ pub fn js_once<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
 #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.importchunk"))]
 #[cfg_attr(mires, inline(never))]
 pub fn import_chunk(chunk_name: &'static str) -> crate::Promise {
-    #[cfg(mires)]
-    {
-        host_import_chunk(chunk_name)
-    }
-    #[cfg(not(mires))]
-    {
-        let _ = chunk_name;
-        panic!("mires::import_chunk is only available on the mires JS target")
-    }
+    let _ = chunk_name;
+    panic!("mires::import_chunk is only available on the mires JS target")
 }
 
 /// Dynamically loads a code-split chunk by name and wraps the returned [`Promise`](crate::Promise)
@@ -143,44 +122,6 @@ pub fn import_chunk(chunk_name: &'static str) -> crate::Promise {
 #[cfg_attr(mires, inline(never))]
 pub fn import_chunk_typed<T: crate::HostValue>(chunk_name: &'static str) -> crate::TypedPromise<T> {
     crate::TypedPromise::from_promise(import_chunk(chunk_name))
-}
-
-// ---------------------------------------------------------------------------------------------
-// `mires` target markers lowered by `jsc-link/src/lower/js/module_ops.rs`
-// ---------------------------------------------------------------------------------------------
-
-#[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "module_ops marker link_section lowered by rustc_codegen_js"
-)]
-#[unsafe(link_section = "rcgjs.host.init")]
-#[inline(never)]
-fn host_init<T, F: Fn() -> T>(init: F) -> T {
-    init()
-}
-
-#[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "module_ops marker link_section lowered by rustc_codegen_js"
-)]
-#[unsafe(link_section = "rcgjs.host.once")]
-#[inline(never)]
-fn host_once<T, F: Fn() -> T>(init: F) -> T {
-    init()
-}
-
-#[cfg(mires)]
-#[allow(
-    unsafe_code,
-    reason = "module_ops marker link_section lowered by rustc_codegen_js"
-)]
-#[unsafe(link_section = "rcgjs.host.importchunk")]
-#[inline(never)]
-fn host_import_chunk(chunk_name: &str) -> crate::Promise {
-    let _ = chunk_name;
-    unreachable!("mires-js module_ops markers are only meaningful to rustc_codegen_js")
 }
 
 #[cfg(all(not(mires), test))]

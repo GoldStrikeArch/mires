@@ -50,7 +50,7 @@ Options:
   --family <a|b|c|d|e|f|g|h|i|j>     Restrict template generation to one family (default: seed % 10)
   --ast                              Use grammar/type-directed no_std AST generator (gen-ast.mjs) vs LLVM wasm32
   --std-ast                          Use grammar/type-directed std AST generator (gen-ast.mjs --mode std) vs native rustc
-  --verify-passes                    Emit js-lane-sidecar & assert targeted passes actually fire in the batch
+  --verify-passes                    Emit js-opt-report & assert targeted passes actually fire in the batch
   --flag-matrix                      Cycle orthogonal flag-fuzzing presets per seed (opt-level, fat_str, panic, ecma)
   --profile <name>                   Profile: dev | release-size | release-speed
   --profiles <p1,p2,...>             Comma-separated profile list
@@ -305,7 +305,7 @@ compile_and_run_js() {
 		"JSC_STR_PROVENANCE=$str_prov"
 	)
 	if [ "$emit_pass_logs" -eq 1 ]; then
-		final_extra="${final_extra:+$final_extra }js-lane-sidecar=on"
+		final_extra="${final_extra:+$final_extra }js-opt-report=$pdir/prog.report.json"
 		env_cmd=(
 			env
 			"JS_EXTRA_ARGS=$final_extra"
@@ -378,18 +378,18 @@ pred_opt_diff() {
 	return "$rc"
 }
 
-# Inspect `.mjs.lane.json`, `js.compile.log`, and `prog.mjs` for pass-trigger telemetry.
+# Inspect `prog.report.json` (`jir_lane`), `js.compile.log`, and `prog.mjs` for pass-trigger telemetry.
 record_pass_telemetry() {
 	local pdir=$1 out_json=$2 seed=$3 family=$4 prof=$5
 	node - "$pdir" "$out_json" "$seed" "$family" "$prof" <<'NODE'
 const fs = require('node:fs')
 const path = require('node:path')
 const [pdir, outJson, seedStr, family, prof] = process.argv.slice(2)
-const lanePath = path.join(pdir, 'prog.mjs.lane.json')
+const reportPath = path.join(pdir, 'prog.report.json')
 const logPath = path.join(pdir, 'js.compile.log')
 const jsPath = path.join(pdir, 'prog.mjs')
 
-const lane = fs.existsSync(lanePath) ? JSON.parse(fs.readFileSync(lanePath, 'utf8')) : null
+const lane = fs.existsSync(reportPath) ? (JSON.parse(fs.readFileSync(reportPath, 'utf8')).jir_lane || null) : null
 const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''
 const js = fs.existsSync(jsPath) ? fs.readFileSync(jsPath, 'utf8') : ''
 

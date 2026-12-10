@@ -4,7 +4,7 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use mires_js::{callback, invoke, js_bindings, js_export, JsValue};
+use mires::{callback, invoke, js_bindings, js_export, JsValue};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

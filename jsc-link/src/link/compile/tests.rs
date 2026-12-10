@@ -4,7 +4,6 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
@@ -19,8 +18,7 @@ use super::driver::{
 };
 use super::o_group::o_group_with_mode;
 use super::report::{
-    sidecar_path, LaneDisposition, LaneOutcome, LaneRun, PassCounts, Passes, ReprBlock,
-    ReprDecision,
+    LaneDisposition, LaneOutcome, LaneRun, PassCounts, Passes, ReprBlock, ReprDecision,
 };
 
 #[test]
@@ -135,7 +133,7 @@ fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
 
     let mut with_telemetry = item("one$h1", &["two$h2"]);
     let on_opts = crate::opts::Opts {
-        lane_sidecar: true,
+        optimization_report: Some("/out/opt.json".to_owned()),
         ..crate::opts::Opts::default()
     };
     let applied_on = apply(
@@ -638,12 +636,6 @@ fn rename_keeps_outcome_lookup_and_render_order_valid() {
     let m_pos = rendered.find("\"name\":\"m$h2\"").expect("m$h2 present");
     let z_pos = rendered.find("\"name\":\"z$h1\"").expect("z$h1 present");
     assert!(m_pos < z_pos, "rendered items must remain sorted by name");
-}
-
-#[test]
-fn the_sidecar_path_sits_beside_the_program() {
-    let path = Path::new("/build/program.js");
-    assert_eq!(sidecar_path(path), Path::new("/build/program.js.lane.json"));
 }
 
 #[test]

@@ -1043,8 +1043,8 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
 /// a `String` the plan keeps as its host string — is decoded to host UTF-16 text; everything else
 /// crosses as it is.
 fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    let mode = cx.str_host_mode();
-    if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
+    let mode = cx.str_repr;
+    if mode.is_bytes() && cx.is_known_ascii(arg) {
         return Ok(value);
     }
     let carrier = cx
@@ -1081,7 +1081,7 @@ pub(super) fn crossing(
     value: Expr,
     direction: crate::lower::bstr::Crossing,
 ) -> Res<Expr> {
-    let mode = cx.str_host_mode();
+    let mode = cx.str_repr;
     crate::lower::bstr::host_convert_for(cx.table, cx.interns, ty, value, direction, mode).map_err(
         |why| {
             decline(
@@ -1399,18 +1399,20 @@ fn js_extern_value(
     match descriptor.return_kind() {
         ReturnKind::Fallible => {
             // The destination a `#[js(fallible)]` declaration promises is
-            // `Result<T, mires_js::JsValue>`, and nothing else. A lookalike error type would
+            // `Result<T, mires::JsValue>`, and nothing else. A lookalike error type would
             // silently receive a JavaScript exception it has no representation for. The type table
-            // marks `mires_js` nominal types with `PinnedBoundary::Host`.
+            // marks `mires` host handle types with `PinnedBoundary::Host`.
             let Some(ok_ty) = result_value_ty(cx, result_ty) else {
                 return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires_js::JsValue>`, and this                  declaration does not"
+                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                     declaration does not"
                         .to_owned(),
                 ));
             };
             if !fallible_error_is_host_value(cx, result_ty) {
                 return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires_js::JsValue>`, and this                  declaration returns another error type"
+                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                     declaration returns another error type"
                         .to_owned(),
                 ));
             }

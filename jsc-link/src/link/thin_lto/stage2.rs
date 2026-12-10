@@ -32,7 +32,7 @@ use crate::analysis::heap::HeapPlan;
 use crate::analysis::type_escape::InternsKey;
 use crate::diag::Sink;
 use crate::item::{ItemMap, JsName, LinkItem, LinkJir, Linkage, Zombie};
-use crate::link::lane::fat_region::{FatRegionEnv, InstalledFatRegion};
+use crate::link::compile::fat_region::{FatRegionEnv, InstalledFatRegion};
 use crate::link::partition::cache::{
     CachedItem, CachedPartition, CachedSynthesizedItem, PartitionCache, PARTITION_CACHE_SCHEMA,
 };
@@ -46,9 +46,9 @@ use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::opt::devirtualize::{DevirtStats, WorldClosure};
 use crate::opt::inline::{InlineConfig, InlineStats, Metadata};
-use crate::opt::pipeline::OPass;
+use crate::opt::pass_config::PassConfig;
 use crate::opt::OptStats;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::ir_cost::estimate_inline_cost;
@@ -220,7 +220,7 @@ pub(crate) struct ThinLtoIndexInput<'a> {
     pub(crate) any_missing_summary: bool,
 }
 
-/// Callback boundary implemented by `link/lane/driver.rs` so Stage 2 reuses the driver's exact
+/// Callback boundary implemented by `link/compile/driver.rs` so Stage 2 reuses the driver's exact
 /// index builders, `build_funcs`, `prepare_opt_func`, `lower_one_item`, and `prepare_apply`
 /// without duplicating driver lowering logic.
 pub(crate) trait ThinLtoLowerer: Sync {
@@ -842,7 +842,7 @@ fn run_thin_lto_misses(
         && !plan.hook_install_reachable
         && !plan.unused_custom_panic_hook_names.is_empty()
     {
-        let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+        let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
             table,
             &plan.unused_custom_panic_hook_names,
             &mut built_funcs,
@@ -1066,12 +1066,9 @@ fn run_thin_lto_misses(
         }
     }
 
+    let passes = PassConfig::from_opts(opts);
     // Step 3b-2: Parallel partition-local `AbiPlan` + `LocalAbiScreener` over immutable `table`.
-    let run_abi_flat = opts.is_optimized()
-        && opts.flat_abi
-        && opts.applies(OptimizerPass::Sroa)
-        && !crate::link::is_chunked(opts, table)
-        && !crate::lower::js::PassGroup::AbiFlat.is_disabled();
+    let run_abi_flat = passes.flat_abi() && !crate::link::is_chunked(opts, table);
     let part_abis: Vec<AbiPlan> = if run_abi_flat && !part_pre_abi.is_empty() {
         let base_abi_excluded = collect_base_abi_excluded(
             &part_pre_abi,
@@ -1128,7 +1125,7 @@ fn run_thin_lto_misses(
     let soa_plan = if run_whole_program_b1
         && plan.may_run_soa
         && eff_heap.heap.native_vec_enabled
-        && !crate::lower::js::PassGroup::SoaVec.is_disabled()
+        && passes.soa_vec()
     {
         let planned = crate::profile::time("thin_lto.b1_soa_plan", || {
             crate::plan::soa_vec::plan_with_pod_flat(
@@ -1359,7 +1356,8 @@ fn run_whole_program_post_o_refresh(
         eff_heap.refresh_from_funcs(table, &all_refs, &repr.bodies, plan, opts);
     });
 
-    if !opts.applies(OptimizerPass::AstDce) {
+    let passes = PassConfig::from_opts(opts);
+    if !passes.o_group() {
         return 0;
     }
 
@@ -1390,7 +1388,7 @@ fn run_whole_program_post_o_refresh(
     let mut witnesses_failed = 0u32;
     if !post_pruned_drops.is_empty() {
         stats.dce_items.extend(post_pruned_drops);
-        if OPass::Dce.enabled() {
+        if passes.ssa_dce() {
             let pruned = crate::profile::time("thin_lto.b1_post_prune_invoke", || {
                 crate::opt::prune_invoke::run_checked(table, &mut all_funcs, live, &opts.roots)
             });
@@ -1472,7 +1470,7 @@ fn run_whole_program_fat_region(
                 )
             });
             if !fmt_touched.is_empty() {
-                if opts.applies(OptimizerPass::AstDce) && OPass::Dce.enabled() {
+                if PassConfig::from_opts(opts).ssa_dce() {
                     let mut excluded = PreAbiFuncMap::new();
                     for name in repr.bodies.keys() {
                         if let Some(entry) = all_funcs.remove(name) {
@@ -1508,7 +1506,7 @@ fn run_whole_program_fat_region(
         opts,
     };
     let (fat_region, fat_str_opt) = crate::profile::time("thin_lto.b1_install_fat_region", || {
-        crate::link::lane::fat_region::install_fat_region_and_bodies_no_undo(
+        crate::link::compile::fat_region::install_fat_region_and_bodies_no_undo(
             &mut fat_env,
             &mut all_funcs,
             &mut repr.bodies,
@@ -2402,10 +2400,10 @@ fn run_one_partition_phase_o(
         crate::opt::type_id_fold::fold_const_type_id_branches(table, &part_scope, &mut part_funcs);
     }
 
-    let run_ast_dce = env.opts.applies(OptimizerPass::AstDce);
-    let run_inline = run_ast_dce && OPass::Inline.enabled();
-    let run_devirt = run_ast_dce && OPass::Devirt.enabled();
-    let run_dce = run_ast_dce && OPass::Dce.enabled();
+    let passes = PassConfig::from_opts(env.opts);
+    let run_inline = passes.inline();
+    let run_devirt = passes.devirt();
+    let run_dce = passes.ssa_dce();
 
     // 2. Partition-local no-op drop-glue pruning under active `native_string` / `native_vec` /
     //    `typed_heap` flags (depends strictly on `part_funcs` and `env.heap`).
@@ -4444,7 +4442,7 @@ mod tests {
             &leaf_bytes,
         ]);
         let warm_opts = release_fast_opts(Some(cache_dir.clone()));
-        let warm_run = crate::link::lane::run(&dcx, &mut warm_table, &warm_reach, &warm_opts);
+        let warm_run = crate::link::compile::run(&dcx, &mut warm_table, &warm_reach, &warm_opts);
         assert_eq!(dcx.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         for sym in ["math_add$h2", "util_bump$h3", "leaf_bump$h5"] {
@@ -4469,7 +4467,7 @@ mod tests {
             &other_bytes,
             &leaf_bytes,
         ]);
-        let edit_run = crate::link::lane::run(&dcx2, &mut edit_table, &edit_reach, &warm_opts);
+        let edit_run = crate::link::compile::run(&dcx2, &mut edit_table, &edit_reach, &warm_opts);
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(edit_run.witnesses_failed(), 0);
         assert!(
@@ -5462,7 +5460,7 @@ mod tests {
         // Verify via `lane::run` that warm build hits BOTH `repr/` and `parts/` caches with ZERO decoding.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&repr_bytes, &other_v1]);
-        let warm_run = crate::link::lane::run(
+        let warm_run = crate::link::compile::run(
             &dcx_warm,
             &mut warm_table,
             &warm_reach,
@@ -5485,7 +5483,7 @@ mod tests {
         fs::write(&other_o, &other_v2).expect("write other v2");
         let dcx_v2 = Sink::new();
         let (mut v2_table, v2_reach) = read_items_table(&[&repr_bytes, &other_v2]);
-        let v2_run = crate::link::lane::run(
+        let v2_run = crate::link::compile::run(
             &dcx_v2,
             &mut v2_table,
             &v2_reach,
@@ -5810,7 +5808,7 @@ mod tests {
 
         let dcx_cold = Sink::new();
         let (mut cold_table, reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(
@@ -5820,7 +5818,7 @@ mod tests {
 
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert!(!warm_run.fat_str());
         assert!(
@@ -6816,7 +6814,7 @@ mod tests {
         // 1. Cold build.
         let dcx_cold = Sink::new();
         let (mut cold_table, cold_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(cold_run.added_items());
@@ -6880,7 +6878,7 @@ mod tests {
         // 2. 100%-warm cache hit build: zero decoding, bit-identical JS, `$r1`/`$se`/`$n1` restored.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         assert!(warm_run.added_items());
@@ -6916,7 +6914,7 @@ mod tests {
         let (mut partial_table, partial_reach) =
             read_items_table(&[&crate_a_bytes, &crate_b_v2_bytes]);
         let partial_run =
-            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+            crate::link::compile::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
         assert_eq!(dcx_partial.errors(), 0);
         assert_eq!(partial_run.witnesses_failed(), 0);
         assert!(
@@ -7210,7 +7208,7 @@ mod tests {
         //    `$ht_h*`/`$hc_h*` binding, deduplicated to ONE table item, plus `unique_lut` for p1.
         let dcx_cold = Sink::new();
         let (mut cold_table, cold_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(cold_run.added_items());
@@ -7240,7 +7238,7 @@ mod tests {
         // 2. 100%-warm cache hit build: zero decoding and all hoisted constants restored cleanly.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         assert!(warm_run.added_items());
@@ -7266,7 +7264,7 @@ mod tests {
         let dcx_partial = Sink::new();
         let (mut partial_table, partial_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
         let partial_run =
-            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+            crate::link::compile::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
         assert_eq!(dcx_partial.errors(), 0);
         assert_eq!(partial_run.witnesses_failed(), 0);
         assert!(
@@ -7288,7 +7286,7 @@ mod tests {
         let opts_cold_v2 = release_fast_opts(Some(cold_v2_cache));
         let dcx_cold_v2 = Sink::new();
         let (mut cold_v2_table, cold_v2_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
-        let cold_v2_run = crate::link::lane::run(
+        let cold_v2_run = crate::link::compile::run(
             &dcx_cold_v2,
             &mut cold_v2_table,
             &cold_v2_reach,

@@ -469,7 +469,7 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
         };
         rewriter.visit_stmt_mut(&mut item.decl);
         if rewriter.changed {
-            item.refs = super::super::lane::refs_of(&item.decl, item_name);
+            item.refs = super::super::compile::refs_of(&item.decl, item_name);
         }
     });
 }

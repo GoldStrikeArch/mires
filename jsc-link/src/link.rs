@@ -45,8 +45,8 @@ mod emit;
 mod facades;
 // `pub(crate)`: the native-type planner (`plan/native_types.rs`) fills the sidecar's
 // `ReprBlock`, which is defined beside the sidecar it is rendered into.
+pub(crate) mod compile;
 mod hoist_consts;
-pub(crate) mod lane;
 pub(crate) mod partition;
 /// The initialization order of module level bindings, and the two-step form of a cycle of statics.
 mod statics;
@@ -835,7 +835,7 @@ struct LoweredProgram<'a> {
     test_main: Option<&'a str>,
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
 }
 
 /// One step in the finalized main-unit print order, avoiding self-referential borrows against
@@ -856,7 +856,7 @@ struct FinalizedProgram<'a> {
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     dedup: crate::link_dedup::DedupSummary,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
     layout: Vec<FinalizedStep>,
     stubs: Vec<LinkItem>,
 }
@@ -1027,7 +1027,7 @@ impl<'a> DedupedTable<'a> {
 impl<'a> DecodedProgram<'a> {
     fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
         materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let lane_run = lane::run_with_cgu(
+        let lane_run = compile::run_with_cgu(
             dcx,
             &mut self.table,
             &self.reachable,
@@ -1198,7 +1198,7 @@ impl<'a> LoweredProgram<'a> {
             &mut BTreeMap<JsName, LinkItem>,
             &mut Vec<JsName>,
             &Opts,
-            &lane::LaneRun,
+            &compile::LaneRun,
         ) -> Vec<(JsName, JsName)>,
     ) -> bool {
         let moved = install(
@@ -1215,10 +1215,10 @@ impl<'a> LoweredProgram<'a> {
 
     fn install_facades(&mut self, dcx: &Sink) -> bool {
         let fat_str = self.lane_run.fat_str();
-        let mode = crate::lower::StrWireRepr::from_fat(fat_str).host_mode();
+        let mode = crate::lower::StrWireRepr::from_fat(fat_str);
         let bstr_prefix = match mode {
-            crate::lower::bstr::StrHostMode::Bytes => "$bstr$",
-            crate::lower::bstr::StrHostMode::FatSlice => "$fstr$",
+            crate::lower::StrWireRepr::Bytes => "$bstr$",
+            crate::lower::StrWireRepr::FatSlice => "$fstr$",
         };
 
         // Pre-scan `reachable` once so programs without eligible exported JIR functions or
@@ -1351,8 +1351,7 @@ impl<'a> LoweredProgram<'a> {
         if dedup.references_changed() {
             dedup.retain_reachable(&self.reachable);
         }
-        if self.config.opts.optimization_report.is_some() || self.config.opts.needs_lane_telemetry()
-        {
+        if self.config.opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
         }
         // When a large fraction of `table` is reachable (typical on whole-program builds), scan
@@ -1577,7 +1576,7 @@ fn strip_item_jir_bodies(item: &mut LinkItem) {
 
 fn parallel_drop_cleanup(
     table: BTreeMap<JsName, LinkItem>,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
     reachable: Vec<JsName>,
     layout: Vec<FinalizedStep>,
 ) {
@@ -1896,11 +1895,6 @@ fn write_reports_and_sidecars(
         }
     }
 
-    if opts.needs_lane_telemetry() {
-        if let Some(sidecar) = program_state.config.output() {
-            lane::write_sidecar(dcx, sidecar, &program_state.lane_run);
-        }
-    }
     if let (Some(dump_path), Some(conflicts)) = (&opts.jir_dump_conflicts, &program_state.conflicts)
     {
         if let Err(err) = crate::jir::conflict::write(Path::new(dump_path), conflicts) {
@@ -3387,7 +3381,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::bstr::StrHostMode::Bytes,
+            crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
@@ -3632,7 +3626,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::bstr::StrHostMode::Bytes,
+            crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);

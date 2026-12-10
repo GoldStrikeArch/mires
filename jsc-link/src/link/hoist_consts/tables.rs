@@ -1850,7 +1850,7 @@ pub(super) fn upgrade_readonly_static_int_arrays(
             other => other,
         };
         item.decl = upgraded;
-        item.refs = super::super::lane::refs_of(&item.decl, item_name);
+        item.refs = super::super::compile::refs_of(&item.decl, item_name);
     }
 }
 
@@ -2560,7 +2560,7 @@ pub(super) fn compact_const_tables(
         if let Some(bytes) = slice_u8_cands.remove(name.as_str()) {
             let init = CompactTablePlan::HexU8(bytes).into_expr();
             item.decl = Stmt::Const(name.as_str().to_owned(), init);
-            item.refs = super::super::lane::refs_of(&item.decl, name);
+            item.refs = super::super::compile::refs_of(&item.decl, name);
             used_rt = true;
             continue;
         }
@@ -2585,7 +2585,7 @@ pub(super) fn compact_const_tables(
             continue;
         }
         if compact_const_stmt(&mut item.decl, ecma_target, !uint8_shadowed) {
-            item.refs = super::super::lane::refs_of(&item.decl, name);
+            item.refs = super::super::compile::refs_of(&item.decl, name);
             used_rt = true;
         }
     }
@@ -2691,7 +2691,7 @@ fn rewrite_pooled_slice_refs(
         };
         rw.visit_stmt_mut(&mut lowered_item.decl);
         if rw.changed {
-            lowered_item.refs = super::super::lane::refs_of(&lowered_item.decl, item_name);
+            lowered_item.refs = super::super::compile::refs_of(&lowered_item.decl, item_name);
         }
     });
 }

@@ -78,6 +78,6 @@ The tool checks object headers, groups items across objects by JS name, and clas
 
 ## Linker integration
 
-- `jsc-link/src/link.rs` validates headers once per object in `Read::extend`, resolves duplicate items via `merge_duplicates` in `dedup` (preserving entry-point linkage when adopting a body from an rlib), writes per-item telemetry to `<out>.lane.json` under `-Cllvm-args=js-lane-sidecar=on`, and optionally dumps conflict records via `-Cllvm-args=js-jir-dump-conflicts=<path>`.
-- `jsc-link/src/link_dedup.rs` calls `decide_alias_body` (`merge_aliases` plus conflict recording) when merging identical printed items. Source maps still disable `link_dedup` because map offsets refer to the original item text before reference rewriting.
+- `jsc-link/src/link.rs` validates headers once per object in `Read::extend`, resolves duplicate items via `merge_duplicates` in `dedup` (preserving entry-point linkage when adopting a body from an rlib), embeds per-item compile telemetry in `js-opt-report=<path>`, and optionally dumps conflict records via `-Cllvm-args=js-jir-dump-conflicts=<path>`.
+- `jsc-link/src/link_dedup.rs` merges identical printed items and updates references. Source maps still disable `link_dedup` because map offsets refer to the original item text before reference rewriting.
 - `rcgjs-object/src/item.rs` keeps the winning body's positional `OriginTable` and unions non-positional diagnostic metadata around it.

@@ -1,17 +1,15 @@
-//! Sidecar accounting and JSON serialization for one lane run (`<out>.lane.json`).
+//! Compile-pipeline telemetry accounting and JSON serialization embedded in `js-opt-report`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
 
-use crate::diag::Sink;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::summary::ItemClass;
 use rcgjs_object::ident::push_json_string as push_string;
 
-/// The schema of `<out>.lane.json`. Bumped when a key changes meaning.
-const LANE_SIDECAR_SCHEMA: u32 = 18;
+/// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.
+const LANE_TELEMETRY_SCHEMA: u32 = 18;
 
 /// Whether the JIR lowering succeeded or was declined.
 #[derive(Clone, Debug)]
@@ -475,7 +473,7 @@ impl LaneRun {
             .values()
             .map(|outcome| u64::from(outcome.slice_iterator_final_emitted))
             .sum();
-        let _ = write!(out, "{{\"schema\":{LANE_SIDECAR_SCHEMA},\"lane\":\"jir\"");
+        let _ = write!(out, "{{\"schema\":{LANE_TELEMETRY_SCHEMA},\"lane\":\"jir\"");
         let _ = write!(
             out,
             ",\"declined_count\":{},\"passes\":{{\
@@ -552,29 +550,11 @@ impl LaneRun {
                 outcome.js_alloc_json.as_deref().unwrap_or("null"),
             );
         }
-        out.push_str("]}\n");
+        out.push(']');
+        if crate::profile::enabled() {
+            let _ = write!(out, ",\"cost_profile\":{}", crate::profile::json());
+        }
+        out.push_str("}\n");
         out
     }
-}
-
-/// Writes the sidecar beside the program.
-pub(crate) fn write_sidecar(dcx: &Sink, path: &Path, run: &LaneRun) {
-    let path = sidecar_path(path);
-    let mut text = run.render();
-    // `RCGJS_COST_PROFILE=1` only: the compile-cost figures so far, as the object's last member.
-    if crate::profile::enabled() {
-        if let Some(body) = text.strip_suffix("}\n") {
-            text = format!("{body},\"cost_profile\":{}}}\n", crate::profile::json());
-        }
-    }
-    if let Err(err) = std::fs::write(&path, text) {
-        dcx.err(format!("error writing `{}`: {err}", path.display()));
-    }
-}
-
-/// `<out>.lane.json` for an output path.
-pub(crate) fn sidecar_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".lane.json");
-    path.with_file_name(name)
 }

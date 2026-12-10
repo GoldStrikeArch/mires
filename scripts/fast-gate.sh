@@ -218,7 +218,7 @@ for f in ${changed_files[@]+"${changed_files[@]}"}; do
 		touch_cli=1
 		add_crate "${f%%/*}"
 		;;
-	mires-marker-abi/* | mires-js/* | mires/* | js-extern-macro/* | js-macro/*)
+	mires-marker-abi/* | mires/* | mires-macro/*)
 		touch_cli=1
 		touch_ecosystem=1
 		add_crate "${f%%/*}"

@@ -6,7 +6,7 @@
 //! them, so the block below is prose rather than a test.
 //!
 //! ```text
-//! use mires_js::collections::HashMap;
+//! use mires::collections::HashMap;
 //!
 //! let mut counts: HashMap<&str, u32> = HashMap::new();
 //! counts.insert("apples", 3);

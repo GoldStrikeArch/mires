@@ -279,8 +279,8 @@ fn normalize_chunk_specifier(chunk_name: &str, ext: &str) -> String {
 /// Converts a dynamic Rust `&str` argument into a host UTF-16 JavaScript string across `utf16`,
 /// `bytes`, and selective fat-slice `&str` modes.
 fn host_str_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    let mode = cx.str_host_mode();
-    if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
+    let mode = cx.str_repr;
+    if mode.is_bytes() && cx.is_known_ascii(arg) {
         return Ok(value);
     }
     let carrier = cx

@@ -693,7 +693,7 @@ pub(super) fn build_synthesized_link_item_for(
     debug_path: &str,
     opts: &Opts,
 ) -> LinkItem {
-    let refs = super::lane::refs_of(&decl, &name);
+    let refs = super::compile::refs_of(&decl, &name);
     let mut names = Vec::new();
     crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
     let (js, mappings) =
@@ -1251,7 +1251,7 @@ fn deduplicate_const_items(
                 return;
             }
             if rename_const_refs_in_decl(&mut lowered_item.decl, &redirects) {
-                lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
+                lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
             }
         });
         for dup in redirects.keys() {
@@ -1581,7 +1581,7 @@ fn apply_local_table_rewrites(
         };
         strip_hoisted_table_stmts(body, &rewrite.hoisted_set, LOCAL_TABLE_MIN_LEN, &const_env);
         rename_hoisted_locals(body, &rewrite.replacements);
-        lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
+        lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
     });
 }
 
@@ -1867,7 +1867,7 @@ fn rewrite_pass2_items(
             };
             rewriter.rewrite_stmt(&mut lowered_item.decl);
             if rewriter.changed {
-                lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
+                lowered_item.refs = super::compile::refs_of(&lowered_item.decl, item_name);
             }
         },
     );
@@ -2616,7 +2616,7 @@ mod par_tests {
 
     fn mk_lowered(name: &str, decl: Stmt) -> LoweredRow {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         (
             js_name,
             Ok(LoweredItem {

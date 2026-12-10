@@ -23,8 +23,9 @@ use crate::sourcemap::item_map;
 use super::super::js::value;
 use super::{
     host_in_for, host_out_for, is_str_pointer, rt_call, rt_member_expr, ByteStrExpr,
-    FatStrSliceExpr, HostStrExpr, StrHostMode,
+    FatStrSliceExpr, HostStrExpr,
 };
+use crate::lower::StrWireRepr;
 
 const MAX_DEPTH: usize = 64;
 
@@ -1007,19 +1008,19 @@ fn is_ref_target(table: &TypeTable, interns: &Interns, target: ConvTarget) -> bo
     }
 }
 
-fn convert_leaf_str(value: Expr, dir: Crossing, mode: StrHostMode) -> Expr {
+fn convert_leaf_str(value: Expr, dir: Crossing, mode: StrWireRepr) -> Expr {
     match (dir, mode) {
         (Crossing::In, mode) => HostStrExpr::from_host(value).encode_for(mode),
-        (Crossing::Out, StrHostMode::Bytes) => {
+        (Crossing::Out, StrWireRepr::Bytes) => {
             ByteStrExpr::from_bytes(value).decode_to_host().into_expr()
         }
-        (Crossing::Out, StrHostMode::FatSlice) => FatStrSliceExpr::from_slice(value)
+        (Crossing::Out, StrWireRepr::FatSlice) => FatStrSliceExpr::from_slice(value)
             .decode_to_host()
             .into_expr(),
     }
 }
 
-fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing, mode: StrHostMode) -> Expr {
+fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing, mode: StrWireRepr) -> Expr {
     let conv = convert_leaf_str(value.clone(), dir, mode);
     match leaf {
         LeafKind::Str => conv,
@@ -1064,7 +1065,7 @@ pub(super) struct ConvCx<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     native_vec: bool,
-    mode: StrHostMode,
+    mode: StrWireRepr,
     cache: BTreeMap<(ConvTarget, Crossing), Result<Option<JsName>, ConvError>>,
     pending: Vec<(ConvTarget, Crossing)>,
 }
@@ -1074,7 +1075,7 @@ impl<'a> ConvCx<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         native_vec: bool,
-        mode: StrHostMode,
+        mode: StrWireRepr,
     ) -> Self {
         Self {
             table,
@@ -1088,11 +1089,11 @@ impl<'a> ConvCx<'a> {
 
     fn leaf_spec_expr(&self, leaf: LeafKind) -> Expr {
         match self.mode {
-            StrHostMode::Bytes => jsast::string(match leaf {
+            StrWireRepr::Bytes => jsast::string(match leaf {
                 LeafKind::Str => "s",
                 LeafKind::MaybeUninitStr => "u",
             }),
-            StrHostMode::FatSlice => jsast::array(vec![
+            StrWireRepr::FatSlice => jsast::array(vec![
                 rt_member_expr(ShimHelper::FstrOut),
                 rt_member_expr(ShimHelper::FstrStrIn),
             ]),
@@ -1126,14 +1127,14 @@ impl<'a> ConvCx<'a> {
                 dir,
                 is_ref_target(self.table, self.interns, target),
             ) {
-                (StrHostMode::Bytes, Crossing::Out, false) => "$bstr$out$",
-                (StrHostMode::Bytes, Crossing::In, false) => "$bstr$in$",
-                (StrHostMode::Bytes, Crossing::Out, true) => "$bstr$out$r$",
-                (StrHostMode::Bytes, Crossing::In, true) => "$bstr$in$r$",
-                (StrHostMode::FatSlice, Crossing::Out, false) => "$fstr$out$",
-                (StrHostMode::FatSlice, Crossing::In, false) => "$fstr$in$",
-                (StrHostMode::FatSlice, Crossing::Out, true) => "$fstr$out$r$",
-                (StrHostMode::FatSlice, Crossing::In, true) => "$fstr$in$r$",
+                (StrWireRepr::Bytes, Crossing::Out, false) => "$bstr$out$",
+                (StrWireRepr::Bytes, Crossing::In, false) => "$bstr$in$",
+                (StrWireRepr::Bytes, Crossing::Out, true) => "$bstr$out$r$",
+                (StrWireRepr::Bytes, Crossing::In, true) => "$bstr$in$r$",
+                (StrWireRepr::FatSlice, Crossing::Out, false) => "$fstr$out$",
+                (StrWireRepr::FatSlice, Crossing::In, false) => "$fstr$in$",
+                (StrWireRepr::FatSlice, Crossing::Out, true) => "$fstr$out$r$",
+                (StrWireRepr::FatSlice, Crossing::In, true) => "$fstr$in$r$",
             };
             Ok(Some(JsName::new(format!(
                 "{prefix}{:016x}",
@@ -1582,17 +1583,17 @@ pub fn host_convert(
     value: Expr,
     direction: Crossing,
 ) -> Result<Expr, String> {
-    host_convert_for(table, interns, ty, value, direction, StrHostMode::Bytes)
+    host_convert_for(table, interns, ty, value, direction, StrWireRepr::Bytes)
 }
 
-/// Like [`host_convert`], parameterized by [`StrHostMode`].
+/// Like [`host_convert`], parameterized by [`StrWireRepr`].
 pub fn host_convert_for(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     value: Expr,
     direction: Crossing,
-    mode: StrHostMode,
+    mode: StrWireRepr,
 ) -> Result<Expr, String> {
     host_convert_carrier_for(
         table,
@@ -1614,7 +1615,7 @@ pub fn host_convert_carrier_for(
     carrier: Carrier,
     value: Expr,
     direction: Crossing,
-    mode: StrHostMode,
+    mode: StrWireRepr,
 ) -> Result<Expr, String> {
     if !reaches_str(table, ty) || table.is_zst(ty) {
         return Ok(value);
@@ -1687,12 +1688,12 @@ pub fn synthesize_converters_for(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     native_vec: bool,
-    mode: StrHostMode,
+    mode: StrWireRepr,
     opts: &Opts,
 ) {
     let prefix = match mode {
-        StrHostMode::Bytes => "$bstr$",
-        StrHostMode::FatSlice => "$fstr$",
+        StrWireRepr::Bytes => "$bstr$",
+        StrWireRepr::FatSlice => "$fstr$",
     };
     let mut needed: BTreeSet<JsName> = BTreeSet::new();
     for name in reachable.iter() {

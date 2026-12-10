@@ -11,8 +11,7 @@ categories = ["web-programming", "compilers", "no-std"]
 publish = false
 
 [dependencies]
-mires-js = { path = "../mires-js" }
-js-macro = { path = "../js-macro" }
+mires-macro = { path = "../mires-macro" }
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@
 extern crate alloc;
 
 use alloc::string::String;
-use mires_js::{js_export, JsValue};
+use mires::{js_export, JsValue};
 
 #[js_export]
 pub fn rust_entry() {

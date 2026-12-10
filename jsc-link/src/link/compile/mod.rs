@@ -49,4 +49,4 @@ pub(crate) use driver::refs_of;
 #[cfg(test)]
 pub(crate) use driver::run;
 pub(crate) use driver::run_with_cgu;
-pub(crate) use report::{write_sidecar, LaneRun, ReprBlock, ReprDecision};
+pub(crate) use report::{LaneRun, ReprBlock, ReprDecision};

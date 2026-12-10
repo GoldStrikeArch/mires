@@ -8,7 +8,7 @@
 #   scripts/test.sh --require-core   # explicit (always required)
 #   scripts/test.sh 03_structs       # run one test (name, file name or path)
 #
-# A core test may also name `mires_js`, the host collections crate, which this
+# A core test may also name `mires`, the host interop & collections crate, which this
 # script builds through the backend into an rlib and offers to every one of them
 # with `--extern`. A test that does not name it links nothing.
 #
@@ -299,25 +299,25 @@ fi
 core_build_dir="$build_dir/core"
 mkdir -p "$core_build_dir"
 
-# `mires-js` is compiled by THIS backend into an rlib and offered to every core test.
+# `mires` is compiled by THIS backend into an rlib and offered to every core test.
 # A test that never names it links nothing: `--extern` only puts the crate on the search path,
 # so the budgets of the other tests do not move.
-mires_js_rlib="$core_build_dir/libmires_js.rlib"
+mires_rlib="$core_build_dir/libmires.rlib"
 proc_macro_dir="$core_build_dir/proc-macro"
 if [ -n "$core_sources" ]; then
 	echo
-	echo "==> building js-extern-macro for mires-js"
-	if (cd "$root" && cargo build -p js-extern-macro) >"$log_dir/js-extern-macro.log" 2>&1; then
+	echo "==> building mires-macro for mires"
+	if (cd "$root" && cargo build -p mires-macro) >"$log_dir/mires-macro.log" 2>&1; then
 		mkdir -p "$proc_macro_dir"
 		case "$(uname -s)" in
-		Darwin) proc_macro="$root/target/debug/libjs_extern_macro.dylib" ;;
-		*) proc_macro="$root/target/debug/libjs_extern_macro.so" ;;
+		Darwin) proc_macro="$root/target/debug/libmires_macro.dylib" ;;
+		*) proc_macro="$root/target/debug/libmires_macro.so" ;;
 		esac
 		ln -sf "$proc_macro" "$proc_macro_dir/$(basename -- "$proc_macro")"
 		echo "    ok"
 	else
-		echo "    failed, see $log_dir/js-extern-macro.log"
-		sed 's/^/    /' "$log_dir/js-extern-macro.log"
+		echo "    failed, see $log_dir/mires-macro.log"
+		sed 's/^/    /' "$log_dir/mires-macro.log"
 		if [ "$require_core" = 1 ]; then
 			echo "test.sh: the real-core suite is required" >&2
 			exit 1
@@ -328,15 +328,15 @@ if [ -n "$core_sources" ]; then
 fi
 if [ -n "$core_sources" ]; then
 	echo
-	echo "==> building mires-js through the backend"
+	echo "==> building mires through the backend"
 	if JS_EXTRA_ARGS="" "$script_dir/compile_core.sh" \
-		"$root/mires-js/src/lib.rs" "$mires_js_rlib" \
-		--crate-type rlib --crate-name mires_js \
-		--extern js_extern_macro="$proc_macro" >"$log_dir/mires-js.log" 2>&1; then
+		"$root/mires/src/lib.rs" "$mires_rlib" \
+		--crate-type rlib --crate-name mires \
+		--extern mires_macro="$proc_macro" >"$log_dir/mires.log" 2>&1; then
 		echo "    ok"
 	else
-		echo "    failed, see $log_dir/mires-js.log"
-		sed 's/^/    /' "$log_dir/mires-js.log"
+		echo "    failed, see $log_dir/mires.log"
+		sed 's/^/    /' "$log_dir/mires.log"
 		if [ "$require_core" = 1 ]; then
 			echo "test.sh: the real-core suite is required" >&2
 			exit 1
@@ -345,7 +345,7 @@ if [ -n "$core_sources" ]; then
 		core_sources=""
 	fi
 fi
-core_externs=(--extern "mires_js=$mires_js_rlib" --search "$proc_macro_dir")
+core_externs=(--extern "mires=$mires_rlib" --search "$proc_macro_dir")
 
 for src in $core_sources; do
 	name=$(basename -- "${src%.rs}")

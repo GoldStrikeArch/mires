@@ -1,6 +1,6 @@
 # Compiler Interface Contract
 
-This document specifies the **JavaScript runtime ABI, value/pointer semantics, module/chunk formats, and host FFI boundaries** across `rustc_codegen_mires`, `jsc-link`, `jsc-runtime`, `rcgjs-object`, `mires-jsast`, `runtime/shim/`, `mires-js`, and the test harnesses.
+This document specifies the **JavaScript runtime ABI, value/pointer semantics, module/chunk formats, and host FFI boundaries** across `rustc_codegen_mires`, `jsc-link`, `jsc-runtime`, `rcgjs-object`, `mires-jsast`, `runtime/shim/`, `mires`, and the test harnesses.
 
 Compiler-internal pipeline ordering, IR well-formedness, wire schemas, and helper/tag registries are enforced statically in Rust types and `compile_fail` doctests (see [Statically Enforced Contracts](#statically-enforced-contracts) below) rather than duplicated here in prose.
 
@@ -14,11 +14,11 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 | --- | --- | --- |
 | Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 37`, `JIR_SCHEMA = 33`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
-| Linker phase pipeline & proofs | `jsc-link/src/link/lane/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
+| Linker phase pipeline & proofs | `jsc-link/src/link/compile/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/bstr/mod.rs`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
 | Runtime shim registry & elision | `runtime/shim/manifest.json`, `jsc-runtime/src/{rt_helper.rs, runtime_shim.rs, runtime_emit/mod.rs}` | `ShimHelper`, `SHIM_PARTS`, `ELIDABLE_TABLES`, `TableKeepRule`, 1:1 lockstep tests against `runtime/shim/*.js` & `runtime/shim.js` |
 | Host operations & macros | `mires-jsast/src/host.rs`, `mires-marker-abi/src/{descriptor.rs, block.rs}` | `HostOperation`, `rcgjs.ext.3` & `rcgjs.js.1` shared codecs |
-| Public JS & ecosystem APIs | `mires-js/src/{promise.rs, web.rs}`, `mires-config/src/sha256.rs`, `ecosystem/` | Affine handles (`Response`, `TimerHandle`, `Root`), `SsrHtml`, `Sha256Hex`, sealed `MapKey`, `compile_fail` doctests |
+| Public JS & ecosystem APIs | `mires/src/{promise.rs, typed_array.rs}`, `mires-config/src/sha256.rs`, `ecosystem/` | Affine handles (`Response`, `TimerHandle`, `Root`), `SsrHtml`, `Sha256Hex`, sealed `MapKey`, `compile_fail` doctests |
 
 ---
 
@@ -57,8 +57,7 @@ js-opt=off|on                JIR optimizer mode (default off)
 js-thin-lto=auto|on|off      partitioned ThinLTO linking (link-only; default auto: on for release profiles)
 js-fast-dev=on|off           fast dev lowering path (link-only; default on when unoptimized)
 js-dev-modules=on|off        unbundled per-partition ESM dev output (link-only; default off)
-js-opt-report=PATH           write the v6 JSON optimization report
-js-lane-sidecar=on|off       write the per-item `<out>.lane.json` telemetry sidecar (default off)
+js-opt-report=PATH           write the v6 JSON optimization & lane telemetry report
 js-profile=NAME              dev, release, release-fast, release-speed, or release-size
 ```
 
@@ -231,7 +230,7 @@ Rust `&str` is represented as a **byte string**: a JS string whose UTF-16 code u
 - **Three hash-collection tiers:**
   1. `std::collections::{HashMap, HashSet}` (`mires-std`): pure safe-Rust open-addressing tables with SipHash-1-3 for arbitrary `Hash + Eq` keys.
   2. Upstream `hashbrown` / `indexmap`: pure Rust via split-region `(typed prefix + trailing byte metadata)` `RawTable` heap allocations and POD byte views.
-  3. Host `mires_js::collections::{HashMap, HashSet}`: `#[repr(transparent)]` directly over JS `Map` (zero handle table, GC-reclaimed). Keys are restricted to value-compared JS classes (`i8..u32`/`isize`/`usize`, `i64..u128` BigInt, `bool`, `char`, `str`/`&str`/`String`) enforced both by the sealed `MapKey` trait and post-monomorphization lowering (`rcgjs.map.{has,set,get,getmut,del,keys}`). Values are stored wrapped in Rust's `Option<V>` object so `get`/`get_mut`/`insert`/`remove` stay in safe Rust; iteration snapshots keys via `__rt.map_keys` (`{ $b, $o: 0, $l }`).
+  3. Host `mires::collections::{HashMap, HashSet}`: `#[repr(transparent)]` directly over JS `Map` (zero handle table, GC-reclaimed). Keys are restricted to value-compared JS classes (`i8..u32`/`isize`/`usize`, `i64..u128` BigInt, `bool`, `char`, `str`/`&str`/`String`) enforced both by the sealed `MapKey` trait and post-monomorphization lowering (`rcgjs.map.{has,set,get,getmut,del,keys}`). Values are stored wrapped in Rust's `Option<V>` object so `get`/`get_mut`/`insert`/`remove` stay in safe Rust; iteration snapshots keys via `__rt.map_keys` (`{ $b, $o: 0, $l }`).
 
 ---
 
@@ -276,7 +275,7 @@ Writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared
 After rustc's `StateTransform`, an `async fn` lowers as a stateful enum object (`EnumRepr::State`, numeric state index in `TAG`). Upvars are keyed by numeric index (`0`, `1`, ...); per-state saved locals are keyed `$s<n>` by `CoroutineSavedLocal` (never per-state field index, preventing cross-state aliasing on resume).
 
 - `mires::spawn_local` and `mires::future_to_promise` lower unconditionally to `__rt.host_spawn` and `__rt.host_future_promise`, polling synchronously on start and coalescing wakes onto `queueMicrotask`.
-- Promise bridge: `__rt.settled(v, f)` reads `v.then` once, invokes with `v` as receiver, delivers `f(x, true)` / `f(e, false)`, and queues non-thenables on `queueMicrotask`. `mires_js::await_promise` catches subscription throws into `Poll::Ready(Err(e))`.
+- Promise bridge: `__rt.settled(v, f)` reads `v.then` once, invokes with `v` as receiver, delivers `f(x, true)` / `f(e, false)`, and queues non-thenables on `queueMicrotask`. `mires::await_promise` catches subscription throws into `Poll::Ready(Err(e))`.
 - Active-poll cleanup marks terminal state and removes the future from its slot before dropping so throwing polls or drops never leave a frame reachable (`scripts/cleanup-smoke.sh`, `scripts/cleanup-transport-test.py`).
 
 ### Host Callbacks
@@ -295,18 +294,18 @@ Outside a cycle, the arrow is emitted directly.
 
 ### Declared JavaScript Interfaces (`js_bindings!`)
 
-`js_extern_macro::js_bindings` expands each declared JS binding to an unreachable marker `fn` carrying a length-delimited descriptor in `link_section`:
+`mires_macro::js_bindings` expands each declared JS binding to an unreachable marker `fn` carrying a length-delimited descriptor in `link_section`:
 
 ```text
 rcgjs.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
 ```
 
-Shared by `mires-marker-abi/src/descriptor.rs`, `js-extern-macro`, and the compiler. Calls are intercepted ahead of `is_foreign_item` so marker bodies are dead-code eliminated.
+Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler. Calls are intercepted ahead of `is_foreign_item` so marker bodies are dead-code eliminated.
 
 - **Shapes & roots:** `call`/`new` default to the global scope unless `module = "..."` is set; `method`/`get`/`set`/`index`/`index_set` root at argument 0 unless `module` or `#[js(global)]` overrides. Dotted paths import only the first segment and walk step by step.
 - **Pass-through arguments:** Numbers, `&str`, `#[repr(C)]` structs, and `#[repr(transparent)]` one-word host handles cross without padding, preserving `arguments.length`.
 - **`#[js(nullable)]`:** Evaluates the call once into a temporary and tests `$t == null` (treating both `null` and `undefined` as `None`) via `value::enum_value`.
-- **Byte buffers cross by copy (`mires_js::JsUint8Array`):**
+- **Byte buffers cross by copy (`mires::JsUint8Array`):**
   - `from_slice` (`rcgjs.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing.
   - Lengths are read through captured `%TypedArray%.prototype` internal-slot getters (immune to shadowed own `length` properties); detached views report length `0`.
   - `u8array_from_bytes` raises only registered compiler aborts (`HostOperation::may_throw == false`); mistyped `JsUint8Array` views in `len`/`into_bytes` throw `TypeError` (running destructors), and mismatched slice lengths panic/abort fail-closed.
@@ -314,9 +313,9 @@ Shared by `mires-marker-abi/src/descriptor.rs`, `js-extern-macro`, and the compi
 
 ### Written JavaScript Expressions (`js!{}`)
 
-`js_macro::js` accepts a single JS expression (rejecting top-level `;`, statement keywords, unbalanced delimiters, and capture-slot collisions at compile time) without embedding a full JS parser.
+`mires::js!` (backed by `mires-macro`) accepts a single JS expression (rejecting top-level `;`, statement keywords, unbalanced delimiters, and capture-slot collisions at compile time) without embedding a full JS parser.
 
-- **Capture analysis (`js-macro/src/lexer.rs`):** Lexes strings, nested template literals, comments, regex vs. division, and lexical bindings (`let`/`const`/`var`, params, `catch`, `for`). Free identifiers (excluding reserved words, `globalThis`/`undefined`/`NaN`/`Infinity`, member properties, and object keys) become Rust captures; `{ x }` shorthand rewrites to `{ x: _$jsN }`. Raw string literals (`js! { r#"..."# }`) support backticks and JS comments.
+- **Capture analysis (`mires-macro/src/js_block/lexer.rs`):** Lexes strings, nested template literals, comments, regex vs. division, and lexical bindings (`let`/`const`/`var`, params, `catch`, `for`). Free identifiers (excluding reserved words, `globalThis`/`undefined`/`NaN`/`Infinity`, member properties, and object keys) become Rust captures; `{ x }` shorthand rewrites to `{ x: _$jsN }`. Raw string literals (`js! { r#"..."# }`) support backticks and JS comments.
 - **Descriptor & emission (`mires-marker-abi/src/block.rs`):** Encodes `rcgjs.js.<version>.<slots>.<text>` in `link_section`, intercepted and emitted as `((_$js0, ...) => <expr>)(cap0, ...)` (or bare `<expr>` when zero captures) inside `jsast::Expr::Raw`. Local minification skips functions containing `Expr::Raw`; whole-program item renaming still runs against the item table.
 
 ---

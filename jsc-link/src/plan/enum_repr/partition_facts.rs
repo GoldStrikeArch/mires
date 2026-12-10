@@ -34,8 +34,8 @@ use crate::analysis::type_escape::{
     InternsKey, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
-use crate::lower::js::PassGroup;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::Opts;
 use crate::plan::names::find_suffixed;
 use crate::plan::pod_flat::{
     check_local_universe_completeness, descriptors_structurally_agree, is_raw_alloc_symbol,
@@ -1279,7 +1279,7 @@ where
 
         let reachable_blocks = reachable_mir_blocks(
             body,
-            item_is_offered && self.opts.applies(OptimizerPass::AstDce),
+            item_is_offered && PassConfig::from_opts(self.opts).fold_runtime_checks(),
         );
         if let Some(fn_body) = body.as_fn() {
             let locals = &fn_body.locals;
@@ -4669,7 +4669,7 @@ pub fn solve_repr_plans_from_partition_facts(
     }
 
     let skip_pod_flat = !POD_FLAT_LOWERING_READY
-        || PassGroup::PodFlat.is_disabled()
+        || !PassConfig::from_opts(opts).pod_flat()
         || facts.iter().any(|p| p.conservative_pod_flat);
 
     let (

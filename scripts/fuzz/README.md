@@ -7,7 +7,7 @@ This fuzzer generates defined-behavior Rust programs per seed, compiles them wit
 scripts/fuzz/run.sh 200                                                # seeds 0..199, all 10 families
 scripts/fuzz/run.sh 30 --all-profiles -j 4                             # 3 seeds/family vs dev, release-size, release-speed
 scripts/fuzz/run.sh --ci-smoke -j 4                                    # 30 seeds (3/family) across dev, release-size, release-speed
-scripts/fuzz/run.sh 10 --family j --all-profiles --verify-passes -j 4  # pass-trigger stress + .lane.json verification
+scripts/fuzz/run.sh 10 --family j --all-profiles --verify-passes -j 4  # pass-trigger stress + js-opt-report verification
 scripts/fuzz/run.sh 20 --seed 1000 --family d -j 4                     # heap/collections + non-escaping SoaRecord
 
 # Grammar/type-directed random Rust AST & CFG fuzzer
@@ -26,7 +26,7 @@ scripts/fuzz/run.sh 15 --ast --flag-matrix --all-profiles -j 4         # orthogo
 
 ## Pass-trigger verification (`--verify-passes`)
 
-Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-lane-sidecar=on` (which emits `<out>.js.lane.json`), `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
+Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-opt-report=<out>/prog.report.json`, `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
 
 - Core required passes (`--ast` and `--family j`): `soa_vec`, `enum_repr`, `abi_flat`, `loop_opt`, `post_opt` (plus zero optimizer witness failures).
 - Family `j` additionally asserts `fat_str`, `abi_registers` (`$rN` spill registers), `copyWithin`, `indexOf` (`memchr`), `ascii_lut`, `switch_stmt`, and `math_minmax`.

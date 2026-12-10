@@ -2205,7 +2205,7 @@ fn finish_clone_helper_item(
     body: Vec<jsast::Stmt>,
 ) -> crate::lower::LoweredItem {
     let decl = jsast::function(name.as_str(), vec![param.to_owned()], body);
-    let refs = crate::link::lane::refs_of(&decl, name);
+    let refs = crate::link::compile::refs_of(&decl, name);
     crate::lower::LoweredItem {
         decl,
         refs,

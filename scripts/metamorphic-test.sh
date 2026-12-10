@@ -333,8 +333,8 @@ llvm_wasm32_skip_reason() {
 		printf 'mires-runtime-guard'
 		return 1
 	fi
-	if grep -q 'mires_js' "$src"; then
-		printf 'uses-mires-js'
+	if grep -qE '\bmires::|\buse mires\b' "$src"; then
+		printf 'uses-mires'
 		return 1
 	fi
 	if grep -q 'host_throw' "$src"; then
@@ -380,9 +380,9 @@ run_fixture_worker() {
 		[ -n "$p" ] && profiles+=("$p")
 	done
 
-	local uses_mires_js=0
-	if grep -q 'mires_js' "$src"; then
-		uses_mires_js=1
+	local uses_mires=0
+	if grep -qE '\bmires::|\buse mires\b' "$src"; then
+		uses_mires=1
 	fi
 
 	local expected_class=ok
@@ -482,10 +482,10 @@ run_fixture_worker() {
 		mir_inline=$(profile_mir_inline "$prof")
 
 		local extern_args=()
-		if [ "$uses_mires_js" -eq 1 ]; then
-			local mires_js_rlib=""
-			IFS= read -r mires_js_rlib <"$work_dir/meta/mires_js.$prof"
-			extern_args=(--extern "mires_js=$mires_js_rlib" --search "$proc_macro_dir")
+		if [ "$uses_mires" -eq 1 ]; then
+			local mires_rlib=""
+			IFS= read -r mires_rlib <"$work_dir/meta/mires.$prof"
+			extern_args=(--extern "mires=$mires_rlib" --search "$proc_macro_dir")
 		fi
 
 		if [ -f "$expect_fail" ]; then
@@ -867,8 +867,8 @@ channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p
 	"$root/rust-toolchain.toml" | head -n 1)
 : "${channel:=nightly}"
 
-# Check whether any selected fixture needs mires_js or llvm-wasm32.
-need_mires_js=0
+# Check whether any selected fixture needs mires or llvm-wasm32.
+need_mires=0
 need_llvm=0
 for p in "${selected_profiles[@]}"; do
 	if [ "$p" = "llvm-wasm32" ]; then
@@ -877,8 +877,8 @@ for p in "${selected_profiles[@]}"; do
 done
 
 for name in "${fixtures[@]}"; do
-	if grep -q 'mires_js' "$core_dir/$name.rs"; then
-		need_mires_js=1
+	if grep -qE '\bmires::|\buse mires\b' "$core_dir/$name.rs"; then
+		need_mires=1
 		break
 	fi
 done
@@ -895,7 +895,7 @@ if [ "$need_llvm" -eq 1 ]; then
 	cp "$core_dir/prelude.rs" "$work_dir/llvm-src/examples/core-tests/prelude.rs"
 fi
 
-# Pre-build js-extern-macro once if any selected fixture imports mires_js.
+# Pre-build mires-macro once if any selected fixture imports mires.
 proc_macro=""
 proc_macro_dir="$work_dir/proc-macro"
 has_mires_profile=0
@@ -906,22 +906,22 @@ for p in "${selected_profiles[@]}"; do
 	fi
 done
 
-if [ "$need_mires_js" -eq 1 ] && [ "$has_mires_profile" -eq 1 ]; then
-	echo "==> building js-extern-macro for mires-js"
-	if ! (cd -- "$root" && cargo build -p js-extern-macro) >"$work_dir/js-extern-macro.log" 2>&1; then
-		echo "metamorphic-test.sh: failed to build js-extern-macro (see $work_dir/js-extern-macro.log)" >&2
-		cat "$work_dir/js-extern-macro.log" >&2
+if [ "$need_mires" -eq 1 ] && [ "$has_mires_profile" -eq 1 ]; then
+	echo "==> building mires-macro for mires"
+	if ! (cd -- "$root" && cargo build -p mires-macro) >"$work_dir/mires-macro.log" 2>&1; then
+		echo "metamorphic-test.sh: failed to build mires-macro (see $work_dir/mires-macro.log)" >&2
+		cat "$work_dir/mires-macro.log" >&2
 		exit 1
 	fi
 	mkdir -p "$proc_macro_dir"
 	case "$(uname -s)" in
-	Darwin) proc_macro="$root/target/debug/libjs_extern_macro.dylib" ;;
-	*) proc_macro="$root/target/debug/libjs_extern_macro.so" ;;
+	Darwin) proc_macro="$root/target/debug/libmires_macro.dylib" ;;
+	*) proc_macro="$root/target/debug/libmires_macro.so" ;;
 	esac
 	ln -sf "$proc_macro" "$proc_macro_dir/$(basename -- "$proc_macro")"
 fi
 
-# Pre-build the shared ESM runtime shim, keyed sysroot, and mires_js rlib once
+# Pre-build the shared ESM runtime shim, keyed sysroot, and mires rlib once
 # before spawning parallel fixture workers.
 if [ "$has_mires_profile" -eq 1 ]; then
 	jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
@@ -939,23 +939,23 @@ if [ "$has_mires_profile" -eq 1 ]; then
 		exit 1
 	fi
 	sysroot_key=$(basename -- "$sysroot")
-	if [ "$need_mires_js" -eq 1 ]; then
-		mires_js_dir="$work_dir/mires-js/$sysroot_key"
-		mkdir -p "$mires_js_dir"
-		mires_js_rlib="$mires_js_dir/libmires_js.rlib"
-		echo "==> building mires-js rlib for sysroot ${sysroot_key:0:12}"
+	if [ "$need_mires" -eq 1 ]; then
+		mires_dir="$work_dir/mires/$sysroot_key"
+		mkdir -p "$mires_dir"
+		mires_rlib="$mires_dir/libmires.rlib"
+		echo "==> building mires rlib for sysroot ${sysroot_key:0:12}"
 		if ! JS_EXTRA_ARGS="" "$script_dir/compile_core.sh" \
-			"$root/mires-js/src/lib.rs" "$mires_js_rlib" \
-			--crate-type rlib --crate-name mires_js \
-			--extern "js_extern_macro=$proc_macro" \
-			>"$mires_js_dir/build.log" 2>&1; then
-			echo "metamorphic-test.sh: failed building mires-js" >&2
-			cat "$mires_js_dir/build.log" >&2
+			"$root/mires/src/lib.rs" "$mires_rlib" \
+			--crate-type rlib --crate-name mires \
+			--extern "mires_macro=$proc_macro" \
+			>"$mires_dir/build.log" 2>&1; then
+			echo "metamorphic-test.sh: failed building mires" >&2
+			cat "$mires_dir/build.log" >&2
 			exit 1
 		fi
 		for p in "${selected_profiles[@]}"; do
 			[ "$p" = "llvm-wasm32" ] && continue
-			printf '%s\n' "$mires_js_rlib" >"$work_dir/meta/mires_js.$p"
+			printf '%s\n' "$mires_rlib" >"$work_dir/meta/mires.$p"
 		done
 	fi
 fi

@@ -201,7 +201,7 @@ pub(crate) fn try_parse_crate_attr(
             kw.span(),
             format!(
                 "`crate` in `#[{attr_name}(..)]` requires a crate path, \
-                 e.g. `#[{attr_name}(crate = mires_js)]`"
+                 e.g. `#[{attr_name}(crate = my_mires)]`"
             ),
         ));
     }

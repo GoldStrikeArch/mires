@@ -30,7 +30,7 @@ use crate::analysis::str_provenance::{self, StrProvenanceMode};
 use crate::diag::Sink;
 use crate::item::{JsName, LinkItem, LinkJir, Linkage};
 use crate::lower::bigint::BigIntNames;
-use crate::lower::js::PassGroup;
+use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
 use crate::rt_helper::ShimHelper;
 
@@ -247,7 +247,7 @@ pub(crate) struct MissBatchOutput {
     pub(crate) added_items: bool,
 }
 
-/// Callback boundary implemented by `link/lane/driver.rs` so the partition runner reuses the
+/// Callback boundary implemented by `link/compile/driver.rs` so the partition runner reuses the
 /// driver's exact Phase A / Phase C / Stage 6 / Stage 7 lowering without duplicating code.
 pub(crate) trait BaselineLowerer {
     fn analyze_stage1_full(
@@ -289,10 +289,7 @@ pub(crate) fn env_cache_dir() -> Option<PathBuf> {
 }
 
 fn disk_cache_bypassed(opts: &Opts) -> bool {
-    let wants_detailed_lane_telemetry = opts.lane_sidecar
-        || opts.optimization_report.is_some()
-        || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1");
-    if wants_detailed_lane_telemetry {
+    if opts.needs_lane_telemetry() {
         return true;
     }
     std::env::var_os("JSC_JIR_ABI_FAULT").is_some_and(|v| !v.is_empty())
@@ -344,11 +341,7 @@ pub(crate) fn active_cache_dir_for_thin_lto(opts: &Opts) -> Option<PathBuf> {
 /// Unminified output uses `OriginTable::locals` for readable local names; minified builds only
 /// need origins when emitting source maps or lane sidecars/optimization reports.
 pub(crate) fn needs_origins(opts: &Opts) -> bool {
-    !opts.minify.is_enabled()
-        || opts.source_map
-        || opts.lane_sidecar
-        || opts.optimization_report.is_some()
-        || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
+    !opts.minify.is_enabled() || opts.source_map || opts.needs_lane_telemetry()
 }
 
 /// Extracts up to the first two `::`-separated path segments of `debug_path` (e.g.
@@ -588,12 +581,12 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
     }
 }
 
-/// Deterministic digest of every [`Opts`], `PassGroup`, and `RCGJS_JIR_PASSES` setting that can
+/// Deterministic digest of every [`Opts`] and [`PassConfig`] setting that can
 /// affect partitioned lowering, optimization, AST rewriting, local shortening, source maps, or JS
 /// printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v6\0");
+    hasher.write(b"mires.partition.opts.v7\0");
     let link_tuple = (
         opts.comments,
         opts.source_map,
@@ -609,16 +602,7 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let link_bytes = postcard::to_allocvec(&link_tuple)
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
-    for &group in PassGroup::ALL {
-        hasher.write(&[u8::from(group.is_disabled())]);
-    }
-    match std::env::var("RCGJS_JIR_PASSES") {
-        Ok(passes) => {
-            hasher.write(&[1]);
-            hash_str(&mut hasher, &passes);
-        }
-        Err(_) => hasher.write(&[0]),
-    }
+    PassConfig::from_opts(opts).hash_env_into(&mut hasher);
     hasher.finish()
 }
 
@@ -4219,7 +4203,6 @@ mod tests {
 
         let mut rf = Opts::for_profile(Profile::ReleaseFast);
         rf.source_map = false;
-        rf.lane_sidecar = false;
         rf.optimization_report = None;
         assert!(rf.minify.is_enabled());
         assert!(rf.is_optimized());
@@ -4233,9 +4216,9 @@ mod tests {
         rf_unmin.minify = MinifyMode::Off;
         assert!(needs_origins(&rf_unmin));
 
-        let mut rf_sidecar = rf;
-        rf_sidecar.lane_sidecar = true;
-        assert!(needs_origins(&rf_sidecar));
+        let mut rf_report = rf;
+        rf_report.optimization_report = Some("/out/report.json".to_owned());
+        assert!(needs_origins(&rf_report));
 
         let mut dev_min = Opts::for_profile(Profile::Dev);
         dev_min.minify = MinifyMode::Locals;
