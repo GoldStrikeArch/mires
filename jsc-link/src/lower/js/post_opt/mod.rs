@@ -35,8 +35,6 @@ pub(crate) use outline::outline_large_switch_arms;
 /// Mode governing which post-lowering AST passes run on a `Stmt::FunctionDecl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostOptMode {
-    /// Inline / ABI cost-pricing trial: run only cheap constant/switch folding.
-    Probe,
     /// `Profile::ReleaseSize`: run size-shrinking and size-neutral cleanups, skipping
     /// code- or table-expanding speed passes (dense ASCII LUTs and speculative LICM hoisting).
     SizeFirst,
@@ -216,16 +214,12 @@ pub(super) fn run_speed_post_opts_with_mode(
         dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
     });
 
-    if mode == PostOptMode::Probe {
-        return;
-    }
     let speed_first = mode == PostOptMode::SpeedFirst;
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
     let features = scan_post_opt_features(body);
 
     // 1b. Elide `.subarray(0, N)` view allocations on full-buffer `raw_array_to_ref` window slots.
-    //     Runs after inline pricing (`mode != Probe`) in both `SizeFirst` and `SpeedFirst` so
-    //     downstream LICM also hoists the zero-alloc form.
+    //     Runs in both `SizeFirst` and `SpeedFirst` so downstream LICM also hoists the zero-alloc form.
     if features.has_array_ref {
         crate::profile::time("post_opt.raw_array_subarray", || {
             dce_copy::elide_full_length_raw_array_subarray(body);

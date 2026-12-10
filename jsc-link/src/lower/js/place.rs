@@ -6,11 +6,11 @@
 //! the walk produces a `JsPlace`, builds references and raw pointers by running backwards
 //! (`borrow_view`/`raw_view`), and applies the write-through rules.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 
 use super::value::{self, field_expr, is_slot, is_slot_pointee};

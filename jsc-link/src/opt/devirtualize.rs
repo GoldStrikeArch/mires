@@ -503,8 +503,7 @@ fn scan_func_for_cha(
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Zombie(_)
-                | OpKind::Call {
+                OpKind::Call {
                     semantic: CallSemantic::Host(HostPayload::Block(_)),
                     ..
                 } => return false,

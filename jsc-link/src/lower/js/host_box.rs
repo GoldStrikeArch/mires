@@ -2,12 +2,12 @@
 
 use std::fmt;
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, ValueId};
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_marker_abi::host::HostIntrinsic;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{ItemId, TypeId};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind, TypeTable};
 

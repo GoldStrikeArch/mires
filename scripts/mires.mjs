@@ -62,7 +62,7 @@ try {
   delete env.JSC_RUST_OPT_LEVEL;
   if(!skip)run('bash',['scripts/build.sh','--locked'],env);
   run('bash',['scripts/build_sysroot.sh'],env);
-  run('bash',['scripts/compile_core.sh',input,out,...extra],{...env,JS_EXTRA_ARGS:`${emit} js-modules=esm js-shim-module=./${runtimeName} js-source-map=on js-opt-warnings=off`});
+  run('bash',['scripts/compile_core.sh',input,out,...extra],{...env,JS_EXTRA_ARGS:`${emit} js-modules=esm js-shim-module=./${runtimeName} js-source-map=on`});
   const manifest=out+'.artifacts.json';
   run(process.execPath,['scripts/minimal-shim.mjs','--module','--manifest',manifest,'runtime/shim.js',resolve(dirname(out),runtimeName)],env);
   run(resolve(root,'target/release/jsc-link'),['--verify-artifacts',manifest],env);

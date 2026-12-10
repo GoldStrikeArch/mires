@@ -23,8 +23,6 @@ mod mangle;
 #[cfg(test)]
 mod tests;
 
-pub use mangle::minify_shim_js;
-
 /// Output shape for [`emit_minimal_shim`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeFormat {
@@ -254,32 +252,6 @@ pub struct EmitRuntimeOptions {
     pub minify: bool,
 }
 
-/// Typed variant of [`emit_minimal_shim_with_minify`] returning [`RuntimeEmitError`].
-pub fn try_emit_minimal_shim(
-    direct: &BTreeSet<String>,
-    format: RuntimeFormat,
-    minify: bool,
-) -> Result<String, RuntimeEmitError> {
-    try_emit_minimal_shim_with_options(
-        direct,
-        format,
-        RuntimeBundleOptions {
-            minify,
-            box_sym_mode: BoxSymMode::NonEnumerable,
-        },
-    )
-}
-
-/// Typed variant of [`emit_minimal_shim_with_options`] returning [`RuntimeEmitError`].
-pub fn try_emit_minimal_shim_with_options(
-    direct: &BTreeSet<String>,
-    format: RuntimeFormat,
-    options: RuntimeBundleOptions,
-) -> Result<String, RuntimeEmitError> {
-    bundle::emit_minimal_shim_from_with_options(runtime_shim::shim(), direct, format, options)
-        .map(|emitted| emitted.source)
-}
-
 /// Emits the smallest closed subset of the bundled `runtime/shim.js` needed by `direct`.
 ///
 /// Member statements are emitted in original `runtime/shim.js` declaration order. Returns an error
@@ -288,16 +260,7 @@ pub fn emit_minimal_shim(
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
 ) -> Result<String, String> {
-    emit_minimal_shim_with_minify(direct, format, false)
-}
-
-/// Like [`emit_minimal_shim`], with optional comment/whitespace minification for release builds.
-pub fn emit_minimal_shim_with_minify(
-    direct: &BTreeSet<String>,
-    format: RuntimeFormat,
-    minify: bool,
-) -> Result<String, String> {
-    try_emit_minimal_shim(direct, format, minify).map_err(|err| err.to_string())
+    emit_minimal_shim_with_options(direct, format, RuntimeBundleOptions::default())
 }
 
 /// Like [`emit_minimal_shim`], with explicit [`RuntimeBundleOptions`] (minification and
@@ -307,50 +270,27 @@ pub fn emit_minimal_shim_with_options(
     format: RuntimeFormat,
     options: RuntimeBundleOptions,
 ) -> Result<String, String> {
-    try_emit_minimal_shim_with_options(direct, format, options).map_err(|err| err.to_string())
+    bundle::emit_minimal_shim_from_with_options(runtime_shim::shim(), direct, format, options)
+        .map(|emitted| emitted.source)
+        .map_err(|err| err.to_string())
 }
 
-/// Typed variant of [`emit_inline_direct_prelude`] returning [`RuntimeEmitError`].
-pub fn try_emit_inline_direct_prelude(
-    direct: &BTreeSet<String>,
-    forbidden_idents: &BTreeSet<String>,
-) -> Result<DirectInlinePrelude, RuntimeEmitError> {
-    try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, BoxSymMode::NonEnumerable)
-}
-
-/// Typed variant of [`emit_inline_direct_prelude_with_box_sym`] returning [`RuntimeEmitError`].
-pub fn try_emit_inline_direct_prelude_with_box_sym(
+/// Emits a minified inline prelude with direct lexical runtime bindings (omitting
+/// `const __rt = { ... };`) with an explicit [`BoxSymMode`] toggle for `_boxes` and `_offset0_of`,
+/// returning the mapping from each direct helper name to its final collision-free identifier
+/// avoiding every name in `forbidden_idents`.
+pub fn emit_inline_direct_prelude_with_box_sym(
     direct: &BTreeSet<String>,
     forbidden_idents: &BTreeSet<String>,
     box_sym_mode: BoxSymMode,
-) -> Result<DirectInlinePrelude, RuntimeEmitError> {
+) -> Result<DirectInlinePrelude, String> {
     bundle::emit_inline_direct_prelude_from_with_box_sym(
         runtime_shim::shim(),
         direct,
         forbidden_idents,
         box_sym_mode,
     )
-}
-
-/// Emits a minified inline prelude with direct lexical runtime bindings (omitting
-/// `const __rt = { ... };`) and returns the mapping from each direct helper name to its final
-/// collision-free identifier avoiding every name in `forbidden_idents`.
-pub fn emit_inline_direct_prelude(
-    direct: &BTreeSet<String>,
-    forbidden_idents: &BTreeSet<String>,
-) -> Result<DirectInlinePrelude, String> {
-    try_emit_inline_direct_prelude(direct, forbidden_idents).map_err(|err| err.to_string())
-}
-
-/// Like [`emit_inline_direct_prelude`], with an explicit [`BoxSymMode`] toggle for `_boxes` and
-/// `_offset0_of`.
-pub fn emit_inline_direct_prelude_with_box_sym(
-    direct: &BTreeSet<String>,
-    forbidden_idents: &BTreeSet<String>,
-    box_sym_mode: BoxSymMode,
-) -> Result<DirectInlinePrelude, String> {
-    try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, box_sym_mode)
-        .map_err(|err| err.to_string())
+    .map_err(|err| err.to_string())
 }
 
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
@@ -364,45 +304,19 @@ pub fn emit_full_shim_with_options(module: bool, options: RuntimeBundleOptions) 
     bundle::emit_full_shim_from_with_options(runtime_shim::shim(), module, options).source
 }
 
-/// Pure-Rust equivalent of `scripts/minimal-shim.mjs --manifest <manifest.json> <out.js>`.
+/// Manifest-driven runtime emission with explicit [`EmitRuntimeOptions`].
 ///
 /// Verifies the artifact manifest and all referenced program files, computes the union of direct
 /// runtime helpers across reachable program entries (or all helpers when `full` is set), writes
 /// `<out.js>`, binds `runtime.artifact` (and ESM runtime import edges) in `<manifest.json>`, and
 /// re-verifies the updated manifest on disk.
-pub fn emit_runtime_from_manifest(
-    manifest_path: &Path,
-    out_path: &Path,
-    module: bool,
-    full: bool,
-) -> Result<(), String> {
-    emit_runtime_from_manifest_with_options(
-        manifest_path,
-        out_path,
-        EmitRuntimeOptions {
-            module,
-            full,
-            minify: false,
-        },
-    )
-}
-
-/// Manifest-driven runtime emission with explicit [`EmitRuntimeOptions`].
 pub fn emit_runtime_from_manifest_with_options(
     manifest_path: &Path,
     out_path: &Path,
     options: EmitRuntimeOptions,
 ) -> Result<(), String> {
-    try_emit_runtime_from_manifest(manifest_path, out_path, options).map_err(|err| err.to_string())
-}
-
-/// Typed variant of [`emit_runtime_from_manifest_with_options`] returning [`RuntimeEmitError`].
-pub fn try_emit_runtime_from_manifest(
-    manifest_path: &Path,
-    out_path: &Path,
-    options: EmitRuntimeOptions,
-) -> Result<(), RuntimeEmitError> {
     bundle::try_emit_runtime_from_manifest(manifest_path, out_path, options)
+        .map_err(|err| err.to_string())
 }
 
 /// Evaluation rule combining an [`ElidableTable`]'s `kept_by` list with cross-table dependencies.
@@ -425,8 +339,6 @@ struct ElidableTable {
     table_member: &'static str,
     kept_by: &'static [&'static str],
     rule: TableKeepRule,
-    /// Whether `table_member === null` / `!== null` checks are eligible for dead-branch pruning.
-    prune_null_checks: bool,
     /// Whether unpruned lexical emission explicitly replaces this table's declaration with `null`.
     replace_with_null: bool,
 }
@@ -461,7 +373,6 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
             "t_alloc_arr_blk",
         ],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: true,
     },
     ElidableTable {
@@ -482,105 +393,90 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
             "_put_tracked",
         ],
         rule: TableKeepRule::BoxesTable,
-        prune_null_checks: true,
         replace_with_null: true,
     },
     ElidableTable {
         table_member: "_bv",
         kept_by: &["_bv_enable"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: true,
     },
     ElidableTable {
         table_member: "_element_view_of",
         kept_by: &["_element_view", "chunk_slice"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: true,
     },
     ElidableTable {
         table_member: "_flatten_view_of",
         kept_by: &["_flatten_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: true,
     },
     ElidableTable {
         table_member: "_chunk_view_of",
         kept_by: &["chunk_slice"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_field_view_of",
         kept_by: &["_field_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_fm_of",
         kept_by: &["scale"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_live_addrs",
         kept_by: &["resolve_addr"],
         rule: TableKeepRule::DirectPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_offset0_of",
         kept_by: &["note_prefix"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_pod_byte_views",
         kept_by: &["pod_byte_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_pod_elem_view_of",
         kept_by: &["_pod_elem_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_pod_unbyte_of",
         kept_by: &["pod_unbyte_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_unbyte_elem_of",
         kept_by: &["pod_unbyte_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_pod_unelem_of",
         kept_by: &["pod_unelem_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_unelem_elem_of",
         kept_by: &["pod_unelem_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
@@ -592,49 +488,42 @@ const ELIDABLE_TABLES: &[ElidableTable] = &[
             "pod_elem_array_view",
         ],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_sign_view_of",
         kept_by: &["byte_sign"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_scalar_view_of",
         kept_by: &["_scalar_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_unscale_refuse_of",
         kept_by: &["_unscale_refuse_view"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_split_of",
         kept_by: &["_split_init"],
         rule: TableKeepRule::BlocksAndAnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_bsub_prop",
         kept_by: &["bstr_bytes"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: false,
     },
     ElidableTable {
         table_member: "_str_memo_tag",
         kept_by: &["detach_str_memo"],
         rule: TableKeepRule::AnyPresent,
-        prune_null_checks: true,
         replace_with_null: true,
     },
 ];

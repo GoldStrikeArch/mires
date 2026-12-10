@@ -607,21 +607,6 @@ fn type_table_helpers_answer_like_v1() {
         saved.key,
         FieldKey::Name(interns.string_index_for_test("$s1"))
     );
-
-    // Host parameter classes are computed from the encoded type.
-    assert_eq!(HostParameterClass::of(I32, types), HostParameterClass::Sink);
-    assert_eq!(
-        HostParameterClass::of(REF_I32, types),
-        HostParameterClass::Sink
-    );
-    assert_eq!(
-        HostParameterClass::of(OPTION_I32, types),
-        HostParameterClass::Pin
-    );
-    assert_eq!(
-        HostParameterClass::of(UNIT, types),
-        HostParameterClass::Sink
-    );
 }
 
 #[test]
@@ -794,7 +779,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 32);
+    assert_eq!(super::JIR_SCHEMA, 33);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
@@ -1506,7 +1491,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
 
 #[test]
 fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 32);
+    assert_eq!(super::JIR_SCHEMA, 33);
 
     let mut interns = build_interns();
     let drop_name = interns.intern_str("drop_glue$h1");

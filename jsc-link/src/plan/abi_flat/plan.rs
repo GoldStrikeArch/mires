@@ -1787,7 +1787,7 @@ impl AbiPlan {
         opaque_types: Option<&BTreeSet<TypeId>>,
         precomputed_effects: Option<&Summaries>,
     ) -> AbiPlan {
-        if !opts.link.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
+        if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
             return AbiPlan::default();
         }
         let mut effective_excluded = excluded.clone();
@@ -1833,7 +1833,7 @@ impl AbiPlan {
         precomputed_effects: Option<&Summaries>,
         scope: PlanScope<'_>,
     ) -> AbiPlan {
-        if !opts.link.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
+        if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
             return AbiPlan::default();
         }
         let mut plan = PlannedAbi::default();
@@ -5713,11 +5713,11 @@ mod partition_local_tests {
         ]);
         let local_only_callees = BTreeSet::from([local_name.clone(), sentinel_name]);
         let fixed_sentinel = JsName::new("$se$1".to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             flat_abi: true,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let plan = AbiPlan::plan_partition_local(
             &table,

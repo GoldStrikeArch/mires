@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, RBlockId, ValueId};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::DefinitionId;
 use rcgjs_object::jir::types::{TypeId, TypeTable};

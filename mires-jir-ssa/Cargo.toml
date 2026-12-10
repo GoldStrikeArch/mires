@@ -10,8 +10,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 rcgjs-object = { path = "../rcgjs-object" }
-serde.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

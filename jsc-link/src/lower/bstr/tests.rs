@@ -1204,10 +1204,10 @@ fn elide_ascii_in_recognizes_hoisted_ascii_statics_and_respects_shadowing() {
     statics.insert("$ms$h907f7b9b920376ec".to_owned());
     statics.insert("$ms$bare_ascii".to_owned());
 
-    let speed_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         ..Default::default()
-    });
+    };
 
     // 1. Local initialized from hoisted static array `$ms$h907f7b9b920376ec[0]` (`"OrExpression"`):
     let mut f_hoisted_local = Stmt::FunctionDecl {
@@ -1671,10 +1671,10 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
         params: vec!["x".to_owned()],
         body: vec![jsast::ret(jsast::id("x"))],
     };
-    let speed_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         ..Default::default()
-    });
+    };
     assert!(!rewrite_with_ascii_statics(
         &mut untouched,
         &speed_opts,

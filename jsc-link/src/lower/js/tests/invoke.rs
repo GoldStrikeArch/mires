@@ -135,7 +135,7 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .unwrap_err()
         .to_string()
         .contains("not dominated"));
-    let mut bad = func.clone();
+    let mut bad = func;
     if let RTerm::Invoke { unwind, .. } = &mut bad.blocks[RBlockId(0)].term {
         unwind.args.clear();
     }
@@ -144,8 +144,6 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .unwrap_err()
         .to_string()
         .contains("arguments"));
-    let bytes = postcard::to_allocvec(&func).unwrap();
-    assert_eq!(postcard::from_bytes::<Func>(&bytes).unwrap(), func);
 }
 
 #[test]
@@ -213,14 +211,14 @@ fn check_emission(
         for mode in [OptimizerMode::Off, OptimizerMode::On] {
             for rename in [false, true] {
                 for style in [jsast::Style::Readable, jsast::Style::Compact] {
-                    let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+                    let opts = rcgjs_object::opts::Opts {
                         optimizer: if mode == OptimizerMode::On {
                             rcgjs_object::opts::OptimizerConfig::on()
                         } else {
                             rcgjs_object::opts::OptimizerConfig::default()
                         },
-                        ..rcgjs_object::opts::LinkOpts::default()
-                    });
+                        ..rcgjs_object::opts::Opts::default()
+                    };
                     let mut optimized = func.clone();
                     crate::opt::optimize(
                         &mut optimized,
@@ -335,7 +333,7 @@ fn check_emission(
                         items: super::super::host::EMPTY_ITEMS,
                         drop_glue: super::super::host::EMPTY_DROP_GLUE,
                         vtables: &super::super::unsize::EMPTY_VTABLES,
-                        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                        phase: crate::lower::LoweringPhase::BuildOnly,
                         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                         heap: None,
@@ -583,14 +581,14 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         vec!["before", "$invoke0", "$invoke0", "$exception", "$caught"]
     );
     for optimizer in [OptimizerMode::Off, OptimizerMode::On] {
-        let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+        let opts = rcgjs_object::opts::Opts {
             optimizer: if optimizer == OptimizerMode::On {
                 rcgjs_object::opts::OptimizerConfig::on()
             } else {
                 rcgjs_object::opts::OptimizerConfig::default()
             },
-            ..rcgjs_object::opts::LinkOpts::default()
-        });
+            ..rcgjs_object::opts::Opts::default()
+        };
         let mut candidate = func.clone();
         let result = crate::opt::optimize(
             &mut candidate,

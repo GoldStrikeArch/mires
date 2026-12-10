@@ -28,9 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee, ValueId};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{Body, CastKind, DefinitionId, DropGlue};
 use rcgjs_object::jir::summary::ItemSummary;
@@ -1456,6 +1456,7 @@ mod probe_tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
 
+    use crate::jir::decline::Decline;
     use mires_jir_ssa::repr::{
         Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId,
     };
@@ -1463,7 +1464,6 @@ mod probe_tests {
     use rcgjs_object::item::{
         AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
     };
-    use rcgjs_object::jir::decline::Decline;
     use rcgjs_object::jir::interns::{Interns, StrId};
     use rcgjs_object::jir::origin::{CallerLocation, OriginId, OriginTable};
     use rcgjs_object::jir::semantic::{

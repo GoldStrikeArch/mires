@@ -1706,7 +1706,7 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
     assert!(!caller_func.cells[CellId(0)].boxed, "caller cell unboxed");
 
     let mut opts = Opts::default();
-    opts.link.optimizer = crate::opts::OptimizerConfig::on();
+    opts.optimizer = crate::opts::OptimizerConfig::on();
     let mut stats = crate::opt::OptStats::default();
     crate::opt::optimize(
         &mut callee_func,
@@ -2257,11 +2257,11 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
     );
     funcs.insert(JsName::new("entry".to_owned()), Ok(caller_func));
 
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = plan_excluding(&table, &funcs, &opts, &BTreeSet::new());
     assert!(
         plan.flat.contains_key(&item(23)),
@@ -2765,12 +2765,12 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     ]);
     let funcs = BTreeMap::from([(eval_name, Ok(eval_func)), (entry_name, Ok(entry_func))]);
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
     let sig = plan
         .call_signature(eval_id)
@@ -2789,27 +2789,27 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     assert!(empty_sub.spill_items().is_empty());
 
     // All optimized release profiles run the unified pipeline and select SentinelResult.
-    let size_opts = Opts::from_link(crate::opts::LinkOpts {
+    let size_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let size_plan = plan_excluding(&table, &funcs, &size_opts, &BTreeSet::new());
     assert!(size_plan.has_sentinel_result());
 
     // OptimizerMode::Off must not select SentinelResult.
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let off_plan = plan_excluding(&table, &funcs, &off_opts, &BTreeSet::new());
     assert!(!off_plan.has_sentinel_result());
 
     // Chunked mode must not select SentinelResult.
     let mut chunked_opts = speed_opts.clone();
-    chunked_opts.link.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig {
+    chunked_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig {
         chunks: vec![("extra".to_owned(), "entry".to_owned())],
         ..crate::opts::EsmConfig::default()
     });
@@ -2818,7 +2818,7 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
 
     // Attribute-discovered chunks in ESM mode must also disable SentinelResult.
     let mut discovered_opts = speed_opts;
-    discovered_opts.link.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
+    discovered_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
     let mut discovered_table = table;
     if let Some(entry_item) = discovered_table.get_mut(&JsName::new("entry".to_owned())) {
         entry_item.linkage = Linkage::exported("entry".into()).with_chunk("island".to_owned());
@@ -3572,12 +3572,12 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         (JsName::new("entry".to_owned()), Ok(entry_fn)),
     ]);
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let native_vec_heap = crate::analysis::heap::HeapPlan {
         native_vec_enabled: true,
         ..crate::analysis::heap::HeapPlan::default()
@@ -3665,12 +3665,12 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
     }
 
     // All optimized profiles run the unified pipeline and specialize zero-offset slices.
-    let size_opts = Opts::from_link(crate::opts::LinkOpts {
+    let size_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let size_plan = plan_excluding_with_fat_str(
         &table,
         &funcs,
@@ -3690,11 +3690,11 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
     );
 
     // OptimizerMode::Off disables flat ABI and zero-offset specialization.
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let off_plan = plan_excluding(&table, &funcs, &off_opts, &BTreeSet::new());
     assert!(!off_plan.has_off_zero_slice());
 }
@@ -3925,12 +3925,12 @@ fn track_b_all_zst_sentinel_result_uses_zero_spills() {
         (JsName::new("write_fmt".to_owned()), Ok(write_fn)),
         (JsName::new("entry".to_owned()), Ok(caller_fn)),
     ]);
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
     let sig = plan
         .call_signature(write_id)
@@ -4499,12 +4499,12 @@ fn track_b_slice_result_mixed_escaping_threshold_zero_offset_and_invoke() {
         (JsName::new("c4".to_owned()), Ok(c4_fn)),
         (JsName::new("c5".to_owned()), Ok(c5_fn)),
     ]);
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
 
     let sig = plan
@@ -5036,12 +5036,12 @@ fn track_b_relaxed_slice_param_and_per_field_mut_ref_written_mask() {
         (JsName::new("fwd_state".to_owned()), Ok(fwd_fn)),
         (JsName::new("entry".to_owned()), Ok(entry_fn)),
     ]);
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         flat_abi: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = plan_excluding(&table, &funcs, &speed_opts, &BTreeSet::new());
     for (label, id) in [("step_state", step_id), ("fwd_state", fwd_id)] {
         let sig = plan
@@ -5916,10 +5916,10 @@ fn bstr_abi_prunes_param_dependent_on_unmatched_cloned_callee_site() {
     funcs.insert(JsName::new("wrapper".to_owned()), Ok(f_wrapper));
     funcs.insert(JsName::new("entry".to_owned()), Ok(f_entry));
 
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let empty_ids = BTreeSet::new();
     let mut pool = NamePool::from_table(&table);
     let mut planned = PlannedAbi::default();

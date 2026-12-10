@@ -20,7 +20,6 @@ use crate::index_vec::IndexVec;
 use super::interns::{BytesId, StrId};
 use super::origin::CallerLocation;
 pub use super::types::TypeId;
-use super::types::{TypeKind, TypeTable};
 
 /// Stable identity of a monomorphic Rust item.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -456,9 +455,7 @@ pub enum StandardOperation {
     VecAsMutSlice,
     VecPop,
     VecIsEmpty,
-    VecExtend,
     VecRemove,
-    VecSwap,
     VecIndex,
     VecIndexMut,
     VecDrop,
@@ -582,10 +579,6 @@ pub enum StandardOperation {
     VecReplace,
     /// `core::mem::swap(&mut Vec<T>, &mut Vec<T>)`.
     VecMemSwap,
-    /// `Vec::insert(&mut self, index: usize, element: T)`.
-    VecInsert,
-    /// `Vec::insert_mut(&mut self, index: usize, element: T) -> &mut T`.
-    VecInsertMut,
     /// `BTreeMap::new() -> BTreeMap<K, V>` / `<BTreeMap<K, V> as Default>::default()`.
     BTreeMapNew,
     /// `BTreeMap::len(&self) -> usize`.
@@ -1720,50 +1713,6 @@ impl HostPayload {
             .iter()
             .find(|(key, _)| interns.str(*key) == Some(name))
             .map(|(_, item)| *item)
-    }
-}
-
-/// How a declared host-binding parameter observes its argument.
-///
-/// Computed from the encoded type; it is not a schema field. A sink parameter's JavaScript value
-/// is identical under the baseline and native lanes, so it does not pin a String region: scalars
-/// pass by value, and a shared `&str` is a JavaScript string in both lanes. Everything else pins.
-/// Mutable references would lose host writes under a native carrier; owned `String`/`Vec` values
-/// and slices differ between the lanes (the native `Vec` backing array is capacity-length, not
-/// len-length); and host handles stay opaque.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostParameterClass {
-    Sink,
-    Pin,
-}
-
-impl HostParameterClass {
-    /// Classifies one declared host parameter or result type.
-    pub fn of(ty: TypeId, types: &TypeTable) -> Self {
-        Self::classify(ty, types, 0)
-    }
-
-    fn classify(ty: TypeId, types: &TypeTable, depth: u8) -> Self {
-        if depth > 8 {
-            return Self::Pin;
-        }
-        let Some(descriptor) = types.get(ty) else {
-            return Self::Pin;
-        };
-        if let TypeKind::Reference { pointee, mutable } = descriptor.kind {
-            // The host can write back through a mutable reference; a native carrier would lose or
-            // desynchronize those writes, so only shared references can reach a sink shape.
-            if mutable {
-                return Self::Pin;
-            }
-            return Self::classify(pointee, types, depth + 1);
-        }
-        match &descriptor.kind {
-            TypeKind::Str | TypeKind::Bool | TypeKind::Char | TypeKind::Never => Self::Sink,
-            TypeKind::Integer { .. } | TypeKind::Float { .. } => Self::Sink,
-            TypeKind::Tuple(fields) if fields.is_empty() => Self::Sink,
-            _ => Self::Pin,
-        }
     }
 }
 

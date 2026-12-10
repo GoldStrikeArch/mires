@@ -71,7 +71,7 @@ test("manifest publication distinguishes application hooks from canonical helper
   const publish = (source, requirement, flags = []) => {
     writeFileSync(path.join(directory, "program.js"), source);
     writeFileSync(manifestPath, JSON.stringify({
-      schema: 3, object_format: 36, jir_schema: 32,
+      schema: 3, object_format: 37, jir_schema: 33,
       semantic_policy: "faithful", syntax_ceiling: "2018",
       entries: { program: { kind: "entry", program: "program.js", roots: { entry: "rust:entry" } } },
       artifacts: { "program.js": {

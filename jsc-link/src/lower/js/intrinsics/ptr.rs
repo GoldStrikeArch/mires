@@ -1,10 +1,10 @@
 //! Pointer arithmetic/metadata, unscaled scalar-pointer access, atomics, and control intrinsics.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::CastKind;
 use rcgjs_object::jir::types::{AdtKind, EnumTagLayout, IntWidth, TypeId, TypeKind};

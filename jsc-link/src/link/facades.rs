@@ -203,7 +203,7 @@ pub(super) fn js_export_facades(
     let str_repr = crate::lower::StrWireRepr::from_fat(fat_str);
     let loc_mode = str_repr.host_mode();
     let mut recorder = MarshalRecorder::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
-        .with_boundary_checks(opts.link.boundary_checks);
+        .with_boundary_checks(opts.boundary_checks);
     let mut eligible = Vec::new();
 
     // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling recorder so
@@ -236,7 +236,7 @@ pub(super) fn js_export_facades(
             heap,
             str_repr,
         };
-        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.link.boundary_checks) {
+        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.boundary_checks) {
             continue;
         }
         recorder.record_signature(&boundary, signature);
@@ -307,7 +307,7 @@ pub(super) fn js_export_facades(
 
     let helpers = pool.finish();
     if !helpers.is_empty() {
-        let minify_enabled = opts.link.minify.is_enabled();
+        let minify_enabled = opts.minify.is_enabled();
         let print_opts = jsast::PrintOptions::from_opts(opts);
         for (helper_name, mut decl) in helpers {
             if minify_enabled {
@@ -518,7 +518,7 @@ fn install_export_facades(
             })
             .collect();
     }
-    let minify_enabled = opts.link.minify.is_enabled();
+    let minify_enabled = opts.minify.is_enabled();
     let print_opts = jsast::PrintOptions::from_opts(opts);
     for (name, inner, mut decl) in facades {
         let Some(mut body) = table.remove(&name) else {

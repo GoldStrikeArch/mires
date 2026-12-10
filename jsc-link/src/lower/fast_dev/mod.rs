@@ -20,7 +20,7 @@ use rcgjs_object::ident::{
     is_plain_ident, is_reserved, sanitize_ident, write_js_string, write_utf16_js_string,
 };
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::item::{FlatZombie, ItemMap, JsName, LinkItem};
+use rcgjs_object::item::{ItemMap, JsName, LinkItem, Zombie};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{CallerLocation, Origin, OriginTable, SourceFact};
 use rcgjs_object::jir::semantic::{
@@ -34,7 +34,6 @@ use rcgjs_object::jir::types::{
 };
 use rcgjs_object::opts::Opts;
 
-use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
 use crate::lower::js::emit::names_lang_fn;
 use crate::lower::js::host::{self, DropGlueIndex, ItemIndex};
 use crate::lower::js::value;
@@ -68,7 +67,7 @@ pub(crate) struct FastDevItem {
     pub(crate) js: String,
     pub(crate) refs: BTreeSet<JsName>,
     pub(crate) map: ItemMap,
-    pub(crate) zombies: Vec<FlatZombie>,
+    pub(crate) zombies: Vec<Zombie>,
     pub(crate) bigints: BTreeSet<String>,
 }
 
@@ -82,7 +81,7 @@ pub(crate) enum FastDevOutcome {
 ///
 /// Returns [`FastDevOutcome::Fallback`] on any construct that requires the full JIR-R pipeline.
 pub(crate) fn try_lower_fn(input: &FastDevInput<'_>) -> FastDevOutcome {
-    if input.opts.is_optimized() || !input.opts.link.fast_dev {
+    if input.opts.is_optimized() || !input.opts.fast_dev {
         return FastDevOutcome::Fallback;
     }
     let Some(analysis) = analyze_and_screen(input) else {
@@ -191,7 +190,7 @@ impl<'a> Emitter<'a> {
 
     /// Records a source-map entry at the current output byte offset when `source_map` is enabled.
     pub(super) fn record_origin(&mut self, origin: Option<&Origin>) {
-        if !self.input.opts.link.source_map {
+        if !self.input.opts.source_map {
             return;
         }
         let Some(loc) = origin
@@ -218,10 +217,6 @@ impl<'a> Emitter<'a> {
             line: fact.line,
             col: fact.col,
         })
-    }
-
-    pub(super) fn summary_deps(&self) -> &[JsName] {
-        summary_deps(self.input)
     }
 
     #[inline]
@@ -267,7 +262,7 @@ fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDe
     let mut all_raw: Vec<(usize, Loc, Option<String>)> = Vec::new();
     let dpath = debug_path(input);
 
-    if input.opts.link.comments && !dpath.is_empty() {
+    if input.opts.comments && !dpath.is_empty() {
         header.push_str("// ");
         for ch in dpath.chars() {
             if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
@@ -279,7 +274,7 @@ fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDe
         header.push('\n');
     }
 
-    if input.opts.link.source_map {
+    if input.opts.source_map {
         if let Some(root_loc) = input
             .origins
             .and_then(|o| o.root)
@@ -395,13 +390,13 @@ fn emit_function(input: &FastDevInput<'_>, analysis: &Analysis) -> Option<FastDe
     header.push_str(&body_em.out);
     header.push_str("}\n");
 
-    if input.opts.link.source_map {
+    if input.opts.source_map {
         for (off, loc, name) in body_em.raw_maps {
             all_raw.push((body_offset + off, loc, name));
         }
     }
 
-    let map = if input.opts.link.source_map && !all_raw.is_empty() {
+    let map = if input.opts.source_map && !all_raw.is_empty() {
         item_map(resolve_offsets(&header, all_raw))
     } else {
         ItemMap::default()
@@ -880,7 +875,7 @@ fn screen_type(
 ) -> Option<()> {
     let table = input.table;
     let interns = input.interns;
-    let ecma_target = input.opts.link.ecma_target;
+    let ecma_target = input.opts.ecma_target;
     let mut stack: Vec<(TypeId, usize)> = vec![(root_ty, 0)];
 
     while let Some((ty, depth)) = stack.pop() {
@@ -1460,7 +1455,6 @@ fn screen_const_tree(
 ) -> Option<()> {
     let table = input.table;
     let interns = input.interns;
-    let deps = summary_deps(input);
     let mut stack: Vec<(&ConstTree, TypeId, usize)> = vec![(root_tree, root_ty, 0)];
 
     while let Some((tree, ty, depth)) = stack.pop() {
@@ -1523,17 +1517,7 @@ fn screen_const_tree(
                 if !ok {
                     return None;
                 }
-                let text = interns.str(*id)?;
-                if !input.fat_str && text.len() >= HOIST_STRING_BYTES {
-                    let s_name = hoisted_name("s", text);
-                    if deps.iter().any(|d| d.as_str() == s_name) {
-                        if text.is_ascii() {
-                            referenced_globals.insert(s_name);
-                        } else {
-                            referenced_globals.insert(hoisted_name("bs", text));
-                        }
-                    }
-                }
+                let _text = interns.str(*id)?;
             }
             ConstTree::Aggregate(fields) => match &desc.kind {
                 TypeKind::Adt {
@@ -2911,16 +2895,8 @@ fn ensure_location_site(
         *location_keys = find_unanimous_location_keys(input.table, input.interns);
         *location_keys_computed = true;
     }
-    let keys = location_keys.as_ref()?;
-    let file = input.interns.str(fact.file).unwrap_or("");
-    let line = fact.line;
-    let column = fact.col + 1;
-    let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
-    if (keys.file_is_mut_str || (!input.fat_str && file.is_ascii()))
-        && summary_deps(input).iter().any(|d| d.as_str() == hoisted)
-    {
-        referenced_globals.insert(hoisted);
-    }
+    let _keys = location_keys.as_ref()?;
+    let _ = referenced_globals;
     Some(LocArg::Site(fact))
 }
 
@@ -3261,7 +3237,7 @@ fn allocate_local_names(
         }
     }
 
-    let readable = !input.opts.link.minify.is_enabled();
+    let readable = !input.opts.minify.is_enabled();
     let mut names = Vec::with_capacity(input.body.locals.len());
 
     for (local, _decl) in input.body.locals.iter_enumerated() {

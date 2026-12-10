@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root, ValueId};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue};
 use rcgjs_object::jir::types::{

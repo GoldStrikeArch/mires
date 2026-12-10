@@ -18,7 +18,7 @@ use rcgjs_object::jir::types::{
     FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PinnedBoundary, PointerForm,
     TypeDescriptor, TypeKind, VariantDescriptor,
 };
-use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+use rcgjs_object::opts::{OptimizerConfig, Opts, Profile};
 
 use crate::lower::fuse;
 use crate::lower::js::JsCx;
@@ -31,11 +31,11 @@ fn render_func(
     abi: Option<&AbiPlan>,
     target_abi: Option<&FlatSig>,
 ) -> String {
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         optimizer: OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let plan = fuse::plan(func, None, &interns.types, interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from(name), None);
     let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
@@ -741,11 +741,11 @@ fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_sin
             standard: None,
         },
     );
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         optimizer: OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let plan = fuse::plan(&immut_v2, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("immut_v2"), None);
     let mut cx = JsCx::with_plans(
@@ -984,11 +984,11 @@ fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dis
             standard: None,
         },
     );
-    let opt_opts = Opts::from_link(LinkOpts {
+    let opt_opts = Opts {
         optimizer: OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let plan_h = fuse::plan(&f_hoist, None, &interns.types, &interns, &opt_opts);
     let summary = ItemSummary::synthetic_available(JsName::from("hoist2"), None);
     let mut cx = JsCx::with_plans(
@@ -1056,11 +1056,11 @@ fn render_and_verify_func(
 ) -> String {
     use std::collections::BTreeSet;
 
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         optimizer: OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let plan = fuse::plan(func, None, &interns.types, interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from(name), None);
     let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
@@ -1984,10 +1984,10 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
     fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v_sum)));
     let func = fb.finish();
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let region = crate::lower::structure::structure(&func, &plan, &interns.types)
         .expect("structure must succeed")
@@ -2012,7 +2012,7 @@ fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
         items: super::super::host::EMPTY_ITEMS,
         drop_glue: super::super::host::EMPTY_DROP_GLUE,
         vtables: &super::super::unsize::EMPTY_VTABLES,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: None,

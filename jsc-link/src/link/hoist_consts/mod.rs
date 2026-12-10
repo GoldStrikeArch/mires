@@ -35,9 +35,7 @@ use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::sourcemap::item_map;
 
-pub(super) use bstr_const::{
-    collect_ascii_const_names, rewrite_bstr_location_const_item, synthesize_bstr_const_item,
-};
+pub(super) use bstr_const::collect_ascii_const_names;
 
 use self::bigint_props::{fold_readonly_bigint_tables, split_bigint_props};
 use self::exclusions::{collect_program_exclusions, ProgramExclusions};
@@ -697,16 +695,9 @@ pub(super) fn build_synthesized_link_item_for(
 ) -> LinkItem {
     let refs = super::lane::refs_of(&decl, &name);
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.link.minify);
-    let (js, mappings) = jsast::render_item_mapped(
-        &decl,
-        kind,
-        debug_path,
-        None,
-        &names,
-        opts.link.comments,
-        opts,
-    );
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    let (js, mappings) =
+        jsast::render_item_mapped(&decl, kind, debug_path, None, &names, opts.comments, opts);
     LinkItem {
         name,
         kind,
@@ -1405,7 +1396,7 @@ fn compact_and_build_synthesized_consts(
     if pending.is_empty() {
         return (Vec::new(), false);
     }
-    let ecma_target = opts.link.ecma_target;
+    let ecma_target = opts.ecma_target;
     let build_one = |mut task: PendingSynthConst| {
         if task.needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut task.decl, opts);
@@ -1912,7 +1903,7 @@ pub(crate) fn run(
     let mut synthesized: Vec<LinkItem> = Vec::new();
     let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
     let mut used_rt_helper = false;
-    let allow_bigint = opts.link.ecma_target.supports_bigint_literals();
+    let allow_bigint = opts.ecma_target.supports_bigint_literals();
     let bstr_strings = !fat_str;
     let mut const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
     let mutated_idents = collect_mutated_idents(lowered);
@@ -2192,14 +2183,14 @@ fn unreachable_abort_helper_decl(name: &str) -> Stmt {
 fn render_canonical_body(decl: &Stmt, kind: ItemKind, debug_path: &str, opts: &Opts) -> String {
     let mut preview = decl.clone();
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut preview, &mut names, opts.link.minify);
+    crate::minify::shorten_locals_decl(&mut preview, &mut names, opts.minify);
     let (js, _) = jsast::render_item_mapped(
         &preview,
         kind,
         debug_path,
         None,
         &names,
-        opts.link.comments,
+        opts.comments,
         opts,
     );
     js
@@ -2326,7 +2317,7 @@ impl<'a> PartitionSynthPool<'a> {
         if needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut decl, opts);
         }
-        let _ = compact_const_stmt(&mut decl, opts.link.ecma_target, allow_hex_u8);
+        let _ = compact_const_stmt(&mut decl, opts.ecma_target, allow_hex_u8);
         let canonical_js = render_canonical_body(&decl, ItemKind::Const, debug_path, opts);
         if let Some(existing) =
             self.by_body
@@ -2443,7 +2434,7 @@ pub(crate) fn run_partition_scoped(
         return Vec::new();
     }
 
-    let allow_bigint = opts.link.ecma_target.supports_bigint_literals();
+    let allow_bigint = opts.ecma_target.supports_bigint_literals();
     let bstr_strings = !fat_str;
     let empty_const_items: BTreeSet<String> = BTreeSet::new();
     let mut pool = PartitionSynthPool::new(reserved_names, lowered);
@@ -2665,10 +2656,10 @@ mod par_tests {
 
     #[test]
     fn parallel_dedup_local_tables_and_pass2_sparse_rewrite_are_deterministic() {
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut defined: BTreeSet<JsName> = BTreeSet::new();
         let mut live: BTreeSet<JsName> = BTreeSet::new();
@@ -2825,10 +2816,10 @@ mod par_tests {
 
     #[test]
     fn sparse_pass2_rewrites_hoisted_bstr_inside_unhoisted_scalar_array() {
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let long_bstr = "α".repeat(crate::lower::js::constant::HOIST_STRING_BYTES + 4);
         let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut defined: BTreeSet<JsName> = BTreeSet::new();
@@ -3023,10 +3014,10 @@ mod par_tests {
         let mut off_rows = mk_shared_partition_rows("off");
         assert!(run_partition_scoped(&mut off_rows, &off_opts, false, &BTreeSet::new()).is_empty());
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let mut rows = mk_shared_partition_rows("p");
         let synth = run_partition_scoped(&mut rows, &opts, false, &BTreeSet::new());
 
@@ -3091,10 +3082,10 @@ mod par_tests {
 
     #[test]
     fn partition_scoped_independent_partitions_produce_identical_names_and_js() {
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let mut part_a = mk_shared_partition_rows("a");
         part_a.push(mk_lowered(
@@ -3212,21 +3203,21 @@ mod par_tests {
             ]
         };
 
-        let es2018_opts = Opts::from_link(crate::opts::LinkOpts {
+        let es2018_opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: crate::opts::EcmaTarget::Es2018,
-            ..crate::opts::LinkOpts::default()
-        });
-        let es2020_opts = Opts::from_link(crate::opts::LinkOpts {
+            ..crate::opts::Opts::default()
+        };
+        let es2020_opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: crate::opts::EcmaTarget::Es2020,
-            ..crate::opts::LinkOpts::default()
-        });
-        let latest_opts = Opts::from_link(crate::opts::LinkOpts {
+            ..crate::opts::Opts::default()
+        };
+        let latest_opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: crate::opts::EcmaTarget::Latest,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let mut rows_2018 = mk_bigint_rows();
         assert!(

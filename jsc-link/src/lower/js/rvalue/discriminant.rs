@@ -1,8 +1,8 @@
 //! Enum discriminant reads, tag writes (`SetDiscriminant`), and switch-case constant lowering.
 
+use crate::jir::decline::OpClass;
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, Expr};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{AdtKind, EnumRepr, EnumTagLayout, TypeId, TypeKind};
 
 use super::super::call::Lowered;

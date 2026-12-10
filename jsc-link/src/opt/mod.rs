@@ -40,6 +40,5 @@ pub mod witness;
 #[expect(unused_imports, reason = "re-exported for optimizer unit tests")]
 pub use pipeline::{
     observed_carriers, optimize, optimize_for_inline_probe, optimize_for_probe,
-    optimize_verified_for_inline_probe, optimize_verified_for_probe,
     optimize_verified_with_facts_and_effects, optimize_with_facts, OptStats,
 };

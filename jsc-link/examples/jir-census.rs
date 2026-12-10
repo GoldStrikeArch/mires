@@ -96,7 +96,8 @@ fn emit(
 ) -> Result<(), Box<dyn Error>> {
     let interns = object.interns()?;
     let mut rows = Vec::new();
-    for item in &object.summaries {
+    for record in &object.records {
+        let item = &record.summary;
         let body = object.body(item)?;
         let origins = object.origins(item)?;
         let mut types = BTreeSet::new();
@@ -150,6 +151,7 @@ fn emit(
         };
         let availability = match &item.payload {
             SummaryPayload::Available { .. } => "Available".to_owned(),
+            SummaryPayload::Synthesized(synth) => format!("Synthesized({synth:?})"),
             SummaryPayload::Unavailable { decline } => format!("Unavailable({decline:?})"),
         };
         rows.push(json!({
@@ -171,7 +173,7 @@ fn emit(
     println!(
         "{}",
         json!({"record": "object", "path": path, "member": member, "archiveSha256": archive_hash,
-        "crate": object.header.crate_name, "emitArgs": object.header.emit_args, "header": format!("{:?}", object.header),
+        "crate": object.header.crate_name, "header": format!("{:?}", object.header),
         "scope": "Object inventory before final linking. Reachability and selected carriers require the matching linker report; null is not a baseline selection.", "items": rows,
         "types": interns.types.descriptors().iter().map(|descriptor| type_info(interns, descriptor.id)).collect::<Result<Vec<_>, _>>()?})
     );

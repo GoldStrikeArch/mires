@@ -5294,10 +5294,10 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
         rcgjs_object::opts::OptimizerConfig::default(),
         rcgjs_object::opts::OptimizerConfig::on(),
     ] {
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let lower_one = |fn_name: &str, body: &Body| {
             let name = JsName::new(fn_name.to_owned());
             let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(

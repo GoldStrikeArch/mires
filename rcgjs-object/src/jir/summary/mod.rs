@@ -32,7 +32,8 @@ pub use thin::{ThinCallEdge, ThinFlags, ThinSummary, ThinVtableFact, THIN_SUMMAR
 use serde::{Deserialize, Serialize};
 
 use crate::ident::JsName;
-use crate::jir::decline::Decline;
+use crate::item::SynthesizedItem;
+use crate::jir::decline::EncodeDecline;
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::{
     AbiSignature, AggregateKind, AssertMessage, Body, Callee, CastKind, ItemId, Operand,
@@ -90,8 +91,11 @@ pub enum SummaryPayload {
         /// Coarse classification of the body.
         class: ItemClass,
     },
-    /// The item carries no JIR body; `decline` records why (synthesized item, declined MIR, etc.).
-    Unavailable { decline: Decline },
+    /// Compiler-synthesized item (allocator shim, extern import, global-asm poison) with no
+    /// Rust MIR body.
+    Synthesized(SynthesizedItem),
+    /// The producer declined to encode this item's MIR body.
+    Unavailable { decline: EncodeDecline },
 }
 
 impl SummaryPayload {
@@ -99,10 +103,21 @@ impl SummaryPayload {
         matches!(self, Self::Available { .. })
     }
 
-    pub const fn decline(&self) -> Option<&Decline> {
+    pub const fn is_synthesized(&self) -> bool {
+        matches!(self, Self::Synthesized(_))
+    }
+
+    pub const fn synthesized(&self) -> Option<&SynthesizedItem> {
         match self {
-            Self::Available { .. } => None,
+            Self::Synthesized(item) => Some(item),
+            Self::Available { .. } | Self::Unavailable { .. } => None,
+        }
+    }
+
+    pub const fn decline(&self) -> Option<&EncodeDecline> {
+        match self {
             Self::Unavailable { decline } => Some(decline),
+            Self::Available { .. } | Self::Synthesized(_) => None,
         }
     }
 }
@@ -117,8 +132,6 @@ pub struct ItemSummary {
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
-    /// Whether the item carries a TypeScript signature (in S4).
-    pub dts: bool,
 }
 
 impl ItemSummary {
@@ -143,12 +156,15 @@ impl ItemSummary {
             deps: Vec::new(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            dts: false,
         }
     }
 
     /// Builds a minimal synthetic [`SummaryPayload::Unavailable`] summary.
-    pub fn synthetic_unavailable(name: JsName, item: Option<ItemId>, decline: Decline) -> Self {
+    pub fn synthetic_unavailable(
+        name: JsName,
+        item: Option<ItemId>,
+        decline: EncodeDecline,
+    ) -> Self {
         Self {
             key: SemanticKey {
                 link_name: name,
@@ -158,7 +174,6 @@ impl ItemSummary {
             deps: Vec::new(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            dts: false,
         }
     }
 
@@ -167,13 +182,23 @@ impl ItemSummary {
         self.payload.is_available()
     }
 
+    /// Whether the summary describes a compiler-synthesized item.
+    pub const fn is_synthesized(&self) -> bool {
+        self.payload.is_synthesized()
+    }
+
+    /// The synthesized item descriptor when this summary is [`SummaryPayload::Synthesized`].
+    pub const fn synthesized(&self) -> Option<&SynthesizedItem> {
+        self.payload.synthesized()
+    }
+
     /// Whether the object holds a JIR body blob for this item.
     pub const fn has_body(&self) -> bool {
         self.payload.is_available()
     }
 
-    /// The decline reason when this item has no JIR body.
-    pub const fn decline(&self) -> Option<&Decline> {
+    /// The encoding decline reason when this item has no JIR body.
+    pub const fn decline(&self) -> Option<&EncodeDecline> {
         self.payload.decline()
     }
 
@@ -181,7 +206,7 @@ impl ItemSummary {
     pub const fn body_hash(&self) -> Option<Hash128> {
         match &self.payload {
             SummaryPayload::Available { body_hash, .. } => Some(*body_hash),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -189,7 +214,7 @@ impl ItemSummary {
     pub const fn semantic_hash(&self) -> Option<Hash128> {
         match &self.payload {
             SummaryPayload::Available { semantic_hash, .. } => Some(*semantic_hash),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -197,7 +222,7 @@ impl ItemSummary {
     pub const fn abi(&self) -> Option<AbiSignature> {
         match &self.payload {
             SummaryPayload::Available { abi, .. } => *abi,
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -205,7 +230,7 @@ impl ItemSummary {
     pub const fn physical(&self) -> Option<&PhysicalSummary> {
         match &self.payload {
             SummaryPayload::Available { physical, .. } => physical.as_ref(),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -213,7 +238,7 @@ impl ItemSummary {
     pub fn physical_mut(&mut self) -> Option<&mut PhysicalSummary> {
         match &mut self.payload {
             SummaryPayload::Available { physical, .. } => physical.as_mut(),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -228,7 +253,7 @@ impl ItemSummary {
     pub const fn thin(&self) -> Option<&ThinSummary> {
         match &self.payload {
             SummaryPayload::Available { thin, .. } => thin.as_ref(),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -236,7 +261,7 @@ impl ItemSummary {
     pub fn thin_mut(&mut self) -> Option<&mut ThinSummary> {
         match &mut self.payload {
             SummaryPayload::Available { thin, .. } => thin.as_mut(),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -251,7 +276,7 @@ impl ItemSummary {
     pub const fn body_blob(&self) -> Option<BlobRef> {
         match &self.payload {
             SummaryPayload::Available { body, .. } => Some(*body),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -259,15 +284,15 @@ impl ItemSummary {
     pub fn body_blob_mut(&mut self) -> Option<&mut BlobRef> {
         match &mut self.payload {
             SummaryPayload::Available { body, .. } => Some(body),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
-    /// The deflated origin table blob location in S5, if available.
+    /// The deflated origin table blob location in S4, if available.
     pub const fn origin_blob(&self) -> Option<BlobRef> {
         match &self.payload {
             SummaryPayload::Available { origin, .. } => Some(*origin),
-            SummaryPayload::Unavailable { .. } => None,
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => None,
         }
     }
 
@@ -275,7 +300,9 @@ impl ItemSummary {
     pub const fn class(&self) -> ItemClass {
         match &self.payload {
             SummaryPayload::Available { class, .. } => *class,
-            SummaryPayload::Unavailable { .. } => ItemClass::empty(),
+            SummaryPayload::Synthesized(_) | SummaryPayload::Unavailable { .. } => {
+                ItemClass::empty()
+            }
         }
     }
 

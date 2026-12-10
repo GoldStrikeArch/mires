@@ -1,20 +1,16 @@
-//! Canonical single-source typed registry for `__rt.*` runtime helpers, compiler-intercepted
-//! sysroot operations, and ES6 `Math.*` intrinsics.
+//! Canonical single-source typed registry for `__rt.*` runtime helpers and ES6 `Math.*`
+//! intrinsics.
 //!
-//! This module partitions runtime symbols into three disjoint typed namespaces:
+//! This module partitions runtime symbols into two disjoint typed namespaces:
 //!
 //! * [`ShimHelper`] — every canonical `globalThis.__rt.<name>` helper or table defined in
 //!   `runtime/shim.js`, carrying its [`EffectMask`], representation-opacity bit, and JS call arity
 //!   range (`None` for non-callable tables/constants). Verified 1:1 against `runtime/shim.js` by
 //!   unit tests (existence, reverse coverage of all public helpers, and exact max formal-parameter
 //!   arity).
-//! * [`SysrootOp`] — compiler-intercepted `extern "C"` / sysroot operation symbols that are
-//!   lowered directly by the compiler and do **not** live in `runtime/shim.js` (also verified by
-//!   unit tests to never collide with `runtime/shim.js`).
 //! * [`MathHelper`] — the 15 `__mires_math_*` strictly pure ES6 `Math.<method>` intrinsics.
 //!
-//! [`RtSymbol`] wraps the three namespaces algebraically, and [`RtHelper`] provides the flat
-//! backwards-compatible enum view delegating all metadata to [`RtSymbol`].
+//! [`RtSymbol`] wraps the two namespaces algebraically.
 
 use std::fmt;
 use std::ops::{BitOr, RangeInclusive};
@@ -143,9 +139,6 @@ macro_rules! define_runtime_registry {
         shim {
             $( $s_var:ident => ($s_name:literal, $s_eff:expr, $s_opq:expr, $s_arity:expr) ),* $(,)?
         }
-        sysroot {
-            $( $y_var:ident => ($y_name:literal, $y_eff:expr, $y_opq:expr) ),* $(,)?
-        }
         math {
             $( $m_var:ident => ($m_name:literal, $m_es:literal, $m_arity:expr) ),* $(,)?
         }
@@ -224,64 +217,6 @@ macro_rules! define_runtime_registry {
             }
         }
 
-        /// Compiler-intercepted `extern "C"` / sysroot operation symbol that does **not** live in
-        /// `runtime/shim.js`.
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        pub enum SysrootOp {
-            $( $y_var, )*
-        }
-
-        impl SysrootOp {
-            /// Every canonical [`SysrootOp`] variant in declaration order.
-            pub const ALL: &'static [Self] = &[$( Self::$y_var, )*];
-
-            /// The canonical intercepted symbol name.
-            #[must_use]
-            pub const fn js_name(self) -> &'static str {
-                match self {
-                    $( Self::$y_var => $y_name, )*
-                }
-            }
-
-            /// Alias for [`Self::js_name`].
-            #[must_use]
-            pub const fn name(self) -> &'static str {
-                self.js_name()
-            }
-
-            /// Decodes a compiler-intercepted sysroot symbol name into its [`SysrootOp`] variant.
-            #[must_use]
-            pub fn from_name(name: &str) -> Option<Self> {
-                Some(match name {
-                    $( $y_name => Self::$y_var, )*
-                    _ => return None,
-                })
-            }
-
-            /// Returns the canonical [`EffectMask`] describing this operation's observable effects.
-            #[must_use]
-            pub const fn effects(self) -> EffectMask {
-                match self {
-                    $( Self::$y_var => $y_eff, )*
-                }
-            }
-
-            /// Returns `true` iff this sysroot operation is representation-opaque for enum/newtype
-            /// specialization.
-            #[must_use]
-            pub const fn is_repr_opaque(self) -> bool {
-                match self {
-                    $( Self::$y_var => $y_opq, )*
-                }
-            }
-        }
-
-        impl fmt::Display for SysrootOp {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.js_name())
-            }
-        }
-
         /// Strictly pure ES6 `Math.<method>` intrinsic (`__mires_math_*`).
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub enum MathHelper {
@@ -351,14 +286,11 @@ macro_rules! define_runtime_registry {
         }
 
         /// Partitioned algebraic union of all canonical runtime symbols:
-        /// [`ShimHelper`] (`runtime/shim.js`), [`SysrootOp`] (compiler-intercepted non-shim
-        /// sysroot operations), and [`MathHelper`] (ES6 `Math.*` intrinsics).
+        /// [`ShimHelper`] (`runtime/shim.js`) and [`MathHelper`] (ES6 `Math.*` intrinsics).
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub enum RtSymbol {
             /// A canonical member defined in `runtime/shim.js`.
             Shim(ShimHelper),
-            /// A compiler-intercepted sysroot operation not defined in `runtime/shim.js`.
-            Sysroot(SysrootOp),
             /// A strictly pure ES6 `Math.*` intrinsic (`__mires_math_*`).
             Math(MathHelper),
         }
@@ -370,9 +302,6 @@ macro_rules! define_runtime_registry {
                 if let Some(shim) = ShimHelper::from_name(name) {
                     return Some(Self::Shim(shim));
                 }
-                if let Some(op) = SysrootOp::from_name(name) {
-                    return Some(Self::Sysroot(op));
-                }
                 MathHelper::from_name(name).map(Self::Math)
             }
 
@@ -381,7 +310,6 @@ macro_rules! define_runtime_registry {
             pub const fn js_name(self) -> &'static str {
                 match self {
                     Self::Shim(h) => h.js_name(),
-                    Self::Sysroot(op) => op.js_name(),
                     Self::Math(m) => m.js_name(),
                 }
             }
@@ -397,7 +325,6 @@ macro_rules! define_runtime_registry {
             pub const fn effects(self) -> EffectMask {
                 match self {
                     Self::Shim(h) => h.effects(),
-                    Self::Sysroot(op) => op.effects(),
                     Self::Math(m) => m.effects(),
                 }
             }
@@ -408,7 +335,6 @@ macro_rules! define_runtime_registry {
             pub const fn is_repr_opaque(self) -> bool {
                 match self {
                     Self::Shim(h) => h.is_repr_opaque(),
-                    Self::Sysroot(op) => op.is_repr_opaque(),
                     Self::Math(m) => m.is_repr_opaque(),
                 }
             }
@@ -424,7 +350,7 @@ macro_rules! define_runtime_registry {
             pub const fn is_callable(self) -> bool {
                 match self {
                     Self::Shim(h) => h.is_callable(),
-                    Self::Sysroot(_) | Self::Math(_) => true,
+                    Self::Math(_) => true,
                 }
             }
 
@@ -433,16 +359,7 @@ macro_rules! define_runtime_registry {
             pub const fn as_shim(self) -> Option<ShimHelper> {
                 match self {
                     Self::Shim(h) => Some(h),
-                    Self::Sysroot(_) | Self::Math(_) => None,
-                }
-            }
-
-            /// Extracts the [`SysrootOp`] if this symbol is a compiler-intercepted sysroot op.
-            #[must_use]
-            pub const fn as_sysroot(self) -> Option<SysrootOp> {
-                match self {
-                    Self::Sysroot(op) => Some(op),
-                    Self::Shim(_) | Self::Math(_) => None,
+                    Self::Math(_) => None,
                 }
             }
 
@@ -451,19 +368,17 @@ macro_rules! define_runtime_registry {
             pub const fn as_math(self) -> Option<MathHelper> {
                 match self {
                     Self::Math(m) => Some(m),
-                    Self::Shim(_) | Self::Sysroot(_) => None,
+                    Self::Shim(_) => None,
                 }
             }
 
             /// Returns the call arity range when statically known (`Some` for callable
-            /// [`ShimHelper`]s and [`MathHelper`]s; `None` for non-callable tables and
-            /// compiler-intercepted [`SysrootOp`]s).
+            /// [`ShimHelper`]s and [`MathHelper`]s; `None` for non-callable tables).
             #[must_use]
             pub const fn arity(self) -> Option<RangeInclusive<u8>> {
                 match self {
                     Self::Shim(h) => h.arity(),
                     Self::Math(m) => Some(m.arity()),
-                    Self::Sysroot(_) => None,
                 }
             }
         }
@@ -474,12 +389,6 @@ macro_rules! define_runtime_registry {
             }
         }
 
-        impl From<SysrootOp> for RtSymbol {
-            fn from(value: SysrootOp) -> Self {
-                Self::Sysroot(value)
-            }
-        }
-
         impl From<MathHelper> for RtSymbol {
             fn from(value: MathHelper) -> Self {
                 Self::Math(value)
@@ -487,133 +396,6 @@ macro_rules! define_runtime_registry {
         }
 
         impl fmt::Display for RtSymbol {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.js_name())
-            }
-        }
-
-        /// Flat backwards-compatible identity across all canonical [`ShimHelper`], [`SysrootOp`],
-        /// and [`MathHelper`] symbols.
-        ///
-        /// New callers should prefer [`ShimHelper`], [`SysrootOp`], [`MathHelper`], or
-        /// [`RtSymbol`] so `runtime/shim.js` membership is enforced at the type level.
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        pub enum RtHelper {
-            $( $s_var, )*
-            $( $y_var, )*
-            $( $m_var, )*
-        }
-
-        impl RtHelper {
-            /// Every [`RtHelper`] variant in declaration order.
-            pub const ALL: &'static [Self] = &[
-                $( Self::$s_var, )*
-                $( Self::$y_var, )*
-                $( Self::$m_var, )*
-            ];
-
-            /// Projects this flat [`RtHelper`] into its partitioned [`RtSymbol`].
-            #[must_use]
-            pub const fn to_symbol(self) -> RtSymbol {
-                match self {
-                    $( Self::$s_var => RtSymbol::Shim(ShimHelper::$s_var), )*
-                    $( Self::$y_var => RtSymbol::Sysroot(SysrootOp::$y_var), )*
-                    $( Self::$m_var => RtSymbol::Math(MathHelper::$m_var), )*
-                }
-            }
-
-            /// Lifts a partitioned [`RtSymbol`] into the flat [`RtHelper`] enum.
-            #[must_use]
-            pub const fn from_symbol(sym: RtSymbol) -> Self {
-                match sym {
-                    $( RtSymbol::Shim(ShimHelper::$s_var) => Self::$s_var, )*
-                    $( RtSymbol::Sysroot(SysrootOp::$y_var) => Self::$y_var, )*
-                    $( RtSymbol::Math(MathHelper::$m_var) => Self::$m_var, )*
-                }
-            }
-
-            /// The JavaScript member name under `__rt.<name>` (or intercepted sysroot /
-            /// `__mires_math_*` symbol name).
-            #[must_use]
-            pub const fn js_name(self) -> &'static str {
-                self.to_symbol().js_name()
-            }
-
-            /// Alias for [`Self::js_name`].
-            #[must_use]
-            pub const fn name(self) -> &'static str {
-                self.js_name()
-            }
-
-            /// Decodes a runtime symbol name into its canonical [`RtHelper`] variant.
-            #[must_use]
-            pub fn from_name(name: &str) -> Option<Self> {
-                RtSymbol::from_name(name).map(Self::from_symbol)
-            }
-
-            /// Returns the canonical [`EffectMask`] describing this helper's observable effects.
-            #[must_use]
-            pub const fn effects(self) -> EffectMask {
-                self.to_symbol().effects()
-            }
-
-            /// Returns `true` iff this symbol is representation-opaque for enum/newtype
-            /// specialization.
-            #[must_use]
-            pub const fn is_repr_opaque(self) -> bool {
-                self.to_symbol().is_repr_opaque()
-            }
-
-            /// Returns `true` iff this symbol is actually defined in `runtime/shim.js`.
-            #[must_use]
-            pub const fn is_shim_member(self) -> bool {
-                self.to_symbol().is_shim_member()
-            }
-
-            /// Extracts the [`ShimHelper`] when this symbol is defined in `runtime/shim.js`.
-            #[must_use]
-            pub const fn as_shim(self) -> Option<ShimHelper> {
-                self.to_symbol().as_shim()
-            }
-
-            /// Returns the known call arity range when statically defined.
-            #[must_use]
-            pub const fn arity(self) -> Option<RangeInclusive<u8>> {
-                self.to_symbol().arity()
-            }
-        }
-
-        impl From<RtSymbol> for RtHelper {
-            fn from(value: RtSymbol) -> Self {
-                Self::from_symbol(value)
-            }
-        }
-
-        impl From<ShimHelper> for RtHelper {
-            fn from(value: ShimHelper) -> Self {
-                Self::from_symbol(RtSymbol::Shim(value))
-            }
-        }
-
-        impl From<SysrootOp> for RtHelper {
-            fn from(value: SysrootOp) -> Self {
-                Self::from_symbol(RtSymbol::Sysroot(value))
-            }
-        }
-
-        impl From<MathHelper> for RtHelper {
-            fn from(value: MathHelper) -> Self {
-                Self::from_symbol(RtSymbol::Math(value))
-            }
-        }
-
-        impl From<RtHelper> for RtSymbol {
-            fn from(value: RtHelper) -> Self {
-                value.to_symbol()
-            }
-        }
-
-        impl fmt::Display for RtHelper {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(self.js_name())
             }
@@ -950,40 +732,6 @@ define_runtime_registry! {
         PodElemViewOf => ("_pod_elem_view_of", READ, false, arity!(none)),
     }
 
-    sysroot {
-        // Core compiler-intercepted panic/abort/memory/string `extern "C"` symbols
-        Panic => ("panic", DIVERGE, true),
-        Abort => ("abort", DIVERGE, true),
-        Unreachable => ("unreachable", DIVERGE, true),
-        Memcpy => ("memcpy", READ_WRITE_DIVERGE, true),
-        Memmove => ("memmove", READ_WRITE_DIVERGE, true),
-        Memset => ("memset", WRITE_DIVERGE, true),
-        Memcmp => ("memcmp", READ_DIVERGE, true),
-        Bcmp => ("bcmp", READ_DIVERGE, true),
-        Strlen => ("strlen", READ_DIVERGE, true),
-        BstrCmp => ("bstr_cmp", READ, true),
-        Clone => ("clone", READ_ALLOC, false),
-        Fmod => ("fmod", PURE, true),
-        Fmodf => ("fmodf", PURE, true),
-
-        // Compiler-intercepted host Map operations (handled separately via `rcgjs.map.*` markers)
-        MapNew => ("map_new", ALLOC, false),
-        MapLen => ("map_len", READ, false),
-        MapClear => ("map_clear", WRITE, false),
-        MapHas => ("map_has", READ, false),
-        MapSet => ("map_set", WRITE, false),
-        MapDel => ("map_del", WRITE, false),
-
-        // Compiler-intercepted typed heap & NativeVec symbols
-        NativeVecNew => ("native_vec_new", ALLOC, true),
-        RcAllocSlice => ("rc_alloc_slice", WRITE_ALLOC_DIVERGE, true),
-        ArcAllocSlice => ("arc_alloc_slice", WRITE_ALLOC_DIVERGE, true),
-        TypedAlloc => ("typed_alloc", WRITE_ALLOC_DIVERGE, true),
-        TypedRealloc => ("typed_realloc", READ_WRITE_ALLOC_DIVERGE, true),
-        TypedDealloc => ("typed_dealloc", READ_WRITE_DIVERGE, true),
-        TypedDeallocRaw => ("typed_dealloc_raw", READ_WRITE_DIVERGE, true),
-    }
-
     math {
         MathTan => ("__mires_math_tan", "tan", 1..=1),
         MathAtan => ("__mires_math_atan", "atan", 1..=1),
@@ -1036,192 +784,6 @@ mod tests {
 
     use super::*;
     use crate::runtime_shim;
-
-    /// Legacy non-throwing sysroot shim member list (195 members) that must remain a strict subset
-    /// of [`is_non_throwing_sysroot_member`].
-    const LEGACY_NON_THROWING_SYSROOT_MEMBERS: &[&str] = &[
-        "alloc",
-        "dealloc",
-        "realloc",
-        "alloc_zeroed",
-        "alloc_error",
-        "panic",
-        "abort",
-        "abort_error",
-        "js_abort",
-        "unreachable",
-        "memcpy",
-        "memmove",
-        "memset",
-        "memcmp",
-        "bcmp",
-        "strlen",
-        "copy",
-        "copy_nonoverlapping",
-        "write_bytes",
-        "compare_bytes",
-        "overwrite",
-        "_put",
-        "box",
-        "prefix",
-        "unproject",
-        "pod_unproject_or",
-        "field_ptr",
-        "unproject_field",
-        "unproject_field_or",
-        "pod_stride_view",
-        "union_field",
-        "erase",
-        "unref",
-        "unscale",
-        "unscale_scalar",
-        "unscale_pod_scalar",
-        "unscale_uninit",
-        "unscale_1_ind",
-        "dyn_from_raw",
-        "scale",
-        "scale_scalar",
-        "byte_sign",
-        "read_byte",
-        "write_byte",
-        "read_byte_at",
-        "write_byte_at",
-        "retype",
-        "retype_rc",
-        "offset",
-        "offset_from",
-        "ptr_eq",
-        "slice_ptr_eq",
-        "fat_ptr_eq",
-        "ptr_cmp",
-        "slice_ptr_cmp",
-        "fat_ptr_cmp",
-        "addr",
-        "slice_from_parts",
-        "sfp",
-        "nstr_into_vec",
-        "nstr_ascii_lower",
-        "nstr_ascii_upper",
-        "bstr_cmp",
-        "bstr_find_char",
-        "bstr_rfind_char",
-        "bstr_find_str",
-        "bstr_rfind_str",
-        "chunk_slice",
-        "thin",
-        "tail_raw",
-        "tail_ref",
-        "tail_slice",
-        "tail_slice_raw",
-        "read_array",
-        "array_ref",
-        "write_array",
-        "unwindow",
-        "unwindow_slice",
-        "byte_slice_ref",
-        "detach_str_memo",
-        "bstr_in",
-        "bstr_out",
-        "fstr_out",
-        "bstr_char",
-        "bstr_bytes",
-        "bstr_bytes_mut",
-        "bstr_of",
-        "bstr_boundary",
-        "bstr_get",
-        "bstr_get_from",
-        "bstr_get_to",
-        "bytes_is_ascii",
-        "bstr_trim",
-        "bstr_trim_start",
-        "bstr_trim_end",
-        "map_new",
-        "map_len",
-        "map_clear",
-        "map_has",
-        "map_set",
-        "map_del",
-        "map_keys",
-        "map_values",
-        "f2i",
-        "f2i_big",
-        "i2f32_big",
-        "fmod",
-        "fmodf",
-        "fmaf32",
-        "fmaf64",
-        "clone",
-        "u8array_from_bytes",
-        "native_f64_to_string",
-        "native_f32_to_string",
-        "fmt_float_fixed",
-        "fmt_int_hex",
-        "fmt_int_dec",
-        "rcgjs_fmt_float_parts",
-        "parse_f64",
-        "parse_f32",
-        "native_vec_new",
-        "ptr_is_null",
-        "host_str_to_lowercase",
-        "host_str_to_uppercase",
-        "_put_tracked",
-        "t_box_new_tracked",
-        "t_alloc_arr",
-        "t_alloc_z",
-        "t_realloc_ta",
-        "t_realloc_ta_checked",
-        "t_realloc_arr",
-        "t_realloc_arr_checked",
-        "t_dealloc_maybe",
-        "nv_grow_u8",
-        "nv_grow_i8",
-        "nv_grow_u16",
-        "nv_grow_i16",
-        "nv_grow_u32",
-        "nv_grow_i32",
-        "nv_grow_f32",
-        "nv_grow_f64",
-        "nv_with_cap_u8",
-        "nv_with_cap_i8",
-        "nv_with_cap_u16",
-        "nv_with_cap_i16",
-        "nv_with_cap_u32",
-        "nv_with_cap_i32",
-        "nv_with_cap_f32",
-        "nv_with_cap_f64",
-        "nv_zeroed_u8",
-        "nv_zeroed_i8",
-        "nv_zeroed_u16",
-        "nv_zeroed_i16",
-        "nv_zeroed_u32",
-        "nv_zeroed_i32",
-        "nv_zeroed_f32",
-        "nv_zeroed_f64",
-        "nv_reserve_u8",
-        "nv_reserve_i8",
-        "nv_reserve_u16",
-        "nv_reserve_i16",
-        "nv_reserve_u32",
-        "nv_reserve_i32",
-        "nv_reserve_f32",
-        "nv_reserve_f64",
-        "nv_zeroed_arr_p",
-        "nv_zeroed_arr_fn_p",
-        "nv_zeroed_arr_fn_tracked_p",
-        "nv_with_cap_arr",
-        "nv_zeroed_arr",
-        "nv_box_track_arr",
-        "nv_box_track_slot",
-        "nv_from_raw_ta",
-        "nv_from_raw_arr",
-        "nv_grow_one_arr",
-        "nv_reserve_arr",
-        "nv_try_reserve_ta",
-        "nv_try_reserve_arr",
-        "nv_shrink_ta",
-        "nv_shrink_arr",
-        "nstr_into_nvec",
-    ];
 
     /// All 15 ES6 `Math.<method>` sysroot runtime helpers from `lower::js::intrinsics`.
     const MATH_HELPERS: &[&str] = &[
@@ -1363,13 +925,14 @@ mod tests {
 
     #[test]
     fn round_trip_injectivity_and_partition_disjointness() {
-        let mut seen_variants = BTreeSet::new();
+        let mut seen_symbols = BTreeSet::new();
         let mut seen_names = BTreeSet::new();
 
-        for &helper in RtHelper::ALL {
+        for &helper in ShimHelper::ALL {
+            let sym = RtSymbol::Shim(helper);
             assert!(
-                seen_variants.insert(helper),
-                "duplicate variant in RtHelper::ALL: {helper:?}"
+                seen_symbols.insert(sym),
+                "duplicate variant in ShimHelper::ALL: {helper:?}"
             );
             let name = helper.js_name();
             assert!(!name.is_empty(), "empty js_name for {helper:?}");
@@ -1378,27 +941,47 @@ mod tests {
                 "duplicate js_name `{name}` for {helper:?}"
             );
             assert_eq!(helper.name(), name);
-            assert_eq!(RtHelper::from_name(name), Some(helper));
+            assert_eq!(ShimHelper::from_name(name), Some(helper));
             assert_eq!(helper.to_string(), name);
-
-            let sym = helper.to_symbol();
-            assert_eq!(RtHelper::from_symbol(sym), helper);
             assert_eq!(RtSymbol::from_name(name), Some(sym));
             assert_eq!(sym.js_name(), name);
             assert_eq!(sym.to_string(), name);
             assert_eq!(helper.effects(), sym.effects());
             assert_eq!(helper.is_repr_opaque(), sym.is_repr_opaque());
-            assert_eq!(helper.is_shim_member(), sym.is_shim_member());
+            assert!(sym.is_shim_member());
             assert_eq!(helper.arity(), sym.arity());
         }
 
+        for &math in MathHelper::ALL {
+            let sym = RtSymbol::Math(math);
+            assert!(
+                seen_symbols.insert(sym),
+                "duplicate variant in MathHelper::ALL: {math:?}"
+            );
+            let name = math.js_name();
+            assert!(!name.is_empty(), "empty js_name for {math:?}");
+            assert!(
+                seen_names.insert(name),
+                "duplicate js_name `{name}` for {math:?}"
+            );
+            assert_eq!(MathHelper::from_name(name), Some(math));
+            assert_eq!(math.to_string(), name);
+            assert_eq!(RtSymbol::from_name(name), Some(sym));
+            assert_eq!(sym.js_name(), name);
+            assert_eq!(sym.to_string(), name);
+            assert_eq!(math.effects(), sym.effects());
+            assert!(sym.is_repr_opaque());
+            assert!(!sym.is_shim_member());
+            assert_eq!(Some(math.arity()), sym.arity());
+        }
+
         assert_eq!(
-            RtHelper::ALL.len(),
-            ShimHelper::ALL.len() + SysrootOp::ALL.len() + MathHelper::ALL.len(),
-            "RtHelper::ALL must be the exact disjoint union of ShimHelper, SysrootOp, and MathHelper"
+            seen_symbols.len(),
+            ShimHelper::ALL.len() + MathHelper::ALL.len(),
+            "RtSymbol must be the exact disjoint union of ShimHelper and MathHelper"
         );
-        assert_eq!(RtHelper::from_name(""), None);
-        assert_eq!(RtHelper::from_name("unknown_helper"), None);
+        assert_eq!(ShimHelper::from_name(""), None);
+        assert_eq!(ShimHelper::from_name("unknown_helper"), None);
         assert_eq!(RtSymbol::from_name(""), None);
         assert_eq!(RtSymbol::from_name("unknown_helper"), None);
     }
@@ -1439,15 +1022,7 @@ mod tests {
             }
         }
 
-        // 2) NO `SysrootOp` or `MathHelper` variant may accidentally collide with a
-        //    `runtime/shim.js` member.
-        for &op in SysrootOp::ALL {
-            let name = op.js_name();
-            assert!(
-                !shim.members.contains_key(name),
-                "SysrootOp::{op:?} (`{name}`) collides with a real runtime/shim.js member; move it to ShimHelper"
-            );
-        }
+        // 2) NO `MathHelper` variant may accidentally collide with a `runtime/shim.js` member.
         for &math in MathHelper::ALL {
             let name = math.js_name();
             assert!(
@@ -1472,20 +1047,14 @@ mod tests {
     }
 
     #[test]
-    fn non_throwing_sysroot_members_preserve_legacy_allowlist_and_reject_throwing() {
-        let legacy: BTreeSet<&str> = LEGACY_NON_THROWING_SYSROOT_MEMBERS
-            .iter()
-            .chain(MATH_HELPERS.iter())
-            .copied()
-            .collect();
-        assert_eq!(LEGACY_NON_THROWING_SYSROOT_MEMBERS.len(), 181);
-        assert_eq!(MATH_HELPERS.len(), 15);
-        assert_eq!(legacy.len(), 196);
-
-        for &name in &legacy {
-            assert!(
-                is_non_throwing_sysroot_member(name),
-                "expected legacy non-throwing member `{name}` to remain non-throwing"
+    fn non_throwing_sysroot_members_match_callable_non_throwing_registry_and_reject_throwing() {
+        for &helper in ShimHelper::ALL {
+            let expected = helper.is_callable() && !helper.effects().may_throw();
+            assert_eq!(
+                is_non_throwing_sysroot_member(helper.js_name()),
+                expected,
+                "is_non_throwing_sysroot_member mismatch for `{}`",
+                helper.js_name()
             );
         }
         for excluded in [
@@ -1533,8 +1102,6 @@ mod tests {
             "t_alloc_arr_blk",
             "_put",
             "_put_tracked",
-            "rc_alloc_slice",
-            "arc_alloc_slice",
             "nstr_into_vec",
             "nstr_ascii_lower",
             "bstr_in",
@@ -1544,7 +1111,6 @@ mod tests {
             "bstr_of",
             "bstr_sub",
             "bstr_slice",
-            "bstr_cmp",
             "bstr_cmp_range",
             "bstr_cmp_ptr",
             "ptr_cmp_bstr",
@@ -1575,10 +1141,6 @@ mod tests {
             "bstr_str_in",
             "fstr_str_in",
             "bstr_utf8_bytes",
-            "map_new",
-            "map_set",
-            "map_keys",
-            "map_values",
             "box_ref",
             "box_mut",
             "box_val",
@@ -1600,7 +1162,7 @@ mod tests {
         for &name in MATH_HELPERS {
             let helper = MathHelper::from_name(name)
                 .unwrap_or_else(|| panic!("missing MathHelper variant for `{name}`"));
-            assert_eq!(RtHelper::from_name(name), Some(RtHelper::from(helper)));
+            assert_eq!(RtSymbol::from_name(name), Some(RtSymbol::Math(helper)));
             let effects = helper.effects();
             assert_eq!(effects, EffectMask::PURE, "`{name}` must be PURE");
             assert!(effects.is_pure());
@@ -1637,14 +1199,14 @@ mod tests {
         assert!(!combined.contains(EffectMask::MAY_THROW));
 
         for helper in [
-            RtHelper::Alloc,
-            RtHelper::AllocZeroed,
-            RtHelper::Realloc,
-            RtHelper::Dealloc,
-            RtHelper::Put,
-            RtHelper::Overwrite,
-            RtHelper::Box,
-            RtHelper::Addr,
+            ShimHelper::Alloc,
+            ShimHelper::AllocZeroed,
+            ShimHelper::Realloc,
+            ShimHelper::Dealloc,
+            ShimHelper::Put,
+            ShimHelper::Overwrite,
+            ShimHelper::Box,
+            ShimHelper::Addr,
         ] {
             assert!(
                 helper.effects().writes_heap(),
@@ -1655,24 +1217,16 @@ mod tests {
                 "{helper:?} must not mark MAY_THROW"
             );
             assert!(!helper.effects().is_pure(), "{helper:?} must not be PURE");
-            assert!(helper.is_shim_member(), "{helper:?} must be a shim member");
+            assert!(RtSymbol::Shim(helper).is_shim_member());
         }
-        assert!(RtHelper::AllocError.effects().diverges());
-        assert!(RtHelper::JsAbort.effects().diverges());
-        assert!(!RtHelper::JsAbort.effects().may_throw());
-        assert!(RtHelper::JsPanicError.effects().may_throw());
-        assert!(!RtHelper::Sfp.effects().is_pure());
-        assert!(!RtHelper::Sfp.effects().may_throw());
+        assert!(ShimHelper::AllocError.effects().diverges());
+        assert!(ShimHelper::JsAbort.effects().diverges());
+        assert!(!ShimHelper::JsAbort.effects().may_throw());
+        assert!(ShimHelper::JsPanicError.effects().may_throw());
+        assert!(!ShimHelper::Sfp.effects().is_pure());
+        assert!(!ShimHelper::Sfp.effects().may_throw());
 
-        for pure in [
-            "f2i",
-            "f2i_big",
-            "i2f32_big",
-            "fmod",
-            "fmodf",
-            "fmaf32",
-            "fmaf64",
-        ] {
+        for pure in ["f2i", "f2i_big", "i2f32_big"] {
             assert!(is_pure_runtime_member(pure), "`{pure}` should be PURE");
         }
 

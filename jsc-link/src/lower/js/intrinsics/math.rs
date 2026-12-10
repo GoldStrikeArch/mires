@@ -1,8 +1,8 @@
 //! Integer, `i64`/`u64` pair, bit-manipulation, and floating-point intrinsic lowerings.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::BinaryOp;
 use rcgjs_object::jir::types::{IntRepr, TypeId};
 

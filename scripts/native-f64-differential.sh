@@ -45,7 +45,7 @@ fi
 
 args="js-profile=release-speed"
 JS_EXTRA_ARGS="$args" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
-JS_EXTRA_ARGS="$args js-opt-warnings=off js-opt-report=$work/paths.report.json" \
+JS_EXTRA_ARGS="$args js-opt-report=$work/paths.report.json" \
 	"$script_dir/compile_core.sh" "$fixture" "$work/paths.js" >/dev/null
 
 # Every comparison below would also pass on core's own float formatting, so first prove the call

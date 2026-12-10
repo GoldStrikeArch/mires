@@ -3,12 +3,12 @@
 
 use std::fmt;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
 use mires_jsast::host::fnv1a64;
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_marker_abi::host::HostIntrinsic;
 use rcgjs_object::item::JsName;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{ConstTree, ItemId};
 use rcgjs_object::jir::types::TypeKind;
 
@@ -289,7 +289,7 @@ fn host_str_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .get(arg)
         .map(|v| v.carrier)
         .unwrap_or(Carrier::Baseline);
-    if carrier == Carrier::HostString {
+    if carrier == Carrier::FmtKernel {
         return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
     let ty = cx.ty_of(arg)?;
@@ -360,7 +360,7 @@ mod tests {
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-    use rcgjs_object::opts::{ChunkExt, EsmConfig, LinkOpts, ModuleConfig, Opts};
+    use rcgjs_object::opts::{ChunkExt, EsmConfig, ModuleConfig, Opts};
     use test_node::Node;
 
     use super::*;
@@ -847,20 +847,20 @@ mod tests {
     #[test]
     fn import_chunk_lowers_static_and_dynamic_specifiers_across_chunk_exts_and_str_modes() {
         let (mut interns, items) = build_interns();
-        let opts_mjs = Opts::from_link(LinkOpts {
+        let opts_mjs = Opts {
             module: ModuleConfig::Esm(EsmConfig {
                 chunk_ext: ChunkExt::Mjs,
                 ..EsmConfig::default()
             }),
-            ..LinkOpts::default()
-        });
-        let opts_js = Opts::from_link(LinkOpts {
+            ..Opts::default()
+        };
+        let opts_js = Opts {
             module: ModuleConfig::Esm(EsmConfig {
                 chunk_ext: ChunkExt::Js,
                 ..EsmConfig::default()
             }),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         assert_eq!(
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap(),
@@ -1063,13 +1063,13 @@ console.log("MODULE_OPS_NODE_OK");
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let (mut interns, _) = build_interns();
-        let opts_mjs = Opts::from_link(LinkOpts {
+        let opts_mjs = Opts {
             module: ModuleConfig::Esm(EsmConfig {
                 chunk_ext: ChunkExt::Mjs,
                 ..EsmConfig::default()
             }),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let import_expr =
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap();
         assert_eq!(import_expr, "import(\"./counter.mjs\")");

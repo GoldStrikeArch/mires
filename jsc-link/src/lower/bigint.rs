@@ -51,14 +51,10 @@
 //! In a loop the guard is the first constant of the body, once per iteration: the block loop of
 //! the `murmur3` kernel reads constants eight times per iteration and guards the first read.
 //!
-//! # Trial lowerings see inline constants
+//! # Hoisting runs only during final lowering
 //!
-//! The whole-program cost trials (`physical_program_metrics` and the representation planner's
-//! `program_cost`) lower through `LoweringPhase::CostTrial` (no hoisted BigInt names): they price, and the
-//! lowering-reuse cache (`plan/lowering_reuse.rs`) stores, the inline spelling the unmodified
-//! linker prices. The hoist is a pure function of the final declaration applied after every
-//! decision is made, so no decision can depend on it, and no cached trial lowering is ever
-//! installed in the program: phase C lowers every item afresh.
+//! Only `LoweringPhase::Final` carries module-level `BigIntNames`. The hoist is a pure function
+//! of the final declaration applied after every optimization decision is made.
 //!
 //! # Names
 //!
@@ -224,15 +220,8 @@ fn link_item<const N: usize>(
 ) -> LinkItem {
     let name = JsName::new(name.to_owned());
     let refs: BTreeSet<JsName> = refs.into_iter().map(JsName::new).collect();
-    let (js, mappings) = jsast::render_item_mapped(
-        &decl,
-        kind,
-        &debug_path,
-        None,
-        &[],
-        opts.link.comments,
-        opts,
-    );
+    let (js, mappings) =
+        jsast::render_item_mapped(&decl, kind, &debug_path, None, &[], opts.comments, opts);
     LinkItem {
         name,
         kind,

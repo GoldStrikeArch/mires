@@ -14,14 +14,15 @@ use rcgjs_object::jslex::TokenKind;
 use crate::runtime_shim;
 
 use super::bundle::{
-    collect_reassigned_rt_bindings, emit_full_shim_from, emit_minimal_shim_from, rewrite_rt_refs,
-    try_arrow_to_function,
+    collect_reassigned_rt_bindings, emit_full_shim_from, emit_minimal_shim_from,
+    emit_minimal_shim_from_with_options, rewrite_rt_refs, try_arrow_to_function,
 };
 use super::elide::{
     find_put_boxes_block, prune_elided_branches, strip_put_boxes_block, ELIDED_SPECIALIZATIONS,
 };
 use super::mangle::{
-    collect_mangle_tokens, mangle_shim_function_locals, mangle_shim_top_level, MangleScope,
+    collect_mangle_tokens, mangle_shim_function_locals, mangle_shim_top_level, minify_shim_js,
+    MangleScope,
 };
 use super::*;
 
@@ -290,8 +291,16 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
         manifest.write(&manifest_path).expect("write manifest");
 
         let out_path = dir.join("shim.js");
-        emit_runtime_from_manifest(&manifest_path, &out_path, module, full)
-            .expect("emit_runtime_from_manifest");
+        emit_runtime_from_manifest_with_options(
+            &manifest_path,
+            &out_path,
+            EmitRuntimeOptions {
+                module,
+                full,
+                minify: false,
+            },
+        )
+        .expect("emit_runtime_from_manifest");
 
         let reloaded = VerifiedManifest::read_and_verify(&manifest_path, &dir)
             .expect("read and verify updated manifest");
@@ -322,20 +331,38 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
         }
 
         // Mismatched module mode must fail cleanly.
-        let mismatch = emit_runtime_from_manifest(&manifest_path, &out_path, !module, false);
+        let mismatch = emit_runtime_from_manifest_with_options(
+            &manifest_path,
+            &out_path,
+            EmitRuntimeOptions {
+                module: !module,
+                full: false,
+                minify: false,
+            },
+        );
         assert!(mismatch.is_err(), "module mode mismatch must fail");
 
         // Output colliding with the program artifact or escaping the package must fail cleanly.
-        let collision =
-            emit_runtime_from_manifest(&manifest_path, &dir.join(program_name), module, false);
+        let collision = emit_runtime_from_manifest_with_options(
+            &manifest_path,
+            &dir.join(program_name),
+            EmitRuntimeOptions {
+                module,
+                full: false,
+                minify: false,
+            },
+        );
         assert!(collision
             .expect_err("collision must fail")
             .contains("collides with a compiler artifact"));
-        let outside = emit_runtime_from_manifest(
+        let outside = emit_runtime_from_manifest_with_options(
             &manifest_path,
             &dir.parent().expect("temp parent").join("outside-shim.js"),
-            module,
-            false,
+            EmitRuntimeOptions {
+                module,
+                full: false,
+                minify: false,
+            },
         );
         assert!(outside
             .expect_err("escape must fail")
@@ -523,8 +550,15 @@ fn mangled_inline_prelude_and_esm_helpers_execute_in_node() {
         "bstr_bytes",
         "box",
     ]);
-    let inline = emit_minimal_shim_with_minify(&direct, RuntimeFormat::InlinePrelude, true)
-        .expect("emit minified inline prelude");
+    let inline = emit_minimal_shim_with_options(
+        &direct,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            ..RuntimeBundleOptions::default()
+        },
+    )
+    .expect("emit minified inline prelude");
     assert!(
         !inline.contains("$rt_alloc"),
         "expected InlinePrelude internal $rt_* bindings to be mangled: {inline}"
@@ -564,8 +598,15 @@ fn nv_box_track_slot_without_box_keeps_boxes_sound_in_node() {
     let dir = temp_dir("nv-boxes-sound");
     let direct = set(&["nv_box_track_slot", "_put_tracked"]);
     for minify in [false, true] {
-        let shim = emit_minimal_shim_with_minify(&direct, RuntimeFormat::EsmModule, minify)
-            .expect("emit nv_box_track_slot shim");
+        let shim = emit_minimal_shim_with_options(
+            &direct,
+            RuntimeFormat::EsmModule,
+            RuntimeBundleOptions {
+                minify,
+                ..RuntimeBundleOptions::default()
+            },
+        )
+        .expect("emit nv_box_track_slot shim");
         assert!(
             !shim.contains("const $rt__boxes = null;"),
             "nv_box_track_slot must not elide _boxes to null (minify={minify})"
@@ -1023,7 +1064,8 @@ fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node(
         .map(str::to_owned)
         .collect();
     let prelude =
-        emit_inline_direct_prelude(&direct, &forbidden).expect("emit direct inline prelude");
+        emit_inline_direct_prelude_with_box_sym(&direct, &forbidden, BoxSymMode::NonEnumerable)
+            .expect("emit direct inline prelude");
 
     assert!(
         !prelude.source.contains("const __rt="),
@@ -1113,7 +1155,7 @@ fn top_level_let_elimination_and_dead_capability_flag_folding() {
         0,
         "minified full ESM shim must have zero top-level `let` declarations"
     );
-    let inline_min = emit_minimal_shim_with_minify(
+    let inline_min = emit_minimal_shim_with_options(
         &set(&[
             "alloc",
             "dealloc",
@@ -1122,7 +1164,10 @@ fn top_level_let_elimination_and_dead_capability_flag_folding() {
             "nstr_ascii_lower",
         ]),
         RuntimeFormat::InlinePrelude,
-        true,
+        RuntimeBundleOptions {
+            minify: true,
+            ..RuntimeBundleOptions::default()
+        },
     )
     .expect("emit minified inline prelude");
     assert_eq!(
@@ -1130,7 +1175,7 @@ fn top_level_let_elimination_and_dead_capability_flag_folding() {
         0,
         "minified InlinePrelude must have zero top-level `let` declarations"
     );
-    let direct_prelude = emit_inline_direct_prelude(
+    let direct_prelude = emit_inline_direct_prelude_with_box_sym(
         &set(&[
             "alloc",
             "dealloc",
@@ -1139,6 +1184,7 @@ fn top_level_let_elimination_and_dead_capability_flag_folding() {
             "nstr_ascii_lower",
         ]),
         &BTreeSet::new(),
+        BoxSymMode::NonEnumerable,
     )
     .expect("emit direct prelude");
     assert_eq!(
@@ -1580,10 +1626,11 @@ fn runtime_emit_error_and_shim_mode_conversions() {
         ShimMode::Lexical(LexicalFormat::InlineNamespace)
     );
 
-    let err = try_emit_minimal_shim(
+    let err = emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
         &set(&["no_such_helper", "js_log_i32"]),
         RuntimeFormat::EsmModule,
-        false,
+        RuntimeBundleOptions::default(),
     )
     .expect_err("must fail with typed MissingMembers error");
     match &err {

@@ -173,9 +173,9 @@ pub(super) fn shim_call(helper: ShimHelper, args: Vec<Expr>) -> Expr {
 pub(super) fn match_shim_member(expr: &Expr) -> Option<ShimHelper> {
     ast_util::rt_member(expr).and_then(ShimHelper::from_name)
 }
+use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
-use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
+use rcgjs_object::item::{JsName, Zombie};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{OriginId, OriginTable, SourceFact, SourceFactId};
 use rcgjs_object::jir::summary::ItemSummary;
@@ -626,7 +626,7 @@ pub struct LowerEnv<'a> {
     pub track_panic_unwind: bool,
     track_alloc_origins: bool,
     /// Whether `Stmt::Loc` source-map markers should be emitted (only during final emission or
-    /// direct phase-less unit tests with `opts.link.source_map`).
+    /// direct phase-less unit tests with `opts.source_map`).
     pub(super) emit_locs: bool,
     /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
     /// [`ValueId`].
@@ -729,7 +729,7 @@ pub(super) struct EmitState {
     /// The hoisted `$tN` temporaries this body has asked for, in allocation order.
     pub(super) temps: Vec<String>,
     /// The zombies this body carries.
-    pub(super) zombies: Vec<FlatZombie>,
+    pub(super) zombies: Vec<Zombie>,
     /// Pure immutable promoted constant references hoisted to module-level `const` bindings.
     pub(super) hoisted_consts: BTreeMap<JsName, Expr>,
     /// The origin lowering is currently at, for zombies and source map markers.
@@ -2497,10 +2497,8 @@ impl<'a> JsCx<'a> {
         Self::with_plans_inner(func, plan, table, interns, opts, summary, plans, None)
     }
 
-    /// Constructs a lowering context for an explicit [`crate::lower::LoweringPhase`], skipping
-    /// `opt::range::nonneg_i31_u32_values` and `strict_i32_u32_values` during throwaway
-    /// [`crate::lower::LoweringPhase::InlineSizingProbe`] measurements, and disabling `Stmt::Loc`
-    /// markers outside [`crate::lower::LoweringPhase::Final`].
+    /// Constructs a lowering context for an explicit [`crate::lower::LoweringPhase`], disabling
+    /// `Stmt::Loc` markers outside [`crate::lower::LoweringPhase::Final`].
     #[expect(
         clippy::too_many_arguments,
         reason = "phase-aware wrapper around with_plans until phase moves into ProgramPlans"
@@ -2542,10 +2540,7 @@ impl<'a> JsCx<'a> {
         plans: ProgramPlans<'a>,
         phase: Option<crate::lower::LoweringPhase<'_>>,
     ) -> Self {
-        let skip_smi_i31_u32 =
-            phase.is_some_and(crate::lower::LoweringPhase::is_inline_sizing_probe);
-        let emit_locs =
-            opts.link.source_map && phase.is_none_or(crate::lower::LoweringPhase::is_final);
+        let emit_locs = opts.source_map && phase.is_none_or(crate::lower::LoweringPhase::is_final);
 
         // Single pass over `func.values` with single `table.get(ty)` per unique type (plus 1-entry
         // consecutive-type cache) to populate `value_flags` and collect cheap per-function gates.
@@ -2779,7 +2774,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        if opts.is_optimized() && !skip_smi_i31_u32 && has_u32_value {
+        if opts.is_optimized() && has_u32_value {
             let set = crate::opt::range::nonneg_i31_u32_values(func, table, interns);
             for v in set {
                 set_value_flag(&mut value_flags, v, VF_SMI_I31_U32);
@@ -2795,7 +2790,7 @@ impl<'a> JsCx<'a> {
         if effective_heap.native_vec_enabled {
             nested_clone.native_vec = true;
         }
-        if !skip_smi_i31_u32 && has_u32_value && !effective_heap.smi_u32_fields.is_empty() {
+        if has_u32_value && !effective_heap.smi_u32_fields.is_empty() {
             let strict_i32_u32 = rvalue::strict_i32_u32_values(
                 func,
                 table,
@@ -3549,16 +3544,15 @@ impl<'a> JsCx<'a> {
                 Some(format!("{file}:{}:{}", fact.line, fact.col + 1))
             })
             .unwrap_or_default();
-        self.state.zombies.push(FlatZombie {
+        self.state.zombies.push(Zombie {
             loc,
             message: message.clone(),
-            kind: ZombieKind::Unsupported,
         });
         shim_call(ShimHelper::JsAbort, vec![jsast::string(message)])
     }
 
     /// The zombies recorded so far.
-    pub fn take_zombies(&mut self) -> Vec<FlatZombie> {
+    pub fn take_zombies(&mut self) -> Vec<Zombie> {
         std::mem::take(&mut self.state.zombies)
     }
 
@@ -3571,138 +3565,9 @@ impl<'a> JsCx<'a> {
 mod phase_tests {
     use super::*;
     use crate::jir::repr::{FuncBuilder, RTerm};
-    use crate::jir::semantic::{
-        AbiSignature, BinaryOp, ConstTree, DefinitionId, ItemId, Signature,
-    };
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
     use crate::lower::LoweringPhase;
-
-    #[test]
-    fn with_plans_for_phase_skips_nonneg_i31_u32_on_inline_sizing_probe_only() {
-        const U32: TypeId = TypeId(1);
-        const O: OriginId = OriginId(0);
-        let mut interns = Interns::new();
-        interns.intern_type(TypeDescriptor {
-            id: U32,
-            name: None,
-            kind: TypeKind::Integer {
-                signed: false,
-                width: IntWidth::W32,
-            },
-            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: Some(IntFacts {
-                    signed: false,
-                    width: IntWidth::W32,
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: U32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
-        });
-        let mut b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 0,
-                    local_hash: 42,
-                },
-                instantiation: 0,
-            },
-            Signature {
-                abi: AbiSignature {
-                    parameters: 1,
-                    ..AbiSignature::default()
-                },
-                arguments: vec![U32],
-                result: U32,
-            },
-        );
-        let e = FuncBuilder::ENTRY;
-        let x = b.param(U32, O);
-        let mask_c = b.op(
-            e,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
-            U32,
-            O,
-        );
-        let masked = b.op(
-            e,
-            OpKind::Binary {
-                op: BinaryOp::BitAnd,
-                l: x,
-                r: mask_c,
-                ty: U32,
-            },
-            U32,
-            O,
-        );
-        let one = b.op(
-            e,
-            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
-            U32,
-            O,
-        );
-        let sum = b.op(
-            e,
-            OpKind::Binary {
-                op: BinaryOp::Add,
-                l: masked,
-                r: one,
-                ty: U32,
-            },
-            U32,
-            O,
-        );
-        b.terminate(e, RTerm::Return(Some(sum)));
-        let func = b.finish();
-
-        let opts = Opts::from_link(crate::opts::LinkOpts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
-        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-
-        let probe_cx = JsCx::with_plans_for_phase(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts,
-            &summary,
-            ProgramPlans::for_opts(&opts),
-            LoweringPhase::InlineSizingProbe,
-        );
-        assert!(
-            !probe_cx.is_smi_i31_u32(sum),
-            "InlineSizingProbe must skip nonneg_i31_u32_values"
-        );
-
-        let final_cx = JsCx::with_plans_for_phase(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts,
-            &summary,
-            ProgramPlans::for_opts(&opts),
-            LoweringPhase::Final {
-                abi: None,
-                bigints: None,
-            },
-        );
-        assert!(
-            final_cx.is_smi_i31_u32(sum),
-            "Final lowering must still compute nonneg_i31_u32_values"
-        );
-    }
 
     #[test]
     fn with_plans_for_phase_disables_loc_emission_outside_final() {
@@ -3761,14 +3626,14 @@ mod phase_tests {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
         let func = b.finish();
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             source_map: true,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
 
-        let probe_cx = JsCx::with_plans_for_phase(
+        let build_cx = JsCx::with_plans_for_phase(
             &func,
             &plan,
             &interns.types,
@@ -3776,21 +3641,9 @@ mod phase_tests {
             &opts,
             &summary,
             ProgramPlans::for_opts(&opts),
-            LoweringPhase::InlineSizingProbe,
+            LoweringPhase::BuildOnly,
         );
-        assert!(probe_cx.loc_of_fact(fact).is_none());
-
-        let trial_cx = JsCx::with_plans_for_phase(
-            &func,
-            &plan,
-            &interns.types,
-            &interns,
-            &opts,
-            &summary,
-            ProgramPlans::for_opts(&opts),
-            LoweringPhase::CostTrial { abi: None },
-        );
-        assert!(trial_cx.loc_of_fact(fact).is_none());
+        assert!(build_cx.loc_of_fact(fact).is_none());
 
         let final_cx = JsCx::with_plans_for_phase(
             &func,

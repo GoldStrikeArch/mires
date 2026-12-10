@@ -4,8 +4,7 @@
 //! Consumer-only runtime crate decoupled from `jsc-link`, `mires-jir-ssa`, and `structurizer`:
 //!
 //! * [`rt_helper`] — single-source typed registry of [`rt_helper::ShimHelper`],
-//!   [`rt_helper::SysrootOp`], [`rt_helper::MathHelper`], [`rt_helper::RtSymbol`], backwards-
-//!   compatible [`rt_helper::RtHelper`], and [`rt_helper::EffectMask`] metadata.
+//!   [`rt_helper::MathHelper`], [`rt_helper::RtSymbol`], and [`rt_helper::EffectMask`] metadata.
 //! * [`runtime_shim`] — embedded `runtime/shim.js` source, parsed-once [`runtime_shim::ShimIndex`],
 //!   typed [`runtime_shim::ShimMemberId`], validated transitive closure, and `__rt` member
 //!   discovery.

@@ -721,7 +721,7 @@ mod tests {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{ItemSummary, JsName};
@@ -973,11 +973,11 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts::from_link(crate::opts::LinkOpts {
+            let opts = crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::LinkOpts::default()
-            });
+                ..crate::opts::Opts::default()
+            };
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
                 name: &js_name,
@@ -990,7 +990,7 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                 byte_views: bv,
                 heap: None,
@@ -1228,11 +1228,11 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts::from_link(crate::opts::LinkOpts {
+            let opts = crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::LinkOpts::default()
-            });
+                ..crate::opts::Opts::default()
+            };
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
                 name: &js_name,
@@ -1245,7 +1245,7 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                 byte_views: bv,
                 heap: None,

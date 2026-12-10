@@ -311,10 +311,8 @@ fn merge_summaries_fast(target: &mut LinkItem, other: &LinkItem) {
 
 fn merge_metadata_fast(target: &mut LinkItem, other: &LinkItem) {
     let opt_empty = other.optimization.selections.is_empty()
-        && other.optimization.misses.is_empty()
         && other.optimization.applied.is_empty()
         && target.optimization.selections.is_empty()
-        && target.optimization.misses.is_empty()
         && target.optimization.applied.is_empty();
     let merged_alloc = target.allocator_provider.merge(other.allocator_provider);
     if opt_empty

@@ -2367,7 +2367,6 @@ mod tests {
             jir_schema: crate::jir::JIR_SCHEMA,
             rustc_version_hash: 17,
             data_layout: "wasm32".to_owned(),
-            emit_args: "faithful".to_owned(),
             crate_name: crate_name.to_owned(),
             codec: crate::jir::codec::Codec::Deflate,
             hash: crate::jir::hash::HashAlgorithm::SipHash13x128,

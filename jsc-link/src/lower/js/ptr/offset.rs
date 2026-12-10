@@ -1,11 +1,11 @@
 //! Pointer arithmetic, comparison, address/copy lowering, ref/raw conversions, fat-slice
 //! builders, and `unwindow` folding.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, LEN, META, OFF, PTR};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{CallSemantic, CastKind, StandardOperation};
 use rcgjs_object::jir::types::{IntWidth, TypeId, TypeKind};
 

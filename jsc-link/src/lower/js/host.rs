@@ -33,18 +33,18 @@
 
 use std::collections::BTreeMap;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, RCallee, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{DefinitionId, HostPayload, ItemId, TypeId};
 use rcgjs_object::jir::types::{PointerForm, TypeKind, TypeTable};
 
 use crate::block::{self, Block};
 use crate::descriptor::{Descriptor, JsOp, ReturnKind, Root};
-use crate::rt_helper::RtHelper;
+use crate::rt_helper::ShimHelper;
 
 use super::{decline, value, JsCx, Res};
 
@@ -286,9 +286,9 @@ fn host_marker(
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             let value = match intrinsic {
                 HostIntrinsic::CallbackMut => {
-                    jsast::rt_call(RtHelper::CbMut.js_name(), vec![arrow])
+                    jsast::rt_call(ShimHelper::CbMut.js_name(), vec![arrow])
                 }
-                HostIntrinsic::Task => jsast::rt_call(RtHelper::HostTask.js_name(), vec![arrow]),
+                HostIntrinsic::Task => jsast::rt_call(ShimHelper::HostTask.js_name(), vec![arrow]),
                 _ => arrow,
             };
             return Ok(super::ptr::sequenced(setup, value));
@@ -301,8 +301,8 @@ fn host_marker(
             let mut arguments = vec![arrow];
             arguments.extend(drop);
             let rt_helper = match intrinsic {
-                HostIntrinsic::CallbackOnce => RtHelper::CbOnce,
-                HostIntrinsic::CallbackDisposable => RtHelper::CbDisposable,
+                HostIntrinsic::CallbackOnce => ShimHelper::CbOnce,
+                HostIntrinsic::CallbackDisposable => ShimHelper::CbDisposable,
                 _ => unreachable!(),
             };
             return Ok(super::ptr::sequenced(
@@ -321,9 +321,9 @@ fn host_marker(
             // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
             let (setup_scope, scope_arrow, _) = closure_thunk_with(cx, *scope, false, false)?;
             let rt_helper = match intrinsic {
-                HostIntrinsic::CallbackScoped => RtHelper::CbScoped,
-                HostIntrinsic::CallbackScopedMut => RtHelper::CbScopedMut,
-                HostIntrinsic::CallbackScopedOnce => RtHelper::CbScopedOnce,
+                HostIntrinsic::CallbackScoped => ShimHelper::CbScoped,
+                HostIntrinsic::CallbackScopedMut => ShimHelper::CbScopedMut,
+                HostIntrinsic::CallbackScopedOnce => ShimHelper::CbScopedOnce,
                 _ => unreachable!(),
             };
             let call = jsast::rt_call(rt_helper.js_name(), vec![f_arrow, scope_arrow]);
@@ -345,7 +345,7 @@ fn host_marker(
             arguments.extend(drop);
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call(RtHelper::HostTry.js_name(), arguments),
+                jsast::rt_call(ShimHelper::HostTry.js_name(), arguments),
             ));
         }
         HostIntrinsic::Settled => {
@@ -356,7 +356,7 @@ fn host_marker(
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call(RtHelper::Settled.js_name(), vec![value, arrow]),
+                jsast::rt_call(ShimHelper::Settled.js_name(), vec![value, arrow]),
             ));
         }
         HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
@@ -370,7 +370,7 @@ fn host_marker(
                 return wrong("takes one Vec argument");
             };
             return Ok(jsast::rt_call(
-                RtHelper::NvToArr.js_name(),
+                ShimHelper::NvToArr.js_name(),
                 vec![cx.expr_of(*vec_id)?],
             ));
         }
@@ -393,7 +393,7 @@ fn host_marker(
     };
     match intrinsic {
         HostIntrinsic::IsError => Ok(jsast::rt_call(
-            RtHelper::HostIsError.js_name(),
+            ShimHelper::HostIsError.js_name(),
             vec![one()?],
         )),
         HostIntrinsic::BadRead => {
@@ -1017,9 +1017,9 @@ fn future_driver(
     };
     let future = cx.expr_of(future)?;
     let helper_name = if promise {
-        RtHelper::HostFuturePromise.js_name()
+        ShimHelper::HostFuturePromise.js_name()
     } else {
-        RtHelper::HostSpawn.js_name()
+        ShimHelper::HostSpawn.js_name()
     };
     Ok(jsast::rt_call(helper_name, vec![future, poll, drop]))
 }
@@ -1053,7 +1053,7 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .get(arg)
         .map(|v| v.carrier)
         .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
-    if carrier == mires_jir_ssa::repr::Carrier::HostString {
+    if carrier == mires_jir_ssa::repr::Carrier::FmtKernel {
         return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
     let ty = cx.ty_of(arg)?;
@@ -1416,7 +1416,7 @@ fn js_extern_value(
             }
             let value = boundary_value(cx, ok_ty, value)?;
             Ok(jsast::rt_call(
-                RtHelper::HostTry.js_name(),
+                ShimHelper::HostTry.js_name(),
                 vec![jsast::arrow(Vec::new(), value)],
             ))
         }
@@ -1613,7 +1613,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
         }
         MapIntrinsic::Keys => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            let call = jsast::rt_call(RtHelper::MapKeys.js_name(), vec![map]);
+            let call = jsast::rt_call(ShimHelper::MapKeys.js_name(), vec![map]);
             if cx.is_fat_str() {
                 if let Some(res_id) = op.result {
                     let res_ty = cx.ty_of(res_id)?;
@@ -1626,7 +1626,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
         }
         MapIntrinsic::Values => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            jsast::rt_call(RtHelper::MapValues.js_name(), vec![map])
+            jsast::rt_call(ShimHelper::MapValues.js_name(), vec![map])
         }
         MapIntrinsic::TryGet | MapIntrinsic::TryGetMut => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
@@ -1883,7 +1883,7 @@ mod tests {
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
-    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+    use rcgjs_object::opts::{OptimizerConfig, Opts};
 
     use crate::lower::js::ProgramPlans;
     use crate::lower::plan::{Plan, NO_ORIGIN};
@@ -2030,10 +2030,10 @@ mod tests {
             let summary = empty_summary();
             for opts in [
                 Opts::default(),
-                Opts::from_link(LinkOpts {
+                Opts {
                     optimizer: OptimizerConfig::on(),
-                    ..LinkOpts::default()
-                }),
+                    ..Opts::default()
+                },
             ] {
                 let mut cx = JsCx::with_plans(
                     &func,
@@ -3044,7 +3044,7 @@ mod tests {
             ExternCaseOpts {
                 opts: &opts,
                 fat_str: false,
-                last_carrier: Some(Carrier::HostString),
+                last_carrier: Some(Carrier::FmtKernel),
             },
         )
         .expect_err("unsupported slice carrier must decline");
@@ -3416,10 +3416,10 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         plan.inline.insert(c42);
 
         let summary = empty_summary();
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let mut cx = JsCx::new(
             &func,
             &plan,

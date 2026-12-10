@@ -41,9 +41,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root};
 use rcgjs_object::item::AllocatorProvider;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
@@ -359,88 +359,7 @@ pub(super) fn non_adt_box_key(table: &TypeTable, peeled: TypeId) -> Option<NonAd
     }
 }
 
-/// Borrowed snapshot of every whole-program [`HeapPlan`] policy field whose change invalidates
-/// all cached per-function measurements, constructed by exhaustively destructuring [`HeapPlan`] so
-/// adding a field to [`HeapPlan`] forces classifying it as either global or incrementally diffed.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HeapGlobalPolicy<'a> {
-    any_boxed: bool,
-    boxed_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
-    all_non_adt_boxed: bool,
-    all_adts_boxed: bool,
-    raw_field_projected_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
-    fat_str: bool,
-    observed_zst_fields: &'a BTreeSet<ZstKey>,
-    all_zst_fields_observed: bool,
-}
-
-/// Borrowed view of the incrementally diffable per-item/per-type [`HeapPlan`] sets and mode flags.
-pub(crate) struct HeapIncrementalSets<'a> {
-    pub(crate) typed_heap_mode: TypedHeapMode,
-    pub(crate) native_string_enabled: bool,
-    pub(crate) native_vec_enabled: bool,
-    pub(crate) raw_alloc_reach: RawAllocReach,
-    pub(crate) boxed_defs: &'a BTreeSet<DefinitionId>,
-    pub(crate) raw_field_projected_defs: &'a BTreeSet<DefinitionId>,
-    pub(crate) smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
-    pub(crate) packed_arr_vec_types: &'a BTreeSet<TypeId>,
-    pub(crate) identity_free_array_params: &'a BTreeMap<JsName, u64>,
-}
-
 impl HeapPlan {
-    /// Splits `self` into its whole-program [`HeapGlobalPolicy`] snapshot and its incrementally
-    /// diffable [`HeapIncrementalSets`], exhaustively destructuring every field so any future
-    /// [`HeapPlan`] field must be explicitly classified here.
-    pub(crate) fn split_cache_key(&self) -> (HeapGlobalPolicy<'_>, HeapIncrementalSets<'_>) {
-        let Self {
-            typed_heap_enabled: _,
-            typed_heap_mode: _,
-            native_string_enabled,
-            native_vec_enabled,
-            raw_alloc_reachable,
-            non_rc_raw_alloc_reachable,
-            any_boxed,
-            boxed_defs,
-            boxed_non_adt_keys,
-            all_non_adt_boxed,
-            all_adts_boxed,
-            raw_field_projected_defs,
-            raw_field_projected_non_adt_keys,
-            smi_u32_fields,
-            packed_arr_vec_types,
-            fat_str,
-            identity_free_array_params,
-            observed_zst_fields,
-            all_zst_fields_observed,
-        } = self;
-        (
-            HeapGlobalPolicy {
-                any_boxed: *any_boxed,
-                boxed_non_adt_keys,
-                all_non_adt_boxed: *all_non_adt_boxed,
-                all_adts_boxed: *all_adts_boxed,
-                raw_field_projected_non_adt_keys,
-                fat_str: *fat_str,
-                observed_zst_fields,
-                all_zst_fields_observed: *all_zst_fields_observed,
-            },
-            HeapIncrementalSets {
-                typed_heap_mode: self.typed_heap_mode(),
-                native_string_enabled: *native_string_enabled,
-                native_vec_enabled: *native_vec_enabled,
-                raw_alloc_reach: RawAllocReach::from_flags(
-                    *raw_alloc_reachable,
-                    *non_rc_raw_alloc_reachable,
-                ),
-                boxed_defs,
-                raw_field_projected_defs,
-                smi_u32_fields,
-                packed_arr_vec_types,
-                identity_free_array_params,
-            },
-        )
-    }
-
     /// Canonical [`RawAllocReach`] summary for this plan.
     #[inline]
     pub const fn raw_alloc_reach(&self) -> RawAllocReach {
@@ -648,7 +567,7 @@ pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
             };
             (item.linkage.is_root()
                 || item.linkage.is_exported()
-                || opts.link.roots.iter().any(|r| r == name.as_str()))
+                || opts.roots.iter().any(|r| r == name.as_str()))
                 && !heap.skips_hook(Some(item))
         })
         .cloned()
@@ -1450,7 +1369,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         vtables: build_vtable_ref_map(table),
         byte_views,
         op_policy,
-        bfs: TwoColorBfs::new(reach::root_seeds(table, &opts.link.roots, false)),
+        bfs: TwoColorBfs::new(reach::root_seeds(table, &opts.roots, false)),
         raw_alloc_reach: RawAllocReach::None,
         box_acc: BoxScanAcc::default(),
         string_internally_accessed: false,

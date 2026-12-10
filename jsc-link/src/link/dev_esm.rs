@@ -296,7 +296,7 @@ pub(super) fn emit_dev_esm_with_cgu(
     let (written_partitions, unchanged_partitions) = {
         let _prof = crate::profile::scope("link.dev_esm.write");
         let jobs = build_module_write_jobs(&globals_indices, &partition_list, graph);
-        let source_map = opts.link.source_map;
+        let source_map = opts.source_map;
         let source_hashes = if source_map {
             precompute_source_hashes(sources)
         } else {
@@ -1666,7 +1666,7 @@ fn write_runtime_module(
     let runtime_path = parts_dir.join("runtime.mjs");
     let (header, full_text): (Cow<'_, str>, Cow<'_, str>) = match opts.runtime_mode() {
         RuntimeMode::Inline => {
-            if opts.link.minify == MinifyMode::Off {
+            if opts.minify == MinifyMode::Off {
                 let (header, full) = cached_full_dev_runtime();
                 (Cow::Borrowed(header.as_str()), Cow::Borrowed(full.as_str()))
             } else {
@@ -1996,7 +1996,7 @@ fn cleanup_stale_part_files(
     has_globals: bool,
     partition_list: &[(String, Vec<usize>)],
 ) {
-    let source_map = opts.link.source_map;
+    let source_map = opts.source_map;
     let snap = match snapshot {
         Ok(snap) => snap,
         Err(err) => {
@@ -2052,7 +2052,7 @@ fn write_dts_if_enabled(
     stem: &str,
     source_items: &[SourceItem<'_>],
 ) {
-    if !opts.link.dts {
+    if !opts.dts {
         return;
     }
     let dts_path = match out_path.extension().and_then(|ext| ext.to_str()) {
@@ -2079,7 +2079,7 @@ mod tests {
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::item::Linkage;
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, ModuleConfig, RuntimeDelivery};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2094,12 +2094,12 @@ mod tests {
     }
 
     fn dev_esm_opts(runtime: RuntimeDelivery, source_map: bool) -> Opts {
-        Opts::from_link(LinkOpts {
+        Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime,
             source_map,
-            ..LinkOpts::default()
-        })
+            ..Opts::default()
+        }
     }
 
     fn make_item(

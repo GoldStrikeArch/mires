@@ -35,10 +35,10 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
     CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId,
 };
-use rcgjs_object::jir::decline::{Decline, EncodeDecline};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, GlobalReference, ItemId,
@@ -241,11 +241,9 @@ fn filter_live_items<F: std::borrow::Borrow<Func>>(
 }
 
 fn is_synthesized_item(item: &LinkItem) -> bool {
-    item.jir.summary().is_none()
-        || matches!(
-            item.jir.summary().and_then(|s| s.decline()),
-            Some(Decline::Encode(EncodeDecline::Synthesized))
-        )
+    item.jir
+        .summary()
+        .is_none_or(rcgjs_object::jir::ItemSummary::is_synthesized)
 }
 
 fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
@@ -272,7 +270,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         };
         let is_root = item.linkage.is_root()
             || item.linkage.is_exported()
-            || opts.link.roots.iter().any(|r| r == name.as_str());
+            || opts.roots.iter().any(|r| r == name.as_str());
 
         if item.kind == ItemKind::Static {
             if let (Some(static_body), Some(interns)) = (
@@ -605,7 +603,7 @@ fn prune_dead_native_vec_drop_helpers<F: std::borrow::Borrow<Func>>(
             table.get(*name).is_some_and(|item| {
                 item.linkage.is_root()
                     || item.linkage.is_exported()
-                    || opts.link.roots.iter().any(|r| r == name.as_str())
+                    || opts.roots.iter().any(|r| r == name.as_str())
             })
         })
         .cloned()

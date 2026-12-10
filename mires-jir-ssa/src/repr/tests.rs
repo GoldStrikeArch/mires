@@ -1,4 +1,3 @@
-use super::verify::BitSet;
 use super::*;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{
@@ -208,10 +207,6 @@ fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
     ];
 
     for invoke in variants {
-        let json = serde_json::to_string(&invoke).expect("serialize InvokeOp");
-        let decoded: InvokeOp = serde_json::from_str(&json).expect("deserialize InvokeOp");
-        assert_eq!(decoded, invoke);
-
         let plain: Op = invoke.clone().into_op();
         let promoted = InvokeOp::try_from_op(plain).expect("throwing op promotes");
         assert_eq!(promoted, invoke);
@@ -637,29 +632,7 @@ fn dominators_exposes_deduped_preds_succs_and_guards_corrupt_idom() {
 }
 
 #[test]
-fn bitset_and_verifier_handle_more_than_64_values_and_cells() {
-    let mut a = BitSet::empty(130);
-    let mut b = BitSet::full(130);
-    assert!(!a.contains(0));
-    assert!(!a.contains(129));
-    assert!(b.contains(0));
-    assert!(b.contains(63));
-    assert!(b.contains(64));
-    assert!(b.contains(129));
-    assert!(!b.contains(130));
-
-    a.insert(0);
-    a.insert(64);
-    a.insert(129);
-    assert!(a.contains(0) && a.contains(64) && a.contains(129));
-    assert!(b.intersect_with(&a));
-    assert_eq!(b, a);
-    assert!(!b.intersect_with(&a));
-    a.remove(64);
-    assert!(a.union_with(&b));
-    assert!(a.contains(64));
-    assert!(!a.union_with(&b));
-
+fn verifier_handles_more_than_64_values_and_cells() {
     // Build a diamond CFG with >64 values and >64 cells, moving value 65 on one branch and
     // allocating cell 65 on only one branch.
     let table = test_type_table();
@@ -1141,7 +1114,7 @@ fn verified_func_enforces_verification_and_stage_transitions() {
     assert_eq!(retagged.item.instantiation, 9);
     assert_eq!(retagged.carrier_policy(), CarrierPolicy::BASELINE);
 
-    let widened_policy = CarrierPolicy::BASELINE.with(Carrier::HostString);
+    let widened_policy = CarrierPolicy::BASELINE.with(Carrier::FmtKernel);
     let (retagged, out) = retagged
         .try_pass_with_interns(
             &interns,

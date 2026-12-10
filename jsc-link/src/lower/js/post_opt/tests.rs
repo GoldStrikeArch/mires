@@ -391,14 +391,6 @@ fn lowers_dense_ascii_luts_and_rejects_non_numeric_and_sparse() {
             ]))),
         ],
     };
-    // Pricing trial (`PostOptMode::Probe`) must NOT emit 128-byte LUTs.
-    let mut trial = pos.clone();
-    run_speed_post_opts_with_mode(&mut trial, PostOptMode::Probe, &HashSet::new(), None);
-    assert!(
-        !jsast::stmt_to_string(&trial).contains("Uint8Array"),
-        "pricing trial must not bloat AST with inline Uint8Array LUTs"
-    );
-
     run_speed_post_opts(&mut pos);
     let printed = jsast::stmt_to_string(&pos);
     assert_eq!(
@@ -1710,14 +1702,6 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
         params: vec!["c".to_owned()],
         body: vec![Stmt::Return(Some(raw_arr))],
     };
-
-    let mut probe = base_decl.clone();
-    run_speed_post_opts_with_mode(&mut probe, PostOptMode::Probe, &HashSet::new(), None);
-    let probe_js = jsast::stmt_to_string(&probe);
-    assert!(
-        !probe_js.contains("c.$b.length === 33026 ? c.$b :"),
-        "Probe mode must leave raw_array_to_ref size untouched:\n{probe_js}"
-    );
 
     let mut size = base_decl.clone();
     run_speed_post_opts_with_mode(&mut size, PostOptMode::SizeFirst, &HashSet::new(), None);

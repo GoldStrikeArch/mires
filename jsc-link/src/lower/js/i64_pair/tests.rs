@@ -555,11 +555,11 @@ fn with_speed_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
     b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
     let func = b.finish();
     let interns = Interns::new();
-    let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+    let opts = rcgjs_object::opts::Opts {
         optimizer: rcgjs_object::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..rcgjs_object::opts::LinkOpts::default()
-    });
+        ..rcgjs_object::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("test"), None);
     let mut cx = JsCx::new(
@@ -776,7 +776,7 @@ mod workstream_b_tests {
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm,
         TypeDescriptor, TypeKind,
     };
-    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+    use rcgjs_object::opts::{OptimizerConfig, Opts, Profile};
 
     use mires_jir_ssa::repr::{RBlockId, RCallee};
     use rcgjs_object::jir::semantic::CastKind;
@@ -927,11 +927,11 @@ mod workstream_b_tests {
     }
 
     fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(profile),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
         let structured = structure::structure(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
@@ -954,7 +954,7 @@ mod workstream_b_tests {
             items: crate::lower::js::host::EMPTY_ITEMS,
             drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
             vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
@@ -3329,11 +3329,11 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
         interns.intern_type(int_desc(U32, false, 32, IntRepr::Number));
 
         let analyze = |func: &Func| {
-            let opts = Opts::from_link(LinkOpts {
+            let opts = Opts {
                 optimizer: OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..LinkOpts::default()
-            });
+                ..Opts::default()
+            };
             let plan = fuse::plan(func, None, &interns.types, &interns, &opts);
             let mut defs: IndexVec<ValueId, Option<(u32, u32)>> =
                 IndexVec::from_elem(None, func.values.len());

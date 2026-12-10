@@ -49,7 +49,7 @@ pub mod structure;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{FlatZombie, JsName};
+use crate::item::{JsName, Zombie};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{PreAbi, VerifiedFunc};
 use crate::jir::summary::ItemSummary;
@@ -142,18 +142,15 @@ impl<'a> ActiveAbi<'a> {
 /// Explicit lowering pipeline phase carried on [`LowerInput`].
 ///
 /// Couples each lowering phase with the exact context valid in that phase so invalid combinations
-/// (such as an inline-sizing probe carrying hoisted BigInt bindings or mismatched ABI spills) are
+/// (such as non-final SSA building carrying hoisted BigInt bindings or active ABI spills) are
 /// unrepresentable.
 #[derive(Clone, Copy, Debug)]
 pub enum LoweringPhase<'a> {
-    /// Throwaway inliner byte-sizing probe (`plan::cost::measure_inline_item`): skips post-AST
-    /// cleanups that do not affect inlining decisions.
-    InlineSizingProbe,
-    /// Pre-final probe / ABI-screening cost trial (`plan::cost::lower_item`) and direct unit-test
-    /// lowering: runs probe-tier SROA/post-opt and prices inline BigInt spellings.
-    CostTrial { abi: Option<ActiveAbi<'a>> },
-    /// Final Phase-C emission: enables speed/size post-opts, switch outlining, lane telemetry
-    /// alloc-origin tracking, and optional ES2018 BigInt constant hoisting.
+    /// Non-final lowering (Phase A SSA building and isolated lowerer unit tests): omits
+    /// module-level BigInt hoisting, source-map `Stmt::Loc` markers, and final telemetry.
+    BuildOnly,
+    /// Final Phase-C emission: enables switch outlining, post-speed cleanup, lane telemetry
+    /// alloc-origin tracking, source maps, and optional ES2018 BigInt constant hoisting.
     Final {
         abi: Option<ActiveAbi<'a>>,
         bigints: Option<&'a bigint::BigIntNames>,
@@ -167,18 +164,12 @@ impl<'a> LoweringPhase<'a> {
         matches!(self, Self::Final { .. })
     }
 
-    /// Returns `true` during throwaway inliner byte-sizing probes.
-    #[must_use]
-    pub const fn is_inline_sizing_probe(self) -> bool {
-        matches!(self, Self::InlineSizingProbe)
-    }
-
     /// Returns the active whole-program flat ABI, if this phase applies one.
     #[must_use]
     pub const fn abi(self) -> Option<ActiveAbi<'a>> {
         match self {
-            Self::InlineSizingProbe => None,
-            Self::CostTrial { abi } | Self::Final { abi, .. } => abi,
+            Self::BuildOnly => None,
+            Self::Final { abi, .. } => abi,
         }
     }
 
@@ -193,7 +184,7 @@ impl<'a> LoweringPhase<'a> {
     pub const fn bigints(self) -> Option<&'a bigint::BigIntNames> {
         match self {
             Self::Final { bigints, .. } => bigints,
-            Self::InlineSizingProbe | Self::CostTrial { .. } => None,
+            Self::BuildOnly => None,
         }
     }
 }
@@ -314,7 +305,7 @@ pub struct LoweredItem {
     pub dts: Option<crate::dts::Dts>,
     /// The unsupported constructs this lowering left in the body as a runtime throw. Replaces the
     /// baseline's, so a lowering that resolved a baseline zombie reports fewer.
-    pub zombies: Vec<FlatZombie>,
+    pub zombies: Vec<Zombie>,
     /// JIR provenance for allocation-bearing expressions in [`Self::decl`].
     pub js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
     /// The digits of every BigInt constant [`Self::decl`] names by its module-level binding
@@ -511,23 +502,16 @@ mod tests {
         use crate::lower::bstr::StrHostMode;
         use crate::plan::abi_flat::AbiPlan;
 
-        let probe = LoweringPhase::InlineSizingProbe;
-        assert!(probe.is_inline_sizing_probe());
-        assert!(!probe.is_final());
-        assert!(probe.abi().is_none());
-        assert!(probe.spills().is_empty());
-        assert!(probe.bigints().is_none());
+        let build = LoweringPhase::BuildOnly;
+        assert!(!build.is_final());
+        assert!(build.abi().is_none());
+        assert!(build.spills().is_empty());
+        assert!(build.bigints().is_none());
 
         let abi_plan = AbiPlan::default();
         let active = ActiveAbi::new(&abi_plan);
         assert!(active.target().is_none());
         assert_eq!(active.spills(), abi_plan.spill_names());
-
-        let trial = LoweringPhase::CostTrial { abi: Some(active) };
-        assert!(!trial.is_inline_sizing_probe());
-        assert!(!trial.is_final());
-        assert!(trial.abi().is_some());
-        assert!(trial.bigints().is_none());
 
         let names = bigint::BigIntNames::allocate(&BTreeMap::new(), &[]).expect("prefix");
         let final_phase = LoweringPhase::Final {
@@ -535,7 +519,6 @@ mod tests {
             bigints: Some(&names),
         };
         assert!(final_phase.is_final());
-        assert!(!final_phase.is_inline_sizing_probe());
         assert!(final_phase.abi().is_some());
         assert!(final_phase.bigints().is_some());
 

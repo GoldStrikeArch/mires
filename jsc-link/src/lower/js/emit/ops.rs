@@ -1,10 +1,10 @@
 //! General JIR op, call, effect, and assertion/panic lowering.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{CellId, Op, OpKind, RAssertMessage, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::item::JsName;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
 use rcgjs_object::jir::types::{AdtKind, EnumRepr, IntRepr, TypeKind};
@@ -360,7 +360,6 @@ impl<'a> JsCx<'a> {
             | OpKind::StoreThrough { .. }
             | OpKind::Drop { .. }
             | OpKind::Assert { .. }
-            | OpKind::Zombie(_)
             | OpKind::SpillWrite { .. } => {
                 Err(decline(OpClass::Statement, "an effect op carries a result"))
             }
@@ -378,16 +377,16 @@ impl<'a> JsCx<'a> {
         // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
         // structure the value no longer has.
         match self.func.values[v].carrier {
-            mires_jir_ssa::repr::Carrier::HostString | mires_jir_ssa::repr::Carrier::NativeMap => {
+            mires_jir_ssa::repr::Carrier::FmtKernel | mires_jir_ssa::repr::Carrier::NativeMap => {
                 Ok(value)
             }
             _ => Ok(if self.table.needs_clone(ty) {
-                let policy =
-                    if self.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize) {
-                        value::ClonePolicy::Size
-                    } else {
-                        value::ClonePolicy::Speed
-                    };
+                let policy = if self.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize)
+                {
+                    value::ClonePolicy::Size
+                } else {
+                    value::ClonePolicy::Speed
+                };
                 self.clone_value_with_policy(ty, value, policy)
             } else {
                 value
@@ -805,10 +804,6 @@ impl<'a> JsCx<'a> {
                     condition
                 };
                 out.push(jsast::if_(failed, self.assert_failure(msg, *track_caller)?));
-            }
-            OpKind::Zombie(message) => {
-                let message = self.interns.str(*message).unwrap_or("").to_owned();
-                out.push(jsast::expr_stmt(self.zombie(message)));
             }
             OpKind::SpillWrite { index, v } => out.push(jsast::assign_stmt(
                 jsast::AssignTarget::ident(spill_name_of(self.spills(), index.get())),

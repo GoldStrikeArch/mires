@@ -244,7 +244,7 @@ pub(super) fn build_deployment_manifest(
         object_format: FORMAT_VERSION,
         jir_schema: crate::jir::JIR_SCHEMA,
         semantic_policy: "faithful".to_owned(),
-        syntax_ceiling: opts.link.ecma_target.as_str().to_owned(),
+        syntax_ceiling: opts.ecma_target.as_str().to_owned(),
         entries: BTreeMap::new(),
         artifacts: printed
             .first_mut()
@@ -255,12 +255,7 @@ pub(super) fn build_deployment_manifest(
         if let Some(file) = path.and_then(|path| ArtifactPath::from_file_name(path).ok()) {
             let mut roots = BTreeMap::new();
             for item in unit.items.iter().filter(|item| {
-                item.linkage.is_root()
-                    || opts
-                        .link
-                        .roots
-                        .iter()
-                        .any(|name| name == item.name.as_str())
+                item.linkage.is_root() || opts.roots.iter().any(|name| name == item.name.as_str())
             }) {
                 roots.insert(item.name.to_string(), root_identity(item));
             }
@@ -339,7 +334,7 @@ pub(super) fn print_units_with_box_sym_mode(
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
-    let renames = match opts.link.minify.renames_items() {
+    let renames = match opts.minify.renames_items() {
         false => BTreeMap::new(),
         true => {
             let items: Vec<&LinkItem> = units
@@ -411,7 +406,7 @@ pub(super) fn print_units_with_box_sym_mode(
         };
 
         let renamed_refs = prepared.as_refs();
-        let need_source_map = opts.link.source_map && matches!(unit.dest, UnitDest::File(_));
+        let need_source_map = opts.source_map && matches!(unit.dest, UnitDest::File(_));
         let fragments = UnitFragments {
             inline_prelude: inline_prelude.as_deref(),
             prologue: &prologue_str,
@@ -446,7 +441,7 @@ pub(super) fn print_units_with_box_sym_mode(
                 synthesized_test_main: test_main_js.is_some(),
             },
         );
-        let item_total: usize = if opts.link.optimization_report.is_some() {
+        let item_total: usize = if opts.optimization_report.is_some() {
             item_bytes.values().sum()
         } else {
             renamed_refs.iter().map(|item| item.js.len()).sum()
@@ -718,7 +713,7 @@ pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'
         }
         let is_entry = item.linkage.is_exported()
             || item.linkage.is_root()
-            || opts.link.roots.iter().any(|r| r == item.name.as_str())
+            || opts.roots.iter().any(|r| r == item.name.as_str())
             || unit.test_main == Some(item.name.as_str());
         if !is_entry {
             continue;
@@ -826,7 +821,7 @@ fn prepare_inline_runtime(
         return None;
     }
 
-    let minify_runtime = opts.link.minify != crate::opts::MinifyMode::Off;
+    let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
     if minify_runtime {
         let extra_tails = [
             tails.wide_bv_js.as_str(),
@@ -1604,7 +1599,7 @@ fn finalize_unit_outputs(
     renamed_refs: &[&LinkItem],
     mut ctx: FinalizeUnitContext<'_>,
 ) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
-    let want_item_bytes = opts.link.optimization_report.is_some();
+    let want_item_bytes = opts.optimization_report.is_some();
     let UnitDest::File(path) = &unit.dest else {
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
@@ -1614,7 +1609,6 @@ fn finalize_unit_outputs(
         return (item_bytes, BTreeMap::new());
     };
     let source_map_plan = opts
-        .link
         .source_map
         .then(|| prepare_source_map_plan(dcx, path))
         .flatten();
@@ -1628,7 +1622,7 @@ fn finalize_unit_outputs(
                     program_file
                         .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())))
                 });
-                let dts_handle = opts.link.dts.then(|| {
+                let dts_handle = opts.dts.then(|| {
                     scope.spawn(|| write_and_hash_declarations(prepare_declarations(path, unit)))
                 });
                 let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
@@ -1649,7 +1643,6 @@ fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let dts_outcome = opts
-                .link
                 .dts
                 .then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
@@ -1682,7 +1675,7 @@ fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+            let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
             let map_bytes = sm_handle.join().expect("source map worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
@@ -1695,7 +1688,7 @@ fn finalize_unit_outputs(
             BTreeMap::new()
         };
         let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-        let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+        let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
         (map_bytes, item_bytes, meta, dts_prep)
     };
 
@@ -1873,7 +1866,7 @@ fn collect_dynamic_relative_imports_into(text: &str, out: &mut BTreeSet<String>)
 pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
     let source = shim_module.to_owned();
     let decl = jsast::import_namespace(SHIM_NAMESPACE, source.clone());
-    let style = match opts.link.minify.is_enabled() {
+    let style = match opts.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
@@ -1884,7 +1877,7 @@ pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
         js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
-            opts.link.ecma_target,
+            opts.ecma_target,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
@@ -2031,7 +2024,7 @@ fn export_clause(
         }) = default_export
         {
             if !names.contains(local_name) {
-                return match opts.link.minify.is_enabled() {
+                return match opts.minify.is_enabled() {
                     true => format!(
                         "if(typeof globalThis!==\"undefined\")globalThis.{local_name}={local_ident};\n"
                     ),
@@ -2059,7 +2052,7 @@ fn export_clause(
     if specs.is_empty() {
         return String::new();
     }
-    match opts.link.minify.is_enabled() {
+    match opts.minify.is_enabled() {
         true => format!("export{{{}}};\n", specs.join(",")),
         false => format!("export {{ {} }};\n", specs.join(", ")),
     }
@@ -2117,7 +2110,7 @@ const GETRANDOM_V02_CUSTOM: &str = "__getrandom_custom";
 /// - referencing `SHIM_NAMESPACE` (`__rt`) ensures external ESM runtime imports stay live when
 ///   `js_getrandom_bytes` is the only runtime helper used.
 pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts: &Opts) {
-    let compact = opts.link.minify.is_enabled();
+    let compact = opts.minify.is_enabled();
     let specs: [(&str, &str, &str); 2] = [
         (
             GETRANDOM_V03_CUSTOM,
@@ -2393,7 +2386,7 @@ mod tests {
 
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, ModuleConfig, OptimizerConfig, RuntimeDelivery};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {
         LinkItem {
@@ -2440,11 +2433,11 @@ mod tests {
         );
 
         let esm_path = dir.join("entry.mjs");
-        let esm_opts = Opts::from_link(LinkOpts {
+        let esm_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let unit = Unit {
             label: "entry".to_owned(),
@@ -2468,12 +2461,12 @@ mod tests {
 
         // Minified ESM keeps valid `as default` syntax.
         let min_path = dir.join("entry.min.mjs");
-        let min_opts = Opts::from_link(LinkOpts {
+        let min_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_m = Sink::new();
         let min_unit = Unit {
             label: "entry".to_owned(),
@@ -2515,11 +2508,11 @@ assert.strictEqual(helperMin(), 7);
         );
 
         // Script mode attaches globalThis.<local_name> without emitting ESM export syntax.
-        let script_opts = Opts::from_link(LinkOpts {
+        let script_opts = Opts {
             module: ModuleConfig::Script,
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_s = Sink::new();
         let script_unit = Unit {
             label: "entry".to_owned(),
@@ -2597,11 +2590,11 @@ assert.strictEqual(helperMin(), 7);
             &state, &cls_drop, &cls_ctor, &cls_get, &cls_from, &helper_fn,
         ];
         let esm_path = dir.join("app.mjs");
-        let esm_opts = Opts::from_link(LinkOpts {
+        let esm_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -2658,12 +2651,12 @@ assert.strictEqual(helper(), 42);
         );
 
         // Script + minified mode attaches globalThis.App = App without ESM export clause.
-        let script_opts = Opts::from_link(LinkOpts {
+        let script_opts = Opts {
             module: ModuleConfig::Script,
             runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_s = Sink::new();
         let script_printed = print_units_with_opts(
             &dcx_s,
@@ -2713,11 +2706,11 @@ assert.strictEqual(helper(), 42);
             "function __b_ctor() {}\n".to_owned(),
         );
 
-        let esm_opts = Opts::from_link(LinkOpts {
+        let esm_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Two default functions -> 1 error, only 1 `as default`.
         let dcx1 = Sink::new();
@@ -2811,11 +2804,11 @@ assert.strictEqual(helper(), 42);
             "inc".to_owned(),
             "function inc(x) { return x + 1; }\n".to_owned(),
         );
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let units = vec![
             Unit {
@@ -2903,11 +2896,11 @@ assert.strictEqual(helper(), 42);
     #[test]
     fn getrandom_weak_fallbacks_resolve_respect_overrides_and_tree_shake() {
         let dir = temp_dir("getrandom-fallbacks");
-        let inline_opts = Opts::from_link(LinkOpts {
+        let inline_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Referenced `__getrandom_v03_custom` + `__getrandom_custom` with no user definition
         //    synthesize weak fallbacks and inline `__rt.js_getrandom_bytes`.
@@ -3025,13 +3018,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         caller_ext
             .refs
             .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
-        let ext_opts = Opts::from_link(LinkOpts {
+        let ext_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_ext = Sink::new();
         let text_ext = super::super::resolve(
             &dcx_ext,
@@ -3059,11 +3052,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             "call_wbg".to_owned(),
             "function call_wbg() { return __rt.__wbindgen_throw(1, 2); }\n".to_owned(),
         );
-        let inline_opts = Opts::from_link(LinkOpts {
+        let inline_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_inline = Sink::new();
         let _ = print_units_with_opts(
             &dcx_inline,
@@ -3105,11 +3098,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         );
 
         // 2. External runtime mode also rejects `__rt.__wbg_*` symbols at link time.
-        let ext_opts = Opts::from_link(LinkOpts {
+        let ext_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::default(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_ext = Sink::new();
         let _ = print_units_with_opts(
             &dcx_ext,
@@ -3192,13 +3185,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             ],
         };
         let out_path = dir.join("direct.mjs");
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
             source_map: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -3242,12 +3235,12 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         let dcx_b = Sink::new();
         let printed_b = print_units_with_opts(
             &dcx_b,
-            &Opts::from_link(LinkOpts {
+            &Opts {
                 module: ModuleConfig::Esm(EsmConfig::default()),
                 runtime: RuntimeDelivery::Inline,
                 minify: crate::opts::MinifyMode::All,
-                ..LinkOpts::default()
-            }),
+                ..Opts::default()
+            },
             &BTreeMap::new(),
             &[Unit {
                 label: "bare".to_owned(),
@@ -3322,12 +3315,12 @@ assert.strictEqual(bare('ok'), 'ok');
         let s_const = make_static("$c1", "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed (optimized) rewrites `let ` -> `var ` for `ItemKind::Static`, keeps `const `.
-        let esm_speed = Opts::from_link(LinkOpts {
+        let esm_speed = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_esm = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_speed,
@@ -3343,22 +3336,22 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `esm_var_statics`).
-        let esm_speed_unopt = Opts::from_link(LinkOpts {
+        let esm_speed_unopt = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::default(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
         assert_eq!(renamed_unopt[0].js, "let $r1;\n");
 
         // Script + ReleaseSpeed must NEVER rewrite `let ` -> `var `.
-        let script_speed = Opts::from_link(LinkOpts {
+        let script_speed = Opts {
             module: ModuleConfig::Script,
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_script = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &script_speed,
@@ -3368,12 +3361,12 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_script[1].js, "// hi\nlet $__mires_i64_hi = 0;\n");
 
         // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
-        let esm_size = Opts::from_link(LinkOpts {
+        let esm_size = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSize),
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_size = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_size,
@@ -3486,19 +3479,19 @@ assert.strictEqual(bare('ok'), 'ok');
             item
         };
 
-        let opt_inline = Opts::from_link(LinkOpts {
+        let opt_inline = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
-        let unopt_inline = Opts::from_link(LinkOpts {
+            ..Opts::default()
+        };
+        let unopt_inline = Opts {
             optimizer: OptimizerConfig::default(),
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Scalar-only exported JIR function under optimized single-unit build -> FastDirect.
         let scalar_fn = mk_jir_export("bench_run", vec![u32_ty], u32_ty, BodySemantic::Ordinary);
@@ -3525,14 +3518,14 @@ assert.strictEqual(bare('ok'), 'ok');
             "FastDirect inline runtime must set `$rt__fast_sym = true`:\n{}",
             printed[0].text
         );
-        let opt_min = Opts::from_link(LinkOpts {
+        let opt_min = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let scalar_unit_min = Unit {
             label: "bench".to_owned(),
             dest: UnitDest::Stdout,
@@ -3753,15 +3746,15 @@ assert.strictEqual(bare('ok'), 'ok');
             }],
         };
         let sources = BTreeMap::from([("src/main.rs".to_owned(), "pub fn run() {}\n".to_owned())]);
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },
             source_map: true,
             dts: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let dcx = Sink::new();
         let printed = print_units_with_opts(
@@ -3928,10 +3921,10 @@ assert.strictEqual(bare('ok'), 'ok');
         assert!(!parallel_renames.contains_key("$a"));
         assert!(parallel_renames.values().all(|v| v != "$a" && v != "$b"));
 
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let parallel_renamed = rename_unit_items(&refs, &opts, &parallel_renames);
         assert_eq!(parallel_renamed.len(), refs.len());
         for (orig, got) in refs.iter().zip(&parallel_renamed) {

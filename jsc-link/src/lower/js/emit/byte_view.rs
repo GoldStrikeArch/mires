@@ -1,10 +1,10 @@
 //! Closed byte-string view (`js-str=bytes`) lowering for slices, thin pointers,
 //! derefs, indexing, subslices, and byte-view intrinsics.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
 use rcgjs_object::jir::types::{AdtKind, IntWidth, TypeKind};
 

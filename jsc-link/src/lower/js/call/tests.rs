@@ -24,7 +24,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::HeapPlan;
 use crate::lower::js::{host, unsize};
 use crate::lower::{LowerInput, NestedClone};
-use crate::opts::{Opts, Profile};
+use crate::opts::Profile;
 
 fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let tid = TypeId(id);
@@ -63,11 +63,11 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
     });
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let items = host::ItemIndex::new();
     let vtables = unsize::VtableIndex::new();
     let input = LowerInput {
@@ -81,7 +81,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         items: &items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views: ByteViewPlan::ProxyFreeElideScalar,
         heap: Some(heap),
@@ -581,11 +581,11 @@ fn lower_func_bstr(
     });
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let vtables = unsize::VtableIndex::new();
     let input = LowerInput {
         name: &js_name,
@@ -598,7 +598,7 @@ fn lower_func_bstr(
         items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views,
         heap: Some(heap),
@@ -1348,11 +1348,11 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut plan = crate::lower::plan::Plan::default();
     plan.names.insert(ValueId(0), "h".to_owned());
     plan.names.insert(ValueId(1), "n".to_owned());
@@ -1556,11 +1556,11 @@ fn slice_abi_call_materializes_impure_slice_expr_once() {
     };
 
     let items = host::ItemIndex::new();
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let mut cx = super::super::JsCx::with_plans(

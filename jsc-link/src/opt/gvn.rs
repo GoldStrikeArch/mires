@@ -1953,7 +1953,6 @@ fn may_mutate_memory(
         | OpKind::CellStore { .. }
         | OpKind::StoreThrough { .. }
         | OpKind::Host { .. }
-        | OpKind::Zombie(_)
         | OpKind::SpillWrite { .. } => true,
 
         OpKind::Drop { glue, .. } => match glue {
@@ -2431,10 +2430,10 @@ mod tests {
         }
         let table = &interns.types;
         let mut func = build_reloaded_slice_bounds_func();
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let mut stats = crate::opt::OptStats::default();
         crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats)
             .expect("full pipeline with witness check succeeds");

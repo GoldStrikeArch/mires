@@ -12,8 +12,8 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{Body, CastKind, ConstTree, StaticRef, StaticStep, TypeId};
 use rcgjs_object::jir::types::{

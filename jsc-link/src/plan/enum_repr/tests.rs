@@ -22,7 +22,7 @@ use rcgjs_object::jir::types::{
 use rcgjs_object::object::ItemKind;
 
 use crate::item::{ItemMap, JsName, LinkItem, LinkJir, Linkage};
-use crate::opts::{Opts, Profile};
+use crate::opts::Profile;
 
 use super::*;
 
@@ -236,10 +236,10 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     let reachable = vec![f_int.clone(), f_exp];
 
     // OptimizerMode::Off makes zero decisions.
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let off_plan = specialize_table(
         &mut table.clone(),
         &reachable,
@@ -250,11 +250,11 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert!(off_plan.is_empty());
 
     // ReleaseSize runs the same unified pipeline when optimizer == On.
-    let size_opts = Opts::from_link(crate::opts::LinkOpts {
+    let size_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSize),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let size_plan = specialize_table(
         &mut table.clone(),
         &reachable,
@@ -265,11 +265,11 @@ fn specializes_null_niche_int_tag_nested_option_and_protects_boundary() {
     assert!(!size_plan.is_empty());
 
     // ReleaseSpeed specializes bottom-up and protects exported boundary enum.
-    let spd_opts = Opts::from_link(crate::opts::LinkOpts {
+    let spd_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = specialize_table(
         &mut table,
         &reachable,
@@ -471,8 +471,6 @@ fn opaque_runtime_allowlist_covers_audited_helpers_and_rejects_boundary_helpers(
         "t_dealloc_maybe",
         "t_box_new_tracked",
         "_put_tracked",
-        "rc_alloc_slice",
-        "arc_alloc_slice",
         "nstr_into_vec",
         "nstr_ascii_lower",
         "bstr_in",
@@ -482,7 +480,6 @@ fn opaque_runtime_allowlist_covers_audited_helpers_and_rejects_boundary_helpers(
         "bstr_sub",
         "bstr_sub_from",
         "bstr_sub_to",
-        "bstr_cmp",
         "bstr_cmp_range",
         "bstr_char",
         "bstr_find_char",
@@ -494,8 +491,6 @@ fn opaque_runtime_allowlist_covers_audited_helpers_and_rejects_boundary_helpers(
         "bstr_trim_end",
         "js_abort",
         "abort_error",
-        "panic",
-        "unreachable",
         "nv_grow_u8",
         "nv_grow_i8",
         "nv_grow_u16",
@@ -953,11 +948,11 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
         f_poll.clone(),
         f_panic.clone(),
     ];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut table_unspec = table.clone();
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
@@ -1082,11 +1077,11 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
     );
     let reachable = vec![f_int.clone(), f_exp.clone()];
 
-    let spd_opts = Opts::from_link(crate::opts::LinkOpts {
+    let spd_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut t1 = table.clone();
     let plan = specialize_table(&mut t1, &reachable, &reachable, &BTreeSet::new(), &spd_opts);
 
@@ -1176,7 +1171,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
 
     // Chunked mode must disable SentinelNiche cleanly (falls back to IntTag, no sentinel item).
     let mut chunked_opts = spd_opts.clone();
-    chunked_opts.link.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig {
+    chunked_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig {
         chunks: vec![("extra".to_owned(), "exported_fn".to_owned())],
         ..crate::opts::EsmConfig::default()
     });
@@ -1201,7 +1196,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
 
     // Attribute-discovered chunks in ESM mode must also disable SentinelNiche.
     let mut discovered_opts = spd_opts;
-    discovered_opts.link.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
+    discovered_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
     let mut t_discovered = table;
     t_discovered
         .get_mut(&JsName::new("exported_fn".to_owned()))
@@ -1515,11 +1510,11 @@ fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does
         dummy_item("internal_map_fn", shared_cgu2, t_int_hm, false),
     );
     let reachable = vec![f_exp_direct, f_exp_nested, f_internal.clone()];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
@@ -1755,11 +1750,11 @@ fn unified_closure_markers_preserve_internal_enum_specialization_and_protect_uno
         .filter(|n| n.as_str() != "drop_cl_disp")
         .cloned()
         .collect();
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let null_niche = Some(&SpecializedEnumRepr::NullNiche {
@@ -1992,11 +1987,11 @@ fn module_ops_markers_preserve_internal_enums_and_protect_unoffered_inits() {
         .filter(|n| n.as_str() != "cl_once_unoffered")
         .cloned()
         .collect();
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let null_niche = Some(&SpecializedEnumRepr::NullNiche {
@@ -2255,11 +2250,11 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     // 1. `Rc` is erased to `*const u32`, and `&Rc` cascades `Thin -> Slot`.
@@ -2487,11 +2482,11 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(plan.immutable_int_tag_enums.contains(&t_immut_enum));
@@ -2797,11 +2792,11 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     let updated = &table[&fn_name].jir.interns().unwrap().types;
@@ -2951,11 +2946,11 @@ fn large_enum_clone_helper_uses_specialized_reachable_interns() {
     table.insert(live_name.clone(), mk_item(live_name.as_str(), spec_interns));
 
     let reachable = vec![live_name];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
     assert!(
         matches!(
@@ -3221,11 +3216,11 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
     );
     let reachable = vec![fn_name.clone()];
     let offered = vec![fn_name.clone()];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(
@@ -3624,11 +3619,11 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
     );
     let reachable = vec![fn_name.clone(), static_js.clone()];
     let offered = vec![fn_name.clone(), static_js];
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert_eq!(
@@ -4004,11 +3999,11 @@ fn internal_repr_c_pins_self_without_poisoning_inner_types_while_exported_repr_c
     );
     let reachable = vec![internal_name, exported_name];
     let offered = reachable.clone();
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
     assert!(

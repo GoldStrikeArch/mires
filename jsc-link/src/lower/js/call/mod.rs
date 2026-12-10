@@ -34,10 +34,10 @@ mod typed_heap;
 #[cfg(test)]
 mod tests;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{CallSemantic, DropGlue, ItemId, StandardOperation};

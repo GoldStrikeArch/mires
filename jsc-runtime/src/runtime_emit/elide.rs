@@ -158,9 +158,7 @@ impl ElisionPlan {
                 elide_boxes = elided;
             }
             if elided {
-                if table.prune_null_checks {
-                    null_flags.insert(table.table_member);
-                }
+                null_flags.insert(table.table_member);
                 if table.replace_with_null {
                     null_replacements.insert(table.table_member);
                 }

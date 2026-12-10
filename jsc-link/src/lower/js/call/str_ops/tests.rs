@@ -28,7 +28,7 @@ use rcgjs_object::jir::types::{
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::{host, unsize};
 use crate::lower::{LowerInput, NestedClone};
-use crate::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+use crate::opts::{OptimizerConfig, Opts, Profile};
 
 fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let tid = TypeId(id);
@@ -106,11 +106,11 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
     });
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         optimizer: OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let vtables = unsize::VtableIndex::new();
     let input = LowerInput {
         name: &js_name,
@@ -123,7 +123,7 @@ fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> S
         items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views: ByteViewPlan::ProxyFreeElideScalar,
         heap: None,
@@ -822,11 +822,11 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
         let js_name = JsName::new("test_fn".to_owned());
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
             name: &js_name,
@@ -839,7 +839,7 @@ fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
             items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,

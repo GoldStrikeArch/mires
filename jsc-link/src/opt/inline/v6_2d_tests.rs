@@ -62,9 +62,9 @@ fn matching_committed_carriers_are_accepted_while_mismatched_and_virtual_are_ref
     );
 
     // 2. Matching HostString -> HostString boundary is allowed!
-    f.values[fp].carrier = Carrier::HostString;
-    f.values[call_res].carrier = Carrier::HostString;
-    g.values[gp].carrier = Carrier::HostString;
+    f.values[fp].carrier = Carrier::FmtKernel;
+    f.values[call_res].carrier = Carrier::FmtKernel;
+    g.values[gp].carrier = Carrier::FmtKernel;
     assert!(
         !has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
         "matching committed HostString carriers must be spliceable"

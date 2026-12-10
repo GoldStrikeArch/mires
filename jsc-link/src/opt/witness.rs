@@ -1722,12 +1722,6 @@ pub(crate) fn check_invoke_pruning_with_program<F: std::borrow::Borrow<Func> + S
             InvokePruneReason::ProtectedOpCannotThrow => {
                 let (analysis, solved) = program.solved();
                 for op in block.all_ops() {
-                    if matches!(op.kind, OpKind::Zombie(_)) {
-                        return Err(WitnessFailure::InvokePrune(format!(
-                            "pruned block bb{} contains zombie op which may trap or throw",
-                            site.block.0
-                        )));
-                    }
                     if analysis.op_throws_solved(pre_func, op, interns, solved) {
                         return Err(WitnessFailure::InvokePrune(format!(
                             "pruned block bb{} contains an op that may throw",
@@ -2764,16 +2758,15 @@ mod tests {
     }
 
     #[test]
-    fn invoke_pruning_rejects_throwing_sysroot_helper_and_zombie() {
+    fn invoke_pruning_rejects_throwing_sysroot_helper_and_non_throwing_ops() {
         let mut interns = Interns::new();
         interns.intern_type(mk_int_desc(I32, true, 32));
         let bad_sym = interns.intern_str("bstr_utf8_bytes");
-        let zombie_msg = interns.intern_str("unsupported");
 
-        // `OpKind::Zombie` is structurally unrepresentable inside `InvokeOp` at compile time.
+        // Non-throwing ops are structurally unrepresentable inside `InvokeOp` at compile time.
         assert!(InvokeOp::try_from_op(crate::jir::repr::Op::effect(
             OriginId(0),
-            OpKind::Zombie(zombie_msg),
+            OpKind::CellAlloc(crate::jir::repr::CellId(0)),
         ))
         .is_err());
 

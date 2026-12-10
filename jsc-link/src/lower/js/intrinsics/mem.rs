@@ -1,10 +1,10 @@
 //! Type layout, memory read/write, swap, transmute, fill, compare, and `raw_eq` intrinsics.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Carrier, CellId, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{CastKind, ConstTree, GlobalReference};
 use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, FieldKey, IntRepr, PointerForm, RepresentationCandidate, TypeId, TypeKind,
@@ -1490,7 +1490,7 @@ impl Intrinsic<'_, '_> {
         }
         let heap = self.cx.heap();
         if !(self.cx.opts.is_optimized()
-            && self.cx.opts.link.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
+            && self.cx.opts.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
             && heap.is_unregistered_typed_heap()
             && !heap.non_rc_raw_alloc_reachable
             && !self.cx.byte_views.raw_byte_derefs())
@@ -1835,7 +1835,7 @@ mod tests {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
@@ -1968,11 +1968,11 @@ mod tests {
             });
             let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
             let js_name = JsName::new(fn_name.to_owned());
-            let opts = Opts::from_link(crate::opts::LinkOpts {
+            let opts = crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::LinkOpts::default()
-            });
+                ..crate::opts::Opts::default()
+            };
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
@@ -1986,7 +1986,7 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                 byte_views: ByteViewPlan::RawByteDerefs,
                 heap: None,
@@ -2431,7 +2431,7 @@ mod tests {
         use rcgjs_object::jir::origin::{CallerLocation, OriginId};
         use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
         use rcgjs_object::jir::types::TypeId;
-        use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+        use rcgjs_object::opts::{OptimizerConfig, Opts};
 
         use super::{bare_swap_access_for, try_lower_bare_swap, BareSwapAccess};
         use crate::lower::js::{host, JsCx, ProgramPlans};
@@ -2535,10 +2535,10 @@ mod tests {
         plan.names.insert(v_ps1, "ps1".to_owned());
         plan.names.insert(v_pl0, "pl0".to_owned());
         plan.names.insert(v_pl1, "pl1".to_owned());
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let summary = ItemSummary::synthetic_available(JsName::from("pf_mem"), None);
         let mut cx = JsCx::with_plans(
             &func,

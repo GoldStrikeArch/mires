@@ -1,4 +1,4 @@
-//! The pure binary object file: format 36.
+//! The pure binary object file: format 37.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
@@ -13,22 +13,21 @@
 //! | id | section | contents |
 //! | --- | --- | --- |
 //! | S1 | interns | `postcard(Packed { ulen, compress(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`, decoded lazily on first access. |
-//! | S2 | summaries | `postcard(Vec<ItemSummary>)`, uncompressed, decoded eagerly. |
+//! | S2 | summaries | `postcard(Vec<ItemRecord>)`, uncompressed, decoded eagerly (summaries plus per-item metadata: zombies, debug path, TypeScript signature, allocator provider). |
 //! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently compressed `postcard(Body)` blobs; two items with one body share one blob. |
-//! | S4 | item meta | Per-item metadata (zombies, debug path, TypeScript signature, allocator provider, synthesized item descriptor). |
-//! | S5 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
-//! | S6 | sources | Independently compressed source text, retained for later source-map emission. |
+//! | S4 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
+//! | S5 | sources | Independently compressed source text, retained for later source-map emission. |
 //!
 //! [`ItemSummary::body_blob`] addresses a blob in S3 and [`ItemSummary::origin_blob`] a blob in
-//! S5, both relative to their section's start. A reader inflates a body only when it asks for it,
+//! S4, both relative to their section's start. A reader inflates a body only when it asks for it,
 //! which is what makes "decode only the reachable bodies" a property of the reader rather than of
 //! the writer.
 //!
 //! [`FORMAT_VERSION`] is bumped whenever any of this changes shape; postcard is not
 //! self-describing, so an object written in another shape would parse into something else rather
-//! than fail. The header additionally pins the JIR schema, the rustc that produced the object, its
-//! data layout, and the emit-affecting options, so that a mismatch is a diagnostic naming the
-//! rebuild that fixes it instead of a miscompilation.
+//! than fail. The header additionally pins the JIR schema, the rustc that produced the object, and
+//! its data layout, so that a mismatch is a diagnostic naming the rebuild that fixes it instead of
+//! a miscompilation.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,9 +36,11 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dts::Dts;
 use crate::ident::JsName;
+use crate::item::{AllocatorProvider, SynthesizedItem, Zombie};
 use crate::jir::codec::{self, Codec, CodecError};
-use crate::jir::decline::Decline;
+use crate::jir::decline::EncodeDecline;
 use crate::jir::hash::{Hash128, HashAlgorithm};
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
@@ -48,7 +49,7 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 36;
+pub const FORMAT_VERSION: u16 = 37;
 
 /// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -280,9 +281,6 @@ pub struct Header {
     pub rustc_version_hash: u64,
     /// The target's data layout string.
     pub data_layout: String,
-    /// The emit-affecting backend options, normalized (`key=value` pairs sorted by key, last
-    /// value per key), which every object in a program must have been compiled with.
-    pub emit_args: String,
     /// The Rust crate the object's items belong to.
     pub crate_name: String,
     pub codec: Codec,
@@ -295,17 +293,15 @@ pub enum SectionId {
     Interns = 1,
     Summaries = 2,
     Bodies = 3,
-    ItemMeta = 4,
-    Origins = 5,
-    Sources = 6,
+    Origins = 4,
+    Sources = 5,
 }
 
 impl SectionId {
-    pub const ALL: [SectionId; 6] = [
+    pub const ALL: [SectionId; 5] = [
         SectionId::Interns,
         SectionId::Summaries,
         SectionId::Bodies,
-        SectionId::ItemMeta,
         SectionId::Origins,
         SectionId::Sources,
     ];
@@ -315,9 +311,8 @@ impl SectionId {
             SectionId::Interns => "S1 interns",
             SectionId::Summaries => "S2 summaries",
             SectionId::Bodies => "S3 bodies",
-            SectionId::ItemMeta => "S4 item meta",
-            SectionId::Origins => "S5 origins",
-            SectionId::Sources => "S6 sources",
+            SectionId::Origins => "S4 origins",
+            SectionId::Sources => "S5 sources",
         }
     }
 
@@ -426,6 +421,22 @@ impl From<CodecError> for ObjectError {
 // Writing
 // -------------------------------------------------------------------------------------------
 
+/// Per-item producer metadata stored beside [`ItemSummary`] inside section S2.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ItemMeta {
+    pub zombies: Vec<Zombie>,
+    pub debug_path: String,
+    pub dts: Option<Dts>,
+    pub allocator_provider: AllocatorProvider,
+}
+
+/// One row of section S2: eagerly read summary paired 1:1 with its per-item metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ItemRecord {
+    pub summary: ItemSummary,
+    pub meta: ItemMeta,
+}
+
 /// The JIR body input handed to [`Writer::push_item`].
 pub enum ItemInputBody<'a> {
     /// An encoded JIR-S body and its origin table.
@@ -433,8 +444,10 @@ pub enum ItemInputBody<'a> {
         body: &'a Body,
         origins: &'a OriginTable,
     },
-    /// No JIR body; `0` records why the item is unavailable.
-    Unavailable(Decline),
+    /// Compiler-synthesized item descriptor with no Rust MIR body.
+    Synthesized(&'a SynthesizedItem),
+    /// No JIR body; `0` records why encoding declined this item.
+    Unavailable(EncodeDecline),
 }
 
 /// What the producer knows about one item, before the writer places it.
@@ -445,17 +458,14 @@ pub struct ItemInput<'a> {
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
-    pub dts: bool,
+    pub meta: ItemMeta,
 }
 
 /// Builds one pure-binary object file.
-///
-/// Items are pushed in output order; the index [`Writer::push_item`] returns is the item's position
-/// in S2, which is also the position the producer writes its S4 record at.
 pub struct Writer {
     header: Header,
     interns: Interns,
-    summaries: Vec<ItemSummary>,
+    records: Vec<ItemRecord>,
     blobs: Vec<BlobEntry>,
     blob_index: BTreeMap<Hash128, usize>,
     /// The S3 blob bytes, before the table is prepended.
@@ -469,7 +479,7 @@ impl Writer {
         Writer {
             header,
             interns,
-            summaries: Vec::new(),
+            records: Vec::new(),
             blobs: Vec::new(),
             blob_index: BTreeMap::new(),
             body_bytes: Vec::new(),
@@ -477,8 +487,8 @@ impl Writer {
         }
     }
 
-    /// Appends the item's summary to the index, storing its body (content-addressed) and origins.
-    /// Returns the item's index.
+    /// Appends the item's summary and metadata to S2, storing its body (content-addressed) and
+    /// origins. Returns the item's index.
     pub fn push_item(&mut self, item: ItemInput<'_>) -> usize {
         let payload = match item.body {
             ItemInputBody::Available { body, origins } => {
@@ -527,27 +537,25 @@ impl Writer {
                     class,
                 }
             }
+            ItemInputBody::Synthesized(synth) => SummaryPayload::Synthesized(synth.clone()),
             ItemInputBody::Unavailable(decline) => SummaryPayload::Unavailable { decline },
         };
 
-        self.summaries.push(ItemSummary {
-            key: item.key,
-            payload,
-            deps: item.deps,
-            kind: item.kind,
-            linkage: item.linkage,
-            dts: item.dts,
+        self.records.push(ItemRecord {
+            summary: ItemSummary {
+                key: item.key,
+                payload,
+                deps: item.deps,
+                kind: item.kind,
+                linkage: item.linkage,
+            },
+            meta: item.meta,
         });
-        self.summaries.len() - 1
+        self.records.len() - 1
     }
 
-    /// The summaries pushed so far, for a producer that wants to check them.
-    pub fn summaries(&self) -> &[ItemSummary] {
-        &self.summaries
-    }
-
-    /// Finishes the object. `item_meta` is the producer's S4 payload.
-    pub fn finish(self, item_meta: &[u8], sources: &BTreeMap<String, String>) -> Vec<u8> {
+    /// Finishes the object.
+    pub fn finish(self, sources: &BTreeMap<String, String>) -> Vec<u8> {
         let codec = self.header.codec;
 
         let interns_plain = codec::encode(&self.interns);
@@ -564,27 +572,26 @@ impl Writer {
         s3.extend_from_slice(&(blob_table.len() as u32).to_le_bytes());
         s3.extend_from_slice(&blob_table);
         s3.extend_from_slice(&self.body_bytes);
-        let mut summaries = self.summaries;
-        for summary in &mut summaries {
-            if let Some(body) = summary.body_blob_mut() {
+        let mut records = self.records;
+        for record in &mut records {
+            if let Some(body) = record.summary.body_blob_mut() {
                 body.offset += table_span;
             }
         }
-        let s2 = codec::encode(&summaries);
-        let s5 = self.origin_bytes;
+        let s2 = codec::encode(&records);
+        let s4 = self.origin_bytes;
 
         let source_bytes = codec::encode(sources);
-        let s6 = codec::encode(&Packed {
+        let s5 = codec::encode(&Packed {
             ulen: source_bytes.len() as u64,
             data: codec.compress(&source_bytes),
         });
-        let sections: [(SectionId, &[u8]); 6] = [
+        let sections: [(SectionId, &[u8]); 5] = [
             (SectionId::Interns, &s1),
             (SectionId::Summaries, &s2),
             (SectionId::Bodies, &s3),
-            (SectionId::ItemMeta, item_meta),
-            (SectionId::Origins, &s5),
-            (SectionId::Sources, &s6),
+            (SectionId::Origins, &s4),
+            (SectionId::Sources, &s5),
         ];
 
         let header = codec::encode(&self.header);
@@ -696,33 +703,28 @@ impl fmt::Debug for Object {
 /// The one-shot eagerly read tables separated from [`RawObject`] by [`RawObject::into_parts`].
 #[derive(Clone, Debug)]
 pub struct ObjectTables {
-    pub summaries: Vec<ItemSummary>,
-    /// The producer's S4 payload.
-    pub item_meta: Vec<u8>,
+    pub records: Vec<ItemRecord>,
 }
 
 /// A freshly read object file: the immutable [`Object`] backing paired with its one-shot
-/// `summaries` and `item_meta` buffers.
+/// `records` table from S2.
 ///
-/// Call [`RawObject::into_parts`] to move the one-shot buffers out by value before wrapping the
+/// Call [`RawObject::into_parts`] to move the one-shot table out by value before wrapping the
 /// [`Object`] in `Arc<Object>`.
 #[derive(Clone, Debug)]
 pub struct RawObject {
     pub object: Object,
-    pub summaries: Vec<ItemSummary>,
-    /// The producer's S4 payload.
-    pub item_meta: Vec<u8>,
+    pub records: Vec<ItemRecord>,
 }
 
 impl RawObject {
     /// Splits this raw object into its shared [`Object`] backing and one-shot [`ObjectTables`],
-    /// moving out `summaries` and `item_meta` without hollowing the `Object`.
+    /// moving out `records` without hollowing the `Object`.
     pub fn into_parts(self) -> (Object, ObjectTables) {
         (
             self.object,
             ObjectTables {
-                summaries: self.summaries,
-                item_meta: self.item_meta,
+                records: self.records,
             },
         )
     }
@@ -796,8 +798,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
 
     let interns_section = section(SectionId::Interns)?.to_vec();
 
-    let summaries: Vec<ItemSummary> =
-        codec::decode(section(SectionId::Summaries)?, "summary index")?;
+    let records: Vec<ItemRecord> = codec::decode(section(SectionId::Summaries)?, "summary index")?;
 
     let s3 = section(SectionId::Bodies)?;
     let mut s3_cursor = Cursor { bytes: s3, at: 0 };
@@ -815,8 +816,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
             origins: section(SectionId::Origins)?.to_vec(),
             sources: section(SectionId::Sources)?.to_vec(),
         },
-        summaries,
-        item_meta: section(SectionId::ItemMeta)?.to_vec(),
+        records,
     }))
 }
 
@@ -990,7 +990,6 @@ pub fn test_header(crate_name: &str) -> Header {
         jir_schema: JIR_SCHEMA,
         rustc_version_hash: 0,
         data_layout: String::new(),
-        emit_args: String::new(),
         crate_name: crate_name.to_owned(),
         codec: Codec::Deflate,
         hash: HashAlgorithm::SipHash13x128,
@@ -1171,9 +1170,7 @@ mod tests {
             },
             body: match body {
                 Some((body, origins)) => ItemInputBody::Available { body, origins },
-                None => ItemInputBody::Unavailable(crate::jir::Decline::Encode(
-                    crate::jir::decline::EncodeDecline::Synthesized,
-                )),
+                None => ItemInputBody::Unavailable(EncodeDecline::ThreadLocal),
             },
             deps: deps
                 .iter()
@@ -1181,7 +1178,7 @@ mod tests {
                 .collect(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            dts: false,
+            meta: ItemMeta::default(),
         }
     }
 
@@ -1191,10 +1188,10 @@ mod tests {
             "src/lib.rs".to_owned(),
             "pub fn generic<T>(x: T) -> T { x }\n".to_owned(),
         )]);
-        let build = || Writer::new(test_header("generic"), Interns::new()).finish(b"", &sources);
+        let build = || Writer::new(test_header("generic"), Interns::new()).finish(&sources);
         let bytes = build();
         let object = read(&bytes).unwrap().unwrap();
-        assert!(object.summaries.is_empty());
+        assert!(object.records.is_empty());
         assert_eq!(object.sources().unwrap(), sources);
         assert_eq!(bytes, build());
         let section = object
@@ -1207,7 +1204,7 @@ mod tests {
         assert!(read(&corrupt)
             .unwrap_err()
             .to_string()
-            .contains("S6 sources"));
+            .contains("S5 sources"));
     }
 
     fn sample() -> (Vec<u8>, Vec<Body>) {
@@ -1224,7 +1221,7 @@ mod tests {
         writer.push_item(input("b", &["a", "x"], Some((&b, &origins_b))));
         writer.push_item(input("c", &["b"], Some((&c, &origins_c))));
         writer.push_item(input("d", &[], None));
-        (writer.finish(b"S4", &BTreeMap::new()), vec![a, b, c])
+        (writer.finish(&BTreeMap::new()), vec![a, b, c])
     }
 
     #[test]
@@ -1234,34 +1231,33 @@ mod tests {
         assert!(bytes.starts_with(&MAGIC));
         let object = read(&bytes).unwrap().unwrap();
         assert_eq!(object.header, test_header("crate"));
-        assert_eq!(object.item_meta, b"S4");
-        assert_eq!(object.summaries.len(), 4);
+        assert_eq!(object.records.len(), 4);
         assert_eq!(object.blobs.len(), 2, "identical bodies share one blob");
 
         let names: Vec<&str> = object
-            .summaries
+            .records
             .iter()
-            .map(|summary| summary.key.link_name.as_str())
+            .map(|record| record.summary.key.link_name.as_str())
             .collect();
         assert_eq!(names, ["a", "b", "c", "d"]);
-        assert_eq!(object.summaries[1].deps, ["a", "x"]);
+        assert_eq!(object.records[1].summary.deps, ["a", "x"]);
         assert_eq!(
-            object.summaries[0].body_hash(),
-            object.summaries[2].body_hash()
+            object.records[0].summary.body_hash(),
+            object.records[2].summary.body_hash()
         );
         assert_ne!(
-            object.summaries[0].body_hash(),
-            object.summaries[1].body_hash()
+            object.records[0].summary.body_hash(),
+            object.records[1].summary.body_hash()
         );
-        assert!(object.summaries[3].body_blob().is_none());
-        assert!(object.summaries[3].physical().is_none());
-        assert!(object.summaries[3].thin().is_none());
-        assert!(!object.summaries[3].is_available());
-        assert!(object.summaries[0].thin().is_some());
-        assert_eq!(object.summaries[0].class(), ItemClass::SCALAR_LEAF);
-        assert_eq!(object.summaries[1].class(), ItemClass::REFS);
+        assert!(object.records[3].summary.body_blob().is_none());
+        assert!(object.records[3].summary.physical().is_none());
+        assert!(object.records[3].summary.thin().is_none());
+        assert!(!object.records[3].summary.is_available());
+        assert!(object.records[0].summary.thin().is_some());
+        assert_eq!(object.records[0].summary.class(), ItemClass::SCALAR_LEAF);
+        assert_eq!(object.records[1].summary.class(), ItemClass::REFS);
         assert_eq!(
-            object.summaries[0].abi(),
+            object.records[0].summary.abi(),
             Some(AbiSignature {
                 parameters: 1,
                 spread: None,
@@ -1271,9 +1267,9 @@ mod tests {
         );
 
         let (shared_object, tables) = object.into_parts();
-        assert_eq!(tables.item_meta, b"S4");
         let decoded_interns = shared_object.interns().unwrap();
-        for (summary, expected) in tables.summaries.iter().zip(&bodies) {
+        for (record, expected) in tables.records.iter().zip(&bodies) {
+            let summary = &record.summary;
             let (body, origins) = shared_object.decode_verified(summary).unwrap().unwrap();
             assert_eq!(&body, expected);
             assert_eq!(origins.locals.len(), body.function_locals().len());
@@ -1288,7 +1284,7 @@ mod tests {
             assert_eq!(validated.summary(), physical);
         }
         assert!(shared_object
-            .decode_verified(&tables.summaries[3])
+            .decode_verified(&tables.records[3].summary)
             .unwrap()
             .is_none());
     }
@@ -1309,15 +1305,15 @@ mod tests {
         // Decoding an unavailable item does not force S1 decoding either.
         assert!(raw
             .object
-            .decode_verified_body_only(&raw.summaries[3])
+            .decode_verified_body_only(&raw.records[3].summary)
             .unwrap()
             .is_none());
         assert!(raw.object.interns_cache.get().is_none());
 
-        // `decode_verified_body_only` decodes and verifies the body (loading S1) without S5.
+        // `decode_verified_body_only` decodes and verifies the body (loading S1) without S4.
         let body = raw
             .object
-            .decode_verified_body_only(&raw.summaries[0])
+            .decode_verified_body_only(&raw.records[0].summary)
             .unwrap()
             .unwrap();
         assert_eq!(body, bodies[0]);
@@ -1345,12 +1341,14 @@ mod tests {
             let mut writer = Writer::new(header.clone(), interns);
             writer.push_item(input("a", &[], Some((&body, &origins))));
             let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn a() {}\n".to_owned())]);
-            let bytes = writer.finish(b"S4", &sources);
+            let bytes = writer.finish(&sources);
             let raw = read(&bytes).unwrap().unwrap();
             assert_eq!(raw.header.codec, codec);
             assert!(raw.object.interns_cache.get().is_none());
-            let (decoded_body, decoded_origins) =
-                raw.decode_verified(&raw.summaries[0]).unwrap().unwrap();
+            let (decoded_body, decoded_origins) = raw
+                .decode_verified(&raw.records[0].summary)
+                .unwrap()
+                .unwrap();
             assert_eq!(decoded_body, body);
             assert_eq!(decoded_origins, origins);
             assert_eq!(raw.sources().unwrap(), sources);
@@ -1379,10 +1377,13 @@ mod tests {
     fn a_body_whose_hash_disagrees_with_its_summary_is_rejected() {
         let (bytes, _) = sample();
         let mut object = read(&bytes).unwrap().unwrap();
-        if let SummaryPayload::Available { body_hash, .. } = &mut object.summaries[0].payload {
+        if let SummaryPayload::Available { body_hash, .. } = &mut object.records[0].summary.payload
+        {
             *body_hash = Hash128::of(b"nope");
         }
-        let err = object.decode_verified(&object.summaries[0]).unwrap_err();
+        let err = object
+            .decode_verified(&object.records[0].summary)
+            .unwrap_err();
         assert!(
             matches!(&err, ObjectError::Item { name, message } if name == "a" && message.contains("hashes to")),
             "{err}"
@@ -1483,9 +1484,9 @@ mod tests {
         let mut entry = input("mount_counter", &[], None);
         entry.linkage = linkage.clone();
         writer.push_item(entry);
-        let bytes = writer.finish(b"", &BTreeMap::new());
+        let bytes = writer.finish(&BTreeMap::new());
         let object = read(&bytes).unwrap().unwrap();
-        assert_eq!(object.summaries[0].linkage, linkage);
+        assert_eq!(object.records[0].summary.linkage, linkage);
 
         linkage.demote();
         assert_eq!(linkage.fixed_name_str(), Some("mount_counter"));

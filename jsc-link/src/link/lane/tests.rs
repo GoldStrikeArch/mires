@@ -134,10 +134,10 @@ fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
     }
 
     let mut with_telemetry = item("one$h1", &["two$h2"]);
-    let on_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let on_opts = crate::opts::Opts {
         lane_sidecar: true,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let applied_on = apply(
         &dcx,
         &mut with_telemetry,
@@ -659,7 +659,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
     };
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{LinkOpts, OptimizerConfig, Opts};
+    use crate::opts::{OptimizerConfig, Opts};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{read_object, write_object, JirItem, ObjectIdentity};
 
@@ -1134,11 +1134,11 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     ];
     let dcx = Sink::default();
 
-    let opts_on = Opts::from_link(LinkOpts {
+    let opts_on = Opts {
         optimizer: OptimizerConfig::on(),
         flat_abi: true,
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let mut fault_table = pristine_table.clone();
     let fault_run = run_with_opts(
         &dcx,
@@ -1148,11 +1148,11 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         Some("flat_callee"),
     );
 
-    let opts_flat_off = Opts::from_link(LinkOpts {
+    let opts_flat_off = Opts {
         optimizer: OptimizerConfig::on(),
         flat_abi: false,
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let mut off_table = pristine_table;
     let off_run = run_with_opts(&dcx, &mut off_table, &reachable, &opts_flat_off, None);
 
@@ -1198,7 +1198,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     };
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind};
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{LinkOpts, OptimizerConfig, Opts};
+    use crate::opts::{OptimizerConfig, Opts};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{read_object, write_object, JirItem, ObjectIdentity};
 
@@ -1471,10 +1471,10 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         table.insert(entry.name.clone(), entry);
     }
 
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         optimizer: OptimizerConfig::on(),
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let (items, drop_glue) = item_index(&table);
     let vtables = vtable_index(&table);
     let heap = crate::analysis::heap::HeapPlan::default();

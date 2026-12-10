@@ -2485,7 +2485,7 @@ pub(super) fn compact_const_tables(
     mutated_idents: &BTreeSet<String>,
     opts: &Opts,
 ) -> bool {
-    let ecma_target = opts.link.ecma_target;
+    let ecma_target = opts.ecma_target;
     let uint8_shadowed = defined.contains("Uint8Array");
 
     // 1. Identify large unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays (`len >= 32`)

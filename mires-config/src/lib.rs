@@ -699,17 +699,9 @@ pub fn prebuilt_sysroot_key(profile: Profile, panic: PanicMode, panic_fmt: Panic
     )
 }
 
-/// Backend `-Cllvm-args` option keys that can change what an emitted object file contains.
-///
-/// With JIR-S bodies lowered at link time, no valid `-Cllvm-args` option is emit-affecting; only
-/// unrecognized `js-profile=<value>` values survive normalization so typos cannot silently share
-/// a cached sysroot. Must stay in lockstep with `scripts/sysroot-cache.sh`.
-pub const EMIT_AFFECTING: &[&str] = &[];
-
 /// Normalize emit-affecting backend options into canonical spelling.
 ///
-/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args` and `rcgjs-object`'s object
-/// header compatibility check.
+/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args`.
 #[must_use]
 pub fn normalized_emit_args(args: &[String]) -> String {
     normalize_emit_tokens(args.iter().map(String::as_str))

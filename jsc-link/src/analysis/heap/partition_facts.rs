@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee};
 use rcgjs_object::item::AllocatorProvider;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::hash::Hasher128;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
@@ -2143,11 +2143,11 @@ impl<'a> DenseHeapIndex<'a> {
         let mut items: Vec<IndexedItem<'a>> = Vec::with_capacity(total_items);
         let mut name_to_item: FastMap<&'a str, u32> =
             FastMap::with_capacity_and_hasher(total_items, FastBuildHasher);
-        let extra_roots: FastSet<&str> = if opts.link.roots.is_empty() {
+        let extra_roots: FastSet<&str> = if opts.roots.is_empty() {
             FastSet::default()
         } else {
-            let mut set = FastSet::with_capacity_and_hasher(opts.link.roots.len(), FastBuildHasher);
-            set.extend(opts.link.roots.iter().map(String::as_str));
+            let mut set = FastSet::with_capacity_and_hasher(opts.roots.len(), FastBuildHasher);
+            set.extend(opts.roots.iter().map(String::as_str));
             set
         };
         let mut seeds: Vec<u32> = Vec::new();
@@ -3680,17 +3680,17 @@ mod tests {
         analyze_reachable_with_str_prov_and_pod_flat_ex, run_exact_tier_a_isolation,
     };
     use crate::item::LinkJir;
-    use crate::opts::{LinkOpts, OptimizerConfig, Profile};
+    use crate::opts::{OptimizerConfig, Profile};
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 
     const NO_ORIGIN: OriginId = OriginId(0);
 
     fn speed_opts() -> Opts {
-        Opts::from_link(LinkOpts {
+        Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        })
+            ..Opts::default()
+        }
     }
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
@@ -3949,8 +3949,7 @@ mod tests {
     ) -> PartitionHeapSolveResult {
         let native_bodies = BTreeMap::new();
         let std_crate_ids = collect_std_crate_ids(table);
-        let mono_bv =
-            bv_analyze_reachable(table, funcs, &native_bodies, &opts.link.roots, pod_flat);
+        let mono_bv = bv_analyze_reachable(table, funcs, &native_bodies, &opts.roots, pod_flat);
         let mono_heap = analyze_reachable_with_str_prov_and_pod_flat_ex(
             table,
             funcs,

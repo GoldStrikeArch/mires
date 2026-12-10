@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Carrier, CellId, Func, Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, DropGlue, TypeId};
 use rcgjs_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind, TypeTable};
 
@@ -1443,7 +1443,6 @@ fn op_cannot_write_memory(kind: &OpKind) -> bool {
         | OpKind::Call { .. }
         | OpKind::Intrinsic { .. }
         | OpKind::Host { .. }
-        | OpKind::Zombie(_)
         | OpKind::SpillWrite { .. } => false,
     }
 }

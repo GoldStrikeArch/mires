@@ -3,10 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr::{self, PtrProp};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::SourceFact;
 use rcgjs_object::jir::semantic::{
     CallSemantic, ConstTree, DefinitionId, GlobalReference, StaticPath, StaticRef, StaticStep,
@@ -63,20 +63,11 @@ impl<'a> JsCx<'a> {
         jsast::id(name)
     }
 
-    /// A `&str` literal: references the hoisted `const` when the item's `deps` record one, or
-    /// spells the byte-string literal inline otherwise. Non-ASCII hoisted strings use `bs$h..`.
+    /// A `&str` literal: emits a deduplicated fat-slice constant when `fat_str` is active, or
+    /// spells the byte-string literal inline (Stage 6 `hoist_consts` pools repeated strings).
     pub fn string_literal(&mut self, text: &str) -> Expr {
         if self.is_fat_str() {
             return self.fat_str_literal(text);
-        }
-        if text.len() >= HOIST_STRING_BYTES {
-            let name = hoisted_name("s", text);
-            if self.summary.deps.iter().any(|dep| dep.as_str() == name) {
-                if text.is_ascii() {
-                    return jsast::id(name);
-                }
-                return jsast::id(hoisted_name("bs", text));
-            }
         }
         jsast::string(crate::lower::bstr::byte_string(text))
     }
@@ -659,7 +650,28 @@ impl<'a> JsCx<'a> {
                     .collect::<Res<Vec<_>>>()?;
                 Ok(jsast::array(items))
             }
-            TypeKind::Array { element, .. } => {
+            TypeKind::Array { element, length } => {
+                if table.crosses_transparent_union(*element)
+                    && !table.needs_clone(*element)
+                    && fields.len() == *length as usize
+                    && fields.iter().all(|tree| matches!(tree, ConstTree::Unit))
+                {
+                    if self.opts.is_optimized() && (8..=0x7fff_ffff).contains(length) {
+                        if let Some((ctor, _)) = super::rvalue::typed_array_ctor(table, *element) {
+                            return Ok(jsast::new(
+                                jsast::id(ctor),
+                                vec![jsast::num(*length as f64)],
+                            ));
+                        }
+                    }
+                    if *length >= 4 && self.uninit_value(*element) == jsast::undefined() {
+                        return Ok(jsast::method_call(
+                            jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)]),
+                            "fill",
+                            vec![jsast::undefined()],
+                        ));
+                    }
+                }
                 let items = fields
                     .iter()
                     .map(|tree| self.const_expr_at(tree, *element, depth + 1))
@@ -1527,19 +1539,12 @@ impl<'a> JsCx<'a> {
     }
 
     /// The caller `Location` of `fact`: the `panic_location` lang item's struct with its first
-    /// three fields `file`, `line`, `col + 1`, hoisted under `loc$h..` when this item's `deps`
-    /// reference that constant.
+    /// three fields `file`, `line`, `col + 1` (Stage 6 `hoist_consts` pools repeated locations).
     pub fn caller_location_value(&mut self, fact: &SourceFact) -> Res<Expr> {
         let file = self.interns.str(fact.file).unwrap_or("").to_owned();
         let line = fact.line;
         let column = fact.col + 1;
-        let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
         let (file_key, file_is_mut_str, line_key, col_key) = self.location_field_keys()?;
-        if (file_is_mut_str || (!self.is_fat_str() && file.is_ascii()))
-            && self.summary.deps.iter().any(|dep| dep.as_str() == hoisted)
-        {
-            return Ok(jsast::id(hoisted));
-        }
         let file_expr = if self.is_fat_str() {
             self.fat_str_literal(&file)
         } else {

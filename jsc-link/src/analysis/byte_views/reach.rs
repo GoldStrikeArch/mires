@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RBlockId, RCallee, RTerm, ValueId};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BinaryOp, Body, CastKind, ConstTree, DefinitionId, DropGlue, UnaryOp,

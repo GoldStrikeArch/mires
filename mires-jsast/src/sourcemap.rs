@@ -159,7 +159,7 @@ impl<'a> StrInterner<'a> {
 
 /// Builds the JSON of the map for a finished program.
 ///
-/// `starts` is the line each item begins on, as [`rcgjs_object::item::write_program`] reported it, and
+/// `starts` is the 0-based line each item begins on in `program`, and
 /// `file` is the name of the JavaScript the map describes.
 pub fn build(
     sources_text: &BTreeMap<String, String>,

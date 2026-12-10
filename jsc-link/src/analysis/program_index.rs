@@ -152,7 +152,7 @@ mod tests {
         funcs.insert(JsName::new("zeta".to_owned()), Ok(empty_func(3)));
         funcs.insert(
             JsName::new("declined".to_owned()),
-            Err(Decline::Encode(EncodeDecline::Synthesized)),
+            Err(Decline::Encode(EncodeDecline::ThreadLocal)),
         );
         funcs.insert(JsName::new("alpha".to_owned()), Ok(empty_func(1)));
         funcs.insert(JsName::new("mid".to_owned()), Ok(empty_func(2)));

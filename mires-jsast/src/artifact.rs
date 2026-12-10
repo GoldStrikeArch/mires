@@ -1,339 +1,17 @@
 //! The linker-owned deployment graph. Paths are relative to the manifest, and SHA-256
 //! checksums bind packaging to the exact programs, maps, and declarations the linker emitted.
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+pub use mires_config::{
+    SafeRelPath as ArtifactPath, SafeRelPathError as ArtifactPathError, Sha256Hex, Sha256HexError,
+};
 pub use rcgjs_object::artifact::{EntryKind, ARTIFACT_SCHEMA};
-
-/// Reason a candidate SHA-256 hex digest was rejected by [`Sha256Hex`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Sha256HexError {
-    /// Input did not have exactly 64 characters.
-    InvalidLength(usize),
-    /// Input contained a character outside lowercase ASCII hex (`0-9`, `a-f`).
-    InvalidChar(char),
-}
-
-impl fmt::Display for Sha256HexError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength(len) => {
-                write!(f, "expected 64 hexadecimal characters, got {len}")
-            }
-            Self::InvalidChar(ch) => {
-                write!(f, "invalid hexadecimal character `{ch}` in SHA-256 digest")
-            }
-        }
-    }
-}
-
-impl std::error::Error for Sha256HexError {}
-
-/// Validated 64-character lowercase hexadecimal SHA-256 digest (`[0-9a-f]{64}`).
-///
-/// Serializes transparently as a JSON string while rejecting malformed digests at
-/// deserialization time.
-///
-/// ```compile_fail
-/// use mires_jsast::artifact::Sha256Hex;
-/// // Inner field is private so malformed digests cannot be forged directly.
-/// let _forged = Sha256Hex("not-a-sha256".to_owned());
-/// ```
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Sha256Hex(String);
-
-impl Sha256Hex {
-    /// Expected length of a hexadecimal SHA-256 digest in ASCII characters.
-    pub const HEX_LEN: usize = 64;
-
-    /// Strictly validates `raw` as 64 lowercase ASCII hexadecimal characters (`0-9`, `a-f`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Sha256HexError`] if `raw` does not have length 64 or contains uppercase or
-    /// non-hex characters.
-    pub fn parse(raw: &str) -> Result<Self, Sha256HexError> {
-        if raw.len() != Self::HEX_LEN {
-            return Err(Sha256HexError::InvalidLength(raw.len()));
-        }
-        for ch in raw.chars() {
-            if !matches!(ch, '0'..='9' | 'a'..='f') {
-                return Err(Sha256HexError::InvalidChar(ch));
-            }
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    /// Validates `raw` after trimming whitespace, accepting uppercase or lowercase ASCII hex and
-    /// normalizing to canonical lowercase.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Sha256HexError`] if the trimmed input does not have length 64 or contains
-    /// non-hex characters.
-    pub fn parse_normalized(raw: &str) -> Result<Self, Sha256HexError> {
-        let trimmed = raw.trim();
-        if trimmed.len() != Self::HEX_LEN {
-            return Err(Sha256HexError::InvalidLength(trimmed.len()));
-        }
-        let mut out = String::with_capacity(Self::HEX_LEN);
-        for ch in trimmed.chars() {
-            if !ch.is_ascii_hexdigit() {
-                return Err(Sha256HexError::InvalidChar(ch));
-            }
-            out.push(ch.to_ascii_lowercase());
-        }
-        Ok(Self(out))
-    }
-
-    /// Computes the SHA-256 digest of `bytes`.
-    #[must_use]
-    pub fn digest(bytes: &[u8]) -> Self {
-        Self(format!("{:x}", Sha256::digest(bytes)))
-    }
-
-    /// Borrows the 64-character lowercase hex digest string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Consumes this wrapper and returns the owned hex string.
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl AsRef<str> for Sha256Hex {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl AsRef<[u8]> for Sha256Hex {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-}
-
-impl Borrow<str> for Sha256Hex {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for Sha256Hex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Sha256Hex {
-    type Err = Sha256HexError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl TryFrom<String> for Sha256Hex {
-    type Error = Sha256HexError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
-    }
-}
-
-impl From<Sha256Hex> for String {
-    fn from(digest: Sha256Hex) -> Self {
-        digest.0
-    }
-}
-
-impl PartialEq<str> for Sha256Hex {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for Sha256Hex {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<String> for Sha256Hex {
-    fn eq(&self, other: &String) -> bool {
-        self.0 == *other
-    }
-}
-
-/// Reason a candidate relative artifact path was rejected by [`ArtifactPath`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum ArtifactPathError {
-    /// Path was empty or had no file-name component.
-    Empty,
-    /// File name was not valid UTF-8.
-    NonUtf8,
-    /// Path contained a backslash, empty segment, `.` / `..`, or non-normal path component.
-    EscapesPackage(String),
-}
-
-impl fmt::Display for ArtifactPathError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("artifact path must not be empty"),
-            Self::NonUtf8 => f.write_str("artifact path must be valid UTF-8"),
-            Self::EscapesPackage(path) => {
-                write!(f, "artifact path escapes its package: {path}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ArtifactPathError {}
-
-/// Validated non-empty package-relative artifact path.
-///
-/// Uses POSIX `/` separators, rejects backslashes, empty segments, `.` / `..`, and any
-/// non-[`Component::Normal`] path component so joining it to a package root can never escape the
-/// package directory lexically.
-///
-/// ```compile_fail
-/// use mires_jsast::artifact::ArtifactPath;
-/// // Inner field is private so escaping paths cannot be forged directly.
-/// let _forged = ArtifactPath("../escape.js".to_owned());
-/// ```
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct ArtifactPath(String);
-
-impl ArtifactPath {
-    /// Validates `raw` as a safe, non-empty package-relative artifact path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArtifactPathError`] if `raw` is empty or escapes its package root.
-    pub fn parse(raw: &str) -> Result<Self, ArtifactPathError> {
-        if raw.is_empty() {
-            return Err(ArtifactPathError::Empty);
-        }
-        if !relative_artifact_path(raw) {
-            return Err(ArtifactPathError::EscapesPackage(raw.to_owned()));
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    /// Extracts the UTF-8 file name of `path` and validates it as an [`ArtifactPath`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArtifactPathError::Empty`] if `path` has no file name,
-    /// [`ArtifactPathError::NonUtf8`] if it is not valid UTF-8, or
-    /// [`ArtifactPathError::EscapesPackage`] if the file name is not a safe relative path.
-    pub fn from_file_name(path: &Path) -> Result<Self, ArtifactPathError> {
-        let Some(file_name) = path.file_name() else {
-            return Err(ArtifactPathError::Empty);
-        };
-        let Some(name) = file_name.to_str() else {
-            return Err(ArtifactPathError::NonUtf8);
-        };
-        Self::parse(name)
-    }
-
-    /// Borrows the validated relative path string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Borrows the validated relative path as a [`Path`].
-    #[must_use]
-    pub fn as_path(&self) -> &Path {
-        Path::new(&self.0)
-    }
-
-    /// Consumes this wrapper and returns the owned path string.
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl AsRef<str> for ArtifactPath {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl AsRef<Path> for ArtifactPath {
-    fn as_ref(&self) -> &Path {
-        self.as_path()
-    }
-}
-
-impl Borrow<str> for ArtifactPath {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for ArtifactPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ArtifactPath {
-    type Err = ArtifactPathError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl TryFrom<String> for ArtifactPath {
-    type Error = ArtifactPathError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
-    }
-}
-
-impl From<ArtifactPath> for String {
-    fn from(path: ArtifactPath) -> Self {
-        path.0
-    }
-}
-
-impl PartialEq<str> for ArtifactPath {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for ArtifactPath {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<String> for ArtifactPath {
-    fn eq(&self, other: &String) -> bool {
-        self.0 == *other
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -804,15 +482,6 @@ fn reachable_validated_paths(
     Ok(reachable)
 }
 
-fn relative_artifact_path(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('\\')
-        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
-        && Path::new(name)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -895,26 +564,26 @@ mod tests {
         );
 
         assert_eq!(ArtifactPath::parse(""), Err(ArtifactPathError::Empty));
-        assert!(matches!(
+        assert_eq!(
             ArtifactPath::parse("../escape.mjs"),
-            Err(ArtifactPathError::EscapesPackage(_))
-        ));
-        assert!(matches!(
+            Err(ArtifactPathError::ParentTraversal)
+        );
+        assert_eq!(
             ArtifactPath::parse("/abs/app.mjs"),
-            Err(ArtifactPathError::EscapesPackage(_))
-        ));
-        assert!(matches!(
+            Err(ArtifactPathError::Absolute)
+        );
+        assert_eq!(
             ArtifactPath::parse("a\\b.mjs"),
-            Err(ArtifactPathError::EscapesPackage(_))
-        ));
-        assert!(matches!(
+            Err(ArtifactPathError::Backslash)
+        );
+        assert_eq!(
             ArtifactPath::parse("a//b.mjs"),
-            Err(ArtifactPathError::EscapesPackage(_))
-        ));
-        assert!(matches!(
+            Err(ArtifactPathError::EmptySegment)
+        );
+        assert_eq!(
             ArtifactPath::parse("./app.mjs"),
-            Err(ArtifactPathError::EscapesPackage(_))
-        ));
+            Err(ArtifactPathError::CurDirSegment)
+        );
         assert!(serde_json::from_str::<ArtifactPath>("\"../bad.js\"").is_err());
     }
 

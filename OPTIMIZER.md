@@ -35,8 +35,6 @@ Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-lin
 | `js-dev-modules=on\|off` | Unbundled per-partition ESM dev output (default `off`). |
 | `js-jir-flat-abi=on\|off` | Toggle flat direct-call ABI planning (default `on`; useful for bisecting). |
 | `js-opt-report=PATH` | Write the version-6 whole-program JSON size and optimization report. |
-| `js-opt-warnings=on\|off` | Emit warnings for rejected optimization opportunities in workspace source (default `on`). |
-| `js-workspace-root=PATH` | Restrict optimization warnings to files inside this directory. |
 | `js-lane-sidecar=on\|off` | Write the `<out>.lane.json` per-item JIR lane telemetry sidecar. |
 
 All valid `-Cllvm-args` options are link-only and share one cached sysroot (`scripts/sysroot-cache.sh`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.

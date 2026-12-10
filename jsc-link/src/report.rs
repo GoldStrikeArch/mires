@@ -6,53 +6,10 @@ use std::path::Path;
 
 use crate::diag::Sink;
 
-use crate::item::{ItemKind, JsName, LinkItem, OptimizationMiss, OptimizationSelection};
+use crate::item::{ItemKind, JsName, LinkItem, OptimizationSelection};
 use rcgjs_object::ident::push_json_string as json_string;
 
 mod operations;
-
-/// Warns once for every reachable rejected workspace candidate.
-pub(crate) fn warn_misses(
-    dcx: &Sink,
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    opts: &crate::opts::Opts,
-) {
-    if !opts.is_optimized() || !opts.optimization_warnings() {
-        return;
-    }
-
-    let mut misses: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
-    for name in reachable {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        for miss in &item.optimization.misses {
-            let (Some(source), Some(location)) = (miss.source.as_deref(), miss.location.as_deref())
-            else {
-                continue;
-            };
-            if !crate::opts::is_workspace_source(opts, source) {
-                continue;
-            }
-            misses
-                .entry(location)
-                .or_default()
-                .insert((miss.pass.as_str(), miss.reason.as_str()));
-        }
-    }
-
-    for (location, reasons) in misses {
-        let reasons = reasons
-            .into_iter()
-            .map(|(pass, reason)| format!("`{pass}`: {reason}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        dcx.warn(format!(
-            "{location}: rustc_codegen_js optimizations were not applied: {reasons}"
-        ));
-    }
-}
 
 /// Immutable inputs for writing a whole-program optimization report.
 pub(crate) struct ReportInput<'a> {
@@ -110,16 +67,16 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str("{\n  \"version\": 6,\n  \"optimizer\": ");
     json_string(&mut out, opts.optimizer_mode().as_str());
     out.push_str(",\n  \"javascript_target\": {\"syntax_ceiling\": ");
-    json_string(&mut out, opts.link.ecma_target.as_str());
+    json_string(&mut out, opts.ecma_target.as_str());
     out.push_str(", \"syntax_only\": true, \"strict_runtime_compatibility_claimed\": false, ");
     out.push_str("\"raw_javascript_policy\": \"validated-by-pinned-final-artifact-parser\", ");
     out.push_str("\"selected_post_es2018_capabilities\": [");
     let mut first_cap = true;
-    if opts.link.ecma_target.supports_bigint_literals() {
+    if opts.ecma_target.supports_bigint_literals() {
         json_string(&mut out, "bigint-literal");
         first_cap = false;
     }
-    if opts.link.ecma_target.supports_logical_assignment() {
+    if opts.ecma_target.supports_logical_assignment() {
         if !first_cap {
             out.push_str(", ");
         }
@@ -194,18 +151,11 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         out.push_str(&format!(
             ",\n      \"bytes\": {},\n      \"root\": {},\n      \"root_chain\": ",
             item_bytes.get(*name).copied().unwrap_or(item.js.len()),
-            item.linkage.is_root()
-                || opts
-                    .link
-                    .roots
-                    .iter()
-                    .any(|root| root == item.name.as_str())
+            item.linkage.is_root() || opts.roots.iter().any(|root| root == item.name.as_str())
         ));
         write_strings(&mut out, &root_chain(name, parents));
         out.push_str(",\n      \"selections\": ");
         write_selections(&mut out, &item.optimization.selections);
-        out.push_str(",\n      \"misses\": ");
-        write_misses(&mut out, &item.optimization.misses, opts);
         out.push_str(",\n      \"link_dependencies\": ");
         write_strings(
             &mut out,
@@ -298,39 +248,6 @@ fn write_selections(out: &mut String, selections: &[OptimizationSelection]) {
         out.push_str(", \"reason\": ");
         json_string(out, &selection.reason);
         out.push('}');
-    }
-    out.push(']');
-}
-
-fn write_misses(out: &mut String, misses: &[OptimizationMiss], opts: &crate::opts::Opts) {
-    let mut misses: Vec<&OptimizationMiss> = misses.iter().collect();
-    misses.sort_by(|a, b| {
-        (&a.pass, &a.source, &a.location, &a.reason).cmp(&(
-            &b.pass,
-            &b.source,
-            &b.location,
-            &b.reason,
-        ))
-    });
-    out.push('[');
-    for (index, miss) in misses.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        out.push_str("{\"pass\": ");
-        json_string(out, &miss.pass);
-        out.push_str(", \"reason\": ");
-        json_string(out, &miss.reason);
-        out.push_str(", \"location\": ");
-        match &miss.location {
-            Some(location) => json_string(out, location),
-            None => out.push_str("null"),
-        }
-        let workspace = miss
-            .source
-            .as_deref()
-            .is_some_and(|source| crate::opts::is_workspace_source(opts, source));
-        out.push_str(&format!(", \"workspace\": {workspace}}}"));
     }
     out.push(']');
 }
@@ -431,8 +348,10 @@ mod tests {
                 "[\"bigint-literal\", \"logical-assignment\"]",
             ),
         ] {
-            let mut opts = crate::opts::Opts::default();
-            opts.link.ecma_target = target;
+            let opts = crate::opts::Opts {
+                ecma_target: target,
+                ..crate::opts::Opts::default()
+            };
             let report_path = dir.join(format!("report_{}.json", target.as_str()));
             write(&ReportInput {
                 dcx: &dcx,

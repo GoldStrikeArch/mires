@@ -148,7 +148,7 @@ fn typed_array_ctor_unwraps_maybe_uninit_scalars_and_checks_size_and_zero_elem()
 fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
     use crate::lower::js::ItemSummary;
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Func, RBlock, RTerm};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
@@ -228,11 +228,11 @@ fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
     };
     let plan = Plan::default();
     let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
 
     // `[MaybeUninit::<u8>::uninit(); 40]` -> `new Uint8Array(40)` (zero Proxy allocs in itoa).
@@ -364,7 +364,7 @@ fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize, ItemSummary};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::origin::OriginId;
@@ -446,11 +446,11 @@ fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -464,7 +464,7 @@ fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
@@ -621,7 +621,7 @@ fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize, ItemSummary};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, Proj, RBlock, RTerm, Root, ValueDef};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::origin::OriginId;
@@ -704,11 +704,11 @@ fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -722,7 +722,7 @@ fn mutated_byte_repeat_and_aggregate_do_not_fold_as_splat() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
@@ -1008,7 +1008,7 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize, ItemSummary};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::origin::OriginId;
@@ -1038,11 +1038,11 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -1056,7 +1056,7 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
@@ -1155,7 +1155,7 @@ fn u8_const_div_rem_uses_exact_multiply_shift() {
 #[test]
 fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
     use crate::lower::js::{host, ItemSummary, Plan, ProgramPlans};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Func, RBlock, RTerm};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
@@ -1242,11 +1242,11 @@ fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
     };
     let plan = Plan::default();
     let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
 
     // Non-linked mode: eliminates `[] || []` redundant fallback.
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
@@ -1405,11 +1405,11 @@ fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
     };
     let plan = Plan::default();
     let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
 
     let mk_shift = |op: BinaryOp, ty: TypeId, rhs: Expr| BinaryArgs {
@@ -1469,7 +1469,7 @@ fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
 #[test]
 fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_narrowing() {
     use crate::lower::js::{ItemSummary, Plan};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Func, RBlock, RTerm};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
@@ -1513,11 +1513,11 @@ fn bigint_lossless_widening_cast_elides_mask_but_keeps_signed_to_unsigned_and_na
     };
     let plan = Plan::default();
     let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
 
     let cast = |cx: &mut JsCx<'_>, from: TypeId, to: TypeId| {

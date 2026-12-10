@@ -1,9 +1,9 @@
 //! Terminator, switch, branch, scrutinee, and flat-lane return lowering.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{OpKind, RBlockId, RTerm};
 use mires_jsast::jsast::{self, BinOp, Expr, Loc, Stmt};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
 use rcgjs_object::jir::types::{IntRepr, IntWidth, TypeKind};
 use structurizer::{CaseId, Label, Region, Scrut, SelId, SwitchArm, Test, TmpId};

@@ -648,7 +648,7 @@ pub(super) fn synthesize_classes(
     }
 
     let ct_token = pick_ctor_token(unit, renames, &classes);
-    let style = if opts.link.minify.is_enabled() {
+    let style = if opts.minify.is_enabled() {
         Style::Compact
     } else {
         Style::Readable
@@ -674,7 +674,7 @@ mod tests {
     use crate::diag::Sink;
     use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
     use crate::link::emit::{print_units_with_opts, Unit, UnitDest};
-    use crate::opts::{EsmConfig, LinkOpts, MinifyMode, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, MinifyMode, ModuleConfig, RuntimeDelivery};
 
     use super::*;
 
@@ -816,11 +816,11 @@ mod tests {
         // 1. Inline runtime mode (readable): zero cls_reg/cls_unreg, instanceof guard on every
         //    instance member (`get`, `set`, method, consuming method, `free`).
         let inline_path = dir.join("inline.mjs");
-        let inline_opts = Opts::from_link(LinkOpts {
+        let inline_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -875,12 +875,12 @@ mod tests {
 
         // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
         let min_path = dir.join("inline.min.mjs");
-        let min_opts = Opts::from_link(LinkOpts {
+        let min_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             minify: MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_m = Sink::new();
         let printed_m = print_units_with_opts(
             &dcx_m,
@@ -925,11 +925,11 @@ mod tests {
 
         // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
         let ext_path = dir.join("ext.mjs");
-        let ext_opts = Opts::from_link(LinkOpts {
+        let ext_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::default(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_e = Sink::new();
         let printed_e = print_units_with_opts(
             &dcx_e,
@@ -1118,11 +1118,11 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
         let items: Vec<&LinkItem> = owned.iter().collect();
 
         let mod_path = dir.join("classes.mjs");
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,

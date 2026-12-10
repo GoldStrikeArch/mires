@@ -435,11 +435,11 @@ fn build_node_fixture() -> Fixture {
 }
 
 fn speed_opts() -> Opts {
-    Opts::from_link(crate::opts::LinkOpts {
+    crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    })
+        ..crate::opts::Opts::default()
+    }
 }
 
 fn enabled_heap(smi_node_prev: Option<TypeId>) -> HeapPlan {
@@ -726,11 +726,11 @@ fn respects_optimizer_profile_and_native_vec_gates() {
     let heap = enabled_heap(Some(f.t_node));
 
     let mut off_opts = speed_opts();
-    off_opts.link.optimizer = crate::opts::OptimizerConfig::default();
+    off_opts.optimizer = crate::opts::OptimizerConfig::default();
     assert!(run_plan(func.clone(), f.interns.clone(), &off_opts, &heap, true).is_empty());
 
     let mut size_opts = speed_opts();
-    size_opts.link.profile = Some(Profile::ReleaseSize);
+    size_opts.profile = Some(Profile::ReleaseSize);
     assert!(!run_plan(func.clone(), f.interns.clone(), &size_opts, &heap, true).is_empty());
 
     let mut disabled_heap = heap;

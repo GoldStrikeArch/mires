@@ -94,7 +94,6 @@ fn headers_compatible(
             a.jir_schema == b.jir_schema
                 && a.rustc_version_hash == b.rustc_version_hash
                 && a.data_layout == b.data_layout
-                && a.emit_args == b.emit_args
         }
         (None, None) => std::ptr::eq(caller_universe, provider_universe),
         _ => false,
@@ -1976,7 +1975,6 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                         push(ty);
                     }
                 }
-                OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
                 OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                     return Err(InlineDecline::CarrierBoundary);
                 }
@@ -2746,7 +2744,6 @@ fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
                 | OpKind::Cast { .. }
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. }
-                | OpKind::Zombie(_)
                 | OpKind::SpillRead(_)
                 | OpKind::SpillWrite { .. }
                 | OpKind::Copy(_)
@@ -3970,16 +3967,12 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                             OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
                                 remap_path(m, path)
                             }
-                            OpKind::Zombie(_) if M::REJECT_DISALLOWED_OPS => {
-                                return Err(InlineDecline::Zombie);
-                            }
                             OpKind::SpillRead(_) | OpKind::SpillWrite { .. }
                                 if M::REJECT_DISALLOWED_OPS =>
                             {
                                 return Err(InlineDecline::CarrierBoundary);
                             }
-                            OpKind::Zombie(_)
-                            | OpKind::SpillRead(_)
+                            OpKind::SpillRead(_)
                             | OpKind::SpillWrite { .. }
                             | OpKind::Copy(_)
                             | OpKind::Move(_)
@@ -4174,7 +4167,6 @@ mod tests {
             jir_schema: rcgjs_object::jir::JIR_SCHEMA,
             rustc_version_hash: 1,
             data_layout: String::new(),
-            emit_args: String::new(),
             crate_name: "test".to_owned(),
             codec: crate::jir::codec::Codec::Deflate,
             hash: crate::jir::hash::HashAlgorithm::SipHash13x128,

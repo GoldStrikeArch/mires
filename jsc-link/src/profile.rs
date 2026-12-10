@@ -42,11 +42,7 @@ macro_rules! counters {
 }
 
 counters! {
-    // `plan::cost::lower_item`, in total and by the caller that priced with it.
-    LowerItem => "lower_item.total",
-    LowerPhysical => "lower_item.physical",
-    LowerInline => "lower_item.inline",
-    // Phase C's own lowerings (`lane::lower_all`), which do not go through `cost::lower_item`.
+    // Phase C's final lowerings (`lane::lower_all`).
     LowerFinal => "lower.final",
     // Physical ABI local-delta group screening trials.
     TrialPhysical => "trial.physical",

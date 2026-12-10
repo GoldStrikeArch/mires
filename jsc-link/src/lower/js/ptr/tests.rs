@@ -471,7 +471,7 @@ fn mk_test_summary(name: &str) -> crate::lower::js::ItemSummary {
 fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
@@ -556,11 +556,11 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
         },
         instantiation: 1,
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("chunk_test");
     let plan = Plan::default();
     let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
@@ -790,7 +790,7 @@ fn build_fat_windowed_chunk_slice_and_fail_closed_escapes() {
 fn inline_unscale_scalar_read_write_and_array_overwrite_execute_in_node() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Func, RBlock, RTerm};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
@@ -894,11 +894,11 @@ fn inline_unscale_scalar_read_write_and_array_overwrite_execute_in_node() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("unscale_test");
     let plan = Plan::default();
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
@@ -1022,7 +1022,7 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::JsCx;
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef, ValueId};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
@@ -1173,11 +1173,11 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
     let mut plan = Plan::default();
     plan.names.insert(ValueId(0), "cnt".to_owned());
     plan.names.insert(ValueId(1), "nullp".to_owned());
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("ptr_7a");
     let mut raw_field_projected_defs = std::collections::BTreeSet::new();
     raw_field_projected_defs.insert(DefinitionId {
@@ -1273,7 +1273,7 @@ fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
 #[test]
 fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Func, RBlock, RTerm};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
@@ -1382,11 +1382,11 @@ fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("overwrite_12");
     let plan = Plan::default();
     let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
@@ -1499,7 +1499,7 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::place::JsPlace;
     use crate::lower::plan::Plan;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
@@ -1667,11 +1667,11 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
         },
         instantiation: 1,
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("phase1d");
     let plan = Plan::default();
     let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
@@ -2118,7 +2118,7 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
     use crate::lower::js::ProgramPlans;
     use crate::lower::plan::Plan;
     use crate::lower::ActiveAbi;
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
     use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
     use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
@@ -2204,11 +2204,11 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
         },
         instantiation: 1,
     };
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = mk_test_summary("chunk_caller");
     let plan = Plan::default();
     let win_data = ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16);
@@ -2503,11 +2503,11 @@ fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases
         ]),
     };
 
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(rcgjs_object::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let run_p2i = |interns: &Interns, f: &Func| {
         let plan = crate::lower::fuse::plan(f, None, &interns.types, interns, &opts);
         let mut defs = IndexVec::from_elem(None, f.values.len());
@@ -2756,11 +2756,11 @@ fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_co
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(rcgjs_object::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let mut cx = super::super::JsCx::with_plans(
@@ -2967,10 +2967,10 @@ fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
     assert!(targets.contains(&inner_ty));
     let empty_targets = std::collections::BTreeSet::new();
 
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&f_with_zst_cast, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
 
@@ -3246,10 +3246,10 @@ fn pod_flat_pointer_casts_and_flat_sub_places_avoid_proxies() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
     let clean_heap = crate::analysis::heap::HeapPlan {
@@ -3560,10 +3560,10 @@ fn non_arithmetic_offset0_struct_cast_elides_pod_elem_view_while_arithmetic_keep
         carrier: Carrier::Baseline,
         origin: OriginId(0),
     };
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let summary = ItemSummary::synthetic_available(JsName::from("offset0_test"), None);
     let item = ItemId {
         definition: DefinitionId {
@@ -4068,10 +4068,10 @@ fn dealloc_only_maybe_uninit_mixed_struct_cast_elides_pod_byte_view() {
         }]),
     };
 
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(JsName::from("dealloc_maybe_shared"), None);
     let mut cx = JsCx::with_plans(
@@ -4250,10 +4250,10 @@ fn pod_flat_subbytes_field_aliases_in_write_free_window_and_copies_across_writes
         },
     );
     let pod_flat = PodFlatPlan::from_layouts(layouts);
-    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mk_item = |h| ItemId {
         definition: DefinitionId {
             crate_id: 0,

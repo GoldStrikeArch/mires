@@ -29,7 +29,7 @@ use crate::jir::semantic::{
     StandardOperation, UnaryOp, VtableMethod,
 };
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
-use crate::rt_helper::RtHelper;
+use crate::rt_helper::ShimHelper;
 
 /// Statistics and witness outcomes for one [`run_checked`] pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -134,10 +134,10 @@ pub(crate) fn program_uses_js_panic_error<F: Borrow<Func> + Sync>(
                 };
                 match callee {
                     RCallee::Runtime { member, .. } => {
-                        interns.str(*member) == Some(RtHelper::JsPanicError.js_name())
+                        interns.str(*member) == Some(ShimHelper::JsPanicError.js_name())
                     }
                     RCallee::Foreign { symbol, .. } => {
-                        interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name())
+                        interns.str(*symbol) == Some(ShimHelper::JsPanicError.js_name())
                     }
                     _ => false,
                 }
@@ -157,7 +157,7 @@ fn panic_impl_reaches_js_panic_error<F: Borrow<Func>>(
         if !visited.insert(cur) {
             continue;
         }
-        if cur == RtHelper::JsPanicError.js_name() {
+        if cur == ShimHelper::JsPanicError.js_name() {
             return true;
         }
         let Some(item) = table.get(cur) else {
@@ -172,13 +172,13 @@ fn panic_impl_reaches_js_panic_error<F: Borrow<Func>>(
                     };
                     match callee {
                         RCallee::Runtime { member, .. } => {
-                            if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
+                            if interns.str(*member) == Some(ShimHelper::JsPanicError.js_name()) {
                                 return true;
                             }
                         }
                         RCallee::Foreign { symbol, .. } => {
                             if let Some(sym) = interns.str(*symbol) {
-                                if sym == RtHelper::JsPanicError.js_name() {
+                                if sym == ShimHelper::JsPanicError.js_name() {
                                     return true;
                                 }
                                 if table.contains_key(sym) {
@@ -575,7 +575,7 @@ fn is_committed_fmt_kernel_call(
     let is_host_str = |v: ValueId| {
         func.values
             .get(v)
-            .is_some_and(|def| def.carrier == Carrier::HostString)
+            .is_some_and(|def| def.carrier == Carrier::FmtKernel)
     };
     match std_op {
         StandardOperation::FormatArgsToString => {

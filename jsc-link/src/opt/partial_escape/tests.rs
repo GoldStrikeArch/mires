@@ -160,7 +160,8 @@ fn check_object(label: &str, bytes: &[u8], counts: &mut Counts, seen: &mut BTree
     let table = &interns.types;
     let mut decoded = Vec::new();
     let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();
-    for item in &object.summaries {
+    for record in &object.records {
+        let item = &record.summary;
         let Ok(Some((body, origins))) = object.decode_verified(item) else {
             continue;
         };
@@ -487,10 +488,10 @@ mod cell_demotion_tests {
         func.verify(table).expect("valid before");
         let before = func.clone();
 
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let mut stats = crate::opt::OptStats::default();
         crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats).expect("opt succeeds");
         func.verify(table).expect("valid after");

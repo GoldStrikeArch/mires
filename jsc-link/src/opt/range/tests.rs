@@ -1888,7 +1888,8 @@ mod corpus {
         let table = &interns.types;
         let mut decoded = Vec::new();
         let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();
-        for item in &object.summaries {
+        for record in &object.records {
+            let item = &record.summary;
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };

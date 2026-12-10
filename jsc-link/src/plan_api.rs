@@ -164,7 +164,7 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
     let test_main_symbol = if let Some(crate_name) = plan.test_main_crate.as_deref() {
         match discover_test_main_symbol(&plan.objects, crate_name) {
             Some(main_sym) => {
-                replace_or_push_test_root(&mut manifest.opts.link.roots, &main_sym);
+                replace_or_push_test_root(&mut manifest.opts.roots, &main_sym);
                 Some(main_sym)
             }
             None => {
@@ -622,7 +622,7 @@ mod tests {
 
     use crate::item::{write_object, Linkage, ObjectIdentity};
     use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, ModuleConfig, OptimizerConfig, RuntimeDelivery};
 
     use super::*;
 
@@ -703,12 +703,12 @@ mod tests {
         ];
         write_test_object(&obj_path, "my_pkg", &items);
 
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             roots: vec![TEST_MAIN_ROOT_SENTINEL.to_owned()],
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let plan = LinkPlan::new()
             .object(&obj_path)
@@ -764,15 +764,15 @@ mod tests {
         ];
         write_test_object(&obj_path, "crate_min", &items);
 
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             minify: MinifyMode::All,
             optimizer: OptimizerConfig::on(),
             source_map: true,
             comments: false,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // Also test hyphenated crate name normalization ("crate-min" -> "crate_min")
         // and automatic root insertion when sentinel is not already in `opts.roots`.
@@ -847,12 +847,12 @@ mod tests {
 
     #[test]
     fn link_plan_builder_and_manifest_round_trip() {
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::Inline,
             roots: vec!["entry".to_owned()],
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let plan = LinkPlan::new()
             .object("a.o")
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(restored.rlibs, plan.rlibs);
         assert_eq!(restored.output, plan.output);
         assert_eq!(restored.opts.modules(), Modules::Esm);
-        assert_eq!(restored.opts.link.roots, vec!["entry".to_owned()]);
+        assert_eq!(restored.opts.roots, vec!["entry".to_owned()]);
     }
 
     #[test]
@@ -931,23 +931,23 @@ mod tests {
             vec![PathBuf::from("a.o"), PathBuf::from("b.o")]
         );
         assert_eq!(plan.rlibs, vec![PathBuf::from("libcore.rlib")]);
-        assert_eq!(plan.opts.link.roots, vec!["boot".to_owned()]);
+        assert_eq!(plan.opts.roots, vec!["boot".to_owned()]);
         assert_eq!(plan.opts.chunks(), &[("app".to_owned(), "boot".to_owned())]);
         assert_eq!(
             plan.opts.esm().map(|e| e.shared_chunk.as_str()),
             Some("common")
         );
         // Explicit `--opt off`, `--minify locals`, and `--ecma-target 2020` override `--profile release-size`.
-        assert_eq!(plan.opts.link.profile, Some(Profile::ReleaseSize));
+        assert_eq!(plan.opts.profile, Some(Profile::ReleaseSize));
         assert_eq!(plan.opts.optimizer_mode(), OptimizerMode::Off);
-        assert_eq!(plan.opts.link.minify, MinifyMode::Locals);
-        assert_eq!(plan.opts.link.ecma_target, EcmaTarget::Es2020);
-        assert!(!plan.opts.link.comments);
+        assert_eq!(plan.opts.minify, MinifyMode::Locals);
+        assert_eq!(plan.opts.ecma_target, EcmaTarget::Es2020);
+        assert!(!plan.opts.comments);
         assert_eq!(plan.opts.modules(), Modules::Esm);
         assert_eq!(plan.opts.runtime_mode(), RuntimeMode::External);
-        assert_eq!(plan.opts.link.runtime.shim_module(), Some("./runtime.mjs"));
-        assert!(plan.opts.link.dts);
-        assert!(plan.opts.link.source_map);
+        assert_eq!(plan.opts.runtime.shim_module(), Some("./runtime.mjs"));
+        assert!(plan.opts.dts);
+        assert!(plan.opts.source_map);
         assert_eq!(plan.test_main_crate.as_deref(), Some("my_crate"));
     }
 
@@ -1162,11 +1162,11 @@ mod tests {
         let plain_items = [const_fn_item("main", 123, Linkage::internal(), "main")];
         write_test_object(&plain_obj, "plain", &plain_items);
 
-        let esm_opts = Opts::from_link(LinkOpts {
+        let esm_opts = Opts {
             module: ModuleConfig::Esm(EsmConfig::default()),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let esm_res = link_plan(
             &LinkPlan::new()
                 .object(&plain_obj)
@@ -1195,11 +1195,11 @@ mod tests {
                 "scr::main",
             )],
         );
-        let script_opts = Opts::from_link(LinkOpts {
+        let script_opts = Opts {
             module: ModuleConfig::Script,
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let script_res = link_plan(
             &LinkPlan::new()
                 .object(&hashed_obj)

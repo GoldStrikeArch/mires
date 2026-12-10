@@ -53,12 +53,12 @@ impl PrintOptions {
     /// Derives printer options from backend/linker [`Opts`].
     pub fn from_opts(opts: &Opts) -> Self {
         Self {
-            style: if opts.link.minify.is_enabled() {
+            style: if opts.minify.is_enabled() {
                 Style::Compact
             } else {
                 Style::Readable
             },
-            target: opts.link.ecma_target,
+            target: opts.ecma_target,
         }
     }
 }

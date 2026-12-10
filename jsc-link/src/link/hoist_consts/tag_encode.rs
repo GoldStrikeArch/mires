@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::interns::SigId;
 use crate::jir::semantic::{CallSemantic, Callee, Terminator};
@@ -17,7 +18,7 @@ use super::{par_chunks, par_for_each_lowered_mut, LoweredEntry, LoweredRow};
 struct BoundaryWalkCtx<'a> {
     items_by_id: BTreeMap<ItemId, &'a LinkItem>,
     items_by_def: BTreeMap<DefinitionId, Vec<&'a LinkItem>>,
-    visited_types: BTreeSet<(usize, TypeId)>,
+    visited_types: BTreeSet<(TypeTableKey, TypeId)>,
     visited_items: BTreeSet<JsName>,
     fields: BTreeSet<String>,
     variants: BTreeSet<String>,
@@ -95,7 +96,7 @@ impl<'a> BoundaryWalkCtx<'a> {
     }
 
     fn walk_type(&mut self, root_ty: TypeId, interns: &'a Interns) {
-        let table_key = std::ptr::from_ref(&interns.types) as usize;
+        let table_key = TypeTableKey::of(&interns.types);
         let mut pending_types = vec![root_ty];
         let mut pending_items: Vec<&'a LinkItem> = Vec::new();
         while let Some(seed_ty) = pending_types.pop() {

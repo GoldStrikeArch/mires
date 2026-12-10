@@ -87,7 +87,6 @@ enum JirPass {
     SliceForward = 8,
     Gvn = 9,
     InlineProbe = 10,
-    CostProbe = 11,
 }
 
 impl JirPass {
@@ -117,7 +116,7 @@ impl JirPass {
             Self::Inline => Some("inline"),
             Self::Devirt => Some("devirt"),
             Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::CostProbe => None,
+            Self::SliceForward | Self::Gvn | Self::InlineProbe => None,
         }
     }
 
@@ -134,7 +133,6 @@ impl JirPass {
             Self::SliceForward => "slice-forward",
             Self::Gvn => "gvn",
             Self::InlineProbe => "inline-probe",
-            Self::CostProbe => "cost-probe",
         }
     }
 }
@@ -208,17 +206,6 @@ impl OPass {
     }
 }
 
-/// Whether an inline-sizing probe input has already undergone `inline::clean_candidate`
-/// (`promote_cell_borrows` + `dce` + `unbox_cells`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProbePreClean {
-    /// Uncleaned IR: run the full initial `promote_cell_borrows` + `dce` prelude.
-    Raw,
-    /// Already verified and cleaned by `inline::clean_candidate`: skip the duplicate initial
-    /// `promote_cell_borrows` + `dce` pass when `host_args` makes no changes.
-    PostCleanCandidate,
-}
-
 /// Operating mode of one per-function optimizer pipeline invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PipelineMode {
@@ -228,23 +215,18 @@ enum PipelineMode {
         inject_fault: bool,
         max_pea_rounds: usize,
     },
-    /// Physical-ABI cost-trial probe (`CostTrial`): runs GVN and range for exact allocation and
-    /// size pricing, omits pure-op sinking (zero size/alloc impact), checks witnesses when
-    /// enabled, and verifies the final post-probe IR once in release builds.
-    CostProbe { max_pea_rounds: usize },
-    /// Throwaway sizing probe: single PEA round, skips GVN, range, and pure-op sinking, and defers
-    /// final verification to the caller.
-    InlineProbe { pre_clean: ProbePreClean },
+    /// Lightweight scratch probe (`plan::abi_flat`): single PEA round, skips GVN, range, and
+    /// pure-op sinking, and verifies the final IR once if modified.
+    LightProbe,
 }
 
 impl PipelineMode {
     const fn verifies_steps(self) -> bool {
         matches!(self, Self::Full { .. })
-            || (matches!(self, Self::CostProbe { .. }) && cfg!(debug_assertions))
     }
 
     const fn checks_witnesses(self) -> bool {
-        matches!(self, Self::Full { .. } | Self::CostProbe { .. })
+        matches!(self, Self::Full { .. })
     }
 
     const fn injects_fault(self) -> bool {
@@ -259,24 +241,13 @@ impl PipelineMode {
 
     const fn max_pea_rounds(self) -> usize {
         match self {
-            Self::Full { max_pea_rounds, .. } | Self::CostProbe { max_pea_rounds } => {
-                max_pea_rounds
-            }
-            Self::InlineProbe { .. } => 1,
+            Self::Full { max_pea_rounds, .. } => max_pea_rounds,
+            Self::LightProbe => 1,
         }
     }
 
-    const fn skips_initial_preclean(self) -> bool {
-        matches!(
-            self,
-            Self::InlineProbe {
-                pre_clean: ProbePreClean::PostCleanCandidate,
-            }
-        )
-    }
-
     const fn runs_gvn_and_range(self) -> bool {
-        matches!(self, Self::Full { .. } | Self::CostProbe { .. })
+        matches!(self, Self::Full { .. })
     }
 
     const fn sinks_pure_ops(self) -> bool {
@@ -566,44 +537,7 @@ pub fn optimize_for_probe(
     Ok(())
 }
 
-/// Verified counterpart of [`optimize_for_probe`] for [`VerifiedFunc<S>`] (`CostTrial`): runs
-/// GVN and range for exact allocation/size pricing without pure-op sinking, verifying the final IR
-/// once in release builds when any pass modified it.
-pub fn optimize_verified_for_probe<S>(
-    func: VerifiedFunc<S>,
-    table: &TypeTable,
-    interns: &crate::jir::interns::Interns,
-    opts: &Opts,
-    stats: &mut OptStats,
-) -> Result<VerifiedFunc<S>, Decline> {
-    let cx = PipelineCx {
-        table,
-        interns,
-        opts,
-        facts: None,
-        effects: None,
-        mode: PipelineMode::CostProbe { max_pea_rounds: 3 },
-    };
-    let (func, ()) = func.try_pass_with_interns(
-        interns,
-        observed_carriers,
-        |raw| match run(RawTarget { func: raw }, &cx, stats) {
-            Ok((_, true)) => PassResult::Changed(()),
-            Ok((_, false)) => PassResult::Unchanged(()),
-            Err(decline) => PassResult::Abort(decline),
-        },
-        |err| verify_decline(JirPass::CostProbe, err),
-    )?;
-    Ok(func)
-}
-
-/// Lightweight optimizer for throwaway inliner byte-sizing probes (`measure_inline_item`).
-///
-/// The candidate has already been verified and cleaned by `inline::clean_candidate` and the probe
-/// clone is immediately discarded after measuring its compact byte length (committed functions
-/// always undergo full verification and witness replay in Phase C). Capping the PEA/DCE fixpoint
-/// to one round and omitting redundant intermediate verifier/witness passes on the throwaway clone
-/// cuts `cost.opt_probe` time substantially without affecting final codegen soundness.
+/// Lightweight optimizer for throwaway slice-param escape probes (`plan::abi_flat`).
 pub fn optimize_for_inline_probe(
     func: &mut Func,
     table: &TypeTable,
@@ -617,78 +551,13 @@ pub fn optimize_for_inline_probe(
         opts,
         facts: None,
         effects: None,
-        mode: PipelineMode::InlineProbe {
-            pre_clean: ProbePreClean::Raw,
-        },
+        mode: PipelineMode::LightProbe,
     };
     let (_, any_changed) = run(RawTarget { func }, &cx, stats)?;
-    // Verify the final post-probe IR once (instead of after every sub-pass) so invalid inlined
-    // candidates still decline cleanly with `CostUnavailable` before commit.
     if any_changed {
         verified(func, table, JirPass::InlineProbe)?;
     }
     Ok(())
-}
-
-/// Verified counterpart of [`optimize_for_inline_probe`] for [`VerifiedFunc<S>`]: skips
-/// intermediate step verification and verifies the final IR once iff any pass modified it.
-pub fn optimize_verified_for_inline_probe<S>(
-    func: VerifiedFunc<S>,
-    table: &TypeTable,
-    interns: &crate::jir::interns::Interns,
-    opts: &Opts,
-    stats: &mut OptStats,
-) -> Result<VerifiedFunc<S>, Decline> {
-    optimize_verified_for_inline_probe_with(func, table, interns, opts, ProbePreClean::Raw, stats)
-}
-
-/// Counterpart of [`optimize_verified_for_inline_probe`] for candidates already cleaned by
-/// `inline::clean_candidate`: skips the duplicate initial `promote_cell_borrows` + `dce` pass
-/// when `host_args` makes no changes.
-pub(crate) fn optimize_verified_for_inline_probe_precleaned<S>(
-    func: VerifiedFunc<S>,
-    table: &TypeTable,
-    interns: &crate::jir::interns::Interns,
-    opts: &Opts,
-    stats: &mut OptStats,
-) -> Result<VerifiedFunc<S>, Decline> {
-    optimize_verified_for_inline_probe_with(
-        func,
-        table,
-        interns,
-        opts,
-        ProbePreClean::PostCleanCandidate,
-        stats,
-    )
-}
-
-fn optimize_verified_for_inline_probe_with<S>(
-    func: VerifiedFunc<S>,
-    table: &TypeTable,
-    interns: &crate::jir::interns::Interns,
-    opts: &Opts,
-    pre_clean: ProbePreClean,
-    stats: &mut OptStats,
-) -> Result<VerifiedFunc<S>, Decline> {
-    let cx = PipelineCx {
-        table,
-        interns,
-        opts,
-        facts: None,
-        effects: None,
-        mode: PipelineMode::InlineProbe { pre_clean },
-    };
-    let (func, ()) = func.try_pass(
-        table,
-        observed_carriers,
-        |raw| match run(RawTarget { func: raw }, &cx, stats) {
-            Ok((_, true)) => PassResult::Changed(()),
-            Ok((_, false)) => PassResult::Unchanged(()),
-            Err(decline) => PassResult::Abort(decline),
-        },
-        |err| verify_decline(JirPass::InlineProbe, err),
-    )?;
-    Ok(func)
 }
 
 /// The passes themselves, over whichever target the caller supplied.
@@ -738,15 +607,9 @@ fn run<T: PipelineTarget>(
     let mut promote_clean = false;
     let mut dce_clean = false;
     let mut pea_clean = false;
-    for round_idx in 0..cx.mode.max_pea_rounds() {
+    for _ in 0..cx.mode.max_pea_rounds() {
         let mut round = false;
-        let skip_initial_preclean =
-            round_idx == 0 && cx.mode.skips_initial_preclean() && stats.host_args.would_lower == 0;
-        if skip_initial_preclean {
-            promote_clean = true;
-            dce_clean = true;
-        }
-        if runs_pea && target.has_cells() && !skip_initial_preclean && !promote_clean {
+        if runs_pea && target.has_cells() && !promote_clean {
             let (next, promoted) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
                 let changed = crate::profile::time("opt.promote_cell", || {
                     super::partial_escape::promote_cell_borrows(func, table)
@@ -768,7 +631,7 @@ fn run<T: PipelineTarget>(
                 promote_clean = true;
             }
         }
-        if runs_dce && !skip_initial_preclean && !dce_clean {
+        if runs_dce && !dce_clean {
             let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
             target = next;
             stats.ast_dce_changed |= changed;
@@ -1213,113 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn precleaned_inline_probe_skips_initial_dce_while_still_running_pea() {
-        use crate::jir::interns::Interns;
-        use crate::jir::repr::{FuncBuilder, OpKind, PreAbi, RTerm};
-        use crate::jir::semantic::{
-            AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId,
-        };
-        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-        use crate::jir::OriginId;
-
-        const I32: TypeId = TypeId(1);
-        const O: OriginId = OriginId(0);
-        let mut table = TypeTable::new();
-        let width = rcgjs_object::jir::types::IntWidth::W32;
-        table.insert(TypeDescriptor {
-            id: I32,
-            name: None,
-            kind: TypeKind::Integer {
-                signed: true,
-                width,
-            },
-            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
-            js: JsFacts {
-                int: Some(IntFacts {
-                    signed: true,
-                    width,
-                }),
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: I32,
-                unsized_tail: None,
-                enum_repr: None,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
-        });
-        let interns = Interns::default();
-        let opts = Opts::from_link(crate::opts::LinkOpts {
-            optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
-
-        // Function with a dead constant that initial DCE would sweep under `Raw`, but
-        // `PostCleanCandidate` skips the redundant initial DCE step.
-        let mut b = FuncBuilder::new(
-            ItemId {
-                definition: DefinitionId {
-                    crate_id: 0,
-                    local_hash: 1,
-                },
-                instantiation: 0,
-            },
-            Signature {
-                abi: AbiSignature::default(),
-                arguments: Vec::new(),
-                result: I32,
-            },
-        );
-        let e = FuncBuilder::ENTRY;
-        let _dead = b.op(
-            e,
-            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
-            I32,
-            O,
-        );
-        let live = b.op(
-            e,
-            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
-            I32,
-            O,
-        );
-        b.terminate(e, RTerm::Return(Some(live)));
-        let func = b.finish();
-
-        let verified_raw = func
-            .clone()
-            .into_verified::<PreAbi>(&table)
-            .expect("verifies");
-        let mut raw_stats = OptStats::default();
-        let raw_out = optimize_verified_for_inline_probe(
-            verified_raw,
-            &table,
-            &interns,
-            &opts,
-            &mut raw_stats,
-        )
-        .expect("raw probe ok");
-        assert!(raw_stats.ast_dce_changed);
-        assert_eq!(raw_out.blocks[e].plain_ops.len(), 1);
-
-        let verified_pre = func.into_verified::<PreAbi>(&table).expect("verifies");
-        let mut pre_stats = OptStats::default();
-        let pre_out = optimize_verified_for_inline_probe_precleaned(
-            verified_pre,
-            &table,
-            &interns,
-            &opts,
-            &mut pre_stats,
-        )
-        .expect("precleaned probe ok");
-        assert!(!pre_stats.ast_dce_changed);
-        assert_eq!(pre_out.blocks[e].plain_ops.len(), 2);
-    }
-
-    #[test]
     fn inline_probe_skips_gvn_and_range_while_full_pipeline_runs_both() {
         use crate::jir::interns::Interns;
         use crate::jir::repr::{FuncBuilder, OpKind, PreAbi, RAssertMessage, RTerm};
@@ -1382,10 +1138,10 @@ mod tests {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         // Duplicate `x + 1` (eliminated by GVN) plus a redundant `mask < 16` bounds assert after
         // `mask = x & 7` (eliminated by range).
@@ -1518,22 +1274,15 @@ mod tests {
                 .count()
         };
 
-        let probe_in = func
-            .clone()
-            .into_verified::<PreAbi>(&table)
-            .expect("verifies");
+        let mut probe_out = func.clone();
         let mut probe_stats = OptStats::default();
-        let probe_out =
-            optimize_verified_for_inline_probe(probe_in, &table, &interns, &opts, &mut probe_stats)
-                .expect("probe ok");
+        optimize_for_inline_probe(&mut probe_out, &table, &interns, &opts, &mut probe_stats)
+            .expect("probe ok");
         assert_eq!(probe_stats.asserts_removed, 0);
         assert_eq!(count_asserts(&probe_out), 1);
         assert_eq!(count_adds(&probe_out), 3);
 
-        let full_in = func
-            .clone()
-            .into_verified::<PreAbi>(&table)
-            .expect("verifies");
+        let full_in = func.into_verified::<PreAbi>(&table).expect("verifies");
         let mut full_stats = OptStats::default();
         let full_out = optimize_verified_with_facts_and_effects(
             full_in,
@@ -1548,17 +1297,6 @@ mod tests {
         assert_eq!(full_stats.asserts_removed, 1);
         assert_eq!(count_asserts(&full_out), 0);
         assert_eq!(count_adds(&full_out), 2);
-
-        // `CostProbe` (`optimize_verified_for_probe`) preserves GVN and range for exact ABI cost
-        // pricing.
-        let cost_in = func.into_verified::<PreAbi>(&table).expect("verifies");
-        let mut cost_stats = OptStats::default();
-        let cost_out =
-            optimize_verified_for_probe(cost_in, &table, &interns, &opts, &mut cost_stats)
-                .expect("cost probe ok");
-        assert_eq!(cost_stats.asserts_removed, 1);
-        assert_eq!(count_asserts(&cost_out), 0);
-        assert_eq!(count_adds(&cost_out), 2);
     }
 
     #[test]
@@ -1624,10 +1362,10 @@ mod tests {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         // Entry computes `cold_add = x + 1` used only in the `cold` arm.
         let mut b = FuncBuilder::new(
@@ -1697,34 +1435,13 @@ mod tests {
             })
         };
 
-        let inline_in = func
-            .clone()
-            .into_verified::<PreAbi>(&table)
-            .expect("verifies");
+        let mut inline_out = func.clone();
         let mut inline_stats = OptStats::default();
-        let inline_out = optimize_verified_for_inline_probe(
-            inline_in,
-            &table,
-            &interns,
-            &opts,
-            &mut inline_stats,
-        )
-        .expect("inline probe ok");
+        optimize_for_inline_probe(&mut inline_out, &table, &interns, &opts, &mut inline_stats)
+            .expect("inline probe ok");
         assert!(!inline_stats.sroa_changed);
         assert!(has_add(&inline_out.blocks[entry]));
         assert!(!has_add(&inline_out.blocks[cold]));
-
-        let cost_in = func
-            .clone()
-            .into_verified::<PreAbi>(&table)
-            .expect("verifies");
-        let mut cost_stats = OptStats::default();
-        let cost_out =
-            optimize_verified_for_probe(cost_in, &table, &interns, &opts, &mut cost_stats)
-                .expect("cost probe ok");
-        assert!(!cost_stats.sroa_changed);
-        assert!(has_add(&cost_out.blocks[entry]));
-        assert!(!has_add(&cost_out.blocks[cold]));
 
         let full_in = func.into_verified::<PreAbi>(&table).expect("verifies");
         let mut full_stats = OptStats::default();
@@ -1820,10 +1537,10 @@ mod tests {
             types: table.clone(),
             ..Interns::default()
         };
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         // Dead constant triggers round-0 DCE; escaping tuple `(x, x)` passed to `Throw` gives
         // PEA 1 candidate object that escapes (`changed = false`). Round 1 must not re-run PEA

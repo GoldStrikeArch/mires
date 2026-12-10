@@ -1,8 +1,8 @@
 //! 64-bit integer pair, pair-array, fused div/rem, and scalarized `NullNicheI64` lowering.
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::TypeId;
 use rcgjs_object::jir::types::{AdtKind, FieldKey, TypeKind};
 

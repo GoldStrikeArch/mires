@@ -1,9 +1,9 @@
 //! Virtual `SentinelResult` and `NicheProduct` flat-ABI op, call, construction,
 //! assignment, and return lowering.
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
-use rcgjs_object::jir::decline::OpClass;
 
 use super::super::call::Lowered;
 use super::super::value;

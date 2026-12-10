@@ -31,8 +31,8 @@ use rustc_span::Symbol;
 
 use crate::cgu::CguCx;
 use crate::item::{
-    object_identity, Decline, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage,
-    ObjectIdentity, SynthesizedItem, Zombie, ZombieKind, ZombieLog,
+    object_identity, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage, ObjectIdentity,
+    SynthesizedItem, Zombie,
 };
 
 /// A codegen unit's worth of JIR items ready for pure-binary object serialization.
@@ -93,8 +93,10 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
                 let def_id = item_id.owner_id.to_def_id();
                 let span = tcx.def_span(def_id);
                 let message = "`global_asm!` is not supported by rustc_codegen_js".to_string();
-                let zombies = ZombieLog::default();
-                zombies.record(tcx, span, ZombieKind::Unsupported, message.clone());
+                let zombies = vec![Zombie {
+                    loc: tcx.sess.source_map().span_to_diagnostic_string(span),
+                    message: message.clone(),
+                }];
                 let name = cx.namer.synthetic_name(
                     "global_asm",
                     &format!("{:?}\u{1}{span:?}", item_id.owner_id),
@@ -108,7 +110,7 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
                     ItemKind::Static,
                     SynthesizedItem::GlobalAsmPoison { message },
                     refs,
-                    zombies.take(),
+                    zombies,
                     Linkage::rooted(name),
                     debug_path,
                 ));
@@ -176,14 +178,9 @@ fn collect_jir_outcome<'tcx>(
                 .source_map()
                 .span_to_diagnostic_string(cx.tcx.def_span(def_id));
             let (item, message) = on_decline(&decline);
-            let zombies = vec![Zombie {
-                loc,
-                message,
-                span: None,
-                kind: ZombieKind::Unsupported,
-            }];
+            let zombies = vec![Zombie { loc, message }];
             (
-                JsItemPayload::declined(item, Decline::Encode(decline)),
+                JsItemPayload::declined(item, decline),
                 BTreeSet::new(),
                 zombies,
             )

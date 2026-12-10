@@ -3140,7 +3140,7 @@ mod tests {
         use mires_jir_ssa::repr::{Func, RBlock, RTerm};
         use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+        use rcgjs_object::opts::{OptimizerConfig, Opts};
 
         let mut interns = Interns::new();
         let u8_ty = TypeId(1);
@@ -3250,10 +3250,10 @@ mod tests {
         };
         let plan = Plan::default();
         let summary = ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("f"), None);
-        let opt_opts = Opts::from_link(LinkOpts {
+        let opt_opts = Opts {
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let cx_opt = JsCx::new(
             &func,
             &plan,
@@ -3468,7 +3468,7 @@ mod tests {
         use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::item::{ItemSummary, JsName};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+        use rcgjs_object::opts::{OptimizerConfig, Opts};
 
         use crate::lower::js::{host, ProgramPlans};
         use crate::lower::plan::Plan;
@@ -3590,10 +3590,10 @@ mod tests {
         };
         let plan = Plan::default();
         let summary = ItemSummary::synthetic_available(JsName::from("pod_flat_test"), None);
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let cx = JsCx::with_plans(
             &func,
             &plan,

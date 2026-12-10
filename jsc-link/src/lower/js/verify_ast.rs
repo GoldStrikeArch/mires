@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use jsc_runtime::rt_helper::{RtSymbol, ShimHelper, SysrootOp};
+use jsc_runtime::rt_helper::{RtSymbol, ShimHelper};
 use mires_jsast::jsast::{ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase};
 use rcgjs_object::item::JsName;
 
@@ -1520,12 +1520,7 @@ fn is_diverging_call(
                 && !shadowed(root)
                 && matches!(
                     RtSymbol::from_name(member),
-                    Some(
-                        RtSymbol::Shim(ShimHelper::JsAbort | ShimHelper::AllocError)
-                            | RtSymbol::Sysroot(
-                                SysrootOp::Abort | SysrootOp::Panic | SysrootOp::Unreachable
-                            )
-                    )
+                    Some(RtSymbol::Shim(ShimHelper::JsAbort | ShimHelper::AllocError))
                 )
         }
         _ => false,

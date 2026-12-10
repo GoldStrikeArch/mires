@@ -257,7 +257,6 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
                 "on"
             }
         ),
-        format!("js-workspace-root={}", ctx.workspace_root.display()),
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
         format!("js-chunk-ext={}", config.format.extension()),
     ];

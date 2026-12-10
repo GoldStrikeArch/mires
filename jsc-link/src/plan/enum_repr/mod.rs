@@ -41,14 +41,10 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{Body, TypeId};
+use rcgjs_object::jir::semantic::TypeId;
 use rcgjs_object::jir::types::{SpecializedEnumRepr, TransparentField};
 
-use crate::analysis::type_escape::{
-    build_global_type_map, build_global_type_map_from_interns, visit_type_closure, TypeEscapeAudit,
-    TypeEscapeFlags,
-};
+use crate::analysis::type_escape::{build_global_type_map, TypeEscapeAudit, TypeEscapeFlags};
 use crate::item::{JsName, LinkItem};
 use crate::opts::Opts;
 use crate::plan::names::synthesized_static_item;
@@ -61,7 +57,6 @@ use self::scan::{
     scan_items_chunk, RawScanOutput, ScanSharedCtx,
 };
 
-pub use self::apply::EnumUndoSnapshot;
 pub(crate) use self::scan::is_representation_opaque_runtime;
 
 /// Outcome of link-time enum representation specialization, single-non-ZST-field newtype erasure,
@@ -87,6 +82,7 @@ pub struct EnumReprPlan {
 }
 
 impl EnumReprPlan {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.decisions.is_empty()
             && self.newtype_erasures.is_empty()
@@ -117,76 +113,7 @@ impl EnumReprPlan {
     }
 }
 
-/// Complete output of link-time enum/newtype specialization: the computed [`EnumReprPlan`] paired
-/// with its [`EnumUndoSnapshot`] rollback token.
-#[derive(Clone, Debug, Default)]
-pub struct EnumSpecialization {
-    pub plan: EnumReprPlan,
-    pub undo: EnumUndoSnapshot,
-}
-
-/// Collects all `TypeId`s reachable from an item's JIR signature using externally supplied
-/// unspecialized `Interns` handles, without requiring `table` to be mutated or restored first.
-pub fn collect_item_signature_types_from_interns<'a>(
-    table: &BTreeMap<JsName, LinkItem>,
-    interns_for: impl Fn(&JsName) -> Option<&'a Interns>,
-    all_interns: impl IntoIterator<Item = &'a Interns>,
-    names: &[JsName],
-    out: &mut BTreeSet<TypeId>,
-) {
-    let global_types = build_global_type_map_from_interns(all_interns);
-    let mut visited = BTreeSet::new();
-    for name in names {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        let Some(body) = item.jir.body() else {
-            continue;
-        };
-        let Some(interns) = interns_for(name) else {
-            continue;
-        };
-        match body {
-            Body::Function(fn_body) => {
-                for &input in &fn_body.signature.arguments {
-                    visit_type_closure(input, interns, &global_types, out, &mut visited);
-                }
-                visit_type_closure(
-                    fn_body.signature.result,
-                    interns,
-                    &global_types,
-                    out,
-                    &mut visited,
-                );
-            }
-            Body::Static(static_body) => {
-                visit_type_closure(static_body.ty, interns, &global_types, out, &mut visited);
-            }
-            Body::Vtable(vtable) => {
-                visit_type_closure(vtable.concrete, interns, &global_types, out, &mut visited);
-            }
-        }
-    }
-}
-
-/// Collects all `TypeId`s reachable from an item's JIR signature (used to exclude declined items'
-/// types on retry so fallback items never disagree with JIR-lowered items).
-pub fn collect_item_signature_types(
-    table: &BTreeMap<JsName, LinkItem>,
-    names: &[JsName],
-    out: &mut BTreeSet<TypeId>,
-) {
-    collect_item_signature_types_from_interns(
-        table,
-        |name| table.get(name).and_then(|item| item.jir.interns()),
-        table.values().filter_map(|item| item.jir.interns()),
-        names,
-        out,
-    );
-}
-
 /// Specializes internal enums across all live items' `TypeTable`s under `OptimizerMode::On`.
-#[cfg(test)]
 pub fn specialize_table(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -194,22 +121,8 @@ pub fn specialize_table(
     extra_excluded: &BTreeSet<TypeId>,
     opts: &Opts,
 ) -> EnumReprPlan {
-    specialize_table_with_undo(table, reachable, offered, extra_excluded, opts, false).plan
-}
-
-/// Like [`specialize_table`], returning [`EnumSpecialization`] with an [`EnumUndoSnapshot`]
-/// rollback token capturing original `Body`s rewritten in place by newtype erasure when
-/// `record_undo` is `true`.
-pub fn specialize_table_with_undo(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    offered: &[JsName],
-    extra_excluded: &BTreeSet<TypeId>,
-    opts: &Opts,
-    record_undo: bool,
-) -> EnumSpecialization {
     if !opts.is_optimized() {
-        return EnumSpecialization::default();
+        return EnumReprPlan::default();
     }
 
     let mut global_types = build_global_type_map(table);
@@ -275,13 +188,11 @@ pub fn specialize_table_with_undo(
     plan.newtype_erasures = newtype_erasures;
     plan.smi_u32_fields = smi_u32_fields;
 
-    let undo = if !plan.decisions.is_empty()
+    if !plan.decisions.is_empty()
         || !plan.newtype_erasures.is_empty()
         || !plan.immutable_int_tag_enums.is_empty()
     {
-        rewrite_shared_interns(table, reachable, &plan, record_undo)
-    } else {
-        EnumUndoSnapshot::default()
-    };
-    EnumSpecialization { plan, undo }
+        rewrite_shared_interns(table, reachable, &plan);
+    }
+    plan
 }

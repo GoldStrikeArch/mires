@@ -249,8 +249,6 @@ name = "mires-jir-ssa"
 version = "0.1.0"
 dependencies = [
  "rcgjs-object",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -264,12 +262,12 @@ dependencies = [
 name = "mires-jsast"
 version = "0.1.0"
 dependencies = [
+ "mires-config",
  "mires-marker-abi",
  "postcard",
  "rcgjs-object",
  "serde",
  "serde_json",
- "sha2",
  "test-node",
 ]
 
@@ -327,7 +325,6 @@ name = "rcgjs-interp"
 version = "0.1.0"
 dependencies = [
  "mires-jir-ssa",
- "postcard",
  "rcgjs-object",
 ]
 

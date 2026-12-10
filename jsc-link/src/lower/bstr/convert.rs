@@ -1652,14 +1652,14 @@ fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
     });
     let debug_path = name.as_str().to_owned();
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.link.minify);
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
     let (js, mappings) = jsast::render_item_mapped(
         &decl,
         ItemKind::Fn,
         &debug_path,
         None,
         &names,
-        opts.link.comments,
+        opts.comments,
         opts,
     );
     LinkItem {

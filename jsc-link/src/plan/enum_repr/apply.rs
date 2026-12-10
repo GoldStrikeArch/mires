@@ -1,5 +1,5 @@
 //! Rewriting `TypeTable` / shared `Interns` and `ConstTree` constants according to an
-//! [`EnumReprPlan`], plus move-consumed [`EnumUndoSnapshot`] rollback support.
+//! [`EnumReprPlan`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,25 +18,6 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
 use super::EnumReprPlan;
-
-/// Move-consumed rollback token holding original `Body`s for items whose `ConstTree` constants
-/// were rewritten in place by link-time newtype erasure.
-#[derive(Clone, Debug, Default)]
-pub struct EnumUndoSnapshot {
-    bodies: Vec<(JsName, Body)>,
-}
-
-impl EnumUndoSnapshot {
-    /// Restores all recorded pre-specialization `Body`s back into `table`, consuming the token so
-    /// a rollback snapshot cannot be replayed twice.
-    pub fn restore(self, table: &mut BTreeMap<JsName, LinkItem>) {
-        for (name, body) in self.bodies {
-            if let Some(item) = table.get_mut(&name) {
-                let _ = item.jir.replace_body(body);
-            }
-        }
-    }
-}
 
 /// Computes topological erasure depth for a candidate newtype so inner newtypes are applied
 /// before outer newtypes wrapping them.
@@ -153,9 +134,8 @@ pub(super) fn rewrite_shared_interns(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     plan: &EnumReprPlan,
-    record_undo: bool,
-) -> EnumUndoSnapshot {
-    rewrite_shared_interns_inner(table, reachable, plan, record_undo, true)
+) {
+    rewrite_shared_interns_inner(table, reachable, plan, true);
 }
 
 /// Applies `plan` strictly to items in `subset` without scanning or mutating any other item in
@@ -164,24 +144,22 @@ pub(super) fn rewrite_subset_interns(
     table: &mut BTreeMap<JsName, LinkItem>,
     subset: &[JsName],
     plan: &EnumReprPlan,
-    record_undo: bool,
-) -> EnumUndoSnapshot {
+) {
     if plan.decisions.is_empty()
         && plan.newtype_erasures.is_empty()
         && plan.immutable_int_tag_enums.is_empty()
     {
-        return EnumUndoSnapshot::default();
+        return;
     }
-    rewrite_shared_interns_inner(table, subset, plan, record_undo, false)
+    rewrite_shared_interns_inner(table, subset, plan, false);
 }
 
 fn rewrite_shared_interns_inner(
     table: &mut BTreeMap<JsName, LinkItem>,
     names: &[JsName],
     plan: &EnumReprPlan,
-    record_undo: bool,
     cascade_all_table: bool,
-) -> EnumUndoSnapshot {
+) {
     let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
 
     // Phase 1: immutably borrow `table` to collect unique `Interns` referenced by `names`, then
@@ -202,7 +180,7 @@ fn rewrite_shared_interns_inner(
             }
         }
         if unique_interns.is_empty() {
-            return EnumUndoSnapshot::default();
+            return;
         }
 
         let rewrite_one = |&(key, orig): &(InternsKey, &Interns)| -> (InternsKey, Arc<Interns>) {
@@ -236,7 +214,6 @@ fn rewrite_shared_interns_inner(
     // Phase 2: swap specialized `Arc<Interns>` handles into `table` and unwrap newly erased
     // `ConstTree::Aggregate` constants. Pin replaced `Arc<Interns>` allocations until both loops
     // finish so glibc tcache cannot reuse an original address while lookups are still live.
-    let mut undo = EnumUndoSnapshot::default();
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
     for name in names {
@@ -261,20 +238,14 @@ fn rewrite_shared_interns_inner(
         }
         if !plan.newtype_erasures.is_empty() {
             if let Some(body) = item.jir.body_mut() {
-                rewrite_body_const_trees_recorded(
-                    name,
-                    body,
-                    &shared.types,
-                    &plan.newtype_erasures,
-                    record_undo.then_some(&mut undo.bodies),
-                );
+                let _ = rewrite_body_const_trees(body, &shared.types, &plan.newtype_erasures);
             }
         }
     }
     if cascade_all_table {
         // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so
         // no downstream table scan can ever observe a pre-specialization `TypeTable`.
-        for (name, item) in table.iter_mut() {
+        for item in table.values_mut() {
             let Some(orig_interns) = item.jir.interns() else {
                 continue;
             };
@@ -288,97 +259,14 @@ fn rewrite_shared_interns_inner(
                 }
                 if !plan.newtype_erasures.is_empty() {
                     if let Some(body) = item.jir.body_mut() {
-                        rewrite_body_const_trees_recorded(
-                            name,
-                            body,
-                            &shared.types,
-                            &plan.newtype_erasures,
-                            record_undo.then_some(&mut undo.bodies),
-                        );
+                        let _ =
+                            rewrite_body_const_trees(body, &shared.types, &plan.newtype_erasures);
                     }
                 }
             }
         }
     }
     drop(pinned_orig);
-    undo
-}
-
-fn const_tree_has_aggregate(tree: &ConstTree) -> bool {
-    match tree {
-        ConstTree::Aggregate(_) => true,
-        ConstTree::Variant { fields, .. }
-        | ConstTree::Slice(fields)
-        | ConstTree::ConstSlot {
-            elements: fields, ..
-        } => fields.iter().any(const_tree_has_aggregate),
-        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
-            const_tree_has_aggregate(inner)
-        }
-        _ => false,
-    }
-}
-
-fn body_has_aggregate_const(body: &Body) -> bool {
-    match body {
-        Body::Static(static_body) => const_tree_has_aggregate(&static_body.init),
-        Body::Vtable(_) => false,
-        Body::Function(fn_body) => {
-            let op_has_agg = |op: &Operand| match &op.kind {
-                OperandKind::Constant(Constant::Memory(tree)) => const_tree_has_aggregate(tree),
-                _ => false,
-            };
-            fn_body.blocks.iter().any(|block| {
-                block.statements.iter().any(|stmt| match &stmt.kind {
-                    StatementKind::Assign { value, .. } => match value {
-                        Rvalue::Use(op)
-                        | Rvalue::Repeat { value: op, .. }
-                        | Rvalue::Cast { value: op, .. }
-                        | Rvalue::Unary { value: op, .. }
-                        | Rvalue::WrapUnsafeBinder(op) => op_has_agg(op),
-                        Rvalue::Binary { left, right, .. } => op_has_agg(left) || op_has_agg(right),
-                        Rvalue::Aggregate { operands, .. } => operands.iter().any(op_has_agg),
-                        _ => false,
-                    },
-                    StatementKind::Assume(op) => op_has_agg(op),
-                    StatementKind::CopyNonOverlapping {
-                        source,
-                        destination,
-                        count,
-                    } => op_has_agg(source) || op_has_agg(destination) || op_has_agg(count),
-                    _ => false,
-                }) || match &block.terminator {
-                    Terminator::Switch { discriminant, .. } => op_has_agg(discriminant),
-                    Terminator::Assert { condition, .. } => op_has_agg(condition),
-                    Terminator::Call(call) => {
-                        call.callee.indirect_function().is_some_and(&op_has_agg)
-                            || call.arguments.iter().any(op_has_agg)
-                    }
-                    _ => false,
-                }
-            })
-        }
-    }
-}
-
-fn rewrite_body_const_trees_recorded(
-    name: &JsName,
-    body: &mut Body,
-    types: &TypeTable,
-    erasures: &BTreeMap<TypeId, TransparentField>,
-    body_undo: Option<&mut Vec<(JsName, Body)>>,
-) {
-    if !body_has_aggregate_const(body) {
-        return;
-    }
-    let Some(undo) = body_undo else {
-        let _ = rewrite_body_const_trees(body, types, erasures);
-        return;
-    };
-    let snapshot = body.clone();
-    if rewrite_body_const_trees(body, types, erasures) {
-        undo.push((name.clone(), snapshot));
-    }
 }
 
 /// Unwraps `ConstTree::Aggregate` wrappers for structs newly erased in `erasures` (without

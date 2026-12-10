@@ -20,10 +20,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::DefinitionId;
 use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
@@ -2482,7 +2482,7 @@ mod type_id_tests {
             items: host::EMPTY_ITEMS,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &super::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,

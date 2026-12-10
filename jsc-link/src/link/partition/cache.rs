@@ -30,9 +30,9 @@ use std::sync::OnceLock;
 
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
 
-use crate::item::{FlatZombie, ItemKind, ItemMap, JsName, ZombieKind};
+use crate::item::{ItemKind, ItemMap, JsName, Zombie};
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 7;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 8;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
@@ -73,30 +73,27 @@ pub(crate) fn exe_fingerprint() -> Hash128 {
     })
 }
 
-/// Serializable twin of [`FlatZombie`].
+/// Serializable twin of [`Zombie`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CachedZombie {
     pub(crate) loc: String,
     pub(crate) message: String,
-    pub(crate) kind: ZombieKind,
 }
 
-impl From<&FlatZombie> for CachedZombie {
-    fn from(z: &FlatZombie) -> Self {
+impl From<&Zombie> for CachedZombie {
+    fn from(z: &Zombie) -> Self {
         Self {
             loc: z.loc.clone(),
             message: z.message.clone(),
-            kind: z.kind,
         }
     }
 }
 
-impl From<CachedZombie> for FlatZombie {
+impl From<CachedZombie> for Zombie {
     fn from(z: CachedZombie) -> Self {
         Self {
             loc: z.loc,
             message: z.message,
-            kind: z.kind,
         }
     }
 }
@@ -174,7 +171,7 @@ pub(crate) struct StrProvWitnessSet {
 }
 
 // Tuple wire shapes serialized via `postcard` without requiring `serde` directly in `jsc-link`.
-type WireZombie = (String, String, ZombieKind);
+type WireZombie = (String, String);
 type WireItem = (
     JsName,
     String,
@@ -366,7 +363,7 @@ impl PartitionCache {
                         dts,
                         zombies: zombies
                             .into_iter()
-                            .map(|(loc, message, kind)| CachedZombie { loc, message, kind })
+                            .map(|(loc, message)| CachedZombie { loc, message })
                             .collect(),
                         bigints,
                         refs_changed,
@@ -431,7 +428,7 @@ impl PartitionCache {
                     item.dts.clone(),
                     item.zombies
                         .iter()
-                        .map(|z| (z.loc.clone(), z.message.clone(), z.kind))
+                        .map(|z| (z.loc.clone(), z.message.clone()))
                         .collect(),
                     item.bigints.clone(),
                     item.refs_changed,
@@ -766,7 +763,6 @@ mod tests {
                 zombies: vec![CachedZombie {
                     loc: "src/lib.rs:1:1".to_owned(),
                     message: "test zombie".to_owned(),
-                    kind: ZombieKind::Unsupported,
                 }],
                 bigints: vec!["9007199254740993".to_owned()],
                 refs_changed: true,

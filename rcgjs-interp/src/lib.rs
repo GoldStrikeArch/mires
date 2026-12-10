@@ -112,8 +112,6 @@ pub enum Event {
         args: Vec<Value>,
         result: Result<Value, Trap>,
     },
-    /// A call the interpreter answered itself without a hook (`Callee::Nop`, a runtime member).
-    Builtin { name: String, args: Vec<Value> },
     /// A drop of a value of `ty`.
     Drop { ty: TypeId, value: Value },
 }
@@ -247,10 +245,6 @@ impl Canon {
                 callee: *callee,
                 args: args.iter().map(|arg| self.value(arg)).collect(),
                 result: self.result(result),
-            },
-            Event::Builtin { name, args } => Event::Builtin {
-                name: name.clone(),
-                args: args.iter().map(|arg| self.value(arg)).collect(),
             },
             Event::Drop { ty, value } => Event::Drop {
                 ty: *ty,

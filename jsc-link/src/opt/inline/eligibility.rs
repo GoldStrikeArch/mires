@@ -540,7 +540,7 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
         let cold_diverging = matches!(b.term, RTerm::Unreachable);
         for op in b.all_ops() {
             let ok = match &op.kind {
-                OpKind::Assert { .. } | OpKind::Zombie(_) => false,
+                OpKind::Assert { .. } => false,
                 OpKind::Drop {
                     glue: crate::jir::semantic::DropGlue::None,
                     ..

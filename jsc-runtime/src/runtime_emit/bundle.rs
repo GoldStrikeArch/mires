@@ -24,6 +24,7 @@ use super::{
     RuntimeEmitError, RuntimeFormat, ShimMode,
 };
 
+#[derive(Debug)]
 pub(super) struct EmittedShim {
     pub(super) names: Vec<String>,
     pub(super) source: String,

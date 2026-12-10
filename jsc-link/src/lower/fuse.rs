@@ -115,7 +115,6 @@ pub fn op_purity(kind: &OpKind) -> Purity {
         | OpKind::Host { .. }
         | OpKind::Drop { .. }
         | OpKind::Assert { .. }
-        | OpKind::Zombie(_)
         | OpKind::SpillWrite { .. } => Purity::Effect,
     }
 }
@@ -3026,10 +3025,10 @@ mod tests {
             "OptimizerMode::Off must leave Invoke functions un-fused (except adjacent place views)"
         );
 
-        let on_opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+        let on_opts = rcgjs_object::opts::Opts {
             optimizer: rcgjs_object::opts::OptimizerConfig::on(),
-            ..rcgjs_object::opts::LinkOpts::default()
-        });
+            ..rcgjs_object::opts::Opts::default()
+        };
         let p = plan(&func, None, &table, &interns, &on_opts);
         assert!(
             p.inline.contains(&v_before),
@@ -3160,10 +3159,10 @@ mod tests {
         b.terminate(b0, RTerm::Return(None));
 
         let func = b.finish();
-        let on_opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+        let on_opts = rcgjs_object::opts::Opts {
             optimizer: rcgjs_object::opts::OptimizerConfig::on(),
-            ..rcgjs_object::opts::LinkOpts::default()
-        });
+            ..rcgjs_object::opts::Opts::default()
+        };
         let p = plan(&func, None, &table, &interns, &on_opts);
         assert!(
             !p.inline.contains(&v_removed),

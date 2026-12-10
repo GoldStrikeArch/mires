@@ -111,7 +111,7 @@ impl Intrinsic<'_, '_> {
         {
             return false;
         }
-        if self.cx.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize)
+        if self.cx.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize)
             && self.constant_u32(2) != Some(0)
         {
             return false;
@@ -374,7 +374,7 @@ impl Intrinsic<'_, '_> {
         if !self.cx.opts.is_optimized() {
             return false;
         }
-        if self.cx.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize)
+        if self.cx.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize)
             && self.constant_u32(2) != Some(0)
         {
             return false;
@@ -2102,7 +2102,7 @@ mod tests {
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
@@ -2212,11 +2212,11 @@ mod tests {
             });
             let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
             let js_name = JsName::new(fn_name.to_owned());
-            let opts = Opts::from_link(crate::opts::LinkOpts {
+            let opts = crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(profile),
-                ..crate::opts::LinkOpts::default()
-            });
+                ..crate::opts::Opts::default()
+            };
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
@@ -2230,7 +2230,7 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                 byte_views: ByteViewPlan::RawByteDerefs,
                 heap: Some(&no_typed_heap),

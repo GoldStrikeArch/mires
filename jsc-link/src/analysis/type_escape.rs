@@ -614,10 +614,10 @@ pub(crate) fn is_js_boundary_item(item: &LinkItem) -> bool {
             .is_some_and(is_js_boundary_semantic)
 }
 
-/// Whether `item` is either a JS boundary item or an explicit linker root in `opts.link.roots`.
+/// Whether `item` is either a JS boundary item or an explicit linker root in `opts.roots`.
 #[inline]
 pub(crate) fn is_root_or_js_boundary_item(item: &LinkItem, opts: &Opts) -> bool {
-    is_js_boundary_item(item) || opts.link.roots.iter().any(|r| r == item.name.as_str())
+    is_js_boundary_item(item) || opts.roots.iter().any(|r| r == item.name.as_str())
 }
 
 /// Merges every unique [`Interns::types`] descriptor table across the given `interns` universes
@@ -878,28 +878,6 @@ pub(crate) fn visit_reachable_types<'a>(
             });
         }
     }
-}
-
-/// Inserts `root` and every transitively reachable [`TypeId`] under [`ChildTypeMode::Full`] into
-/// `out`, memoizing visited nodes in `visited`.
-pub(crate) fn visit_type_closure(
-    root: TypeId,
-    interns: &Interns,
-    global: &BTreeMap<TypeId, TypeDescriptor>,
-    out: &mut BTreeSet<TypeId>,
-    visited: &mut BTreeSet<TypeId>,
-) {
-    visit_reachable_types(
-        [root],
-        |ty| lookup_desc(ty, &interns.types, global),
-        Some(interns),
-        ChildTypeMode::Full,
-        visited,
-        |ty, _| {
-            out.insert(ty);
-            true
-        },
-    );
 }
 
 fn collect_operand_types(op: &Operand, out: &mut BTreeSet<TypeId>) {

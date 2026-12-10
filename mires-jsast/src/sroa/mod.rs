@@ -61,83 +61,174 @@ pub fn optimize_jir_for_speed_tracked(
     target: EcmaTarget,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::Full)
-}
+    if mode == OptimizerMode::Off {
+        return (decl, false);
+    }
 
-/// Fast single-round SROA variant for throwaway cost-pricing probes (`!final_lowering`): skips
-/// expensive copy-component compact-size probes (`alias_compact_cost`) and runs at most one peel
-/// round, while final emission still runs all 8 full rounds.
-pub fn optimize_jir_for_probe_tracked(
-    decl: Stmt,
-    mode: OptimizerMode,
-    target: EcmaTarget,
-    speed_priority: bool,
-) -> (Stmt, bool) {
-    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::Probe)
-}
+    let presence = match &decl {
+        Stmt::FunctionDecl { params, body, .. } => SroaPresence::scan_fn(params, body),
+        other => {
+            if !stmt_has_literal_rewrite_candidate(other) {
+                return (decl, false);
+            }
+            return (rewrite_stmt_tracked(decl).0, false);
+        }
+    };
 
-/// Ultra-lightweight single-round SROA variant for throwaway inline-sizing probes: skips AST
-/// snapshotting, `sroa_cost` pretty-printing, copy-component pricing, and boxed-array init
-/// sinking, accepting single-round splits directly (capped at 4 lanes unless `speed_priority`).
-pub fn optimize_jir_for_inline_probe_tracked(
-    decl: Stmt,
-    mode: OptimizerMode,
-    target: EcmaTarget,
-    speed_priority: bool,
-) -> (Stmt, bool) {
-    optimize_jir_with_mode(decl, mode, target, speed_priority, SroaMode::InlineProbe)
-}
+    let mut may_pod = presence.has_uninit_local
+        && presence.has_single_slot_array_init
+        && presence.has_pod_init_slot;
+    let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
+    let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
+    let mut may_box_sink = presence.has_empty_array_init;
 
-const INLINE_PROBE_MAX_SPLIT_LANES: usize = 4;
+    if !presence.has_literal_rewrite_cand && !may_pod && !may_alias && !may_split && !may_box_sink {
+        return (decl, false);
+    }
 
-/// Execution policy for iterative JIR-AST SROA rounds.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SroaMode {
-    /// Final emission: peel up to 8 layers, price copy-component forwarding, and keep peeling
-    /// past rejected intermediate rounds so deeper layers can still win.
-    Full,
-    /// Single-round cost-pricing probe: skip copy-component pricing, accept non-splitting
-    /// simplifications directly, and stop on first rejection.
-    Probe,
-    /// Single-round inline-sizing probe: skip snapshotting, `sroa_cost` comparisons, and
-    /// size-neutral boxed-array sinking; accept bounded single-round splits directly.
-    InlineProbe,
-}
+    let (mut rewritten, lit_changed) = if presence.has_literal_rewrite_cand {
+        rewrite_stmt_tracked(decl)
+    } else {
+        (decl, false)
+    };
+    if lit_changed {
+        if presence.has_uninit_local {
+            may_alias = true;
+            may_split = true;
+            if presence.has_pod_init_slot {
+                may_pod = true;
+            }
+        }
+        may_box_sink = true;
+    }
 
-impl SroaMode {
-    const fn max_rounds(self) -> usize {
-        match self {
-            Self::Full => 8,
-            Self::Probe | Self::InlineProbe => 1,
+    let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch);
+    let mut best = BestState::Initial;
+    let mut cur_in_loop: Option<u64> = None;
+    let mut any_accepted = false;
+    if may_pod || may_alias || may_split {
+        for _ in 0..8 {
+            if !may_pod && !may_alias && !may_split {
+                break;
+            }
+            let mut snapshot = best.snapshot_sink();
+            let pod_changed = if may_pod {
+                scalarize_pod_init_slots_in_place(&mut rewritten, &mut try_cache, &mut snapshot)
+            } else {
+                false
+            };
+            if pod_changed {
+                try_cache.invalidate();
+                may_alias = true;
+                may_split = true;
+            }
+            let alias_outcome = if may_alias {
+                forward_stable_aliases_in_place(
+                    &mut rewritten,
+                    target,
+                    true,
+                    &mut try_cache,
+                    &mut snapshot,
+                )
+            } else {
+                AliasPassOutcome::UNCHANGED
+            };
+            let alias_changed = alias_outcome.changed;
+            if alias_changed {
+                try_cache.invalidate();
+            }
+            let split_outcome = if !may_split || alias_outcome.known_no_split {
+                SplitOutcome::UNCHANGED
+            } else {
+                let outcome = split_locals_in_place(
+                    &mut rewritten,
+                    true,
+                    None,
+                    &mut try_cache,
+                    &mut snapshot,
+                );
+                if outcome.changed {
+                    try_cache.invalidate();
+                }
+                outcome
+            };
+            let split_changed = split_outcome.changed;
+            if !pod_changed && !alias_changed && !split_changed {
+                break;
+            }
+            // Narrow next-round triggers based on what actually changed this round.
+            may_pod = pod_changed || (may_pod && alias_changed);
+            may_split = if split_changed {
+                split_outcome.may_split_again
+            } else {
+                pod_changed || (may_split && alias_outcome.may_retrigger)
+            };
+            may_alias = split_changed || pod_changed || alias_outcome.may_retrigger;
+
+            let alias_only = !pod_changed && !split_changed;
+            let (pre_measured_prev, pre_measured_next) = if alias_only {
+                alias_outcome
+                    .measured_compact
+                    .map_or((None, None), |(prev_c, next_c)| (prev_c, Some(next_c)))
+            } else {
+                (None, None)
+            };
+            let (start_cost, cur_best_cost, saved_decl) = match (best, snapshot) {
+                (BestState::Initial, SnapshotSink::Captured(prev)) => {
+                    let prev_in_loop = FreshAllocations::of(&prev).in_loop;
+                    cur_in_loop = Some(prev_in_loop);
+                    let cost = SroaCost {
+                        compact: pre_measured_prev
+                            .unwrap_or_else(|| sroa_compact_len_ref(&prev, target)),
+                        in_loop: prev_in_loop,
+                    };
+                    (cost, cost, prev)
+                }
+                (BestState::CurrentBest { start, best }, SnapshotSink::Captured(prev)) => {
+                    (start, best, prev)
+                }
+                (BestState::SavedBest { start, best, decl }, _) => (start, best, decl),
+                (state, _) => {
+                    best = state;
+                    break;
+                }
+            };
+            // Pure alias forwarding never adds or removes allocation expressions or loops.
+            let next_in_loop = if alias_only {
+                cur_in_loop.unwrap_or_else(|| FreshAllocations::of(&rewritten).in_loop)
+            } else {
+                FreshAllocations::of(&rewritten).in_loop
+            };
+            cur_in_loop = Some(next_in_loop);
+            let next_cost = SroaCost {
+                compact: pre_measured_next
+                    .unwrap_or_else(|| sroa_compact_len_ref(&rewritten, target)),
+                in_loop: next_in_loop,
+            };
+            if is_better_sroa_cost(next_cost, cur_best_cost, start_cost, speed_priority) {
+                best = BestState::CurrentBest {
+                    start: start_cost,
+                    best: next_cost,
+                };
+                any_accepted = true;
+            } else {
+                best = BestState::SavedBest {
+                    start: start_cost,
+                    best: cur_best_cost,
+                    decl: saved_decl,
+                };
+            }
         }
     }
-
-    const fn allow_copy_components(self) -> bool {
-        matches!(self, Self::Full)
+    let rolled_back = matches!(best, BestState::SavedBest { .. });
+    let mut result = best.finish(rewritten);
+    if rolled_back {
+        try_cache.invalidate();
     }
-
-    const fn accept_without_split_directly(self) -> bool {
-        matches!(self, Self::Probe)
+    if may_box_sink {
+        sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
     }
-
-    const fn accept_round_directly(self) -> bool {
-        matches!(self, Self::InlineProbe)
-    }
-
-    const fn stop_on_reject(self) -> bool {
-        matches!(self, Self::Probe | Self::InlineProbe)
-    }
-
-    const fn run_box_sink(self) -> bool {
-        matches!(self, Self::Full | Self::Probe)
-    }
-
-    const fn max_split_lanes(self, speed_priority: bool) -> Option<usize> {
-        match self {
-            Self::InlineProbe if !speed_priority => Some(INLINE_PROBE_MAX_SPLIT_LANES),
-            Self::Full | Self::Probe | Self::InlineProbe => None,
-        }
-    }
+    (result, any_accepted)
 }
 
 /// Lazy pre-round AST snapshot slot passed into the sub-passes of one SROA round.
@@ -443,209 +534,6 @@ impl SroaPresence {
 #[cfg(test)]
 fn has_sroa_candidates(body: &[Stmt]) -> bool {
     SroaPresence::scan_fn(&[], body).has_any_candidate()
-}
-
-fn optimize_jir_with_mode(
-    decl: Stmt,
-    mode: OptimizerMode,
-    target: EcmaTarget,
-    speed_priority: bool,
-    sroa_mode: SroaMode,
-) -> (Stmt, bool) {
-    if mode == OptimizerMode::Off {
-        return (decl, false);
-    }
-
-    let presence = match &decl {
-        Stmt::FunctionDecl { params, body, .. } => SroaPresence::scan_fn(params, body),
-        other => {
-            if !stmt_has_literal_rewrite_candidate(other) {
-                return (decl, false);
-            }
-            return (rewrite_stmt_tracked(decl).0, false);
-        }
-    };
-
-    let mut may_pod = presence.has_uninit_local
-        && presence.has_single_slot_array_init
-        && presence.has_pod_init_slot;
-    let mut may_alias = presence.has_uninit_local && presence.has_alias_cand;
-    let mut may_split = presence.has_uninit_local && presence.has_split_literal_assign;
-    let mut may_box_sink = sroa_mode.run_box_sink() && presence.has_empty_array_init;
-
-    if !presence.has_literal_rewrite_cand && !may_pod && !may_alias && !may_split && !may_box_sink {
-        return (decl, false);
-    }
-
-    let (mut rewritten, lit_changed) = if presence.has_literal_rewrite_cand {
-        rewrite_stmt_tracked(decl)
-    } else {
-        (decl, false)
-    };
-    if lit_changed {
-        if presence.has_uninit_local {
-            may_alias = true;
-            may_split = true;
-            if presence.has_pod_init_slot {
-                may_pod = true;
-            }
-        }
-        if sroa_mode.run_box_sink() {
-            may_box_sink = true;
-        }
-    }
-
-    let mut try_cache = TryCatchOpaqueCache::from_has_try_catch(presence.has_try_catch);
-    let mut best = BestState::Initial;
-    let mut cur_in_loop: Option<u64> = None;
-    let mut any_accepted = false;
-    let max_split_lanes = sroa_mode.max_split_lanes(speed_priority);
-    if may_pod || may_alias || may_split {
-        for _ in 0..sroa_mode.max_rounds() {
-            if !may_pod && !may_alias && !may_split {
-                break;
-            }
-            let mut snapshot = if sroa_mode.accept_round_directly() {
-                SnapshotSink::Skip
-            } else {
-                best.snapshot_sink()
-            };
-            let pod_changed = if may_pod {
-                scalarize_pod_init_slots_in_place(&mut rewritten, &mut try_cache, &mut snapshot)
-            } else {
-                false
-            };
-            if pod_changed {
-                try_cache.invalidate();
-                may_alias = true;
-                may_split = true;
-            }
-            let alias_outcome = if may_alias {
-                forward_stable_aliases_in_place(
-                    &mut rewritten,
-                    target,
-                    sroa_mode.allow_copy_components(),
-                    &mut try_cache,
-                    &mut snapshot,
-                )
-            } else {
-                AliasPassOutcome::UNCHANGED
-            };
-            let alias_changed = alias_outcome.changed;
-            if alias_changed {
-                try_cache.invalidate();
-            }
-            let split_outcome = if !may_split || alias_outcome.known_no_split {
-                SplitOutcome::UNCHANGED
-            } else {
-                let outcome = split_locals_in_place(
-                    &mut rewritten,
-                    true,
-                    max_split_lanes,
-                    &mut try_cache,
-                    &mut snapshot,
-                );
-                if outcome.changed {
-                    try_cache.invalidate();
-                }
-                outcome
-            };
-            let split_changed = split_outcome.changed;
-            if !pod_changed && !alias_changed && !split_changed {
-                break;
-            }
-            // Narrow next-round triggers based on what actually changed this round.
-            may_pod = pod_changed || (may_pod && alias_changed);
-            may_split = if split_changed {
-                split_outcome.may_split_again
-            } else {
-                pod_changed || (may_split && alias_outcome.may_retrigger)
-            };
-            may_alias = split_changed || pod_changed || alias_outcome.may_retrigger;
-
-            // In inline-probe mode accept bounded single-round rewrites directly without snapshotting
-            // or two full JS pretty-prints (`sroa_cost`). In cost-trial probe mode without
-            // `split_locals`, `pod_init_slot` and direct alias forwarding strictly simplify/shrink.
-            if sroa_mode.accept_round_directly()
-                || (sroa_mode.accept_without_split_directly() && !split_changed)
-            {
-                any_accepted = true;
-                break;
-            }
-            let alias_only = !pod_changed && !split_changed;
-            let (pre_measured_prev, pre_measured_next) = if alias_only {
-                alias_outcome
-                    .measured_compact
-                    .map_or((None, None), |(prev_c, next_c)| (prev_c, Some(next_c)))
-            } else {
-                (None, None)
-            };
-            let (start_cost, cur_best_cost, saved_decl) = match (best, snapshot) {
-                (BestState::Initial, SnapshotSink::Captured(prev)) => {
-                    let prev_in_loop = FreshAllocations::of(&prev).in_loop;
-                    cur_in_loop = Some(prev_in_loop);
-                    let cost = SroaCost {
-                        compact: pre_measured_prev
-                            .unwrap_or_else(|| sroa_compact_len_ref(&prev, target)),
-                        in_loop: prev_in_loop,
-                    };
-                    (cost, cost, prev)
-                }
-                (BestState::CurrentBest { start, best }, SnapshotSink::Captured(prev)) => {
-                    (start, best, prev)
-                }
-                (BestState::SavedBest { start, best, decl }, _) => (start, best, decl),
-                (state, _) => {
-                    best = state;
-                    break;
-                }
-            };
-            // Pure alias forwarding never adds or removes allocation expressions or loops.
-            let next_in_loop = if alias_only {
-                cur_in_loop.unwrap_or_else(|| FreshAllocations::of(&rewritten).in_loop)
-            } else {
-                FreshAllocations::of(&rewritten).in_loop
-            };
-            cur_in_loop = Some(next_in_loop);
-            let next_cost = SroaCost {
-                compact: pre_measured_next
-                    .unwrap_or_else(|| sroa_compact_len_ref(&rewritten, target)),
-                in_loop: next_in_loop,
-            };
-            if is_better_sroa_cost(next_cost, cur_best_cost, start_cost, speed_priority) {
-                best = BestState::CurrentBest {
-                    start: start_cost,
-                    best: next_cost,
-                };
-                any_accepted = true;
-            } else {
-                best = BestState::SavedBest {
-                    start: start_cost,
-                    best: cur_best_cost,
-                    decl: saved_decl,
-                };
-                if sroa_mode.stop_on_reject() {
-                    break;
-                }
-            }
-        }
-    }
-    let rolled_back = matches!(best, BestState::SavedBest { .. });
-    let mut result = best.finish(rewritten);
-    if rolled_back {
-        try_cache.invalidate();
-    }
-    if may_box_sink {
-        sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
-    }
-    // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
-    // fresh-literal copies even when no iterative round accepted; report `true` unless the pass
-    // ran zero rounds of local splitting AND we only skip post-SROA cleanup when we know neither
-    // `rewrite_stmt` nor rounds touched anything. Track `any_accepted` cleanly by returning `true`
-    // only when `any_accepted` (note: `rewrite_stmt` only collapses fresh-literal copies/field
-    // reads and never introduces new uninit slot/offset temporaries that `run_post_sroa_passes`
-    // matches).
-    (result, any_accepted)
 }
 
 /// Compact size and hot allocation sites for one hypothetical split round.

@@ -27,8 +27,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, ValueId};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::OriginId;
 use rcgjs_object::jir::semantic::{BodySemantic, DefinitionId, ItemId, TypeId};
@@ -322,7 +322,7 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     /// stamping each direct call to a candidate with its original `(block, op_idx)` in `op.origin`.
     fn probe_funcs(&mut self) {
         let mut probe_opts = self.cx.opts.clone();
-        probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
+        probe_opts.optimizer = probe_opts.optimizer.enabled();
         let mut work: Vec<(&JsName, &Func, &Interns)> = Vec::new();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };

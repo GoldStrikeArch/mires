@@ -76,7 +76,6 @@ pub(super) fn is_allowed_inner_idx_vec_op(op: StandardOperation) -> bool {
             | SO::VecTruncate
             | SO::VecRemove
             | SO::VecSwapRemove
-            | SO::VecSwap
             | SO::VecLen
             | SO::VecIsEmpty
             | SO::VecCapacity

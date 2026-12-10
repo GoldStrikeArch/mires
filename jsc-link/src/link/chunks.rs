@@ -121,7 +121,7 @@ impl<'a> ResolvedLinkConfig<'a> {
         table: &BTreeMap<JsName, LinkItem>,
         output: Option<&'a Path>,
     ) -> Option<Self> {
-        let ModuleConfig::Esm(esm) = &opts.link.module else {
+        let ModuleConfig::Esm(esm) = &opts.module else {
             return Some(Self {
                 opts: opts.clone(),
                 target: LinkTarget::Single { output },
@@ -224,7 +224,7 @@ impl<'a> ResolvedLinkConfig<'a> {
             );
             return None;
         }
-        if effective.link.optimization_report.is_some() {
+        if effective.optimization_report.is_some() {
             dcx.err(
                 "`js-opt-report` cannot be combined with `js-chunk` until reports account for each \
                  emitted chunk",
@@ -679,7 +679,7 @@ fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&JsName>, opts: &
         .map(|name| (name.as_str().to_owned(), name.as_str().to_owned()))
         .collect();
     let decl = jsast::import_named(named, source.clone());
-    let style = match opts.link.minify.is_enabled() {
+    let style = match opts.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
@@ -689,7 +689,7 @@ fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&JsName>, opts: &
         js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
-            opts.link.ecma_target,
+            opts.ecma_target,
         ),
         refs: Default::default(),
         zombies: Vec::new(),

@@ -1332,7 +1332,7 @@ mod tests {
             codegen.debug_assertions = true;
             codegen
                 .link_args
-                .push("js-workspace-root=/tmp/ws\nline2".to_owned());
+                .push("js-cache-dir=/tmp/cache\nline2".to_owned());
             *record_file = Some(PathBuf::from("/tmp/rec file.txt"));
         }
         cfg.sysroot = PathBuf::from("/tmp/path with spaces\nand newline/sysroot");

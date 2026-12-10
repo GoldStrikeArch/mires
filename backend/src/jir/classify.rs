@@ -568,8 +568,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "capacity" => Some(StandardOperation::VecCapacity),
                 "push" => Some(StandardOperation::VecPush),
                 "push_mut" => Some(StandardOperation::VecPushMut),
-                "insert" => Some(StandardOperation::VecInsert),
-                "insert_mut" => Some(StandardOperation::VecInsertMut),
                 "clear" => Some(StandardOperation::VecClear),
                 "reserve_exact" => Some(StandardOperation::VecReserveExact),
                 "shrink_to_fit" => Some(StandardOperation::VecShrinkToFit),
@@ -582,7 +580,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "extend_from_slice" => vec_elem_ty(tcx, owner)
                     .is_some_and(is_trivial_clone_primitive_ty)
                     .then_some(StandardOperation::VecExtendFromSlice),
-                "swap" => Some(StandardOperation::VecSwap),
                 _ => None,
             };
         }
@@ -633,15 +630,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         }
         if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::VecDrop);
-        }
-        if call.has_trait_item_diag("rcgjs_extend")
-            && call
-                .signature
-                .inputs()
-                .get(1)
-                .is_some_and(|arg| standard_owner(tcx, *arg) == Some(RepresentationCandidate::Vec))
-        {
-            return Some(StandardOperation::VecExtend);
         }
         return None;
     }
@@ -1295,15 +1283,24 @@ fn classify_known_path_parts(
     crate_name: &str,
     item_name: &str,
 ) -> Option<KnownType> {
-    if !matches!(crate_name, "mires_std" | "std") {
+    if !matches!(crate_name, "alloc" | "mires_std" | "std") {
         return None;
     }
-    let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
+    let parent = tcx.opt_parent(did);
+    let mod_sym = parent.and_then(|p| tcx.opt_item_name(p));
     let mod_name = mod_sym.as_ref().map(Symbol::as_str);
 
     match (crate_name, mod_name, item_name) {
         ("mires_std" | "std", Some("hash_map" | "map"), "HashMap") => Some(KnownType::StdHashMap),
         ("mires_std" | "std", Some("hash_set" | "set"), "HashSet") => Some(KnownType::StdHashSet),
+        ("alloc", Some("map"), "BTreeMap")
+            if parent
+                .and_then(|p| tcx.opt_parent(p))
+                .and_then(|gp| tcx.opt_item_name(gp))
+                .is_some_and(|s| s.as_str() == "btree") =>
+        {
+            Some(KnownType::BTreeMap)
+        }
         _ => None,
     }
 }

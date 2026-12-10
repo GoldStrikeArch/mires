@@ -135,11 +135,11 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_test"), None);
         let js_name = JsName::new("copy_test".to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -153,7 +153,7 @@ fn tier_a_inline_copy_nonoverlapping_handles_dynamic_and_const_counts() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&heap),
@@ -358,11 +358,11 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_small"), None);
         let js_name = JsName::new("copy_small".to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(profile),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -376,7 +376,7 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&heap),
@@ -536,11 +536,11 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -554,7 +554,7 @@ fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: if raw_byte_derefs {
                 ByteViewPlan::RawByteDerefs
@@ -830,11 +830,11 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -848,7 +848,7 @@ fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
@@ -1065,7 +1065,7 @@ fn lower_float_intrinsic_js(
         items: &items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        phase: crate::lower::LoweringPhase::BuildOnly,
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
         byte_views: ByteViewPlan::default(),
         heap: None,
@@ -1448,7 +1448,7 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::default(),
             heap: None,
@@ -1644,11 +1644,11 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let heap = crate::analysis::heap::HeapPlan {
@@ -1667,7 +1667,7 @@ fn typed_swap_bare_aggregate_emits_direct_field_swaps_and_executes_in_node() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: bv,
             heap: Some(&heap),
@@ -2116,11 +2116,11 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("copy_blk"), None);
         let js_name = JsName::new("copy_blk".to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -2134,7 +2134,7 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&blk_heap),
@@ -2451,11 +2451,11 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
         });
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
         let js_name = JsName::new(name.to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let heap = HeapPlan::default();
@@ -2470,7 +2470,7 @@ fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&heap),

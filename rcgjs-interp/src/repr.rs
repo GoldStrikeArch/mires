@@ -452,7 +452,6 @@ impl<'a> ReprInterpreter<'a> {
                 }
                 Ok(())
             }
-            OpKind::Zombie(_) => Err(Trap::Unsupported("zombie")),
             // A spill register is a module-scope `let` the flat call ABI writes; the interpreter
             // runs one function on its own heap and has nowhere to put one.
             OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {

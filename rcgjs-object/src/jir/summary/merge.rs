@@ -2,7 +2,7 @@
 
 use super::{ItemClass, ItemSummary};
 use crate::ident::JsName;
-use crate::jir::decline::{Decline, MergeDecline};
+use crate::jir::decline::MergeDecline;
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::ItemId;
 
@@ -42,7 +42,7 @@ pub enum MergeDecision {
         keep: Side,
         chosen: Hash128,
         rejected: Hash128,
-        decline: Decline,
+        decline: MergeDecline,
     },
     /// The two summaries cannot represent one item (hard link error).
     Error(MergeError),
@@ -62,7 +62,7 @@ pub enum MergeError {
     /// The caller grouped two summaries that do not even share a name.
     DifferentNames { left: JsName, right: JsName },
     /// The objects were not written by the same compiler, target, or options.
-    Header(Decline),
+    Header(MergeDecline),
 }
 
 impl std::fmt::Display for MergeError {
@@ -149,10 +149,10 @@ fn choose_body(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
                 keep,
                 chosen,
                 rejected,
-                decline: Decline::Merge(MergeDecline::BodyChoice {
+                decline: MergeDecline::BodyChoice {
                     chosen: hash_key(chosen),
                     rejected: hash_key(rejected),
-                }),
+                },
             }
         }
     }
@@ -168,13 +168,16 @@ fn hash_key(hash: Hash128) -> u128 {
 /// The JIR schema, the producing rustc, the target data layout and the emit-affecting options all
 /// have to agree: type ids, definition ids and printed text are only comparable within one of
 /// each. A mismatch is a hard error naming the rebuild that fixes it, never a silent degrade.
-pub fn merge_headers(a: &crate::object::Header, b: &crate::object::Header) -> Result<(), Decline> {
+pub fn merge_headers(
+    a: &crate::object::Header,
+    b: &crate::object::Header,
+) -> Result<(), MergeDecline> {
     let mismatch = |field: &str, left: String, right: String| {
-        Err(Decline::Merge(MergeDecline::Header {
+        Err(MergeDecline::Header {
             field: field.to_owned(),
             left,
             right,
-        }))
+        })
     };
     if a.jir_schema != b.jir_schema {
         return mismatch(
@@ -192,9 +195,6 @@ pub fn merge_headers(a: &crate::object::Header, b: &crate::object::Header) -> Re
     }
     if a.data_layout != b.data_layout {
         return mismatch("data layout", a.data_layout.clone(), b.data_layout.clone());
-    }
-    if a.emit_args != b.emit_args {
-        return mismatch("emit options", a.emit_args.clone(), b.emit_args.clone());
     }
     Ok(())
 }

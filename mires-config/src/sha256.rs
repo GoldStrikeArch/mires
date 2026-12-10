@@ -99,6 +99,17 @@ impl Sha256Hex {
         Self(out)
     }
 
+    /// Computes the SHA-256 digest of `bytes`.
+    #[cfg(feature = "sha2")]
+    #[must_use]
+    pub fn digest(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(bytes);
+        let bytes: [u8; 32] = digest.into();
+        Self::from_digest_bytes(&bytes)
+    }
+
     /// Borrow the 64-character lowercase hex digest string.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -161,6 +172,24 @@ impl TryFrom<String> for Sha256Hex {
 impl From<Sha256Hex> for String {
     fn from(digest: Sha256Hex) -> Self {
         digest.0
+    }
+}
+
+impl PartialEq<str> for Sha256Hex {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Sha256Hex {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Sha256Hex {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
     }
 }
 

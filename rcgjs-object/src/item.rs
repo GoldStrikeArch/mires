@@ -41,10 +41,10 @@ pub use crate::jir::interns::Interns;
 pub use crate::jir::origin::OriginTable;
 pub use crate::jir::semantic::Body;
 pub use crate::jir::summary::{ItemSummary, SemanticKey, SummaryPayload};
-pub use crate::jir::Decline;
+pub use crate::jir::{EncodeDecline, MergeDecline};
 pub use crate::object::{
-    Header, ItemInput, ItemInputBody, ItemKind, ItemMap, Linkage, MapSegment, Object, ObjectError,
-    ObjectTables, RawObject, Writer, FORMAT_VERSION,
+    Header, ItemInput, ItemInputBody, ItemKind, ItemMap, ItemMeta, ItemRecord, Linkage, MapSegment,
+    Object, ObjectError, ObjectTables, RawObject, Writer, FORMAT_VERSION,
 };
 
 /// The allocator implementation selected for a final linked artifact.
@@ -68,17 +68,6 @@ impl AllocatorProvider {
     }
 }
 
-/// Where a zombie came from, for grouping in reports.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ZombieKind {
-    /// A construct the MIR walk cannot lower.
-    Unsupported,
-    /// A constant the backend cannot turn into a JavaScript value.
-    Constant,
-    /// A backend invariant that did not hold — a would-be ICE, reported instead of panicking.
-    Internal,
-}
-
 /// How the zombie of an item that owes cleanup but carries no JIR body begins: its baseline text
 /// cannot run its cleanup paths. The producer records it and the linker keeps it through
 /// duplicate resolution, so a reachable copy that owes cleanup fails the link rather than losing
@@ -91,25 +80,12 @@ pub const CLEANUP_LOWERING_REQUIRED: &str =
 /// Nothing is reported when a zombie is recorded. `link.rs` reports the ones the program can
 /// actually reach, which is why `loc` is rendered eagerly: by the time a zombie from another crate
 /// is read back out of an rlib there is no source map that could render its span.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Zombie {
     /// `file.rs:LINE:COL`, rendered when the zombie was recorded.
     pub loc: String,
     pub message: String,
-    /// The span, kept while the item stays in this compilation session. Dropped on serialization,
-    /// so it only ever distinguishes two zombies of one codegen run.
-    pub span: Option<SpanKey>,
-    pub kind: ZombieKind,
 }
-
-/// A `rustc_span::SpanData`, as plain numbers: the two byte positions and the parent definition's
-/// index.
-///
-/// The span type is rustc's and cannot cross into this crate, so the backend projects it. The
-/// syntax context is left out because it is not reachable from outside `rustc_span`; two zombies
-/// of one lowering that share a byte range and a parent share it too, and the only thing a span is
-/// ever compared for here is telling two zombies of one codegen run apart.
-pub type SpanKey = (u32, u32, Option<u32>);
 
 /// One optimizer choice attached to an item.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -119,39 +95,10 @@ pub struct OptimizationSelection {
     pub reason: String,
 }
 
-/// One candidate an optimizer could not prove safe.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct OptimizationMiss {
-    pub pass: String,
-    pub reason: String,
-    /// A rendered source location, when the candidate belongs to one.
-    pub location: Option<String>,
-    /// The rendered source file, classified against the workspace only by the final linker.
-    pub source: Option<String>,
-}
-
-impl OptimizationMiss {
-    pub fn new(pass: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self {
-            pass: pass.into(),
-            reason: reason.into(),
-            location: None,
-            source: None,
-        }
-    }
-
-    pub fn at_source(mut self, source: impl Into<String>, location: impl Into<String>) -> Self {
-        self.source = Some(source.into());
-        self.location = Some(location.into());
-        self
-    }
-}
-
-/// Generic metadata shared by optimizer passes and serialized in object files.
+/// Generic metadata shared by optimizer passes.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationInfo {
     pub selections: Vec<OptimizationSelection>,
-    pub misses: Vec<OptimizationMiss>,
     /// Passes with proof that their rewrite survived into this item's final JavaScript AST.
     pub applied: BTreeSet<String>,
 }
@@ -187,17 +134,6 @@ impl OptimizationInfo {
             (&a.pass, &a.selected, &a.reason).cmp(&(&b.pass, &b.selected, &b.reason))
         });
         self.selections.dedup();
-
-        self.misses.extend(other.misses.iter().cloned());
-        self.misses.sort_by(|a, b| {
-            (&a.pass, &a.source, &a.location, &a.reason).cmp(&(
-                &b.pass,
-                &b.source,
-                &b.location,
-                &b.reason,
-            ))
-        });
-        self.misses.dedup();
 
         self.applied.extend(other.applied.iter().cloned());
     }
@@ -249,7 +185,7 @@ pub enum JsItemPayload {
     /// calls and function pointers still resolve to it.
     JirDeclined {
         item: Option<crate::jir::semantic::ItemId>,
-        decline: Decline,
+        decline: EncodeDecline,
     },
 }
 
@@ -271,7 +207,7 @@ impl JsItemPayload {
     }
 
     /// Builds a declined JIR-S payload.
-    pub fn declined(item: Option<crate::jir::semantic::ItemId>, decline: Decline) -> Self {
+    pub fn declined(item: Option<crate::jir::semantic::ItemId>, decline: EncodeDecline) -> Self {
         Self::JirDeclined { item, decline }
     }
 
@@ -303,10 +239,8 @@ impl JsItemPayload {
                 body: &jir.body,
                 origins: &jir.origins,
             },
+            Self::Synthesized(synth) => ItemInputBody::Synthesized(synth),
             Self::JirDeclined { decline, .. } => ItemInputBody::Unavailable(decline.clone()),
-            Self::Synthesized(_) => ItemInputBody::Unavailable(Decline::Encode(
-                crate::jir::decline::EncodeDecline::Synthesized,
-            )),
         }
     }
 }
@@ -420,18 +354,6 @@ pub struct ObjectIdentity {
     /// sysroot cache keys toolchains by.
     pub rustc_version_hash: u64,
     pub data_layout: String,
-    /// The emit-affecting `-Cllvm-args=js-*` options, normalized. See [`normalized_emit_args`].
-    pub emit_args: String,
-}
-
-/// The emit-affecting options in canonical spelling: `key=value` pairs sorted by key, the last
-/// value given for a key winning, everything else dropped.
-///
-/// The key list is `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args` allow-list; the two have
-/// to agree, because this string is what the link step will hold every object in a program to and
-/// that script is what decides which sysroot a set of options builds against.
-pub fn normalized_emit_args(args: &[String]) -> String {
-    mires_config::normalized_emit_args(args)
 }
 
 /// An item read back out of an object file (or synthesized at link time).
@@ -443,7 +365,7 @@ pub struct LinkItem {
     /// from a binary object file.
     pub js: String,
     pub refs: BTreeSet<JsName>,
-    pub zombies: Vec<FlatZombie>,
+    pub zombies: Vec<Zombie>,
     pub linkage: Linkage,
     pub debug_path: String,
     /// The Rust crate that emitted this item.
@@ -902,81 +824,9 @@ impl LinkItem {
     }
 }
 
-/// A zombie without its span.
-#[derive(Clone, Debug)]
-pub struct FlatZombie {
-    pub loc: String,
-    pub message: String,
-    /// Round trips through the object file so that a report can group by cause, which the
-    /// zombie-report golden test in a later milestone needs.
-    pub kind: ZombieKind,
-}
-
 /// The banner every object file and every finished program starts with.
 pub fn prologue(label: &str) -> String {
     format!("// rustc_codegen_js — {label}\n")
-}
-
-/// Serialized representation of a [`Zombie`] in object section S4.
-///
-/// Modeled as an exhaustive enum rather than a raw `u8` tag so invalid zombie kinds are rejected
-/// during postcard deserialization and conversion to [`FlatZombie`] is infallible.
-#[derive(Serialize, Deserialize)]
-enum SerZombie {
-    Unsupported { loc: String, message: String },
-    Constant { loc: String, message: String },
-    Internal { loc: String, message: String },
-}
-
-impl From<&Zombie> for SerZombie {
-    fn from(z: &Zombie) -> Self {
-        match z.kind {
-            ZombieKind::Unsupported => Self::Unsupported {
-                loc: z.loc.clone(),
-                message: z.message.clone(),
-            },
-            ZombieKind::Constant => Self::Constant {
-                loc: z.loc.clone(),
-                message: z.message.clone(),
-            },
-            ZombieKind::Internal => Self::Internal {
-                loc: z.loc.clone(),
-                message: z.message.clone(),
-            },
-        }
-    }
-}
-
-impl From<SerZombie> for FlatZombie {
-    fn from(z: SerZombie) -> Self {
-        match z {
-            SerZombie::Unsupported { loc, message } => FlatZombie {
-                loc,
-                message,
-                kind: ZombieKind::Unsupported,
-            },
-            SerZombie::Constant { loc, message } => FlatZombie {
-                loc,
-                message,
-                kind: ZombieKind::Constant,
-            },
-            SerZombie::Internal { loc, message } => FlatZombie {
-                loc,
-                message,
-                kind: ZombieKind::Internal,
-            },
-        }
-    }
-}
-
-/// The per-item S4 record: metadata beyond the summary index.
-#[derive(Serialize, Deserialize)]
-struct SerItemMeta {
-    zombies: Vec<SerZombie>,
-    debug_path: String,
-    dts: Option<crate::dts::Dts>,
-    allocator_provider: AllocatorProvider,
-    synthesized: Option<SynthesizedItem>,
 }
 
 fn parse_object_codec(value: Option<&str>) -> Codec {
@@ -1005,13 +855,11 @@ pub fn write_object(
         jir_schema: crate::jir::JIR_SCHEMA,
         rustc_version_hash: identity.rustc_version_hash,
         data_layout: identity.data_layout.clone(),
-        emit_args: identity.emit_args.clone(),
         crate_name: crate_name.to_owned(),
         codec: default_object_codec(),
         hash: HashAlgorithm::SipHash13x128,
     };
     let mut writer = Writer::new(header, interns);
-    let mut item_meta = Vec::with_capacity(items.len());
     for item in items {
         let deps: Vec<JsName> = item.refs.iter().cloned().collect();
         debug_assert!(deps.windows(2).all(|pair| pair[0] < pair[1]));
@@ -1024,34 +872,15 @@ pub fn write_object(
             deps,
             kind: item.kind,
             linkage: item.linkage.clone(),
-            dts: item.dts.is_some(),
-        });
-        item_meta.push(SerItemMeta {
-            zombies: item.zombies.iter().map(SerZombie::from).collect(),
-            debug_path: item.debug_path.clone(),
-            dts: item.dts.clone(),
-            allocator_provider: item.allocator_provider,
-            synthesized: item.payload.synthesized_item().cloned(),
+            meta: ItemMeta {
+                zombies: item.zombies.clone(),
+                debug_path: item.debug_path.clone(),
+                dts: item.dts.clone(),
+                allocator_provider: item.allocator_provider,
+            },
         });
     }
-    let item_meta = postcard::to_allocvec(&item_meta).expect("S4 records are always serializable");
-    writer.finish(&item_meta, sources)
-}
-
-/// Renders items as a finished program: runnable JavaScript, no item table.
-///
-/// Returns the text and the line each item starts on, which is what rebases the item-relative
-/// source map entries onto the program that came out.
-pub fn write_program(prologue: &str, items: &[&LinkItem]) -> (String, Vec<u32>) {
-    let mut out = String::from(prologue);
-    let mut line = prologue.matches('\n').count() as u32;
-    let mut starts = Vec::with_capacity(items.len());
-    for item in items {
-        starts.push(line);
-        out.push_str(&item.js);
-        line += item.js.matches('\n').count() as u32;
-    }
-    (out, starts)
+    writer.finish(sources)
 }
 
 /// What [`read_object`] found.
@@ -1096,38 +925,29 @@ pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
 
 fn decode_object(raw: RawObject) -> Result<ReadObject, String> {
     let (object, tables) = raw.into_parts();
-    let item_meta: Vec<SerItemMeta> = postcard::from_bytes(&tables.item_meta)
-        .map_err(|err| format!("corrupt rcgjs item meta section (postcard: {err})"))?;
-    if item_meta.len() != tables.summaries.len() {
-        return Err(format!(
-            "corrupt rcgjs object: {} summaries, {} item meta records",
-            tables.summaries.len(),
-            item_meta.len(),
-        ));
-    }
-
     let crate_name = object.header.crate_name.clone();
     let header = object.header.clone();
     let object = Arc::new(object);
 
-    let mut items = Vec::with_capacity(tables.summaries.len());
-    for (summary, record) in tables.summaries.into_iter().zip(item_meta) {
+    let mut items = Vec::with_capacity(tables.records.len());
+    for record in tables.records {
+        let ItemRecord { summary, meta } = record;
         let name = summary.key.link_name.clone();
-        let zombies: Vec<FlatZombie> = record.zombies.into_iter().map(FlatZombie::from).collect();
+        let synthesized = summary.synthesized().cloned();
         items.push(LinkItem {
             name,
             kind: summary.kind,
             js: String::new(),
             refs: summary.deps.iter().cloned().collect(),
-            zombies,
+            zombies: meta.zombies,
             linkage: summary.linkage.clone(),
-            debug_path: record.debug_path,
+            debug_path: meta.debug_path,
             crate_name: crate_name.clone(),
             map: ItemMap::default(),
-            dts: record.dts,
+            dts: meta.dts,
             optimization: OptimizationInfo::default(),
-            allocator_provider: record.allocator_provider,
-            synthesized: record.synthesized,
+            allocator_provider: meta.allocator_provider,
+            synthesized,
             jir: LinkJir::Encoded {
                 summary: Box::new(summary),
                 object: Arc::clone(&object),
@@ -1399,7 +1219,17 @@ mod tests {
     }
 
     #[test]
-    fn ser_zombie_round_trips_all_variants() {
+    fn zombies_round_trip_through_object() {
+        let zombies = vec![
+            Zombie {
+                loc: "a.rs:1:1".to_owned(),
+                message: "u".to_owned(),
+            },
+            Zombie {
+                loc: "a.rs:2:1".to_owned(),
+                message: "c".to_owned(),
+            },
+        ];
         let item = JsItem::new_synthesized(
             JsName::new("z".to_owned()),
             ItemKind::Static,
@@ -1407,77 +1237,17 @@ mod tests {
                 message: "poison".to_owned(),
             },
             BTreeSet::new(),
-            vec![
-                Zombie {
-                    loc: "a.rs:1:1".to_owned(),
-                    message: "u".to_owned(),
-                    span: None,
-                    kind: ZombieKind::Unsupported,
-                },
-                Zombie {
-                    loc: "a.rs:2:1".to_owned(),
-                    message: "c".to_owned(),
-                    span: None,
-                    kind: ZombieKind::Constant,
-                },
-                Zombie {
-                    loc: "a.rs:3:1".to_owned(),
-                    message: "i".to_owned(),
-                    span: None,
-                    kind: ZombieKind::Internal,
-                },
-            ],
+            zombies.clone(),
             Linkage::internal(),
             "crate::z".to_owned(),
         );
         let bytes = write(&[item]);
         let items = read(&bytes).unwrap().unwrap();
-        let kinds: Vec<_> = items[0].zombies.iter().map(|z| z.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ZombieKind::Unsupported,
-                ZombieKind::Constant,
-                ZombieKind::Internal
-            ]
-        );
-    }
-
-    #[test]
-    fn emit_args_ignore_link_only_flags_and_keep_unknown_profiles() {
-        let args: Vec<String> = [
-            "js-minify=on",
-            "js-root=main",
-            "js-opt=on",
-            "js-minify=locals",
-            "js-chunk=a:b",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-        assert_eq!(normalized_emit_args(&args), "");
-        assert_eq!(normalized_emit_args(&[]), "");
-
-        for profile in [
-            "dev",
-            "release",
-            "release-fast",
-            "fast-release",
-            "release-speed",
-            "release-size",
-        ] {
-            let args = [
-                "js-minify=off".to_owned(),
-                format!("js-profile={profile}"),
-                "js-opt=on".to_owned(),
-                "js-opt-passes=sroa".to_owned(),
-                "js-ecma-target=2018".to_owned(),
-            ];
-            assert_eq!(normalized_emit_args(&args), "", "{profile}");
-        }
-
-        let unknown = ["js-profile=future".to_owned()];
-        assert_eq!(normalized_emit_args(&unknown), "js-profile=future");
+        assert_eq!(items[0].zombies, zombies);
+        assert!(items[0]
+            .jir
+            .summary()
+            .is_some_and(ItemSummary::is_synthesized));
     }
 
     #[test]
@@ -1500,30 +1270,6 @@ mod tests {
             forward.optimization.applied,
             BTreeSet::from(["ast-dce".to_owned(), "sroa".to_owned()])
         );
-    }
-
-    #[test]
-    fn identical_duplicates_retain_and_deduplicate_rejected_source_candidates() {
-        let mut first = link_item("shared-pass");
-        first.optimization.misses.push(
-            OptimizationMiss::new("z-pass", "z reason").at_source("src/lib.rs", "src/lib.rs:9:5"),
-        );
-        let mut second = link_item("shared-pass");
-        second.optimization.misses.push(
-            OptimizationMiss::new("a-pass", "a reason").at_source("src/lib.rs", "src/lib.rs:9:5"),
-        );
-
-        let mut forward = first.clone();
-        forward.merge_duplicate_metadata(&second);
-        forward.merge_duplicate_metadata(&second);
-        let mut reverse = second.clone();
-        reverse.merge_duplicate_metadata(&first);
-
-        assert_eq!(forward.optimization, reverse.optimization);
-        assert_eq!(forward.optimization.selections.len(), 1);
-        assert_eq!(forward.optimization.misses.len(), 2);
-        assert_eq!(forward.optimization.misses[0].pass, "a-pass");
-        assert_eq!(forward.optimization.misses[1].pass, "z-pass");
     }
 
     #[test]

@@ -351,7 +351,7 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
 }
 
 /// Immutable whole-program indexes shared across parallel chunk workers during
-/// `specialize_table_with_undo`.
+/// `specialize_table`.
 pub(super) struct ScanSharedCtx<'a> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) offered_set: BTreeSet<&'a str>,
