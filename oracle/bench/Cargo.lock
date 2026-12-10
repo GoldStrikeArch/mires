@@ -533,26 +533,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "js-extern-macro"
-version = "0.1.0"
-dependencies = [
- "mires-marker-abi",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "js-macro"
-version = "0.1.0"
-dependencies = [
- "mires-marker-abi",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -590,15 +570,17 @@ dependencies = [
 name = "mires"
 version = "0.1.0"
 dependencies = [
- "js-macro",
- "mires-js",
+ "mires-macro",
 ]
 
 [[package]]
-name = "mires-js"
+name = "mires-macro"
 version = "0.1.0"
 dependencies = [
- "js-extern-macro",
+ "mires-marker-abi",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

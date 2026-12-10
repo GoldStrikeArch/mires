@@ -83,37 +83,37 @@ mod shared_state {
 }
 
 /// Resets shared multi-chunk Rust state (exported in chunk `alpha`).
-#[js_export(chunk = "alpha", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "alpha", rename_all = "camelCase")]
 pub fn alpha_reset() {
     shared_state::reset();
 }
 
 /// Pushes an entry into shared state from chunk `alpha`.
-#[js_export(chunk = "alpha", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "alpha", rename_all = "camelCase")]
 pub fn alpha_push(label: &str, delta: i32) -> SharedSnapshot {
     shared_state::push_item("alpha", label, delta)
 }
 
 /// Echoes an opaque `ChunkNode` along with the current shared counter from chunk `alpha`.
-#[js_export(chunk = "alpha", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "alpha", rename_all = "camelCase")]
 pub fn alpha_echo_node(node: ChunkNode) -> (ChunkNode, i32) {
     (node, shared_state::snapshot().shared_counter)
 }
 
 /// Bumps the shared counter from chunk `beta` and returns the new value.
-#[js_export(chunk = "beta", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "beta", rename_all = "camelCase")]
 pub fn beta_bump(delta: i32) -> i32 {
     shared_state::bump(delta)
 }
 
 /// Reads the live shared snapshot from chunk `beta` (reflecting mutations made by `alpha` and `counter_widget`).
-#[js_export(chunk = "beta", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "beta", rename_all = "camelCase")]
 pub fn beta_summary() -> SharedSnapshot {
     shared_state::snapshot()
 }
 
 /// Drains recorded drop events from chunk `beta`.
-#[js_export(chunk = "beta", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "beta", rename_all = "camelCase")]
 pub fn beta_take_drops() -> Vec<String> {
     shared_state::take_drops()
 }
@@ -131,7 +131,7 @@ impl Drop for ChunkCounter {
     }
 }
 
-#[js_export(chunk = "counter_widget", role = "island", rename_all = "camelCase")]
+#[js_export(chunk = "counter_widget", rename_all = "camelCase")]
 impl ChunkCounter {
     /// Creates a new `ChunkCounter` in the `counter_widget` chunk.
     pub fn new(name: String, start: i32) -> Self {
@@ -153,7 +153,7 @@ impl ChunkCounter {
 }
 
 /// Async procedure chunk reading live shared state asynchronously.
-#[js_export(chunk = "worker_rpc", role = "procedure", rename_all = "camelCase")]
+#[js_export(chunk = "worker_rpc", rename_all = "camelCase")]
 pub async fn rpc_fetch_summary(tag: &str) -> String {
     #[cfg(mires)]
     {

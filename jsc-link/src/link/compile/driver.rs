@@ -179,7 +179,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
         range_comparisons: res.range_comparisons,
         witnesses_recorded: res.witnesses_recorded,
         witnesses_failed: res.witnesses_failed,
-        abi_json: AbiPlan::default().json(true),
+        abi_json: res.abi_json,
         repr: None,
         plan_retries: 0,
         added_items: res.added_items,
@@ -1953,6 +1953,12 @@ fn lower_thin_lto_batch(
             }
         }
 
+        let abi_json = if opts.needs_lane_telemetry() {
+            AbiPlan::json_merged(miss_groups.iter().map(|g| &g.abi_plan), true)
+        } else {
+            None
+        };
+
         ThinLtoLowerBatchOutput {
             cached_items,
             outcomes,
@@ -1961,6 +1967,7 @@ fn lower_thin_lto_batch(
             hoisted_consts_by_item,
             item_witnesses,
             part_abi_summary,
+            abi_json,
             added_items,
         }
     })

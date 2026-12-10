@@ -1307,27 +1307,45 @@ impl AbiPlan {
 
     /// The sidecar's `abi` block, or `None` when there was nothing to plan.
     pub fn json(&self, applied: bool) -> Option<String> {
-        if self.flat.is_empty() && self.declined.is_empty() {
+        Self::json_merged([self], applied)
+    }
+
+    /// Aggregates one or more surviving partition [`AbiPlan`]s into the canonical `abi` JSON
+    /// block (`registers` = max across plans, `flat` and `declined` deterministically sorted).
+    pub fn json_merged<'a>(
+        plans: impl IntoIterator<Item = &'a Self>,
+        applied: bool,
+    ) -> Option<String> {
+        let mut registers = 0u32;
+        let mut flat: BTreeMap<&'a str, (&'a FlatSig, bool)> = BTreeMap::new();
+        let mut declined: BTreeMap<&'a JsName, &'a Decline> = BTreeMap::new();
+        for plan in plans {
+            registers = registers.max(plan.registers());
+            for (item, sig) in &plan.flat {
+                if let Some(name) = plan.names.get(item) {
+                    let is_clone = plan.clones.contains_key(name);
+                    flat.entry(name.as_str()).or_insert((sig, is_clone));
+                }
+            }
+            for (name, decline) in &plan.declined {
+                declined.entry(name).or_insert(decline);
+            }
+        }
+        declined.retain(|name, _| !flat.contains_key(name.as_str()));
+        if flat.is_empty() && declined.is_empty() {
             return None;
         }
-        let mut rows: Vec<(&JsName, &FlatSig)> = self
-            .flat
-            .iter()
-            .filter_map(|(item, sig)| Some((self.names.get(item)?, sig)))
-            .collect();
-        rows.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         let mut out = String::new();
         let _ = write!(
             out,
-            "{{\"applied\":{applied},\"registers\":{},\"flat\":[",
-            self.registers()
+            "{{\"applied\":{applied},\"registers\":{registers},\"flat\":["
         );
-        for (index, (name, sig)) in rows.iter().enumerate() {
+        for (index, (name, (sig, is_clone))) in flat.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
             out.push_str("{\"item\":");
-            push_string(&mut out, name.as_str());
+            push_string(&mut out, name);
             out.push_str(",\"params\":[");
             for (position, param) in sig.params.iter().enumerate() {
                 if position > 0 {
@@ -1340,11 +1358,11 @@ impl AbiPlan {
                 "],\"result\":{},\"spill\":{},\"canonical_wrapper\":{}}}",
                 sig.result.as_ref().map_or(0, FlatResult::fields),
                 sig.spill,
-                self.clones.contains_key(*name),
+                is_clone,
             );
         }
         out.push_str("],\"declined\":[");
-        for (index, (name, decline)) in self.declined.iter().enumerate() {
+        for (index, (name, decline)) in declined.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }

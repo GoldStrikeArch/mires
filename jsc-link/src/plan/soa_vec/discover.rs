@@ -546,7 +546,8 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
     };
 
     let to_audit: Vec<(&JsName, &Func, &Interns, usize)> = fn_items
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&(_, func, _, u_idx)| {
             func_may_touch_soa_candidates(func, &universe_touching[u_idx])
         })
@@ -555,13 +556,9 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         return;
     }
 
-    let direct_ok_fns: HashSet<&str> = funcs
-        .iter()
-        .filter_map(|(name, res)| {
-            (res.is_ok() && !repr_bodies.contains_key(name) && table.contains_key(name))
-                .then_some(name.as_str())
-        })
-        .collect();
+    // Only functions whose bodies are included in Phase 2 (`fn_items`) are eligible direct-call
+    // targets, guaranteeing every admitted callee body is audited fail-closed.
+    let direct_ok_fns: HashSet<&str> = fn_items.iter().map(|&(name, ..)| name.as_str()).collect();
 
     let audit_one = |&(name, func, interns, u_idx): &(&JsName, &Func, &Interns, usize)| {
         SoaFuncAuditor {

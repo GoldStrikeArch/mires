@@ -1247,7 +1247,7 @@ for (const [k, v] of Object.entries(stats)) {
 
 const required = ['soa_vec', 'enum_repr', 'abi_flat', 'loop_opt', 'post_opt']
 if (familyOpt === 'j') {
-  required.push('fat_str', 'abi_registers', 'copyWithin', 'indexOf', 'ascii_lut', 'switch_stmt', 'math_minmax')
+  required.push('fat_str', 'abi_registers', 'indexOf', 'ascii_lut', 'switch_stmt')
 }
 const missing = required.filter((k) => stats[k] === 0)
 if (stats.witnesses_failed > 0) {

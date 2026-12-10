@@ -938,6 +938,12 @@ impl SoaFuncAuditor<'_> {
                     }
                     return;
                 }
+                other if !self.op_policy.is_intercepted_call_site(*other) => {
+                    // Non-intercepted standard operations (`OpInterception::Ordinary`, e.g.
+                    // un-inlined `VecWithCapacity`, `VecPush`, `VecRangeIndex`) lower as ordinary
+                    // direct Rust calls to their JIR bodies; fall through to the `direct_ok_fns`
+                    // + Phase 2 body-audit check below.
+                }
                 _ => {
                     let mut touched = BTreeSet::new();
                     for &arg in args {

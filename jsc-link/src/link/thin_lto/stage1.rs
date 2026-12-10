@@ -47,7 +47,7 @@ use crate::plan::pod_flat::PodFlatPlan;
 use super::stage2::{ThinLtoLowerer, ThinLtoStrProvProbeInput};
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v8\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v9\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -114,6 +114,7 @@ const MAX_WITNESS_PARTITIONS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ImportThresholds {
     always_max_bytes: u64,
+    inline_hint_max_bytes: u64,
     pure_leaf_max_bytes: u64,
     in_loop_max_bytes: u64,
     const_arg_max_bytes: u64,
@@ -125,6 +126,7 @@ struct ImportThresholds {
 impl ImportThresholds {
     const SPEED: Self = Self {
         always_max_bytes: 2_048,
+        inline_hint_max_bytes: 768,
         pure_leaf_max_bytes: 512,
         in_loop_max_bytes: 2_048,
         const_arg_max_bytes: 768,
@@ -135,6 +137,7 @@ impl ImportThresholds {
 
     const COMPACT: Self = Self {
         always_max_bytes: 512,
+        inline_hint_max_bytes: 256,
         pure_leaf_max_bytes: 256,
         in_loop_max_bytes: 384,
         const_arg_max_bytes: 256,
@@ -2598,8 +2601,10 @@ fn consider_import_edge(
     }
 
     let inline_always = callee_thin.inline_hint.is_always();
+    let inline_hint = callee_thin.inline_hint.is_hint();
     let is_sole_caller = query.sole_root != NO_SOLE_CALLER;
     let qualifies = (inline_always && est_bytes <= thresholds.always_max_bytes)
+        || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
         || (flags.contains(ThinFlags::IS_PURE_LEAF) && est_bytes <= thresholds.pure_leaf_max_bytes)
         || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
         || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
@@ -5742,6 +5747,10 @@ mod tests {
         // 1. Always-inline <= 512 (compact) / <= 2048 (speed).
         add_edge(&mut caller_thin, &mut caller_refs, "always_ok", false, 0);
         add_edge(&mut caller_thin, &mut caller_refs, "always_big", false, 0);
+        // 1b. Inline-hint (`#[inline]`) <= 256 (compact) / <= 768 (speed).
+        add_edge(&mut caller_thin, &mut caller_refs, "hint_ok", false, 0);
+        add_edge(&mut caller_thin, &mut caller_refs, "hint_big", false, 0);
+        add_edge(&mut caller_thin, &mut caller_refs, "hint_huge", false, 0);
         // 2. Pure leaf <= 256 (compact) / <= 512 (speed).
         add_edge(&mut caller_thin, &mut caller_refs, "leaf_ok", false, 0);
         add_edge(&mut caller_thin, &mut caller_refs, "leaf_big", false, 0);
@@ -5794,6 +5803,9 @@ mod tests {
         let shared_names = [
             "always_ok",
             "always_big",
+            "hint_ok",
+            "hint_big",
+            "hint_huge",
             "leaf_ok",
             "leaf_big",
             "loop_ok",
@@ -5852,6 +5864,18 @@ mod tests {
         let mut t = base_thin(513);
         t.inline_hint = InlineHint::Always;
         insert_b("always_big", t, &[]);
+
+        let mut t = base_thin(256);
+        t.inline_hint = InlineHint::Hint;
+        insert_b("hint_ok", t, &[]);
+
+        let mut t = base_thin(500);
+        t.inline_hint = InlineHint::Hint;
+        insert_b("hint_big", t, &[]);
+
+        let mut t = base_thin(769);
+        t.inline_hint = InlineHint::Hint;
+        insert_b("hint_huge", t, &[]);
 
         let mut t = base_thin(256);
         t.flags = ThinFlags::IS_PURE_LEAF;
@@ -5914,6 +5938,7 @@ mod tests {
         let slice_a = &plan.slices[&pid_a];
         let expected_imports: BTreeSet<JsName> = [
             "always_ok",
+            "hint_ok",
             "leaf_ok",
             "loop_ok",
             "const_ok",
@@ -5957,6 +5982,8 @@ mod tests {
         let expected_speed_imports: BTreeSet<JsName> = [
             "always_ok",
             "always_big",
+            "hint_ok",
+            "hint_big",
             "leaf_ok",
             "leaf_big",
             "loop_ok",
