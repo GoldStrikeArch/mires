@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "big-js",
-  "language": "melange",
-  "entry": "src/index.ml",
-  "boundary": "Js.t objects are read with ##; Js.nullable options take their defaults, operands pass through JS String() with -0 as \"-0\", and the results join with newlines."
-}

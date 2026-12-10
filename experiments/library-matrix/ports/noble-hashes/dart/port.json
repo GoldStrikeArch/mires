@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "noble-hashes",
-  "language": "dart",
-  "boundary": "A dart:js_interop extension type reads the input; each JSArray<JSNumber> is copied into a Uint8List, a create/update/digest state per call hashes them, and the hexadecimal digest returns through .toJS.",
-  "entry": "src/main.dart"
-}

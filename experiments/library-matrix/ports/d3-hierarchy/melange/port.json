@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "d3-hierarchy",
-  "language": "melange",
-  "entry": "src/index.ml",
-  "boundary": "A shared OCaml core reads the input through Host, whose Js.t object types read it in place with no conversion (JS strings, floats); the result is a JS array of rows."
-}

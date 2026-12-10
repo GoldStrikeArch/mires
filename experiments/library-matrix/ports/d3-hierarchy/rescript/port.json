@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "d3-hierarchy",
-  "language": "rescript",
-  "entry": "src/Index.res",
-  "boundary": "The input record is the corpus object itself (no conversion): strings are JS strings and numbers floats; the result is a JS array of rows of strings, null and numbers."
-}

@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "library": "d3-hierarchy",
-  "language": "kotlin",
-  "boundary": "The input is read in place through external interfaces (JS strings, Doubles); nodes keep their datum, and the result is an Array<Array<Any?>>, a JS array of rows of strings, null and numbers."
-}

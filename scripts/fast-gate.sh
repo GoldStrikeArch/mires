@@ -3,7 +3,7 @@
 # Diff-aware fast local pre-push gate (~30-60s).
 #
 # Inspects files changed relative to origin/main (plus staged/unstaged/untracked
-# working tree edits, excluding presentation/) and runs ONLY the targeted checks
+# working tree edits) and runs ONLY the targeted checks
 # that catch CI failures before pushing without waiting 70 minutes for full CI.
 #
 # Usage:
@@ -138,9 +138,6 @@ fi
 changed_files=()
 while IFS= read -r line; do
 	[ -z "$line" ] && continue
-	case "$line" in
-	presentation/*) continue ;;
-	esac
 	if ! contains_item "$line" ${changed_files[@]+"${changed_files[@]}"}; then
 		changed_files+=("$line")
 	fi

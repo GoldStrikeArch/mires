@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "dart",
-  "entry": "src/main.dart",
-  "boundary": "dart:js_interop extension types view the JS input, whose arrays become Dart lists; the chart draws on a real canvas through extension types, and the frames return through toJS."
-}

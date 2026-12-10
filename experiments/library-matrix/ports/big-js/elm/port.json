@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "library": "big-js",
-  "language": "elm",
-  "main": "src/Main.elm",
-  "host": "js/index.js",
-  "boundary": "The JS host sends the input through a port; Json.Decode reads options as Maybe Float (absent and null take the defaults), operands as strings or String.fromFloat with -0 as \"-0\", and the reply joins the results with newlines."
-}

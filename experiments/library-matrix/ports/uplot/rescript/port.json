@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "rescript",
-  "entry": "src/Index.res",
-  "boundary": "Record types are the JS input itself, with Nullable series values; the chart draws on a real canvas through externals and returns JS arrays."
-}

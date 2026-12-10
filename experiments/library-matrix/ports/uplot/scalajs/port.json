@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "scalajs",
-  "boundary": "@js.native facade traits view the JS input with no copy; the chart draws on a real canvas through native DOM facades, and the frames return as js.Arrays."
-}

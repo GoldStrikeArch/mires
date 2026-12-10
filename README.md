@@ -343,7 +343,6 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). P
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
 | [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
 | `scripts/`, `examples/` | Build drivers, test suites, differential AST/CFG fuzzers + structural shrinker (`scripts/fuzz/`), pass bisector (`scripts/bisect-pass.mjs`), standalone examples, and 4 multi-crate composed stress apps (`examples/apps/`) |
-| [`experiments/`](experiments/README.md) | OSS benchmarks, 9-compiler library matrix, and comparator ports |
 | `experiments-pro/` | Local-only private benchmarks (ignored by Git) |
 
 ## Verification
@@ -351,7 +350,6 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). P
 ```sh
 bash scripts/check.sh
 SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core
-npm run test:standalone
 SKIP_BUILD=1 npm run test:cleanup
 
 # Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
@@ -368,13 +366,8 @@ bash scripts/apps-e2e.sh
 ## Documentation
 
 - [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, FFI contracts, and statically enforced Rust contract index
-- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 32`), body normalization, and duplicate/alias merging
-- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
+- [`JIR.md`](JIR.md) — JIR schema, body normalization, and duplicate/alias merging
+- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and optimization reports
 - [`AGENTS.md`](AGENTS.md) — Compiler architecture boundaries, Rust invariant patterns, and build/test workflows
 - [`oracle/README.md`](oracle/README.md), [`oracle/BENCHMARKS.md`](oracle/BENCHMARKS.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, 15-workload real-crate & ecosystem benchmark baseline, coverage ledger, and documented boundaries
 - [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` / native `rustc` output against `mires`
-- [`experiments/COMPARATORS.md`](experiments/COMPARATORS.md) — Running the eight other-language comparator builds
-
-## Experiments
-
-See [`experiments/README.md`](experiments/README.md) and [`experiments/library-matrix/README.md`](experiments/library-matrix/README.md) for the OSS reference builds, the 15-library (+ Explorer, `pilot`, `floor`) cross-language parity/size/timing harness, and comparator ports across ReScript, Melange, js_of_ocaml, Scala.js, Dart2JS, Kotlin/JS, Elm, and GopherJS.

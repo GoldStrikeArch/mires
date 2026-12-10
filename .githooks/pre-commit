@@ -39,9 +39,6 @@ edition_for_file() {
 
 unformatted=()
 while IFS= read -r -d '' file; do
-	case "$file" in
-	presentation/*) continue ;;
-	esac
 	edition=$(edition_for_file "$file")
 	diff_out=""
 	if ! diff_out=$(git show ":$file" | rustfmt --edition "$edition" --check 2>&1); then
