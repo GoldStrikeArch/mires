@@ -3,10 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "test:runtime": "node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs scripts/minimal-shim.test.mjs scripts/runtime-*.test.mjs",
+    "test:runtime": "node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs scripts/runtime-*.test.mjs",
     "build": "bash scripts/build.sh --locked",
-    "compile": "node scripts/mires.mjs",
-    "test:standalone": "node scripts/standalone-check.mjs",
     "test:cleanup": "bash scripts/cleanup-smoke.sh",
     "check": "bash scripts/check.sh",
     "build:oss-reference": "cd experiments/fingerprintjs && ../../node_modules/.bin/rollup -c rollup.config.ts --configPlugin '@rollup/plugin-typescript={tsconfig:\"tsconfig.rollupConfig.json\"}'",

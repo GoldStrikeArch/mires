@@ -1047,7 +1047,7 @@ mod tests {
             error.contains(&format!("format {}", FORMAT_VERSION + 1)),
             "{error}"
         );
-        assert!(error.contains("build_sysroot.sh --clean"), "{error}");
+        assert!(error.contains("cargo mires sysroot --clean"), "{error}");
     }
 
     #[test]

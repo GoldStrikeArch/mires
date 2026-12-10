@@ -593,7 +593,7 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
 /// printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v5\0");
+    hasher.write(b"mires.partition.opts.v6\0");
     let link_tuple = (
         opts.comments,
         opts.source_map,
@@ -604,7 +604,6 @@ pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
         opts.optimizer,
         crate::link::thin_lto_enabled(opts),
         opts.use_fast_dev(),
-        opts.is_esm(),
         opts.runtime_mode(),
     );
     let link_bytes = postcard::to_allocvec(&link_tuple)
@@ -3098,7 +3097,7 @@ pub(crate) fn decode_name_set(
             if let Err(err) = res {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
+                     (`cargo mires sysroot --clean`)"
                 ));
             }
         }
@@ -3110,7 +3109,7 @@ pub(crate) fn decode_name_set(
             if let Err(err) = item.jir.decode_with_origins(load_origins) {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
+                     (`cargo mires sysroot --clean`)"
                 ));
             }
         }

@@ -882,7 +882,6 @@ mod tests {
             "js-profile=dev",
             "js-profile=release",
             "js-profile=release-fast",
-            "js-profile=fast-release",
             "js-profile=release-speed",
             "js-profile=release-size",
         ] {
@@ -915,14 +914,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn compute_sysroot_key_matches_shell_script_byte_for_byte() {
+    fn compute_sysroot_key_partitions_panic_and_opt_modes() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let script = repo_root.join("scripts/sysroot-cache.sh");
         let dylib = repo_root
             .join("target/release")
             .join(toolchain::current_dylib_filename());
-        if !script.is_file() || !dylib.is_file() {
+        if !dylib.is_file() {
             return;
         }
         let channel = crate::sysroot::read_pinned_channel(repo_root);
@@ -930,41 +927,42 @@ mod tests {
 
         let cases = [
             ("js-profile=dev", PanicMode::Unwind, PanicFmt::Full, None),
+            ("js-profile=dev", PanicMode::Abort, PanicFmt::Full, None),
+            (
+                "js-profile=release-speed",
+                PanicMode::Unwind,
+                PanicFmt::Full,
+                None,
+            ),
+            (
+                "js-profile=release-size",
+                PanicMode::Unwind,
+                PanicFmt::Full,
+                None,
+            ),
+            (
+                "js-profile=release-speed",
+                PanicMode::Abort,
+                PanicFmt::Full,
+                None,
+            ),
+            (
+                "js-profile=release-speed",
+                PanicMode::Abort,
+                PanicFmt::Minimal,
+                None,
+            ),
+            (
+                "js-profile=release-size",
+                PanicMode::Unwind,
+                PanicFmt::Minimal,
+                None,
+            ),
             (
                 "js-profile=dev",
-                PanicMode::Abort,
-                PanicFmt::Full,
-                Some("full"),
-            ),
-            (
-                "js-profile=release-speed",
                 PanicMode::Unwind,
                 PanicFmt::Full,
-                None,
-            ),
-            (
-                "js-profile=release-size",
-                PanicMode::Unwind,
-                PanicFmt::Full,
-                None,
-            ),
-            (
-                "js-profile=release-speed",
-                PanicMode::Abort,
-                PanicFmt::Full,
-                None,
-            ),
-            (
-                "js-profile=release-speed",
-                PanicMode::Abort,
-                PanicFmt::Minimal,
-                Some("minimal"),
-            ),
-            (
-                "js-profile=release-size",
-                PanicMode::Unwind,
-                PanicFmt::Minimal,
-                Some("minimal"),
+                Some(mires_config::RustOptLevel::Oz),
             ),
         ];
 
@@ -972,7 +970,8 @@ mod tests {
         let mut abort_full_key = None;
         let mut abort_minimal_key = None;
         let mut unwind_minimal_key = None;
-        for (raw_args, panic, panic_fmt, shell_panic_fmt) in cases {
+        let mut unwind_full_oz_key = None;
+        for (raw_args, panic, panic_fmt, rust_opt_level) in cases {
             let panic_target = match panic {
                 PanicMode::Abort => PanicTarget::Abort,
                 PanicMode::Unwind => PanicTarget::Unwind {
@@ -986,13 +985,11 @@ mod tests {
                 panic_target,
                 panic_fmt,
                 emit_args_raw: raw_args,
-                rust_opt_level: None,
+                rust_opt_level,
             })
             .unwrap();
 
-            if panic == PanicMode::Unwind
-                && panic_fmt == PanicFmt::Full
-                && raw_args.starts_with("js-profile=")
+            if panic == PanicMode::Unwind && panic_fmt == PanicFmt::Full && rust_opt_level.is_none()
             {
                 unwind_full_profile_keys.push(rust_key.clone());
             }
@@ -1005,48 +1002,24 @@ mod tests {
             if panic == PanicMode::Unwind && panic_fmt == PanicFmt::Minimal {
                 unwind_minimal_key = Some(rust_key.clone());
             }
-
-            let mut cmd = Command::new("bash");
-            cmd.arg(&script)
-                .arg("path")
-                .current_dir(repo_root)
-                .env("JS_EXTRA_ARGS", raw_args)
-                .env("JSC_PANIC", panic.as_str())
-                .env_remove("JSC_PANIC_FMT")
-                .env_remove("JSC_SYSROOT_ARGS")
-                .env_remove("JSC_RUST_OPT_LEVEL")
-                .env_remove("JSC_TARGET")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(env_fmt) = shell_panic_fmt {
-                cmd.env("JSC_PANIC_FMT", env_fmt);
+            if rust_opt_level == Some(mires_config::RustOptLevel::Oz) {
+                unwind_full_oz_key = Some(rust_key.clone());
             }
-            scrub_cargo_env(&mut cmd);
-
-            let output = cmd.output().unwrap();
-            assert!(
-                output.status.success(),
-                "sysroot-cache.sh failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let shell_path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-            let shell_key = shell_path.file_name().unwrap().to_str().unwrap();
-
-            assert_eq!(
-                rust_key.as_str(),
-                shell_key,
-                "key mismatch for args=`{raw_args}` panic={panic} panic_fmt={panic_fmt}"
-            );
         }
 
-        // All valid profiles share a single sysroot per (panic mode, panic_fmt).
+        // All valid profiles share a single sysroot per (panic mode, panic_fmt, rust_opt_level).
         assert_eq!(unwind_full_profile_keys.len(), 3);
         assert!(unwind_full_profile_keys.windows(2).all(|w| w[0] == w[1]));
-        // Minimal and Full panic formatting produce distinct cache keys in both abort and unwind.
+        // Distinct panic modes, panic_fmt levels, and rust opt levels produce distinct keys.
+        assert_ne!(unwind_full_profile_keys.first(), abort_full_key.as_ref());
         assert_ne!(abort_full_key, abort_minimal_key);
         assert_ne!(
             unwind_full_profile_keys.first(),
             unwind_minimal_key.as_ref()
+        );
+        assert_ne!(
+            unwind_full_profile_keys.first(),
+            unwind_full_oz_key.as_ref()
         );
     }
 

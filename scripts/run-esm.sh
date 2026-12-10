@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 #
-# Runs a program compiled with `-Cllvm-args=js-modules=esm` under node.
+# Runs a compiled ES module program under node.
 #
 #   scripts/run-esm.sh <program.js> [name]
 #
-# It is what `cat runtime/shim.js out.js scripts/entry.js | node -` is for a
-# script mode program, and it differs in the two ways the module mode does:
-#
 #   * the shim is imported by the program rather than concatenated ahead of it,
 #     so it has to be a file the program can resolve. build/esm/shim.js is the
-#     ES module form of runtime/shim.js, derived by scripts/make-esm-shim.mjs;
+#     ES module form of runtime/shim.js, emitted by `jsc-link --emit-runtime`;
 #     the default `-Cllvm-args=js-shim-module=./shim.js` is what makes that name
 #     the right one.
 #   * `rust_entry` is an export, not a global, so the entry point imports it by
@@ -51,9 +48,10 @@ if [ ! -f "$dir/package.json" ]; then
 	printf '{ "type": "module" }\n' >"$dir/package.json"
 fi
 
-# Derived once per change of the source, not once per test.
-if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ]; then
-	if ! node "$script_dir/make-esm-shim.mjs" "$esm_shim"; then
+# Derived once per change of the source or linker, not once per test.
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ] || [ "$jsc_link" -nt "$esm_shim" ]; then
+	if ! "$jsc_link" --emit-runtime --module --full --source "$shim" "$esm_shim"; then
 		echo "run-esm.sh: could not derive the ES module shim from $shim" >&2
 		exit 1
 	fi

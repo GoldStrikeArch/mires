@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Compiles one `#![no_std]` Rust source file to JavaScript against the real
-# `core`, using the sysroot scripts/build_sysroot.sh installed.
+# `core`, using the sysroot `cargo-mires sysroot` installed.
 #
 #   scripts/compile_core.sh <src.rs> <out.js> [--extern NAME=PATH]... [--crate-type KIND] [--crate-name NAME] [--cfg NAME]... [--search DIR]...
 #
@@ -44,20 +44,14 @@
 # in every optimizer mode, so it is a build setting rather than an optimizer
 # pass.
 #
-# $JSC_PANIC=unwind selects the unwind build mode: the crate is compiled for
-# targets/mires32-unwind.json with `-Cpanic=unwind` against the sysroot
-# build_sysroot.sh built in the same mode, and `js-cleanup=off` follows
-# $JS_EXTRA_ARGS (see `jsc_panic` in scripts/sysroot-cache.sh). Unset, the
-# command line is exactly the default one.
+# $JSC_PANIC=unwind (the default) compiles for targets/mires32-unwind.json with
+# `-Cpanic=unwind`; $JSC_PANIC=abort selects wasm32-unknown-unknown with
+# `-Cpanic=abort`. Both resolve their matching cached sysroot via `cargo-mires sysroot`.
 
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=integration-lock.sh
-source "$script_dir/integration-lock.sh"
-# shellcheck source=sysroot-cache.sh
-source "$script_dir/sysroot-cache.sh"
 
 if [ "$#" -lt 2 ]; then
 	echo "usage: compile_core.sh <src.rs> <out.js> [--extern NAME=PATH]... [--crate-type KIND] [--crate-name NAME] [--cfg NAME]... [--search DIR]..." >&2
@@ -157,6 +151,13 @@ if [ ! -f "$JSC_LINK_BIN" ]; then
 	exit 1
 fi
 
+cargo_mires="$root/target/release/cargo-mires"
+if [ ! -f "$cargo_mires" ]; then
+	echo "compile_core.sh: cargo-mires not built: $cargo_mires" >&2
+	echo "compile_core.sh: run scripts/build.sh first" >&2
+	exit 1
+fi
+
 case "${JSC_RUST_OPT_LEVEL:-}" in
 "" | 0 | 1 | 2 | 3 | s | z) ;;
 *)
@@ -173,13 +174,43 @@ off | on) ;;
 	;;
 esac
 
-jsc_select_mode "$root" || exit 2
+jsc_panic_mode=${JSC_PANIC:-unwind}
+case "$jsc_panic_mode" in
+unwind)
+	jsc_target_name=mires32-unwind
+	jsc_target="$root/targets/mires32-unwind.json"
+	jsc_panic_flag=-Cpanic=unwind
+	jsc_unstable_args=(-Zunstable-options)
+	;;
+abort)
+	jsc_target_name=wasm32-unknown-unknown
+	jsc_target=wasm32-unknown-unknown
+	jsc_panic_flag=-Cpanic=abort
+	jsc_unstable_args=()
+	;;
+*)
+	echo "compile_core.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	exit 2
+	;;
+esac
 
-sysroot=$(jsc_resolve_sysroot \
-	"$root" "$jsc_target_name" "$dylib")
+jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+case "$jsc_panic_fmt" in
+full | minimal) ;;
+*)
+	echo "compile_core.sh: invalid JSC_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
+	exit 2
+	;;
+esac
+
+sysroot=$("$cargo_mires" sysroot --print-path \
+	--profile dev \
+	--panic "$jsc_panic_mode" \
+	--panic-fmt "$jsc_panic_fmt" \
+	--mires-root "$root") || exit 1
 if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
 	echo "compile_core.sh: no sysroot at $sysroot" >&2
-	echo "compile_core.sh: build matching settings with scripts/build_sysroot.sh" >&2
+	echo "compile_core.sh: build matching settings with target/release/cargo-mires sysroot --profile dev --panic $jsc_panic_mode --panic-fmt $jsc_panic_fmt --mires-root $root" >&2
 	exit 1
 fi
 
@@ -190,19 +221,21 @@ channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p
 rm -f "$out"
 
 stderr_file="$out_dir/.compile-core-stderr.$$"
-# This trap replaces the one integration-lock.sh installed, so it releases the lock itself. A nested
-# invocation runs under its caller's lock, defines no release function, and leaves the lock alone.
 cleanup() {
 	rm -f "$stderr_file"
-	if declare -F release_integration_lock >/dev/null; then release_integration_lock; fi
 }
 trap cleanup EXIT
 
+if command -v sha256sum >/dev/null 2>&1; then
+	producer_sha256=$(sha256sum "$dylib" | awk '{print $1}')
+else
+	producer_sha256=$(shasum -a 256 "$dylib" | awk '{print $1}')
+fi
+
 # Rustc tracks the path but not the backend file's contents.
-backend_args=(-Cllvm-args="js-producer=$(jsc_sha256_file "$dylib")")
-extra_args=$(jsc_mode_backend_args "${JS_EXTRA_ARGS:-}")
-if [ -n "$extra_args" ]; then
-	backend_args+=(-Cllvm-args="$extra_args")
+backend_args=(-Cllvm-args="js-producer=$producer_sha256")
+if [ -n "${JS_EXTRA_ARGS:-}" ]; then
+	backend_args+=(-Cllvm-args="$JS_EXTRA_ARGS")
 fi
 
 rust_opt_args=()

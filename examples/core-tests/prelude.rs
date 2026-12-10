@@ -2,7 +2,7 @@
 //! formats.
 //!
 //! Every test in this directory is an ordinary `#![no_std]` crate compiled against the real
-//! `core` that `scripts/build_sysroot.sh` built with this backend — no `mini_core`, no `no_core`,
+//! `core` that `cargo-mires sysroot` built with this backend — no `mini_core`, no `no_core`,
 //! no lang items of its own.
 //!
 //! # The panic handler

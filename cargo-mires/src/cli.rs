@@ -145,18 +145,15 @@ pub enum ResolvedRuntime {
 }
 
 impl ResolvedRuntime {
-    /// Resolve runtime delivery mode and default shim specifier (`./shim.mjs` for ESM,
-    /// `./shim.js` for script) when `mode == RuntimeMode::External`.
+    /// Resolve runtime delivery mode and default shim specifier (`./shim.mjs`) when
+    /// `mode == RuntimeMode::External`.
     #[must_use]
-    pub fn resolve(mode: RuntimeMode, format: OutputFormat, shim_module: Option<String>) -> Self {
+    pub fn resolve(mode: RuntimeMode, _format: OutputFormat, shim_module: Option<String>) -> Self {
         match mode {
             RuntimeMode::Inline => Self::Inline,
             RuntimeMode::None => Self::None,
             RuntimeMode::External => Self::External {
-                shim_module: shim_module.unwrap_or_else(|| match format {
-                    OutputFormat::Esm => "./shim.mjs".to_owned(),
-                    OutputFormat::Script => "./shim.js".to_owned(),
-                }),
+                shim_module: shim_module.unwrap_or_else(|| "./shim.mjs".to_owned()),
             },
         }
     }
@@ -407,10 +404,12 @@ pub struct TestCliOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SysrootCliOptions {
     pub clean: bool,
+    pub print_path: bool,
     pub profile: Option<ProfileSelection>,
     pub ecma_target: Option<EcmaTarget>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
+    pub rust_opt_level: Option<mires_config::RustOptLevel>,
     pub mires_root: Option<PathBuf>,
     pub manifest_path: Option<PathBuf>,
     pub package: Option<String>,
@@ -761,7 +760,7 @@ impl CommonBuildFlags<'_> {
                     flag,
                     inline_value,
                     OutputFormat::parse,
-                    "`esm` or `script`",
+                    "`esm` (script mode was retired)",
                 )?);
             }
             "--runtime" => {
@@ -1304,6 +1303,19 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
                 reject_value(flag, inline_value)?;
                 opts.clean = true;
             }
+            "--print-path" => {
+                reject_value(flag, inline_value)?;
+                opts.print_path = true;
+            }
+            "--rust-opt-level" => {
+                let raw = parser.take_value(flag, inline_value)?;
+                let parsed = mires_config::RustOptLevel::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--rust-opt-level` (expected 0|1|2|3|s|z)"
+                    ))
+                })?;
+                opts.rust_opt_level = Some(parsed);
+            }
             other => {
                 return Err(MiresError::Cli(format!(
                     "unknown option `{other}` for `sysroot`"
@@ -1703,16 +1715,18 @@ Build or refresh the cached Mires sysroot
 Usage: cargo mires sysroot [OPTIONS]
 
 Options:
-      --clean               Delete and rebuild the matching sysroot cache entry
-      --release             Target the `release-speed` profile
-      --profile <PROFILE>   Profile: dev|release|release-fast|release-speed|release-size
-      --panic <MODE>        Panic strategy: abort|unwind (default: abort)
-      --panic-fmt <MODE>    Panic message formatting: minimal|full (default: full in dev, minimal in release)
-      --mires-root <PATH>   Path to the Mires toolchain checkout or installed bundle
-      --manifest-path <P>   Path to Cargo.toml
-  -p, --package <NAME>      Package whose `[package.metadata.mires]` to read
-  -v, --verbose             Print verbose command logs
-  -h, --help                Print help
+      --clean                   Delete and rebuild the matching sysroot cache entry
+      --print-path              Print the resolved sysroot path without building
+      --release                 Target the `release-speed` profile
+      --profile <PROFILE>       Profile: dev|release|release-fast|release-speed|release-size
+      --panic <MODE>            Panic strategy: abort|unwind (default: abort)
+      --panic-fmt <MODE>        Panic message formatting: minimal|full (default: full in dev, minimal in release)
+      --rust-opt-level <LEVEL>  Rust `-Copt-level` for sysroot crates: 0|1|2|3|s|z (or JSC_RUST_OPT_LEVEL)
+      --mires-root <PATH>       Path to the Mires toolchain checkout or installed bundle
+      --manifest-path <P>       Path to Cargo.toml
+  -p, --package <NAME>          Package whose `[package.metadata.mires]` to read
+  -v, --verbose                 Print verbose command logs
+  -h, --help                    Print help
 "
         }
         Some("test") => {
@@ -1759,7 +1773,7 @@ Options:
       --rlib <PATH>           Input dependency `.rlib` archive (repeatable)
       --root <NAME>           Extra DCE root symbol name (repeatable)
       --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; requires `--format esm`)
-      --format <FORMAT>       Output module format: esm|script (default: esm)
+      --format <FORMAT>       Output module format: esm (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
       --release               Enable release defaults (release-speed: `--opt on --minify on`)
@@ -1788,7 +1802,7 @@ Options:
       --release               Build with release optimizations (default profile: release-speed)
       --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
       --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default by profile)
-      --format <FORMAT>       Output module format: esm|script (default: esm)
+      --format <FORMAT>       Output module format: esm (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
       --dts / --no-dts        Emit TypeScript declarations (default: on for esm)
@@ -1821,7 +1835,7 @@ Options:
       --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
       --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default: 2020 in release-speed/fast, 2018 in release-size, latest in dev)
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
-      --format <FORMAT>       Output module format: esm|script (default: esm)
+      --format <FORMAT>       Output module format: esm (default: esm)
       --dev-esm / --no-dev-esm
                               Emit incremental per-partition ES modules in dev builds (`<stem>.parts/`)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
@@ -1916,7 +1930,7 @@ mod tests {
             "release-size",
             "--debug-names",
             "--format",
-            "script",
+            "esm",
             "--runtime=external",
             "--out-dir",
             "dist/js",
@@ -1954,7 +1968,7 @@ mod tests {
             })
         );
         assert!(opts.debug_names);
-        assert_eq!(opts.format, Some(OutputFormat::Script));
+        assert_eq!(opts.format, Some(OutputFormat::Esm));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
         assert_eq!(opts.out_dir, Some(PathBuf::from("dist/js")));
         assert_eq!(opts.dts, Some(false));
@@ -2327,7 +2341,7 @@ mod tests {
     fn parses_profiles_and_deprecated_release_aliases() {
         assert_eq!(Profile::parse("dev"), Some(Profile::Dev));
         assert_eq!(Profile::parse("release-fast"), Some(Profile::ReleaseFast));
-        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), None);
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
         assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
         assert_eq!(Profile::parse("release-balanced"), None);
@@ -2351,24 +2365,21 @@ mod tests {
             serde_json::from_str::<Profile>("\"release-fast\"").unwrap(),
             Profile::ReleaseFast
         );
-        assert_eq!(
-            serde_json::from_str::<Profile>("\"fast-release\"").unwrap(),
-            Profile::ReleaseFast
-        );
+        assert!(serde_json::from_str::<Profile>("\"fast-release\"").is_err());
 
-        for flag in ["--profile=release-fast", "--profile=fast-release"] {
-            let Command::Build(opts) = parse_args(["cargo-mires", "build", flag]).unwrap() else {
-                panic!("expected Build command for {flag}");
-            };
-            assert_eq!(
-                opts.profile,
-                Some(ProfileSelection::Explicit {
-                    profile: Profile::ReleaseFast,
-                    cargo_release: true,
-                }),
-                "{flag}"
-            );
-        }
+        let Command::Build(opts) =
+            parse_args(["cargo-mires", "build", "--profile=release-fast"]).unwrap()
+        else {
+            panic!("expected Build command for --profile=release-fast");
+        };
+        assert_eq!(
+            opts.profile,
+            Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseFast,
+                cargo_release: true,
+            }),
+        );
+        assert!(parse_args(["cargo-mires", "build", "--profile=fast-release"]).is_err());
     }
 
     #[test]
@@ -2383,7 +2394,7 @@ mod tests {
             "--release",
             "--profile=release-size",
             "--format",
-            "script",
+            "esm",
             "--runtime=external",
             "--shim-module",
             "./rt.js",
@@ -2422,7 +2433,7 @@ mod tests {
                 cargo_release: true,
             })
         );
-        assert_eq!(opts.format, Some(OutputFormat::Script));
+        assert_eq!(opts.format, Some(OutputFormat::Esm));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
         assert_eq!(opts.shim_module.as_deref(), Some("./rt.js"));
         assert_eq!(opts.dts, Some(false));

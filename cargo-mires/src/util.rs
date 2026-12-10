@@ -156,14 +156,10 @@ pub fn find_dts_sidecar(program_path: &Path) -> Option<PathBuf> {
     fallback.is_file().then_some(fallback)
 }
 
-/// Locate a `.artifacts.json` (or legacy `.manifest.json`) sidecar beside `program_path`.
+/// Locate a `.artifacts.json` sidecar beside `program_path`.
 pub fn find_artifact_manifest(program_path: &Path) -> Option<PathBuf> {
-    [
-        append_ext(program_path, ".artifacts.json"),
-        append_ext(program_path, ".manifest.json"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    let candidate = append_ext(program_path, ".artifacts.json");
+    candidate.is_file().then_some(candidate)
 }
 
 /// Format a byte count cleanly in KB (always readable at a glance).

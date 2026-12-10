@@ -70,48 +70,36 @@ fn is_none_or_empty_map(map: &Option<&BTreeMap<String, String>>) -> bool {
     map.is_none_or(BTreeMap::is_empty)
 }
 
-/// Mutually exclusive `"import"` (ESM) vs `"default"` (script) package export target.
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum EntryCondition {
-    Import(String),
-    Default(String),
-}
-
 /// Conditional exports for `"."` and `"./<chunk>"` subpaths.
 ///
 /// `types` is placed first because TypeScript's `node16`/`bundler` module resolution
-/// requires the `"types"` condition to precede `"import"` / `"default"`.
+/// requires the `"types"` condition to precede `"import"`.
 #[derive(Serialize)]
 struct ExportConditions {
     #[serde(skip_serializing_if = "Option::is_none")]
     types: Option<String>,
-    #[serde(flatten)]
-    entry: EntryCondition,
+    import: String,
 }
 
-fn conditions_for(format: OutputFormat, entry: String, dts: Option<String>) -> ExportConditions {
-    let entry = match format {
-        OutputFormat::Esm => EntryCondition::Import(entry),
-        OutputFormat::Script => EntryCondition::Default(entry),
-    };
-    ExportConditions { types: dts, entry }
+fn conditions_for(entry: String, dts: Option<String>) -> ExportConditions {
+    ExportConditions {
+        types: dts,
+        import: entry,
+    }
 }
 
 /// Render a deterministic, pretty-printed `package.json` string (with trailing newline).
 pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
+    let _ = input.format;
     let entry_rel = dot_slash(input.entry_file);
     let dts_rel = input.dts_file.map(dot_slash);
 
-    let pkg_type = match input.format {
-        OutputFormat::Esm => Some("module"),
-        OutputFormat::Script => None,
-    };
+    let pkg_type = Some("module");
 
     let mut exports = BTreeMap::new();
     exports.insert(
         ".".to_owned(),
-        conditions_for(input.format, entry_rel.clone(), dts_rel.clone()),
+        conditions_for(entry_rel.clone(), dts_rel.clone()),
     );
 
     let mut files_set: BTreeSet<String> = input
@@ -133,10 +121,7 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         if let Some(dts) = chunk.dts_file {
             files_set.insert(dts.trim_start_matches("./").to_owned());
         }
-        exports.insert(
-            subpath,
-            conditions_for(input.format, chunk_entry, chunk_dts),
-        );
+        exports.insert(subpath, conditions_for(chunk_entry, chunk_dts));
     }
 
     let name = input
@@ -252,15 +237,15 @@ mod tests {
     }
 
     #[test]
-    fn renders_script_package_json_without_module_type_or_optional_fields() {
-        let files = vec!["app.js".to_owned()];
+    fn renders_minimal_esm_package_json_without_optional_fields() {
+        let files = vec!["app.mjs".to_owned()];
         let rendered = render_package_json(&NpmPackageInput {
             name: "app",
             version: "0.1.0",
             description: None,
             license: None,
-            format: OutputFormat::Script,
-            entry_file: "app.js",
+            format: OutputFormat::Esm,
+            entry_file: "app.mjs",
             dts_file: None,
             chunks: &[],
             files: &files,
@@ -269,7 +254,7 @@ mod tests {
         .unwrap();
 
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert!(parsed.get("type").is_none());
+        assert_eq!(parsed["type"], "module");
         assert!(parsed.get("description").is_none());
         assert!(parsed.get("license").is_none());
         assert!(parsed.get("types").is_none());
@@ -278,9 +263,8 @@ mod tests {
         assert!(parsed.get("sideEffects").is_none());
         assert!(parsed.get("dependencies").is_none());
         assert!(parsed.get("peerDependencies").is_none());
-        assert_eq!(parsed["main"], "./app.js");
-        assert_eq!(parsed["exports"]["."]["default"], "./app.js");
-        assert!(parsed["exports"]["."].get("import").is_none());
+        assert_eq!(parsed["main"], "./app.mjs");
+        assert_eq!(parsed["exports"]["."]["import"], "./app.mjs");
     }
 
     #[test]

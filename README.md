@@ -243,7 +243,7 @@ Prerequisites: macOS or Linux, Rustup, and Node.js 24+. [`rust-toolchain.toml`](
 ```sh
 npm ci --ignore-scripts
 bash scripts/build.sh --locked
-node scripts/mires.mjs build examples/standalone/hello.rs --out build/hello.mjs
+target/release/cargo-mires compile examples/standalone/hello.rs --out build/hello.mjs --mires-root .
 node --input-type=module -e 'import {sum_squares, greeting} from "./build/hello.mjs"; console.log(greeting(), sum_squares(5))'
 ```
 
@@ -270,13 +270,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 
 Running the Node command prints `Hello from Rust 30`.
 
-`scripts/mires.mjs` emits:
-- `build/hello.mjs` — the compiled ES module
-- `build/hello.runtime.mjs` — a trimmed `__rt` module containing only the helpers reached by the program
+`cargo-mires compile` emits:
+- `build/hello.mjs` — the compiled ES module (with inline or external trimmed `__rt` runtime)
+- `build/hello.d.mts` — TypeScript declarations
 - `build/hello.mjs.map` — a source map
-- an artifact manifest and build receipt with source/output SHA-256 digests
 
-Run `node scripts/mires.mjs --help` for profile and dependency flags (`--profile`, `--extern`, `--search`, `--skip-build`).
+Run `target/release/cargo-mires compile --help` for profile, runtime, and dependency flags (`--profile`, `--runtime`, `--extern`, `--search`).
 
 ### Using `mires-build` from a stable Cargo crate
 
@@ -288,14 +287,14 @@ cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
 That example's `build.rs` calls `mires_build::SingleFile` to drive `cargo-mires compile` from a normal stable Cargo build and emits Cargo rerun directives automatically. Set `MIRES_ROOT` to point at another checkout.
 
-### Driving `build_sysroot.sh` and `compile_core.sh` directly
+### Driving `cargo-mires sysroot` and `compile_core.sh` directly
 
 ```sh
-SKIP_BUILD=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root .
 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/compile_core.sh source.rs build/program.js
 ```
 
-Sysroots are cached under `build/sysroot-cache/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
+Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
 
 ## JavaScript and browser interop
 
@@ -309,14 +308,14 @@ See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, a
 
 ## Profiles
 
-Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mjs`). Profiles expand before explicit flags, so any flag you pass after or before a profile overrides it.
+Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). Profiles expand before explicit flags, so any flag you pass after or before a profile overrides it.
 
 | Profile | Minification | Syntax ceiling | Intended use |
 | --- | --- | --- | --- |
 | `dev` | `off` | `latest` | Fast builds (`fast_dev` lowering) and readable JS output |
 | `release-size` | `on` | `2018` | Smallest transfer size (item/local renaming, compact print, conservative inlining, `link-dedup`) |
 | `release-speed` (alias `release`) | `on` | `2020` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices, partitioned ThinLTO) |
-| `release-fast` (alias `fast-release`) | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
+| `release-fast` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
 
 `js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
 

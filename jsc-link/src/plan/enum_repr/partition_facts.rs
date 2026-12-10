@@ -4862,9 +4862,7 @@ pub fn solve_repr_plans_from_partition_facts(
 
         // 3. Bottom-up enum representation selection with deterministic sentinel allocation.
         let is_chunked = !opts.chunks().is_empty()
-            || (opts
-                .esm()
-                .is_some_and(|esm| !matches!(esm.discover_chunks, DiscoverChunks::Off))
+            || (!matches!(opts.module.discover_chunks, DiscoverChunks::Off)
                 && any_discovered_chunk);
         let sentinel_candidate = (!is_chunked)
             .then(|| find_suffixed("$sn", &taken_sentinel_names))

@@ -39,26 +39,35 @@
 #                   with that line the run must exit non-zero, with <text> in its
 #                   stderr when a text is given; without it the run must exit 0.
 #                   Only for ES2018 output (`js-ecma-target=2018`).
-#   NN.late_bigint  the same, except that after the program has loaded and before
+#   NN.late_bigint  the same, except that after the module has loaded and before
 #                   its entry runs the host defines `globalThis.BigInt = Number`, a
 #                   stand-in whose zero-argument call returns instead of throwing.
-#                   Script mode only.
 #
-# With `JS_EXTRA_ARGS='js-modules=esm'` every program is an ES module, so it runs
-# through scripts/run-esm.sh instead of the concatenation above: the shim is
-# imported rather than prepended, and `rust_entry` is imported by name rather than
-# called out of the surrounding scope. Nothing else about the run changes.
+# Every program is compiled as an ES module and executed through scripts/run-esm.sh.
 
 set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=integration-lock.sh
-source "$script_dir/integration-lock.sh"
-# shellcheck source=sysroot-cache.sh
-source "$script_dir/sysroot-cache.sh"
-# JSC_PANIC selects the build mode (sysroot-cache.sh); the core suite resolves that mode's sysroot.
-jsc_select_mode "$root" || exit 2
+
+jsc_panic_mode=${JSC_PANIC:-unwind}
+case "$jsc_panic_mode" in
+unwind) jsc_target_name=mires32-unwind ;;
+abort) jsc_target_name=wasm32-unknown-unknown ;;
+*)
+	echo "test.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	exit 2
+	;;
+esac
+
+jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+case "$jsc_panic_fmt" in
+full | minimal) ;;
+*)
+	echo "test.sh: invalid JSC_PANIC_FMT: $jsc_panic_fmt (expected full or minimal)" >&2
+	exit 2
+	;;
+esac
 
 require_core=${REQUIRE_CORE:-1}
 if [ "${1:-}" = --require-core ]; then
@@ -84,24 +93,13 @@ build_dir="$root/build"
 # into, so nothing here can be mistaken for a compiler artifact.
 log_dir="$build_dir/logs"
 shim="$root/runtime/shim.js"
-entry="$script_dir/entry.js"
 
 # Nothing is pending: every test is expected to pass.
 PENDING=""
 
-# How a compiled program is run, which is the one thing `js-modules` decides here.
-case " ${JS_EXTRA_ARGS:-} " in
-*js-modules=esm*) esm=1 ;;
-*) esm=0 ;;
-esac
-
-# run_program <program.js> <name> <stdout> <stderr>: runs a compiled program.
+# run_program <program.js> <name> <stdout> <stderr>: runs a compiled ES module program.
 run_program() {
-	if [ "$esm" -eq 1 ]; then
-		"$script_dir/run-esm.sh" "$1" "$2" >"$3" 2>"$4"
-	else
-		cat "$shim" "$1" "$entry" | node - >"$3" 2>"$4"
-	fi
+	"$script_dir/run-esm.sh" "$1" "$2" >"$3" 2>"$4"
 }
 
 # The ECMAScript target the programs are printed for, which decides whether NN.no_bigint applies:
@@ -112,7 +110,7 @@ ecma_target=latest
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in
 	js-profile=release-size) ecma_target=2018 ;;
-	js-profile=release | js-profile=release-speed | js-profile=release-fast | js-profile=fast-release)
+	js-profile=release | js-profile=release-speed | js-profile=release-fast)
 		ecma_target=2020
 		;;
 	js-profile=dev)
@@ -131,18 +129,28 @@ done
 # check_without_bigint <program.js> <name> <NN.no_bigint|NN.late_bigint> <log prefix> [late]:
 # runs a compiled program on an engine without `BigInt` (the global deleted by a module node
 # imports before anything else) and holds it to the file, as the header describes; with `late`,
-# `globalThis.BigInt = Number` is defined between the program and its entry. Prints what differs;
-# fails if anything does.
+# `globalThis.BigInt = Number` is defined after module load and before `rust_entry()`.
 check_without_bigint() {
 	local expected=$3 log=$4 late=${5:-} status fails=0 throws="" what="without BigInt"
 	local options="${NODE_OPTIONS:+$NODE_OPTIONS }--import=data:text/javascript,delete%20globalThis.BigInt"
 	if [ -n "$late" ]; then
 		what="without BigInt at load, BigInt = Number after"
-		{
-			cat "$shim" "$1"
-			printf '\nglobalThis.BigInt = Number;\n'
-			cat "$entry"
-		} | NODE_OPTIONS="$options" node - >"$log.actual" 2>"$log.stderr"
+		local esm_dir="$root/build/esm"
+		local jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+		mkdir -p "$esm_dir"
+		if [ ! -f "$esm_dir/package.json" ]; then
+			printf '{ "type": "module" }\n' >"$esm_dir/package.json"
+		fi
+		if [ ! -f "$esm_dir/shim.js" ] || [ "$shim" -nt "$esm_dir/shim.js" ] || [ "$jsc_link" -nt "$esm_dir/shim.js" ]; then
+			"$jsc_link" --emit-runtime --module --full --source "$shim" "$esm_dir/shim.js" || return 1
+		fi
+		cp "$1" "$esm_dir/$2-late-bigint.js"
+		cat >"$esm_dir/$2-late-bigint.main.js" <<EOF
+const mod = await import("./$2-late-bigint.js");
+globalThis.BigInt = Number;
+mod.rust_entry();
+EOF
+		NODE_OPTIONS="$options" node "$esm_dir/$2-late-bigint.main.js" >"$log.actual" 2>"$log.stderr"
 	else
 		NODE_OPTIONS="$options" run_program "$1" "$2-no-bigint" "$log.actual" "$log.stderr"
 	fi
@@ -212,22 +220,24 @@ all_core_sources() {
 	ls "$core_dir"/*.rs 2>/dev/null | grep -v '/prelude\.rs$' | sort
 }
 
-selected=${1:-}
 core_sources=""
-if [ -n "$selected" ]; then
-	name=$(basename -- "$selected")
-	name=${name%.rs}
-	if [ -f "$core_dir/$name.rs" ] && [ "$name" != prelude ]; then
-		core_sources=$core_dir/$name.rs
-		require_core=1
-	else
-		echo "test.sh: no such test: $name" >&2
-		echo "test.sh: available:" >&2
-		all_core_sources | while read -r f; do
-			echo "  $(basename -- "${f%.rs}")" >&2
-		done
-		exit 2
-	fi
+if [ "$#" -gt 0 ]; then
+	for selected in "$@"; do
+		name=$(basename -- "$selected")
+		name=${name%.rs}
+		if [ -f "$core_dir/$name.rs" ] && [ "$name" != prelude ]; then
+			core_sources="${core_sources:+$core_sources
+}$core_dir/$name.rs"
+			require_core=1
+		else
+			echo "test.sh: no such test: $name" >&2
+			echo "test.sh: available:" >&2
+			all_core_sources | while read -r f; do
+				echo "  $(basename -- "${f%.rs}")" >&2
+			done
+			exit 2
+		fi
+	done
 else
 	core_sources=$(all_core_sources)
 	if [ "$require_core" = 1 ] && [ -z "$core_sources" ]; then
@@ -255,28 +265,30 @@ record() {
 	results="$results$1 $result $3"$'\n'
 }
 
+cargo_mires="$root/target/release/cargo-mires"
 if [ -n "$core_sources" ]; then
-	case "$(uname -s)" in
-	Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
-	*) dylib="$root/target/release/librustc_codegen_mires.so" ;;
-	esac
-	sysroot=$(jsc_resolve_sysroot "$root" "$jsc_target_name" "$dylib") || exit 1
-	# Preserve automatic option switching for checkouts with a default sysroot.
-	if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ] && \
-		[ -d "$root/build/sysroot/lib/rustlib/wasm32-unknown-unknown/lib" ]; then
+	sysroot=$("$cargo_mires" sysroot --print-path \
+		--profile dev \
+		--panic "$jsc_panic_mode" \
+		--panic-fmt "$jsc_panic_fmt" \
+		--mires-root "$root") || exit 1
+	if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
 		echo "==> building matching keyed sysroot: $sysroot"
-		if ! JS_EXTRA_ARGS="$(jsc_sysroot_args)" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" \
+		if ! "$cargo_mires" sysroot \
+			--profile dev \
+			--panic "$jsc_panic_mode" \
+			--panic-fmt "$jsc_panic_fmt" \
+			--mires-root "$root" \
 			>"$log_dir/build_sysroot.log" 2>&1; then
 			echo "    sysroot build failed, see $log_dir/build_sysroot.log"
 		fi
-		sysroot=$(jsc_resolve_sysroot "$root" "$jsc_target_name" "$dylib") || exit 1
 	fi
 fi
 
 if [ -n "$core_sources" ] && [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
 	echo
 	echo "==> core suite skipped: no sysroot at $sysroot"
-	echo "    build one with ./scripts/build_sysroot.sh (about a minute), then re-run"
+	echo "    build one with target/release/cargo-mires sysroot --profile dev --panic $jsc_panic_mode --panic-fmt $jsc_panic_fmt --mires-root ."
 	if [ "$require_core" = 1 ]; then
 		echo "test.sh: the real-core suite is required" >&2
 		exit 1
@@ -317,7 +329,7 @@ fi
 if [ -n "$core_sources" ]; then
 	echo
 	echo "==> building mires-js through the backend"
-	if JS_EXTRA_ARGS="$(jsc_normalize_emit_args "${JS_EXTRA_ARGS:-}")" "$script_dir/compile_core.sh" \
+	if JS_EXTRA_ARGS="" "$script_dir/compile_core.sh" \
 		"$root/mires-js/src/lib.rs" "$mires_js_rlib" \
 		--crate-type rlib --crate-name mires_js \
 		--extern js_extern_macro="$proc_macro" >"$log_dir/mires-js.log" 2>&1; then
@@ -461,7 +473,7 @@ for src in $core_sources; do
 		record "core/$name" FAIL without-bigint
 		continue
 	fi
-	if [ "$ecma_target" = 2018 ] && [ "$esm" -eq 0 ] && [ -f "$core_dir/$name.late_bigint" ] &&
+	if [ "$ecma_target" = 2018 ] && [ -f "$core_dir/$name.late_bigint" ] &&
 		! check_without_bigint "$out" "core-$name" "$core_dir/$name.late_bigint" "$log_dir/$name.late_bigint" late; then
 		record "core/$name" FAIL late-bigint
 		continue

@@ -149,6 +149,7 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
         profile: settings.profile,
         panic: settings.panic,
         panic_fmt: settings.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: opts.verbose,
     })?;

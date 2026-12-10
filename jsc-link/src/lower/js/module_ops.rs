@@ -360,7 +360,7 @@ mod tests {
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-    use rcgjs_object::opts::{ChunkExt, EsmConfig, ModuleConfig, Opts};
+    use rcgjs_object::opts::{ChunkExt, EsmConfig, Opts};
     use test_node::Node;
 
     use super::*;
@@ -848,17 +848,17 @@ mod tests {
     fn import_chunk_lowers_static_and_dynamic_specifiers_across_chunk_exts_and_str_modes() {
         let (mut interns, items) = build_interns();
         let opts_mjs = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 chunk_ext: ChunkExt::Mjs,
                 ..EsmConfig::default()
-            }),
+            },
             ..Opts::default()
         };
         let opts_js = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 chunk_ext: ChunkExt::Js,
                 ..EsmConfig::default()
-            }),
+            },
             ..Opts::default()
         };
 
@@ -1064,10 +1064,10 @@ console.log("MODULE_OPS_NODE_OK");
 
         let (mut interns, _) = build_interns();
         let opts_mjs = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 chunk_ext: ChunkExt::Mjs,
                 ..EsmConfig::default()
-            }),
+            },
             ..Opts::default()
         };
         let import_expr =

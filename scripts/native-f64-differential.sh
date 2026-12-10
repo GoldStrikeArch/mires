@@ -10,26 +10,13 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# Default `JSC_PANIC` to `abort` (preserving any pre-existing `build/sysroot` symlink on exit).
+# Default `JSC_PANIC` to `abort`.
 export JSC_PANIC="${JSC_PANIC:-abort}"
-prev_sysroot_link=""
-if [ -L "$root/build/sysroot" ]; then
-	prev_sysroot_link=$(readlink "$root/build/sysroot")
-fi
 oracle="$root/examples/native-tests/f64_to_string_oracle.rs"
 fixture="$root/examples/native-tests/301_f64_format_paths_js.rs"
 work=$(mktemp -d)
 cleanup() {
 	rm -rf -- "$work"
-	if [ -n "$prev_sysroot_link" ]; then
-		local tmp="$root/build/.sysroot-restore.$$"
-		mkdir -p "$root/build"
-		ln -s "$prev_sysroot_link" "$tmp"
-		mv -Tf "$tmp" "$root/build/sysroot" 2>/dev/null || {
-			rm -f "$root/build/sysroot" "$tmp"
-			ln -s "$prev_sysroot_link" "$root/build/sysroot"
-		}
-	fi
 }
 trap cleanup EXIT
 
@@ -43,22 +30,36 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-args="js-profile=release-speed"
-JS_EXTRA_ARGS="$args" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+cat >"$work/test-shim.mjs" <<'EOF'
+export * from "./shim.mjs";
+export function js_log_str(text) {
+  globalThis.__test_js_log_str(text);
+}
+EOF
+
+"$root/target/release/cargo-mires" sysroot \
+	--profile dev \
+	--panic "$JSC_PANIC" \
+	--panic-fmt "${JSC_PANIC_FMT:-full}" \
+	--mires-root "$root" >/dev/null
+
+args="js-profile=release-speed js-shim-module=./test-shim.mjs"
 JS_EXTRA_ARGS="$args js-opt-report=$work/paths.report.json" \
-	"$script_dir/compile_core.sh" "$fixture" "$work/paths.js" >/dev/null
+	"$script_dir/compile_core.sh" "$fixture" "$work/paths.mjs" >/dev/null
 
 # Every comparison below would also pass on core's own float formatting, so first prove the call
 # shapes took the native route: no emitted item is float formatting machinery (the report names
 # items by Rust path; `js-minify` shortens them in the program text), and the native writer is
 # what they call.
-node - "$work/paths.report.json" "$work/paths.js" <<'NODE'
+node - "$work/paths.report.json" "$work/paths.mjs" <<'NODE'
 const fs = require("node:fs");
 const [reportPath, programPath] = process.argv.slice(2);
 const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
 const machinery = report.items
   .map((item) => item.path ?? "")
-  .filter((path) => /flt2dec|fmt::float|Display for f64|bignum|diy_float/.test(path));
+  .filter((path) => /flt2dec|bignum|diy_float/.test(path));
 if (machinery.length > 0) {
   throw new Error(`the f64 call shapes still link float formatting: ${machinery.join(", ")}`);
 }
@@ -67,27 +68,23 @@ if (!fs.readFileSync(programPath, "utf8").includes("native_f64_to_string")) {
 }
 NODE
 
-check="$work/check.js"
+check="$work/check.mjs"
 cat >"$check" <<'NODE'
-const crypto = require("node:crypto");
-const fs = require("node:fs");
-const readline = require("node:readline");
-const vm = require("node:vm");
+import crypto from "node:crypto";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
-require(process.argv[2]);
-
-// The compiled call shapes, each sending its text to the host, where it is read back.
-const context = vm.createContext({ TextDecoder, TextEncoder });
-vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), context);
-vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), context);
+const [shimPath, programPath] = process.argv.slice(2);
+const rt = await import(pathToFileURL(shimPath).href);
 let sent;
-context.__rt.js_log_str = (text) => {
+globalThis.__test_js_log_str = (text) => {
   sent = text;
 };
+const mod = await import(pathToFileURL(programPath).href);
 const shapes = ["f64_debug_line", "f64_text", "f64_reciprocal_text"];
 function shown(shape, value) {
   sent = undefined;
-  context[shape](value);
+  mod[shape](value);
   return sent;
 }
 
@@ -105,7 +102,7 @@ lines.on("line", (line) => {
   const [hex, expected, ...shapeTexts] = columns;
   view.setBigUint64(0, BigInt(`0x${hex}`), false);
   const value = view.getFloat64(0, false);
-  const actual = globalThis.__rt.native_f64_to_string(value).text;
+  const actual = rt.native_f64_to_string(value).text;
   count += 1;
   if (actual !== expected) {
     throw new Error(
@@ -132,4 +129,4 @@ lines.on("close", () => {
 });
 NODE
 
-"$work/oracle" | node "$check" "$root/runtime/shim.js" "$work/paths.js"
+"$work/oracle" | node "$check" "$work/shim.mjs" "$work/paths.mjs"

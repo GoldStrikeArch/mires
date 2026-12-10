@@ -248,7 +248,8 @@ pub(super) fn resolve_toolchain_root_from(
 
 pub(super) fn is_mires_root(dir: &Path) -> bool {
     dir.join("rust-toolchain.toml").is_file()
-        && dir.join("scripts").join("build_sysroot.sh").is_file()
+        && dir.join("patches").is_dir()
+        && dir.join("mires-std").is_dir()
 }
 
 pub(super) fn cargo_mires_bin_name() -> &'static str {

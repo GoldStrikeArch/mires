@@ -77,13 +77,10 @@ jobs:
           shared-key: compiler-build
       - run: rustc --version --verbose
       - name: Build compiler, linker, and CLI
-        run: |
-          bash scripts/build.sh --locked
-          cargo build --release --locked -p cargo-mires
+        run: bash scripts/build.sh --locked
       - name: Build sysroots and seed SSA corpus
         run: |
-          SKIP_BUILD=1 bash scripts/build_sysroot.sh
-          SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/build_sysroot.sh
+          target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root "$PWD" >/dev/null
           mkdir -p build/corpus
           for fixture in 60_virtual_struct_merge 77_pea_merge_materialize 81_bounds_range; do
             JS_EXTRA_ARGS='js-opt=on' \
@@ -135,12 +132,11 @@ jobs:
         run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core
       - name: Run -Oz + MIR-inline regression subset
         run: |
-          SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+          target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --rust-opt-level z --mires-root "$PWD" >/dev/null
           SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
             bash scripts/test.sh --require-core \
             517_round2_array_rest_write 518_round2_large_enum_copy \
             519_round2_static_projection_cycle 520_round2_static_proto_field
-      - run: node scripts/standalone-check.mjs
       - name: Cleanup & unwinding suites
         run: |
           SKIP_BUILD=1 bash scripts/cleanup-smoke.sh
@@ -169,11 +165,9 @@ jobs:
           tar -xf compiler-bundle.tar
           rm -f compiler-bundle.tar
       - run: npm ci --ignore-scripts
-      - name: Install pinned ES2018 Acorn parser
-        run: npm ci --prefix scripts/es2018-parser
       - name: Build abort + ES2018 sysroot and run core-tests (.maxbytes / .no_bigint / .late_bigint)
         run: |
-          SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/build_sysroot.sh
+          target/release/cargo-mires sysroot --profile dev --panic abort --panic-fmt full --mires-root "$PWD" >/dev/null
           SKIP_BUILD=1 JSC_PANIC=abort JS_EXTRA_ARGS='js-opt=on js-ecma-target=2018' bash scripts/test.sh --require-core
       - name: Run ES2018 strict syntax & BigInt compatibility suite
         run: SKIP_BUILD=1 bash scripts/es2018-test.sh

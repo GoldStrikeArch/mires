@@ -99,9 +99,8 @@ fn prepare_unit_items<'a>(
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> PreparedItems<'a> {
-    let needs_static_var = opts.is_esm()
-        && opts.esm_var_statics()
-        && items.iter().any(|item| item.kind == ItemKind::Static);
+    let needs_static_var =
+        opts.esm_var_statics() && items.iter().any(|item| item.kind == ItemKind::Static);
     if renames.is_empty() && !needs_static_var {
         return PreparedItems::Borrowed(items);
     }
@@ -369,7 +368,7 @@ pub(super) fn print_units_with_box_sym_mode(
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
-        let test_main_js = test_main_export(opts, unit);
+        let test_main_js = test_main_export(unit);
 
         let mut unit_members = item_members;
         for snippet in [
@@ -584,7 +583,7 @@ fn rename_unit_items(
 /// or to `const` bindings). Both `"let"` and `"var"` are 3 UTF-16 code units, so `item.map`
 /// columns remain unchanged.
 fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
-    if item.kind != ItemKind::Static || !opts.is_esm() || !opts.esm_var_statics() {
+    if item.kind != ItemKind::Static || !opts.esm_var_statics() {
         return;
     }
     let Some(tok) = crate::jslex::Lexer::new(&item.js).find(|tok| !tok.is_trivia()) else {
@@ -1361,10 +1360,7 @@ pub(super) fn root_identity(item: &LinkItem) -> String {
     }
 }
 
-fn test_main_export(opts: &Opts, unit: &Unit<'_>) -> Option<String> {
-    if !opts.is_esm() {
-        return None;
-    }
+fn test_main_export(unit: &Unit<'_>) -> Option<String> {
     let main_sym = unit.test_main?;
     let already_exports_main = main_sym == "main"
         || unit.items.iter().any(|item| {
@@ -2017,26 +2013,6 @@ fn export_clause(
         }
     }
 
-    if !opts.is_esm() {
-        if let Some(DefaultExport::Item {
-            local_ident,
-            local_name,
-        }) = default_export
-        {
-            if !names.contains(local_name) {
-                return match opts.minify.is_enabled() {
-                    true => format!(
-                        "if(typeof globalThis!==\"undefined\")globalThis.{local_name}={local_ident};\n"
-                    ),
-                    false => format!(
-                        "if (typeof globalThis !== \"undefined\") globalThis.{local_name} = {local_ident};\n"
-                    ),
-                };
-            }
-        }
-        return String::new();
-    }
-
     for exported in &unit.exports {
         names.insert(
             renames
@@ -2386,7 +2362,7 @@ mod tests {
 
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
-    use crate::opts::{EsmConfig, ModuleConfig, OptimizerConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, OptimizerConfig, RuntimeDelivery};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {
         LinkItem {
@@ -2434,7 +2410,7 @@ mod tests {
 
         let esm_path = dir.join("entry.mjs");
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -2462,7 +2438,7 @@ mod tests {
         // Minified ESM keeps valid `as default` syntax.
         let min_path = dir.join("entry.min.mjs");
         let min_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
             ..Opts::default()
@@ -2507,40 +2483,11 @@ assert.strictEqual(helperMin(), 7);
             String::from_utf8_lossy(&out.stderr),
         );
 
-        // Script mode attaches globalThis.<local_name> without emitting ESM export syntax.
-        let script_opts = Opts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
-        let dcx_s = Sink::new();
-        let script_unit = Unit {
-            label: "entry".to_owned(),
-            dest: UnitDest::Stdout,
-            items: vec![&default_fn, &helper_fn],
-            exports: BTreeSet::new(),
-            test_main: None,
-        };
-        let script_printed = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[script_unit],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &script_printed[0].text;
-        assert!(!script_text.contains("export "), "{script_text}");
-        assert!(
-            script_text.contains("globalThis.greet = __mires_default$greet;"),
-            "{script_text}"
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn default_export_class_emits_clean_class_esm_script_and_manifest_exports() {
+    fn default_export_class_emits_clean_class_esm_and_manifest_exports() {
         let dir = temp_dir("default-cls");
         let wire_cls = try_encode_default_export("App").unwrap();
         let drop_sym = try_encode_class_export(&wire_cls, ClassExportOp::Drop).unwrap();
@@ -2591,7 +2538,7 @@ assert.strictEqual(helperMin(), 7);
         ];
         let esm_path = dir.join("app.mjs");
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -2650,33 +2597,6 @@ assert.strictEqual(helper(), 42);
             String::from_utf8_lossy(&out.stderr),
         );
 
-        // Script + minified mode attaches globalThis.App = App without ESM export clause.
-        let script_opts = Opts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            minify: crate::opts::MinifyMode::All,
-            ..Opts::default()
-        };
-        let dcx_s = Sink::new();
-        let script_printed = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[Unit {
-                label: "app".to_owned(),
-                dest: UnitDest::Stdout,
-                items,
-                exports: BTreeSet::new(),
-                test_main: None,
-            }],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &script_printed[0].text;
-        assert!(script_text.contains("class App{"), "{script_text}");
-        assert!(script_text.contains("globalThis.App=App;"), "{script_text}");
-        assert!(!script_text.contains("export{"), "{script_text}");
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2707,7 +2627,7 @@ assert.strictEqual(helper(), 42);
         );
 
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -2805,7 +2725,7 @@ assert.strictEqual(helper(), 42);
             "function inc(x) { return x + 1; }\n".to_owned(),
         );
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -2897,7 +2817,7 @@ assert.strictEqual(helper(), 42);
     fn getrandom_weak_fallbacks_resolve_respect_overrides_and_tree_shake() {
         let dir = temp_dir("getrandom-fallbacks");
         let inline_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
@@ -3019,7 +2939,7 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             .refs
             .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
         let ext_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },
@@ -3053,7 +2973,7 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             "function call_wbg() { return __rt.__wbindgen_throw(1, 2); }\n".to_owned(),
         );
         let inline_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
@@ -3099,7 +3019,7 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
 
         // 2. External runtime mode also rejects `__rt.__wbg_*` symbols at link time.
         let ext_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::default(),
             ..Opts::default()
         };
@@ -3186,7 +3106,7 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         };
         let out_path = dir.join("direct.mjs");
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
             source_map: true,
@@ -3236,7 +3156,7 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         let printed_b = print_units_with_opts(
             &dcx_b,
             &Opts {
-                module: ModuleConfig::Esm(EsmConfig::default()),
+                module: EsmConfig::default(),
                 runtime: RuntimeDelivery::Inline,
                 minify: crate::opts::MinifyMode::All,
                 ..Opts::default()
@@ -3316,7 +3236,7 @@ assert.strictEqual(bare('ok'), 'ok');
 
         // ESM + ReleaseSpeed (optimized) rewrites `let ` -> `var ` for `ItemKind::Static`, keeps `const `.
         let esm_speed = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::on(),
             ..Opts::default()
@@ -3337,7 +3257,7 @@ assert.strictEqual(bare('ok'), 'ok');
 
         // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `esm_var_statics`).
         let esm_speed_unopt = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::default(),
             ..Opts::default()
@@ -3345,24 +3265,9 @@ assert.strictEqual(bare('ok'), 'ok');
         let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
         assert_eq!(renamed_unopt[0].js, "let $r1;\n");
 
-        // Script + ReleaseSpeed must NEVER rewrite `let ` -> `var `.
-        let script_speed = Opts {
-            module: ModuleConfig::Script,
-            profile: Some(crate::opts::Profile::ReleaseSpeed),
-            optimizer: OptimizerConfig::on(),
-            ..Opts::default()
-        };
-        let renamed_script = rename_unit_items(
-            &[&s_let, &s_let_init, &s_const],
-            &script_speed,
-            &BTreeMap::new(),
-        );
-        assert_eq!(renamed_script[0].js, "let $r1;\n");
-        assert_eq!(renamed_script[1].js, "// hi\nlet $__mires_i64_hi = 0;\n");
-
         // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
         let esm_size = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSize),
             optimizer: OptimizerConfig::on(),
             ..Opts::default()
@@ -3482,13 +3387,13 @@ assert.strictEqual(bare('ok'), 'ok');
         let opt_inline = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
         let unopt_inline = Opts {
             optimizer: OptimizerConfig::default(),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
@@ -3521,7 +3426,7 @@ assert.strictEqual(bare('ok'), 'ok');
         let opt_min = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
             ..Opts::default()
@@ -3747,7 +3652,7 @@ assert.strictEqual(bare('ok'), 'ok');
         };
         let sources = BTreeMap::from([("src/main.rs".to_owned(), "pub fn run() {}\n".to_owned())]);
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },

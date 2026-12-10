@@ -470,7 +470,7 @@ fn report_collision(dcx: &Sink, name: &JsName, existing_path: &str, item_path: &
     diag.note(
         "every object in a program must be compiled with the same `-Cllvm-args=js-*` \
          options; rebuild the sysroot with the ones this crate uses \
-         (`JS_EXTRA_ARGS='...' scripts/build_sysroot.sh`)",
+         (`cargo mires sysroot --clean`)",
     );
     diag.emit();
 }

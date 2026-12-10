@@ -190,26 +190,12 @@ function compileAndRunRustFile({
     };
   }
 
-  const isEsm = /\bjs-modules=esm\b/.test(jsExtra);
-  let run;
-  if (isEsm) {
-    run = spawnSync('bash', [path.join(SCRIPT_DIR, 'run-esm.sh'), outJs, tag], {
-      cwd: REPO_ROOT,
-      env,
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-    });
-  } else {
-    const shim = readFileSync(path.join(REPO_ROOT, 'runtime/shim.js'), 'utf8');
-    const prog = readFileSync(outJs, 'utf8');
-    const entry = readFileSync(path.join(SCRIPT_DIR, 'entry.js'), 'utf8');
-    run = spawnSync(process.execPath, ['-'], {
-      cwd: REPO_ROOT,
-      input: `${shim}\n${prog}\n${entry}\n`,
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-    });
-  }
+  const run = spawnSync('bash', [path.join(SCRIPT_DIR, 'run-esm.sh'), outJs, tag], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
 
   return {
     ok: run.status === 0,

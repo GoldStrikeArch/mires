@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { parse } from 'acorn';
-import { minimalShim } from './minimal-shim.mjs';
+import { minimalShim } from './test-runtime-shim.mjs';
 
 const source = readFileSync(new URL('../runtime/shim.js', import.meta.url), 'utf8');
 const direct = ['alloc', 'retype_rc', 'tail_ref', 'tail_raw', 'tail_slice', 'tail_slice_raw', 'addr', 'ptr_eq', 'dealloc', 'copy', 'copy_nonoverlapping', 'write_bytes', 'compare_bytes', 'unscale', 'alloc_zeroed', 'slice_ptr_eq', 'fat_ptr_eq', 'slice_ptr_cmp', 'fat_ptr_cmp'];

@@ -5,13 +5,10 @@
 // foreign item to `__rt.<symbol_name>(args...)`, so the keys here are exactly
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
-// This file is also the single source of the ES module form a program compiled
-// with `-Cllvm-args=js-modules=esm` imports. That form is derived from this one
-// by scripts/make-esm-shim.mjs, which evaluates this script and appends an
-// export clause naming the members it installed — so a member added here is
-// exported by the next run, and there is nothing to keep in step by hand. Keep
+// This file is also the single source of the ES module form emitted by
+// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
-// which would stop every page that loads it with a plain `<script src>`.
+// which would stop the classic-script VM tests from loading it directly.
 
 globalThis.__rt = {
   js_log_i32: (x) => console.log(x),
@@ -12792,7 +12789,7 @@ globalThis.__rt.nstr_into_nvec = (s) => {
 };
 
 // Mires v5 Phase 1B monomorphic per-TypedArray-kind constructors & grow/reserve helpers
-// (each is a top-level `__rt.<name>` assignment so `minimal-shim.mjs` tree-shakes unused kinds).
+// (each is a top-level `__rt.<name>` assignment so `jsc-runtime` tree-shakes unused kinds).
 globalThis.__rt.nv_with_cap_u8 = (cap, maxElems) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
   if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");

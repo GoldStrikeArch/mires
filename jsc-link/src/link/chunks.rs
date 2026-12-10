@@ -10,7 +10,7 @@ use rcgjs_object::index_vec::{Idx, IndexVec};
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jsast;
-use crate::opts::{DiscoverChunks, ModuleConfig, Opts};
+use crate::opts::{DiscoverChunks, Opts};
 
 use super::emit::{
     export_name_of, print_units_with_opts, root_identity, stub_missing, Unit, UnitDest,
@@ -121,12 +121,7 @@ impl<'a> ResolvedLinkConfig<'a> {
         table: &BTreeMap<JsName, LinkItem>,
         output: Option<&'a Path>,
     ) -> Option<Self> {
-        let ModuleConfig::Esm(esm) = &opts.module else {
-            return Some(Self {
-                opts: opts.clone(),
-                target: LinkTarget::Single { output },
-            });
-        };
+        let esm = &opts.module;
         let discover = !matches!(esm.discover_chunks, DiscoverChunks::Off);
 
         let mut chunks_list = esm.chunks.clone();
@@ -187,9 +182,7 @@ impl<'a> ResolvedLinkConfig<'a> {
         }
 
         let mut effective = opts.clone();
-        if let Some(effective_esm) = effective.esm_mut() {
-            effective_esm.chunks = chunks_list;
-        }
+        effective.module.chunks = chunks_list;
 
         if chunks.is_empty() {
             return Some(Self {
@@ -208,11 +201,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let file_name = output.file_name().and_then(|name| name.to_str());
         let chunk_ext = effective.chunk_ext().js_ext();
-        let shared_name = effective
-            .esm()
-            .expect("chunked output requires ESM config")
-            .shared_chunk
-            .clone();
+        let shared_name = effective.module.shared_chunk.clone();
         let collides = chunks.keys().any(|chunk| {
             file_name == Some(format!("{chunk}.js").as_str())
                 || file_name == Some(format!("{chunk}.{chunk_ext}").as_str())
@@ -252,10 +241,7 @@ impl<'a> ResolvedLinkConfig<'a> {
 
 /// Whether attribute-discovered chunks are active for `opts` and `table`.
 pub(crate) fn has_discovered_chunks(opts: &Opts, table: &BTreeMap<JsName, LinkItem>) -> bool {
-    let Some(esm) = opts.esm() else {
-        return false;
-    };
-    !matches!(esm.discover_chunks, DiscoverChunks::Off)
+    !matches!(opts.module.discover_chunks, DiscoverChunks::Off)
         && table.values().any(|item| item.linkage.chunk().is_some())
 }
 

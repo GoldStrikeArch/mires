@@ -3299,11 +3299,10 @@ fn repr_facts_opts_digest(opts: &Opts) -> Hash128 {
     hasher.write(b"mires.thin_lto.repr_opts.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&PARTITION_REPR_FACTS_SCHEMA.to_le_bytes());
-    let discover_tag: u8 = match opts.esm().map(|e| e.discover_chunks) {
-        None => 0,
-        Some(DiscoverChunks::Off) => 1,
-        Some(DiscoverChunks::Auto) => 2,
-        Some(DiscoverChunks::On) => 3,
+    let discover_tag: u8 = match opts.module.discover_chunks {
+        DiscoverChunks::Off => 1,
+        DiscoverChunks::Auto => 2,
+        DiscoverChunks::On => 3,
     };
     hasher.write(&[
         u8::from(opts.is_optimized()),

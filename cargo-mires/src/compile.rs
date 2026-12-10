@@ -73,6 +73,7 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
         profile: cfg.profile,
         panic: cfg.panic,
         panic_fmt: cfg.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: cfg.verbose,
     })?;
@@ -218,7 +219,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         format,
         opts.shim_module.clone(),
     );
-    let dts = opts.dts.unwrap_or(format == OutputFormat::Esm);
+    let dts = opts.dts.unwrap_or(true);
     let source_map = opts.source_map.unwrap_or(true);
     let panic = opts.panic.unwrap_or(PanicMode::Abort);
     let panic_fmt = opts
@@ -455,25 +456,25 @@ mod tests {
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.edition, Edition::E2021);
 
-        let script_opts = CompileCliOptions {
+        let ext_opts = CompileCliOptions {
             input: PathBuf::from("01_counter.rs"),
-            format: Some(OutputFormat::Script),
+            format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::External),
             profile: Some(ProfileSelection::Release),
             ..Default::default()
         };
-        let script_cfg = resolve_compile_config(&script_opts).unwrap();
-        assert_eq!(script_cfg.out, PathBuf::from("01_counter.js"));
-        assert_eq!(script_cfg.crate_name, "_01_counter");
-        assert_eq!(script_cfg.profile, Profile::ReleaseSpeed);
-        assert_eq!(script_cfg.ecma_target, EcmaTarget::Es2020);
-        assert_eq!(script_cfg.panic, PanicMode::Abort);
-        assert_eq!(script_cfg.panic_fmt, PanicFmt::Minimal);
-        assert!(!script_cfg.dts);
+        let ext_cfg = resolve_compile_config(&ext_opts).unwrap();
+        assert_eq!(ext_cfg.out, PathBuf::from("01_counter.mjs"));
+        assert_eq!(ext_cfg.crate_name, "_01_counter");
+        assert_eq!(ext_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(ext_cfg.ecma_target, EcmaTarget::Es2020);
+        assert_eq!(ext_cfg.panic, PanicMode::Abort);
+        assert_eq!(ext_cfg.panic_fmt, PanicFmt::Minimal);
+        assert!(ext_cfg.dts);
         assert_eq!(
-            script_cfg.runtime,
+            ext_cfg.runtime,
             ResolvedRuntime::External {
-                shim_module: "./shim.js".to_owned()
+                shim_module: "./shim.mjs".to_owned()
             }
         );
 

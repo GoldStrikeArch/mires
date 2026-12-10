@@ -1171,10 +1171,10 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
 
     // Chunked mode must disable SentinelNiche cleanly (falls back to IntTag, no sentinel item).
     let mut chunked_opts = spd_opts.clone();
-    chunked_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig {
+    chunked_opts.module = crate::opts::EsmConfig {
         chunks: vec![("extra".to_owned(), "exported_fn".to_owned())],
         ..crate::opts::EsmConfig::default()
-    });
+    };
     let mut t_chunked = table.clone();
     let plan_chunked = specialize_table(
         &mut t_chunked,
@@ -1196,7 +1196,7 @@ fn sentinel_niche_covers_option_jsvalue_nested_options_triple_fallback_and_chunk
 
     // Attribute-discovered chunks in ESM mode must also disable SentinelNiche.
     let mut discovered_opts = spd_opts;
-    discovered_opts.module = crate::opts::ModuleConfig::Esm(crate::opts::EsmConfig::default());
+    discovered_opts.module = crate::opts::EsmConfig::default();
     let mut t_discovered = table;
     t_discovered
         .get_mut(&JsName::new("exported_fn".to_owned()))

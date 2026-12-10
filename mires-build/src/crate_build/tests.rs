@@ -246,7 +246,7 @@ fn builder_methods_populate_all_cargo_mires_flags() {
         .package("client-pkg")
         .profile(Profile::ReleaseSize)
         .debug_names(true)
-        .format(ModuleFormat::Script)
+        .format(ModuleFormat::Esm)
         .runtime(RuntimeMode::External)
         .shim_module("topcoat-dom")
         .dts(false)
@@ -290,7 +290,7 @@ fn builder_methods_populate_all_cargo_mires_flags() {
             "release-size",
             "--debug-names",
             "--format",
-            "script",
+            "esm",
             "--runtime",
             "external",
             "--shim-module",
@@ -372,9 +372,9 @@ fn auto_install_controls_env_var_on_spawned_command() {
 fn resolve_toolchain_root_omits_root_outside_checkout_when_unconfigured() {
     let non_checkout = TempDir::new("non-checkout-root");
     let checkout = TempDir::new("fake-checkout-root");
-    fs::create_dir_all(checkout.path().join("scripts")).unwrap();
+    fs::create_dir_all(checkout.path().join("patches")).unwrap();
+    fs::create_dir_all(checkout.path().join("mires-std")).unwrap();
     fs::write(checkout.path().join("rust-toolchain.toml"), "").unwrap();
-    fs::write(checkout.path().join("scripts/build_sysroot.sh"), "").unwrap();
 
     assert_eq!(
         resolve_toolchain_root_from(None, None, non_checkout.path()),
@@ -1013,7 +1013,7 @@ fn skip_build_writes_stub_program_and_compilable_rust_module_without_cargo_mires
     let ra_out = dir.path().join("out-ra");
     let ra_artifacts = Crate::new(&client_dir)
         .skip_on_rust_analyzer(true)
-        .format(ModuleFormat::Script)
+        .format(ModuleFormat::Esm)
         .out_dir(&ra_out)
         .toolchain_root(&empty_toolchain)
         .build_with_env(&SkipEnv {
@@ -1021,7 +1021,7 @@ fn skip_build_writes_stub_program_and_compilable_rust_module_without_cargo_mires
             ..SkipEnv::default()
         })
         .unwrap();
-    assert_eq!(ra_artifacts.program, ra_out.join("demo_client.js"));
+    assert_eq!(ra_artifacts.program, ra_out.join("demo_client.mjs"));
     assert!(ra_artifacts.program.is_file());
 }
 
@@ -1182,7 +1182,7 @@ fn single_file_builder_resolves_defaults_flags_and_rerun_directives() {
         .output_name("widget.js")
         .release()
         .profile(Profile::ReleaseSize)
-        .format(ModuleFormat::Script)
+        .format(ModuleFormat::Esm)
         .runtime(RuntimeMode::External)
         .shim_module("./rt.js")
         .dts(false)
@@ -1214,7 +1214,7 @@ fn single_file_builder_resolves_defaults_flags_and_rerun_directives() {
             "release-size",
             "--debug-names",
             "--format",
-            "script",
+            "esm",
             "--runtime",
             "external",
             "--shim-module",
@@ -1406,27 +1406,6 @@ fn fail_fast_validation_rejects_invalid_paths_editions_cfgs_and_conflicts_before
     assert!(matches!(
         bad_mod,
         Err(BuildError::InvalidRustModulePath { .. })
-    ));
-
-    // ChunkSpec + ModuleFormat::Script conflict fails fast.
-    let chunk_script = Crate::new(dir.path().join("missing-crate"))
-        .out_dir(dir.path().join("out"))
-        .format(ModuleFormat::Script)
-        .chunk("app", "boot")
-        .build();
-    assert!(matches!(
-        chunk_script,
-        Err(BuildError::InvalidConfig { .. })
-    ));
-
-    let discover_script = Crate::new(dir.path().join("missing-crate"))
-        .out_dir(dir.path().join("out"))
-        .format(ModuleFormat::Script)
-        .discover_chunks(DiscoverChunks::On)
-        .build();
-    assert!(matches!(
-        discover_script,
-        Err(BuildError::InvalidConfig { .. })
     ));
 
     // RuntimeMode::Inline + shim_module conflict fails fast on Crate and SingleFile.

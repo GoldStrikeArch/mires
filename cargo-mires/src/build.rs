@@ -75,6 +75,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
         profile: ctx.config.profile,
         panic: ctx.config.panic,
         panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -165,6 +166,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
         profile: ctx.config.profile,
         panic: ctx.config.panic,
         panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -265,7 +267,7 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         args.push("js-minify=locals".to_owned());
     }
 
-    if config.dev_esm && config.profile == Profile::Dev && config.format == OutputFormat::Esm {
+    if config.dev_esm && config.profile == Profile::Dev {
         args.push("js-dev-modules=on".to_owned());
     }
 
@@ -820,10 +822,7 @@ fn publish_artifacts(
         })?;
     let out_js_name = format!("{stem}.{}", ctx.config.format.extension());
     let out_map_name = format!("{out_js_name}.map");
-    let out_dts_name = match ctx.config.format {
-        OutputFormat::Esm => format!("{stem}.d.mts"),
-        OutputFormat::Script => format!("{stem}.d.ts"),
-    };
+    let out_dts_name = format!("{stem}.d.mts");
 
     let js_bytes = fs::read(artifact_path)
         .map_err(|err| io_err(format!("failed to read `{}`", artifact_path.display()), err))?;
@@ -1114,11 +1113,9 @@ pub(crate) fn emit_external_runtime(
     manifest_path: &Path,
     out_shim_path: &Path,
 ) -> Result<()> {
+    let _ = format;
     let mut cmd = Command::new(jsc_link);
-    cmd.arg("--emit-runtime");
-    if format == OutputFormat::Esm {
-        cmd.arg("--module");
-    }
+    cmd.arg("--emit-runtime").arg("--module");
     if minify {
         cmd.arg("--minify");
     }
@@ -1187,7 +1184,6 @@ fn locate_raw_artifact(
     if append_ext(uplifted, ".map").is_file()
         || uplifted.with_extension("d.ts").is_file()
         || append_ext(uplifted, ".artifacts.json").is_file()
-        || append_ext(uplifted, ".manifest.json").is_file()
         || parts_dir_for(uplifted).is_some_and(|dir| dir.is_dir())
     {
         return uplifted.to_path_buf();
@@ -1262,7 +1258,6 @@ fn has_any_sidecar(path: &Path) -> bool {
     append_ext(path, ".map").is_file()
         || path.with_extension("d.ts").is_file()
         || append_ext(path, ".artifacts.json").is_file()
-        || append_ext(path, ".manifest.json").is_file()
         || parts_dir_for(path).is_some_and(|dir| dir.is_dir())
 }
 
@@ -2171,7 +2166,6 @@ export function add(a, b) { return a + b; }
         };
         assert_eq!(external_shim_relative_path(&ctx.config), None);
 
-        ctx.config.format = OutputFormat::Script;
         ctx.config.runtime = ResolvedRuntime::External {
             shim_module: "solid-js/web".to_owned(),
         };
@@ -2968,11 +2962,7 @@ export function add(a, b) { return a + b; }
         let on_fp = compute_link_fp(&toolchain, &on_args, &[]);
         assert_ne!(off_fp, on_fp);
 
-        // Ignored for non-ESM or non-Dev profiles.
-        ctx.config.format = OutputFormat::Script;
-        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
-
-        ctx.config.format = OutputFormat::Esm;
+        // Ignored for non-Dev profiles.
         ctx.config.profile = Profile::ReleaseFast;
         assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
 

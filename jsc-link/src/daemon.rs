@@ -1684,7 +1684,7 @@ mod tests {
         CachedItem, CachedSynthesizedItem, PARTITION_CACHE_SCHEMA,
     };
     use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
-    use crate::opts::{EsmConfig, ModuleConfig, Opts, RuntimeDelivery};
+    use crate::opts::{EsmConfig, Opts, RuntimeDelivery};
 
     use super::*;
 
@@ -2215,7 +2215,7 @@ mod tests {
         let manifest = Manifest {
             version: MANIFEST_VERSION,
             opts: Opts {
-                module: ModuleConfig::Esm(EsmConfig::default()),
+                module: EsmConfig::default(),
                 runtime: RuntimeDelivery::Inline,
                 ..Opts::default()
             },

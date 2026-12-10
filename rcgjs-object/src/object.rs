@@ -392,14 +392,14 @@ impl fmt::Display for ObjectError {
                 "this object holds an rcgjs item table in format {found}, and this backend reads \
                  format {FORMAT_VERSION}: it was written by another build of the backend. Rebuild \
                  everything this program links against, the sysroot included \
-                 (`scripts/build_sysroot.sh --clean`)"
+                 (`cargo mires sysroot --clean`)"
             ),
             ObjectError::Schema { found } => write!(
                 f,
                 "this object carries JIR schema {found}, and this backend reads schema \
                  {JIR_SCHEMA}: it was written by another build of the backend. Rebuild everything \
                  this program links against, the sysroot included \
-                 (`scripts/build_sysroot.sh --clean`)"
+                 (`cargo mires sysroot --clean`)"
             ),
             ObjectError::Corrupt(message) => write!(f, "corrupt rcgjs object: {message}"),
             ObjectError::Item { name, message } => {
@@ -1411,7 +1411,7 @@ mod tests {
             message.contains(&format!("reads format {FORMAT_VERSION}")),
             "{message}"
         );
-        assert!(message.contains("build_sysroot.sh --clean"), "{message}");
+        assert!(message.contains("cargo mires sysroot --clean"), "{message}");
     }
 
     #[test]

@@ -10,7 +10,7 @@ pub(super) use mires_jsast::dts::ClassExportOp as ClassOp;
 use crate::item::LinkItem;
 use crate::jsast::{self, BinOp, Expr, Stmt, Style, UnOp};
 use crate::jslex::{self, TokenKind};
-use crate::opts::{Modules, Opts};
+use crate::opts::Opts;
 
 use super::emit::{export_name_of, Unit};
 
@@ -373,7 +373,7 @@ impl<'a> ClassEmitter<'a> {
         );
     }
 
-    fn emit_class(&mut self, class_name: &str, cls: ClassSynth<'_>, export_global: bool) {
+    fn emit_class(&mut self, class_name: &str, cls: ClassSynth<'_>) {
         let compact = self.is_compact();
         let s = self.sp();
         let ct = self.ct_token;
@@ -558,18 +558,6 @@ impl<'a> ClassEmitter<'a> {
             ));
             let _ = writeln!(self.out, "{}", self.single_if(&cond, &assign));
         }
-        if export_global {
-            let cond = self.fmt_expr(&jsast::binary(
-                BinOp::StrictNe,
-                jsast::unary(UnOp::TypeOf, jsast::id("globalThis")),
-                jsast::string("undefined"),
-            ));
-            let assign = self.fmt_stmt(&jsast::assign_stmt(
-                jsast::AssignTarget::member(jsast::id("globalThis"), class_name),
-                jsast::id(class_name),
-            ));
-            let _ = writeln!(self.out, "{}", self.single_if(&cond, &assign));
-        }
     }
 }
 
@@ -654,9 +642,8 @@ pub(super) fn synthesize_classes(
         Style::Readable
     };
     let mut emitter = ClassEmitter::new(style, &ct_token);
-    let export_global = opts.modules() != Modules::Esm;
     for (class_name, cls) in classes {
-        emitter.emit_class(class_name, cls, export_global);
+        emitter.emit_class(class_name, cls);
     }
     emitter.out
 }
@@ -674,7 +661,7 @@ mod tests {
     use crate::diag::Sink;
     use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
     use crate::link::emit::{print_units_with_opts, Unit, UnitDest};
-    use crate::opts::{EsmConfig, MinifyMode, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, MinifyMode, RuntimeDelivery};
 
     use super::*;
 
@@ -817,7 +804,7 @@ mod tests {
         //    instance member (`get`, `set`, method, consuming method, `free`).
         let inline_path = dir.join("inline.mjs");
         let inline_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
@@ -876,7 +863,7 @@ mod tests {
         // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
         let min_path = dir.join("inline.min.mjs");
         let min_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: MinifyMode::All,
             ..Opts::default()
@@ -926,7 +913,7 @@ mod tests {
         // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
         let ext_path = dir.join("ext.mjs");
         let ext_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::default(),
             ..Opts::default()
         };
@@ -1119,7 +1106,7 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
 
         let mod_path = dir.join("classes.mjs");
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };

@@ -445,7 +445,7 @@ fn inlined_nounwind_frame<'tcx>(
     }
 }
 
-/// Whether this compilation is the sysroot build's: `scripts/build_sysroot.sh` compiles `core`,
+/// Whether this compilation is the sysroot build's: `cargo-mires sysroot` compiles `core`,
 /// `compiler_builtins` and `alloc` with `-Zforce-unstable-if-unmarked` (rustc's own rule for the
 /// standard library's crates), which a program's compilation is never given.
 pub(crate) fn is_sysroot_build(tcx: TyCtxt<'_>) -> bool {

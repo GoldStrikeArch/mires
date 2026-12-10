@@ -4039,10 +4039,10 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
     let chunked_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
-        module: rcgjs_object::opts::ModuleConfig::Esm(rcgjs_object::opts::EsmConfig {
+        module: rcgjs_object::opts::EsmConfig {
             chunks: vec![("lazy".to_owned(), "use_slices".to_owned())],
             ..rcgjs_object::opts::EsmConfig::default()
-        }),
+        },
         ..crate::opts::Opts::default()
     };
     let _ = run(

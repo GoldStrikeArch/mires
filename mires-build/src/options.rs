@@ -78,7 +78,7 @@ mod tests {
         }
         assert_eq!(RuntimeMode::parse("invalid"), None);
         assert_eq!(ModuleFormat::Esm.as_str(), "esm");
-        assert_eq!(ModuleFormat::Script.as_str(), "script");
+        assert_eq!(ModuleFormat::parse("script"), None);
     }
 
     #[test]

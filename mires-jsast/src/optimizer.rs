@@ -218,35 +218,24 @@ fn simplify_stmt_in_place(stmt: &mut Stmt, locals: bool, ctx: &mut SimplifyCtx) 
         Stmt::Return(Some(value)) => simplify_expr_in_place(value, ctx),
         Stmt::If(test, then, els) => {
             simplify_expr_in_place(test, ctx);
-            // Check `literal_truthiness` first so non-literal `if` chains never walk subtrees
-            // checking Annex B bindings.
             if let Some(taken) = literal_truthiness(test) {
-                // In a classic script, Annex B gives a block-level function declaration an
-                // enclosing var-like binding even when its branch never executes. Removing the
-                // surrounding control flow can therefore turn `undefined` into a ReferenceError.
-                // Raw syntax is equally opaque, so keep the statement whenever either branch may
-                // carry such a binding.
-                let annex_b = then.iter().any(contains_annex_b_binding)
-                    || els.iter().flatten().any(contains_annex_b_binding);
-                if !annex_b {
-                    ctx.structural_changed = true;
-                    return match (taken, els.take()) {
-                        // Keep the branch's lexical scope: flattening a `let` into its parent can
-                        // collide with a declaration that was valid outside the original block.
-                        (true, _) => {
-                            let mut taken_then = std::mem::take(then);
-                            simplify_stmts_in_place(&mut taken_then, true, ctx);
-                            *stmt = Stmt::Block(taken_then);
-                            true
-                        }
-                        (false, Some(mut taken_els)) => {
-                            simplify_stmts_in_place(&mut taken_els, true, ctx);
-                            *stmt = Stmt::Block(taken_els);
-                            true
-                        }
-                        (false, None) => false,
-                    };
-                }
+                ctx.structural_changed = true;
+                return match (taken, els.take()) {
+                    // Keep the branch's lexical scope: flattening a `let` into its parent can
+                    // collide with a declaration that was valid outside the original block.
+                    (true, _) => {
+                        let mut taken_then = std::mem::take(then);
+                        simplify_stmts_in_place(&mut taken_then, true, ctx);
+                        *stmt = Stmt::Block(taken_then);
+                        true
+                    }
+                    (false, Some(mut taken_els)) => {
+                        simplify_stmts_in_place(&mut taken_els, true, ctx);
+                        *stmt = Stmt::Block(taken_els);
+                        true
+                    }
+                    (false, None) => false,
+                };
             }
             simplify_stmts_in_place(then, true, ctx);
             if let Some(els) = els {
@@ -283,8 +272,7 @@ fn simplify_stmt_in_place(stmt: &mut Stmt, locals: bool, ctx: &mut SimplifyCtx) 
         Stmt::LoopForever(body) => simplify_stmts_in_place(body, true, ctx),
         Stmt::While(test, body) => {
             simplify_expr_in_place(test, ctx);
-            if literal_truthiness(test) == Some(false) && !body.iter().any(contains_annex_b_binding)
-            {
+            if literal_truthiness(test) == Some(false) {
                 ctx.structural_changed = true;
                 return false;
             }
@@ -305,11 +293,6 @@ fn simplify_stmt_in_place(stmt: &mut Stmt, locals: bool, ctx: &mut SimplifyCtx) 
         | Stmt::Loc(_) => {}
     }
     true
-}
-
-/// Whether removing this syntax could remove a classic-script Annex-B binding.
-fn contains_annex_b_binding(stmt: &Stmt) -> bool {
-    any_stmt_shallow(stmt, |s| matches!(s, Stmt::FunctionDecl { .. }), true)
 }
 
 fn simplify_expr_in_place(expr: &mut Expr, ctx: &mut SimplifyCtx) {
@@ -458,11 +441,10 @@ fn select_switch(disc: &Expr, cases: &[SwitchCase]) -> Option<Stmt> {
     let disc = literal_value(disc)?;
     // All case clauses share one lexical environment. Removing the unselected clauses could
     // remove a TDZ or shadowing effect even though their bodies never run.
-    if cases.iter().any(|case| {
-        case.body()
-            .iter()
-            .any(|stmt| is_case_scope_declaration(stmt) || contains_annex_b_binding(stmt))
-    }) {
+    if cases
+        .iter()
+        .any(|case| case.body().iter().any(is_case_scope_declaration))
+    {
         return None;
     }
     let mut default = None;
@@ -949,46 +931,6 @@ mod tests {
         ]);
         let tdz = jsast::stmt_to_string(&analyze(tdz, OptimizerMode::On).decl);
         assert!(tdz.contains("let later"), "{tdz}");
-    }
-
-    #[test]
-    fn classic_script_annex_b_bindings_keep_literal_control_flow() {
-        let nested_function = || {
-            Stmt::Block(vec![jsast::function(
-                "annex_b",
-                Vec::new(),
-                vec![jsast::ret(jsast::num(1))],
-            )])
-        };
-
-        let conditional = function(vec![jsast::if_(
-            jsast::boolean(false),
-            vec![nested_function()],
-        )]);
-        let conditional = jsast::stmt_to_string(&analyze(conditional, OptimizerMode::On).decl);
-        assert!(conditional.contains("if (false)"), "{conditional}");
-        assert!(conditional.contains("function annex_b"), "{conditional}");
-
-        let looped = function(vec![Stmt::While(
-            jsast::boolean(false),
-            vec![nested_function()],
-        )]);
-        let looped = jsast::stmt_to_string(&analyze(looped, OptimizerMode::On).decl);
-        assert!(looped.contains("while (false)"), "{looped}");
-
-        let switched = function(vec![jsast::switch(
-            jsast::num(1),
-            vec![
-                jsast::case(
-                    jsast::num(1),
-                    vec![jsast::expr_stmt(jsast::num(1)), Stmt::Break(None)],
-                ),
-                jsast::case(jsast::num(2), vec![nested_function(), Stmt::Break(None)]),
-            ],
-        )]);
-        let switched = jsast::stmt_to_string(&analyze(switched, OptimizerMode::On).decl);
-        assert!(switched.contains("switch (1)"), "{switched}");
-        assert!(switched.contains("function annex_b"), "{switched}");
     }
 
     #[test]

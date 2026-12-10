@@ -293,6 +293,49 @@ pub fn emit_inline_direct_prelude_with_box_sym(
     .map_err(|err| err.to_string())
 }
 
+/// Result of standalone runtime shim extraction (`--emit-runtime` with `--full` or `--members`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandaloneShim {
+    /// Emitted canonical member names in `runtime/shim.js` declaration order.
+    pub names: Vec<String>,
+    /// Rendered JavaScript source.
+    pub source: String,
+}
+
+/// Emits a standalone runtime shim (full when `direct == None`, or the minimal transitive closure
+/// of `direct`) from either the bundled `runtime/shim.js` (`source_override == None`) or an
+/// explicit on-disk shim source.
+pub fn emit_standalone_shim(
+    source_override: Option<&str>,
+    direct: Option<&BTreeSet<String>>,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+) -> Result<StandaloneShim, String> {
+    let owned_index;
+    let index = match source_override {
+        Some(source) => {
+            owned_index = runtime_shim::ShimIndex::of(source);
+            &owned_index
+        }
+        None => runtime_shim::shim(),
+    };
+    let emitted = match direct {
+        None => bundle::emit_full_shim_from_with_options(
+            index,
+            matches!(format, RuntimeFormat::EsmModule),
+            options,
+        ),
+        Some(members) => {
+            bundle::emit_minimal_shim_from_with_options(index, members, format, options)
+                .map_err(|err| err.to_string())?
+        }
+    };
+    Ok(StandaloneShim {
+        names: emitted.names,
+        source: emitted.source,
+    })
+}
+
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
 /// or a plain script (`module == false`).
 pub fn emit_full_shim(module: bool) -> String {

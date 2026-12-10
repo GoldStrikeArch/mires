@@ -425,16 +425,6 @@ impl Crate {
             }
         }
 
-        let requests_chunks =
-            !self.chunks.is_empty() || self.discover_chunks == Some(DiscoverChunks::On);
-        if requests_chunks && self.common.format == ModuleFormat::Script {
-            return Err(BuildError::InvalidConfig {
-                detail: "code-split chunks (`chunk`, `discover_chunks(On)`) \
-                         require `ModuleFormat::Esm` and conflict with `ModuleFormat::Script`"
-                    .to_owned(),
-            });
-        }
-
         self.rust_module
             .as_deref()
             .map(validate_relative_module_path)

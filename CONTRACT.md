@@ -12,7 +12,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
-| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 37`, `JIR_SCHEMA = 33`, `MANIFEST_VERSION = 14`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
+| Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 37`, `JIR_SCHEMA = 33`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
 | Linker phase pipeline & proofs | `jsc-link/src/link/lane/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/bstr/mod.rs`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
@@ -26,15 +26,15 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 - **Toolchain:** `nightly-2026-07-27` pinned by `./rust-toolchain.toml` (`rust-src`, `rustc-dev`, `llvm-tools`).
 - **Targets & panic modes:** Both 32-bit `wasm32`-compatible targets are supported (nothing is handed to LLVM; the target determines 32-bit `usize`/`isize` layouts, niches, `size_of`, and const folding):
-  - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `scripts/sysroot-cache.sh`, `oracle/`).
+  - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `oracle/`).
   - **Abort mode (`PanicMode::Abort`):** `wasm32-unknown-unknown` with `-Cpanic=abort`. Default for `cargo mires build`/`compile` and `mires-build` (smaller bundles, zero landing-pad overhead; pass `--panic unwind` or `.panic_mode(PanicMode::Unwind)` to opt into unwind).
 - **Reproducible paths & backend identity:** Builds pass `--remap-path-prefix "$root/="` (so `#[track_caller]` locations and source maps are repository-relative) and `-Cllvm-args=js-producer=<sha256>` (covering the backend dylib so rustc incremental caches invalidate cleanly when the backend changes; missing, stale, or duplicate digests are rejected before queries run).
-- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires` or `scripts/build_sysroot.sh`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 37`, contiguous sections `S1..=S5`), then link whole-program via `jsc-link` (`JSC_LINK_BIN` overrides its path).
+- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires sysroot`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 37`, contiguous sections `S1..=S5`), then link whole-program via `jsc-link` (`JSC_LINK_BIN` overrides its path).
 
 ### Panic & Unwind Model
 
 - **Unwind mode (`-Cpanic=unwind` on `targets/mires32-unwind.json`):** Rustc's optimized MIR preserves unwind cleanup edges directly so Rust panics and host exceptions run live Rust destructors (`Drop`) and rethrow across Rust frames.
-  - **Sysroot unwind patches:** `patches/unwind/0001-core-eh-personality.patch` provides `eh_personality`; `patches/unwind/0002-stdlib-cold-nounwind.patch` marks diverging pure-Rust panic/OOM helpers `#[rustc_nounwind]` to avoid dead cleanup edges. `JSC_RUST_MIR_INLINE=off` is the default for client crates while `build_sysroot.sh` builds stdlib with `-Zinline-mir`.
+  - **Sysroot unwind patches:** `patches/unwind/0001-core-eh-personality.patch` provides `eh_personality`; `patches/unwind/0002-stdlib-cold-nounwind.patch` marks diverging pure-Rust panic/OOM helpers `#[rustc_nounwind]` to avoid dead cleanup edges. `JSC_RUST_MIR_INLINE=off` is the default for client crates while `cargo-mires sysroot` builds stdlib with `-Zinline-mir`.
   - **Panics vs. aborts:** Under `mires-std`, Rust/`core` panics throw a cross-realm catchable panic error (`__rt.js_panic_error`), unwind through live `Drop` handlers, and are caught by `std::panic::catch_unwind` (`__rt.js_catch_unwind`). Fail-closed compiler runtime safety aborts (`__rt.js_abort` / `__rt.is_abort`) and custom `#![no_std]` `#[panic_handler]` aborts bypass cleanup handlers and rethrow uncaught through `js_catch_unwind`.
   - **Non-unwinding foreign ABIs (`backend/src/unwind_check.rs`):** Rustc strips unwind edges from calls whose ABI cannot unwind (`"C"`, `"system"`, `"cdecl"`, etc.). Whenever a function holds a live value with drop glue across such a call, the backend rejects it at compile time and points to `extern "C-unwind"`—covering foreign imports, non-unwinding fn pointers/`dyn` methods, inlined `UnwindTerminate(Abi)` edges, and Rust `extern "C"` callees unless their transitive call/drop graph is proven hazard-free. Exported `extern "C" fn`s run destructors and rethrow to JS. (`scripts/unwind-mode-test.sh` pins this suite.)
 - **Abort mode (`-Cpanic=abort` on `wasm32-unknown-unknown`):** Panics abort directly via `__rt.js_abort`, no unwind landing pads are emitted, and `unwind_check` is inactive.
@@ -51,26 +51,26 @@ js-emit-skip=PREFIX          display-only prefix filter for emit goldens
 js-minify=on|locals|off      short names and compact printing (default off)
 js-ecma-target=2018|2020|latest emitted JS syntax ceiling (default latest)
 js-hoist-consts=on|off       share repeated constants (default on)
-js-modules=esm|script        ES module or plain script (default script)
-js-shim-module=SPEC          module specifier for __rt in ESM mode (default ./shim.js)
+js-modules=esm               ES module output (always on; `script` retired)
+js-shim-module=SPEC          module specifier for __rt in ESM output (default ./shim.js)
 js-opt=off|on                JIR optimizer mode (default off)
 js-thin-lto=auto|on|off      partitioned ThinLTO linking (link-only; default auto: on for release profiles)
 js-fast-dev=on|off           fast dev lowering path (link-only; default on when unoptimized)
 js-dev-modules=on|off        unbundled per-partition ESM dev output (link-only; default off)
 js-opt-report=PATH           write the v6 JSON optimization report
 js-lane-sidecar=on|off       write the per-item `<out>.lane.json` telemetry sidecar (default off)
-js-profile=NAME              dev, release, release-fast (alias fast-release), release-speed, or release-size
+js-profile=NAME              dev, release, release-fast, release-speed, or release-size
 ```
 
-- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. All profiles emit `ByteStr` strings. Release profiles enable `js-opt=on` and activate partitioned ThinLTO (`js-thin-lto=auto`): `release-size` sets `js-ecma-target=2018`, `js-minify=on`, and all passes; `release-speed` (alias `release`) sets `js-ecma-target=2020`, `js-minify=on`, and skips `link-dedup`; `release-fast` (alias `fast-release`) sets `js-ecma-target=2020`, `js-minify=locals`, `js-comments=off`, and skips `link-dedup`. `dev` disables optimization and minification (`js-ecma-target=latest`).
-- **Link-only invariance:** Because `backend/` encodes representation-independent binary JIR-S, all valid `-Cllvm-args` options are link-only and never require a sysroot rebuild. Sysroots are keyed by backend producer digest, panic mode/target, Rust opt-level, and stdlib patches (`scripts/sysroot-cache.sh`).
+- **Profile expansion:** `js-profile` expands before explicit flags so explicit overrides always win. All profiles emit `ByteStr` strings. Release profiles enable `js-opt=on` and activate partitioned ThinLTO (`js-thin-lto=auto`): `release-size` sets `js-ecma-target=2018`, `js-minify=on`, and all passes; `release-speed` (alias `release`) sets `js-ecma-target=2020`, `js-minify=on`, and skips `link-dedup`; `release-fast` sets `js-ecma-target=2020`, `js-minify=locals`, `js-comments=off`, and skips `link-dedup`. `dev` disables optimization and minification (`js-ecma-target=latest`).
+- **Link-only invariance:** Because `backend/` encodes representation-independent binary JIR-S, all valid `-Cllvm-args` options are link-only and never require a sysroot rebuild. Sysroots are keyed by backend producer digest, panic mode/target, Rust opt-level, and stdlib patches (`mires-config/src/sysroot.rs`).
 - **ES2018 syntax ceiling:** `js-ecma-target=2018` prints BigInt constants via `BigInt("...")` (hoisted/deduped), avoids post-ES2018 syntax, and leaves host API capability requirements (`BigInt`, `globalThis`, `queueMicrotask`, `TextEncoder`, etc.) to the artifact manifest (`mires-jsast/src/artifact.rs`). Verified by pinned Acorn parse checks.
 
 ### Core Verification Scripts
 
-- `scripts/build.sh` — builds release backend dylib + `jsc-link`.
+- `scripts/build.sh` — builds release backend dylib, `jsc-link`, and `cargo-mires`.
 - `scripts/build-shim.mjs` — deterministically assembles `runtime/shim.js` from `runtime/shim/manifest.json` (`--check` verifies byte-for-byte sync).
-- `scripts/build_sysroot.sh`, `scripts/compile_core.sh` — sysroot & crate compilation drivers.
+- `cargo-mires sysroot`, `scripts/compile_core.sh` — sysroot & crate compilation drivers.
 - `scripts/test.sh` — runs the `#![no_std]` (`examples/core-tests/`) suite against `.expected` / `.absent` / `.expect_fail` / `.expect_abort` / `.no_bigint` / `.late_bigint` companions.
 - `scripts/chunk-test.sh`, `scripts/check-sourcemap.js`, `scripts/check.sh` — chunking, source-map, and umbrella checks.
 
@@ -243,17 +243,17 @@ The runtime shim is authored as ordered plain-JS modules under `runtime/shim/` (
 
 - `scripts/build-shim.mjs` deterministically concatenates those modules into `runtime/shim.js` (and `--check` enforces byte-for-byte equality).
 - `jsc-runtime/src/runtime_shim.rs` embeds `runtime/shim/*.js` directly via `define_shim_parts!` (`SHIM_PARTS` + `concat!(include_str!(...))`), and verifies byte-for-byte identity against `runtime/shim.js` and `runtime/shim/manifest.json`.
-- `jsc-runtime/src/runtime_emit/` tree-shakes the exact transitive `__rt` helper closure, prunes unreachable dead-feature tables (`ELIDABLE_TABLES` — `_bv`, `_live_addrs`, `_blocks`, `_pod_byte_views`, etc.), minifies locals/IIFEs, and emits Script, ESM, or inline-prelude forms from one source. (`scripts/make-esm-shim.mjs` derives full ESM shims for test harnesses.)
+- `jsc-runtime/src/runtime_emit/` tree-shakes the exact transitive `__rt` helper closure, prunes unreachable dead-feature tables (`ELIDABLE_TABLES` — `_bv`, `_live_addrs`, `_blocks`, `_pod_byte_views`, etc.), minifies locals/IIFEs, and emits Script (for VM unit tests), ESM, or inline-prelude forms from one source (`jsc-link --emit-runtime` exposes standalone shim emission).
 
-### ES Modules (`js-modules=esm`)
+### ES Modules
 
-`js-modules=esm` is strictly link-only: every item's own JS is byte-for-byte identical to script mode, wrapped by:
+All linked outputs are ES modules wrapped by:
 1. Synthesized `import * as __rt from "<js-shim-module>";` (omitted when `__rt` is unreachable) plus deduplicated `ItemKind::Import` bindings sorted by `(module, binding)` (never renamed by minification; `_$` is reserved for imported bindings).
 2. A single trailing `export { ... };` clause naming the root crate's `#[no_mangle]`/`#[export_name]` items, placed after minification and before `//# sourceMappingURL`.
 
 ### Chunks (`js-chunk=<name>:<entry>`)
 
-Requires `js-modules=esm`; writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared items exist, while leaving the primary whole-program output path unchanged:
+Writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared items exist, while leaving the primary whole-program output path unchanged:
 
 1. **Ownership:** Each entry belongs to its own chunk; items reached by one chunk belong to it; items reached by ≥ 2 chunks belong to the shared chunk; `ItemKind::Import` is replicated into every chunk that uses it.
 2. **Import-cycle safety:** Module-level value/static bindings cannot form cross-chunk initialization cycles (refused at link time; function declarations are hoisted and cycle-safe). Static cycles stay owned by a single chunk and cannot be split.

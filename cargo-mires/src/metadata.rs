@@ -478,12 +478,7 @@ impl MiresMetadata {
 
 impl RawMiresMetadata {
     fn validate(self) -> Result<MiresMetadata> {
-        let format = parse_opt_field(
-            "format",
-            self.format.as_deref(),
-            OutputFormat::parse,
-            "esm` or `script",
-        )?;
+        let format = parse_opt_field("format", self.format.as_deref(), OutputFormat::parse, "esm")?;
         let runtime = parse_opt_field(
             "runtime",
             self.runtime.as_deref(),
@@ -613,7 +608,7 @@ pub fn merge_config(
         format,
         cli.shim_module.clone().or_else(|| meta.shim_module.clone()),
     );
-    let dts = cli.dts.or(meta.dts).unwrap_or(format == OutputFormat::Esm);
+    let dts = cli.dts.or(meta.dts).unwrap_or(true);
     let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
     let npm = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
     let panic = cli.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
@@ -1057,7 +1052,7 @@ mod tests {
     #[test]
     fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         let meta = MiresMetadata {
-            format: Some(OutputFormat::Script),
+            format: Some(OutputFormat::Esm),
             dev_esm: Some(true),
             runtime: Some(RuntimeMode::External),
             dts: Some(true),
@@ -1085,7 +1080,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg.format, OutputFormat::Script);
+        assert_eq!(cfg.format, OutputFormat::Esm);
         assert!(cfg.dev_esm);
         assert_eq!(
             cfg.runtime,
@@ -1218,20 +1213,6 @@ mod tests {
         .unwrap();
         assert_eq!(cfg_size.profile, Profile::ReleaseSize);
         assert_eq!(cfg_size.ecma_target, EcmaTarget::Es2018);
-
-        // --format script defaults dts to false
-        let cli_script = BuildCliOptions {
-            format: Some(OutputFormat::Script),
-            ..Default::default()
-        };
-        let cfg_script = merge_config(
-            &cli_script,
-            &MiresMetadata::default(),
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .unwrap();
-        assert!(!cfg_script.dts);
 
         // chunking defaults runtime to external
         let meta_chunks = parse_mires_metadata(&serde_json::json!({

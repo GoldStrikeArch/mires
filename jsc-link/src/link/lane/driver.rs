@@ -2321,7 +2321,7 @@ fn lower_partition_miss_batch(
                     if let Err(err) = item.jir.decode() {
                         dcx.err(format!(
                             "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                             (`scripts/build_sysroot.sh --clean`)"
+                             (`cargo mires sysroot --clean`)"
                         ));
                     }
                 }

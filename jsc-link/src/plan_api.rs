@@ -487,10 +487,11 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
             }
             "--modules" => {
                 let value = take_value(args, &mut i, flag, inline)?;
-                let parsed = Modules::parse(&value).ok_or_else(|| {
-                    format!("invalid value `{value}` for `--modules` (expected `esm` or `script`)")
-                })?;
-                raw.modules = parsed;
+                if Modules::parse(&value).is_none() {
+                    return Err(format!(
+                        "invalid value `{value}` for `--modules` (expected `esm`; script mode was retired)"
+                    ));
+                }
             }
             "--runtime" => {
                 let value = take_value(args, &mut i, flag, inline)?;
@@ -622,7 +623,7 @@ mod tests {
 
     use crate::item::{write_object, Linkage, ObjectIdentity};
     use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
-    use crate::opts::{EsmConfig, ModuleConfig, OptimizerConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, OptimizerConfig, RuntimeDelivery};
 
     use super::*;
 
@@ -704,7 +705,7 @@ mod tests {
         write_test_object(&obj_path, "my_pkg", &items);
 
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             roots: vec![TEST_MAIN_ROOT_SENTINEL.to_owned()],
             ..Opts::default()
@@ -765,7 +766,7 @@ mod tests {
         write_test_object(&obj_path, "crate_min", &items);
 
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: MinifyMode::All,
             optimizer: OptimizerConfig::on(),
@@ -848,7 +849,7 @@ mod tests {
     #[test]
     fn link_plan_builder_and_manifest_round_trip() {
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             roots: vec!["entry".to_owned()],
             ..Opts::default()
@@ -887,7 +888,6 @@ mod tests {
         assert_eq!(restored.objects, plan.objects);
         assert_eq!(restored.rlibs, plan.rlibs);
         assert_eq!(restored.output, plan.output);
-        assert_eq!(restored.opts.modules(), Modules::Esm);
         assert_eq!(restored.opts.roots, vec!["entry".to_owned()]);
     }
 
@@ -933,17 +933,13 @@ mod tests {
         assert_eq!(plan.rlibs, vec![PathBuf::from("libcore.rlib")]);
         assert_eq!(plan.opts.roots, vec!["boot".to_owned()]);
         assert_eq!(plan.opts.chunks(), &[("app".to_owned(), "boot".to_owned())]);
-        assert_eq!(
-            plan.opts.esm().map(|e| e.shared_chunk.as_str()),
-            Some("common")
-        );
+        assert_eq!(plan.opts.module.shared_chunk.as_str(), "common");
         // Explicit `--opt off`, `--minify locals`, and `--ecma-target 2020` override `--profile release-size`.
         assert_eq!(plan.opts.profile, Some(Profile::ReleaseSize));
         assert_eq!(plan.opts.optimizer_mode(), OptimizerMode::Off);
         assert_eq!(plan.opts.minify, MinifyMode::Locals);
         assert_eq!(plan.opts.ecma_target, EcmaTarget::Es2020);
         assert!(!plan.opts.comments);
-        assert_eq!(plan.opts.modules(), Modules::Esm);
         assert_eq!(plan.opts.runtime_mode(), RuntimeMode::External);
         assert_eq!(plan.opts.runtime.shim_module(), Some("./runtime.mjs"));
         assert!(plan.opts.dts);
@@ -1041,7 +1037,7 @@ mod tests {
             "--obj",
             obj_path.to_str().unwrap(),
             "--modules",
-            "script",
+            "esm",
             "--runtime",
             "none",
             "--opt",
@@ -1054,7 +1050,7 @@ mod tests {
         assert!(dev_res.is_ok());
         let dev_js = fs::read_to_string(&dev_out).expect("read dev output");
         assert!(dev_js.contains(helper_sym));
-        assert!(!dev_js.contains("export "));
+        assert!(dev_js.contains("export { entry };"));
 
         let rel_plan = parse_link_args(&strs(&[
             "--out",
@@ -1157,13 +1153,12 @@ mod tests {
         let dir = temp_dir("test_main_edge_cases");
         let plain_obj = dir.join("plain.o");
         let esm_out = dir.join("plain.mjs");
-        let script_out = dir.join("plain.js");
 
         let plain_items = [const_fn_item("main", 123, Linkage::internal(), "main")];
         write_test_object(&plain_obj, "plain", &plain_items);
 
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -1181,38 +1176,6 @@ mod tests {
         assert!(
             !esm_js.contains("export function main() { return main(); }"),
             "plain `main` must not emit self-recursive wrapper:\n{esm_js}"
-        );
-
-        let hashed_obj = dir.join("hashed.o");
-        let hashed_sym = "scr$main$h0123456789abcdef";
-        write_test_object(
-            &hashed_obj,
-            "scr",
-            &[const_fn_item(
-                hashed_sym,
-                5,
-                Linkage::internal(),
-                "scr::main",
-            )],
-        );
-        let script_opts = Opts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            ..Opts::default()
-        };
-        let script_res = link_plan(
-            &LinkPlan::new()
-                .object(&hashed_obj)
-                .output(&script_out)
-                .opts(script_opts)
-                .test_main_crate("scr"),
-        );
-        assert!(script_res.is_ok());
-        let script_js = fs::read_to_string(&script_out).unwrap();
-        assert!(script_js.contains(hashed_sym));
-        assert!(
-            !script_js.contains("export "),
-            "script mode must not emit ESM export syntax:\n{script_js}"
         );
 
         let _ = fs::remove_dir_all(&dir);

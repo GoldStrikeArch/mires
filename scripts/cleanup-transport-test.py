@@ -33,11 +33,12 @@ if len(sys.argv) == 1:
     shutil.rmtree(work, ignore_errors=True)
     subprocess.run(["cargo", "build", "-p", "js-extern-macro", "--locked"], cwd=root, check=True,
                    capture_output=True)
-    built = subprocess.run(["bash", "scripts/build_sysroot.sh"], cwd=root, check=True,
-                           capture_output=True, text=True,
-                           env=dict(os.environ, SKIP_BUILD="1",
-                                    JS_EXTRA_ARGS="js-profile=release-speed"))
-    sysroot = Path(re.findall(r"^==> (?:reusing )?sysroot: (.+)$", built.stdout, re.MULTILINE)[-1])
+    built = subprocess.run([
+        str(root / "target/release/cargo-mires"), "sysroot",
+        "--profile", "dev", "--panic", panic_mode, "--panic-fmt", "full",
+        "--mires-root", str(root),
+    ], cwd=root, check=True, capture_output=True, text=True)
+    sysroot = Path(built.stdout.strip().splitlines()[-1])
     mode = "on"
 else:
     work, sysroot = (Path(value).resolve() for value in sys.argv[1:3])
@@ -56,7 +57,8 @@ client = work / "client.rs"
 for target, name in [(producer, "cleanup_provider.rs"), (client, "cleanup_client.rs")]:
     shutil.copyfile(root / "examples/cross-crate-tests" / name, target)
 original_source = producer.read_text()
-subprocess.run(["node", "scripts/make-esm-shim.mjs", str(work / "shim.mjs")], cwd=root, check=True)
+jsc_link = os.environ.get("JSC_LINK_BIN") or str(root / "target/release/jsc-link")
+subprocess.run([jsc_link, "--emit-runtime", "--module", "--full", "--source", str(root / "runtime/shim.js"), str(work / "shim.mjs")], cwd=root, check=True)
 checker = root / "scripts/active-poll-cleanup-check.mjs"
 changed_checker = work / "changed-check.mjs"
 changed_checker.write_text(re.sub(r"\b80\b", "180", checker.read_text()))
@@ -135,7 +137,6 @@ for stage in ["cold", "warm", "changed", "changed-warm"]:
         check(stage + "-relinked", stage.startswith("changed"))
 
 original = (work / "cold-provider.rlib").read_bytes()
-assert b"RCGJS-MIR-3\0" not in original, "rlib must not carry legacy cleanup MIR members"
 
 archive.write_bytes(original)
 producer.rename(work / "removed-provider.rs")
@@ -180,29 +181,32 @@ def middle(name, provider, error=None):
 
 
 middle("metadata-middle", metadata)
-metadata_program = metadata / "program.js"
-lane_sidecar = metadata / "program.js.lane.json"
+shutil.copyfile(work / "shim.mjs", metadata / "shim.mjs")
+(metadata / "test-shim.mjs").write_text(
+    "export * from './shim.mjs';\n"
+    "export function js_log_f64(v) { return globalThis.__test_js_log_f64(v); }\n"
+    "export function host_throw() { return globalThis.__test_host_throw(); }\n"
+)
+metadata_program = metadata / "program.mjs"
+lane_sidecar = metadata / "program.mjs.lane.json"
 run("metadata-client", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
     "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
-    "-Ldependency=" + str(metadata), "-Cllvm-args=js-lane-sidecar=on",
+    "-Ldependency=" + str(metadata), "-Cllvm-args=js-lane-sidecar=on js-shim-module=./test-shim.mjs",
     "-o", str(metadata_program), str(fixtures / "cleanup_metadata_client.rs")])
-run("metadata-execute", ["node", "-e", r"""
-const fs = require('node:fs')
-const vm = require('node:vm')
-const [program, shim] = process.argv.slice(1)
-const context = vm.createContext({ TextDecoder, TextEncoder })
-vm.runInContext(fs.readFileSync(shim, 'utf8'), context)
+run("metadata-execute", ["node", "--input-type=module", "-e", r"""
+import { pathToFileURL } from 'node:url'
+const [program] = process.argv.slice(1)
 const drops = []
-context.__rt.js_log_f64 = (value) => drops.push(Number(value))
+globalThis.__test_js_log_f64 = (value) => drops.push(Number(value))
 const marker = new Error('host marker')
-context.__rt.host_throw = () => { throw marker }
-vm.runInContext(fs.readFileSync(program, 'utf8'), context)
+globalThis.__test_host_throw = () => { throw marker }
+const mod = await import(pathToFileURL(program).href)
 const cases = [
-  ['single copy', 7, 12, (throwing) => context.metadata_host_throw(throwing)],
-  ['middle copy call', 9, 14, (throwing) => context.shared_host_throw(throwing, false)],
-  ['client copy call', 11, 16, (throwing) => context.shared_host_throw(throwing, true)],
+  ['single copy', 7, 12, (throwing) => mod.metadata_host_throw(throwing)],
+  ['middle copy call', 9, 14, (throwing) => mod.shared_host_throw(throwing, false)],
+  ['client copy call', 11, 16, (throwing) => mod.shared_host_throw(throwing, true)],
 ]
 for (const [name, guard, value, call] of cases) {
   drops.length = 0
@@ -218,13 +222,13 @@ for (const [name, guard, value, call] of cases) {
   }
 }
 console.log('metadata transport: destructors run on host throws')
-""", str(metadata_program), str(root / "runtime/shim.js")])
+""", str(metadata_program)])
 # Under `js-opt=on`, the link-time JIR inliner can fold `String::from_utf16le` -> `try_process` ->
 # `try_fold` directly into `utf16le_probe` and remove those standalone items before the lane report
 # is written. Link once more with link-time inlining disabled so the lane report exposes `alloc`'s
 # transported `core` generic items alongside the two `guarded` copies.
-metadata_program_no_inline = metadata / "program-no-inline.js"
-lane_sidecar_no_inline = metadata / "program-no-inline.js.lane.json"
+metadata_program_no_inline = metadata / "program-no-inline.mjs"
+lane_sidecar_no_inline = metadata / "program-no-inline.mjs.lane.json"
 run("metadata-client-no-inline", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),

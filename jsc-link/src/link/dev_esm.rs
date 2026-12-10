@@ -2079,7 +2079,7 @@ mod tests {
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::item::Linkage;
-    use crate::opts::{EsmConfig, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, RuntimeDelivery};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2095,7 +2095,7 @@ mod tests {
 
     fn dev_esm_opts(runtime: RuntimeDelivery, source_map: bool) -> Opts {
         Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime,
             source_map,
             ..Opts::default()

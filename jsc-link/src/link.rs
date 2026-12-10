@@ -119,11 +119,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
         &mut demoted_js_export_crates,
     );
     let has_any_export = items.items.iter().any(|item| item.linkage.is_exported());
-    if opts.is_esm()
-        && test_main.is_none()
-        && !has_any_export
-        && !demoted_js_export_crates.is_empty()
-    {
+    if test_main.is_none() && !has_any_export && !demoted_js_export_crates.is_empty() {
         let crates: Vec<&str> = demoted_js_export_crates
             .iter()
             .map(String::as_str)
@@ -441,7 +437,7 @@ impl Read {
                     diag.note(
                         "every object in a program must be compiled with the same toolchain, \
                          target and `-Cllvm-args=js-*` options; rebuild the sysroot with the \
-                         ones this crate uses (`JS_EXTRA_ARGS='...' scripts/build_sysroot.sh`)",
+                         ones this crate uses (`cargo mires sysroot --clean`)",
                     );
                     diag.emit();
                 }
@@ -886,7 +882,7 @@ impl<'a> DedupedTable<'a> {
         if let Some(main_sym) = test_main {
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
-                if main_sym == "main" && opts.is_esm() {
+                if main_sym == "main" {
                     item.linkage.promote_to_exported(sym);
                 } else {
                     item.linkage.ensure_fixed_name(sym);
@@ -968,7 +964,7 @@ impl<'a> DedupedTable<'a> {
                             Err(err) => {
                                 dcx.err(format!(
                                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                                     (`scripts/build_sysroot.sh --clean`)"
+                                     (`cargo mires sysroot --clean`)"
                                 ));
                             }
                         }
@@ -2043,7 +2039,7 @@ fn decode_reachable_bodies(
                 Err(err) => {
                     dcx.err(format!(
                         "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                         (`scripts/build_sysroot.sh --clean`)"
+                         (`cargo mires sysroot --clean`)"
                     ));
                 }
             }
@@ -2957,7 +2953,7 @@ mod tests {
     use crate::item::{ItemSummary, SummaryPayload};
     use crate::jir::hash::Hash128;
     use crate::jir::semantic::{DefinitionId, ItemId};
-    use crate::opts::{EsmConfig, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, RuntimeDelivery};
 
     #[test]
     fn namer_shape_requires_the_exact_hash_suffix() {
@@ -3692,7 +3688,7 @@ mod tests {
         };
         let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]);
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             source_map: true,
             ..Opts::default()
@@ -3769,7 +3765,7 @@ mod tests {
             test_main: None,
         };
         let inline_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             ..Opts::default()
         };
@@ -3785,7 +3781,7 @@ mod tests {
             test_main: None,
         };
         let none_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -3897,7 +3893,7 @@ mod tests {
             test_main: None,
         };
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -3976,55 +3972,6 @@ assert.strictEqual(get_drops(), 2);
         );
 
         // 2. Script + minified mode
-        let script_unit = Unit {
-            label: "program".to_owned(),
-            dest: UnitDest::Stdout,
-            items,
-            exports: BTreeSet::new(),
-            test_main: None,
-        };
-        let script_opts = Opts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            minify: rcgjs_object::opts::MinifyMode::All,
-            ..Opts::default()
-        };
-        let dcx_s = Sink::new();
-        let printed_s = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[script_unit],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &printed_s[0].text;
-        assert!(!script_text.contains("export{"), "{script_text}");
-        assert!(script_text.contains("class Counter{"), "{script_text}");
-        assert!(
-            script_text.contains("globalThis.Counter=Counter;"),
-            "{script_text}"
-        );
-
-        let script_check = format!(
-            "const assert = require('assert');\n{script_text}\n\
-             const c = new globalThis.Counter(3);\n\
-             assert.strictEqual(c.increment(4), 7);\n\
-             c.free();\n\
-             assert.throws(() => c.value(), /Counter was already freed/);\n"
-        );
-        let out_s = Command::new("node")
-            .arg("-e")
-            .arg(&script_check)
-            .output()
-            .expect("node executable must be available");
-        assert!(
-            out_s.status.success(),
-            "node Script+Minified test failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out_s.stdout),
-            String::from_utf8_lossy(&out_s.stderr),
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4077,25 +4024,12 @@ assert.strictEqual(get_drops(), 2);
             .map(|item| (item.name.clone(), item))
             .collect();
 
-        // 1. Auto + Script silently ignores discovered chunks.
-        let script_opts = Opts {
-            module: ModuleConfig::Script,
-            ..Opts::default()
-        };
-        assert!(!is_chunked(&script_opts, &table));
-        let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &script_opts, &table, None)
-            .expect("valid script opts");
-        assert_eq!(dcx.errors(), 0);
-        assert!(!cfg.is_split());
-        assert!(cfg.opts.chunks().is_empty());
-
-        // 2. Off + ESM ignores discovered chunks.
+        // 1. Off ignores discovered chunks.
         let off_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Off,
                 ..EsmConfig::default()
-            }),
+            },
             ..Opts::default()
         };
         assert!(!is_chunked(&off_opts, &table));
@@ -4109,10 +4043,10 @@ assert.strictEqual(get_drops(), 2);
         // 3. Auto + ESM discovers both chunks in deterministic `(chunk.name, export_name)` order
         //    and requires an output path upfront before emitting chunks + shared chunk + roles.
         let esm_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Auto,
                 ..EsmConfig::default()
-            }),
+            },
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };
@@ -4164,8 +4098,6 @@ assert.strictEqual(get_drops(), 2);
         let mut dedup_opts = esm_opts.clone();
         dedup_opts
             .module
-            .esm_mut()
-            .unwrap()
             .chunks
             .push(("counter".to_owned(), "mount_counter".to_owned()));
         let dcx = Sink::new();
@@ -4178,8 +4110,6 @@ assert.strictEqual(get_drops(), 2);
         let mut conflict_opts = esm_opts.clone();
         conflict_opts
             .module
-            .esm_mut()
-            .unwrap()
             .chunks
             .push(("counter".to_owned(), "run_worker".to_owned()));
         let dcx = Sink::new();
@@ -4190,7 +4120,7 @@ assert.strictEqual(get_drops(), 2);
 
         // 6. Discovered chunk name colliding with `shared_chunk` errors.
         let mut shared_clash_opts = esm_opts.clone();
-        shared_clash_opts.module.esm_mut().unwrap().shared_chunk = "counter".to_owned();
+        shared_clash_opts.module.shared_chunk = "counter".to_owned();
         let dcx = Sink::new();
         assert!(
             ResolvedLinkConfig::resolve(&dcx, &shared_clash_opts, &table, Some(&out_path))
@@ -4206,11 +4136,11 @@ assert.strictEqual(get_drops(), 2);
             .unwrap()
             .linkage = Linkage::exported("run_worker".into()).with_chunk("counter".to_owned());
         let mjs_opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Auto,
                 chunk_ext: crate::opts::ChunkExt::Mjs,
                 ..EsmConfig::default()
-            }),
+            },
             runtime: RuntimeDelivery::None,
             dts: true,
             ..Opts::default()
@@ -4377,7 +4307,7 @@ assert.strictEqual(get_drops(), 2);
             test_main: None,
         };
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             source_map: true,
             dts: true,
@@ -4551,11 +4481,11 @@ assert.strictEqual(get_drops(), 2);
             output: Some(out_js.clone()),
             rlibs: vec![ui_rlib, other_rlib.clone(), core_rlib.clone()],
             opts: Opts {
-                module: ModuleConfig::Esm(EsmConfig {
+                module: EsmConfig {
                     discover_chunks: DiscoverChunks::Auto,
                     chunk_ext: crate::opts::ChunkExt::Mjs,
                     ..EsmConfig::default()
-                }),
+                },
                 runtime: RuntimeDelivery::None,
                 reexport_crates: vec!["my_ui".to_owned()],
                 ..Opts::default()
@@ -4655,7 +4585,7 @@ assert.strictEqual(get_drops(), 2);
 
         let dcx = Sink::new();
         let opts = Opts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             ..Opts::default()
         };

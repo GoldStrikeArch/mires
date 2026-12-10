@@ -23,7 +23,7 @@
 //! what else landed in its unit, which would break reproducible builds and cross-crate linking
 //! alike.
 //!
-//! `#[no_mangle]` and `#[export_name]` items keep their exact name: `scripts/entry.js` calls
+//! `#[no_mangle]` and `#[export_name]` items keep their exact name: `scripts/run-esm.sh` imports
 //! `rust_entry()`, and the demo's button calls `counter_clicked(n)`. So do
 //! `#[rustc_std_internal_symbol]` items, whose symbol is the only spelling the crate that declares
 //! one and the crate that defines it can both arrive at — see [`Namer::has_fixed_name`].

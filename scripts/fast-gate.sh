@@ -331,45 +331,48 @@ if [ "$touch_ecosystem" -eq 1 ]; then
 	cargo test --manifest-path ecosystem/Cargo.toml --workspace
 fi
 
-# 3. Runtime / JS harness tests if runtime/shim* or scripts/*.mjs changed.
-if [ "$touch_runtime" -eq 1 ]; then
-	step "Node runtime & shim unit tests"
-	node --test \
-		runtime/test.mjs \
-		scripts/native-values.test.mjs \
-		scripts/host-future-driver.test.mjs \
-		scripts/minimal-shim.test.mjs \
-		scripts/runtime-*.test.mjs
-fi
-
-# 4. Compiler/linker/runtime fast integration smoke.
+# 3. Compiler/linker/runtime fast integration smoke.
+compiler_built=0
 if [ "$touch_compiler" -eq 1 ]; then
 	step "Incremental compiler build (scripts/build.sh --locked)"
 	bash scripts/build.sh --locked
+	compiler_built=1
 
 	step "Core -Oz + MIR-inline regression subset"
-	SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+	target/release/cargo-mires sysroot \
+		--profile dev --panic unwind --panic-fmt full --rust-opt-level z \
+		--mires-root "$root" >/dev/null
 	SKIP_BUILD=1 JSC_RUST_OPT_LEVEL=z JSC_RUST_MIR_INLINE=on JS_EXTRA_ARGS='js-profile=release-speed' \
 		bash scripts/test.sh --require-core \
 		517_round2_array_rest_write 518_round2_large_enum_copy \
 		519_round2_static_projection_cycle 520_round2_static_proto_field
 
-	step "Standalone contract check"
-	node scripts/standalone-check.mjs
-
 	if [ "$run_fuzz" -eq 1 ]; then
-		step "Fast 1-per-family differential fuzz smoke (9 seeds, dev + release-speed, --no-shrink)"
+		step "Fast 1-per-family differential fuzz smoke (10 seeds, dev + release-speed, --no-shrink)"
 		bash scripts/fuzz/run.sh --fast-smoke -j "$jobs"
 	fi
 fi
 
+# 4. Runtime / JS harness tests if runtime/shim* or scripts/*.mjs changed.
+if [ "$touch_runtime" -eq 1 ]; then
+	if [ "$compiler_built" -eq 0 ] && [ ! -f "$root/target/release/jsc-link" ] && [ ! -f "$root/target/debug/jsc-link" ]; then
+		step "Building jsc-link for runtime shim tests"
+		cargo build --locked -p jsc-link
+	fi
+	step "Node runtime & shim unit tests"
+	node --test \
+		runtime/test.mjs \
+		scripts/native-values.test.mjs \
+		scripts/host-future-driver.test.mjs \
+		scripts/runtime-*.test.mjs
+fi
+
 # 5. CLI / std / build fast integration smoke.
 if [ "$touch_cli" -eq 1 ]; then
-	step "Release cargo-mires build"
-	if [ "$touch_compiler" -eq 0 ]; then
+	if [ "$compiler_built" -eq 0 ]; then
+		step "Release compiler & cargo-mires build (scripts/build.sh --locked)"
 		bash scripts/build.sh --locked
 	fi
-	cargo build --release --locked -p cargo-mires
 
 	step "Standalone consumer check"
 	if rustup toolchain list 2>/dev/null | grep -q '^stable'; then

@@ -10,22 +10,9 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
 fixture="$root/examples/native-tests/302_i64_pair_differential.rs"
-prev_sysroot_link=""
-if [ -L "$root/build/sysroot" ]; then
-	prev_sysroot_link=$(readlink "$root/build/sysroot")
-fi
 work=$(mktemp -d)
 cleanup() {
 	rm -rf -- "$work"
-	if [ -n "$prev_sysroot_link" ]; then
-		local tmp="$root/build/.sysroot-restore.$$"
-		mkdir -p "$root/build"
-		ln -s "$prev_sysroot_link" "$tmp"
-		mv -Tf "$tmp" "$root/build/sysroot" 2>/dev/null || {
-			rm -f "$root/build/sysroot" "$tmp"
-			ln -s "$prev_sysroot_link" "$root/build/sysroot"
-		}
-	fi
 }
 trap cleanup EXIT
 
@@ -268,31 +255,28 @@ RUST
 rustc "+$channel" --edition=2024 -O --cfg oracle "$oracle_src" -o "$work/oracle"
 "$work/oracle" >"$work/cases.tsv"
 
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+"$root/target/release/cargo-mires" sysroot \
+	--profile dev \
+	--panic "${JSC_PANIC:-unwind}" \
+	--panic-fmt "${JSC_PANIC_FMT:-full}" \
+	--mires-root "$root" >/dev/null
+
 for mode in off on; do
-	args="js-opt=$mode"
-	JS_EXTRA_ARGS="$args" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
-	JS_EXTRA_ARGS="$args" \
-		"$script_dir/compile_core.sh" "$fixture" "$work/$mode.js" >/dev/null
+	JS_EXTRA_ARGS="js-opt=$mode js-shim-module=./shim.mjs" \
+		"$script_dir/compile_core.sh" "$fixture" "$work/$mode.mjs" >/dev/null
 done
 
 node_check="$work/check.mjs"
 cat >"$node_check" <<'NODE'
 import crypto from "node:crypto";
 import fs from "node:fs";
-import vm from "node:vm";
+import { pathToFileURL } from "node:url";
 
-const [root, offPath, onPath, casesPath] = process.argv.slice(2);
-const shim = fs.readFileSync(`${root}/runtime/shim.js`, "utf8");
-
-function load(file) {
-  const ctx = vm.createContext({ TextDecoder, TextEncoder });
-  vm.runInContext(shim, ctx);
-  vm.runInContext(fs.readFileSync(file, "utf8"), ctx);
-  return ctx;
-}
-
-const offCtx = load(offPath);
-const onCtx = load(onPath);
+const [offPath, onPath, casesPath] = process.argv.slice(2);
+const offMod = await import(pathToFileURL(offPath).href);
+const onMod = await import(pathToFileURL(onPath).href);
 
 const BIG_OPS = new Set([
   "u64_to_f32_bits", "i64_to_f32_bits", "u64_to_f64_bits", "i64_to_f64_bits",
@@ -322,8 +306,8 @@ let count = 0;
 for (const line of rawCases) {
   const [op, rawArgs, expected] = line.split("\t");
   const args = parseArgs(op, rawArgs);
-  for (const [label, ctx] of [["js-opt=off", offCtx], ["js-opt=on", onCtx]]) {
-    const actual = String(ctx[op](...args));
+  for (const [label, mod] of [["js-opt=off", offMod], ["js-opt=on", onMod]]) {
+    const actual = String(mod[op](...args));
     if (actual !== expected) {
       throw new Error(
         `Node ${label} mismatch at case ${count + 1} (${op}(${rawArgs})): Rust ${expected}, JS ${actual}`,
@@ -344,13 +328,14 @@ console.log(
 );
 NODE
 
-node "$node_check" "$root" "$work/off.js" "$work/on.js" "$work/cases.tsv"
+node "$node_check" "$work/off.mjs" "$work/on.mjs" "$work/cases.tsv"
 
 jsc_bin="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
 if [ -x "$jsc_bin" ]; then
 	for mode in off on; do
-		jsc_check="$work/check-jsc-$mode.js"
+		jsc_check="$work/check-jsc-$mode.mjs"
 		cat >"$jsc_check" <<JSC
+import * as mod from "./$mode.mjs";
 const SHIFT_OPS = { u64_shl: 1, u64_shr: 1, i64_shr: 1, u64_rol: 1, u64_ror: 1 };
 const NUM_OPS = { f32_bits_to_i64: 1, f32_bits_to_u64: 1 };
 const lines = readFile("$work/cases.tsv").trimEnd().split("\n");
@@ -359,15 +344,15 @@ for (let i = 0; i < lines.length; i += 1) {
   const parts = lines[i].split("\t");
   const op = parts[0], rawArgs = parts[1], expected = parts[2];
   const argParts = rawArgs.split(",");
-  let a0, a1, actual;
+  let actual;
   if (SHIFT_OPS[op]) {
-    actual = String(globalThis[op](BigInt(argParts[0]), Number(argParts[1])));
+    actual = String(mod[op](BigInt(argParts[0]), Number(argParts[1])));
   } else if (NUM_OPS[op]) {
-    actual = String(globalThis[op](Number(argParts[0])));
+    actual = String(mod[op](Number(argParts[0])));
   } else if (argParts.length === 1) {
-    actual = String(globalThis[op](BigInt(argParts[0])));
+    actual = String(mod[op](BigInt(argParts[0])));
   } else {
-    actual = String(globalThis[op](BigInt(argParts[0]), BigInt(argParts[1])));
+    actual = String(mod[op](BigInt(argParts[0]), BigInt(argParts[1])));
   }
   if (actual !== expected) {
     throw new Error("jsc js-opt=$mode mismatch at case " + (i + 1) + " (" + op + "(" + rawArgs + ")): Rust " + expected + ", JS " + actual);
@@ -376,6 +361,6 @@ for (let i = 0; i < lines.length; i += 1) {
 }
 print("native i64-pair differential (jsc js-opt=$mode): PASS (" + count + " cases)");
 JSC
-		"$jsc_bin" "$root/runtime/shim.js" "$work/$mode.js" "$jsc_check"
+		"$jsc_bin" -m "$jsc_check"
 	done
 fi

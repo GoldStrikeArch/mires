@@ -10,7 +10,7 @@
 //! -Cllvm-args=js-source-map=off   on|off             emit a source map beside the program
 //! -Cllvm-args=js-minify=off       on|locals|off      rename and print for size (minify.rs)
 //! -Cllvm-args=js-ecma-target=latest 2018|2020|latest emitted JavaScript syntax ceiling
-//! -Cllvm-args=js-modules=script   esm|script         ES module or plain script (link.rs)
+//! -Cllvm-args=js-modules=esm      esm                ES module output (always enabled; legacy `script` retired)
 //! -Cllvm-args=js-runtime=external external|inline|none how the runtime shim is supplied (link.rs)
 //! -Cllvm-args=js-shim-module=...  a module specifier where `__rt` is imported from
 //! -Cllvm-args=js-chunk=NAME:ENTRY repeatable         split the program per entry point (link.rs)
@@ -267,46 +267,6 @@ impl Default for EsmConfig {
     }
 }
 
-/// Validated module format and (in ES module mode) code-splitting configuration.
-///
-/// Encoding `Script` versus `Esm` as a sum type makes plain-script programs with split chunks,
-/// chunk roles, or `js-discover-chunks=on` unrepresentable at compile time.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ModuleConfig {
-    /// Plain script output (`js-modules=script`): no `import`/`export` syntax and no splitting.
-    #[default]
-    Script,
-    /// ES module output (`js-modules=esm`), supporting code splitting and chunk discovery.
-    Esm(EsmConfig),
-}
-
-impl ModuleConfig {
-    pub const fn modules(&self) -> Modules {
-        match self {
-            Self::Script => Modules::Script,
-            Self::Esm(_) => Modules::Esm,
-        }
-    }
-
-    pub const fn is_esm(&self) -> bool {
-        matches!(self, Self::Esm(_))
-    }
-
-    pub const fn esm(&self) -> Option<&EsmConfig> {
-        match self {
-            Self::Script => None,
-            Self::Esm(cfg) => Some(cfg),
-        }
-    }
-
-    pub fn esm_mut(&mut self) -> Option<&mut EsmConfig> {
-        match self {
-            Self::Script => None,
-            Self::Esm(cfg) => Some(cfg),
-        }
-    }
-}
-
 /// How the runtime shim (`__rt`) is supplied to the linked program.
 ///
 /// Only [`RuntimeDelivery::External`] carries a module specifier (`shim_module`); inline and
@@ -465,8 +425,8 @@ pub struct Opts {
     /// The syntax ceiling the item printer must satisfy.
     #[serde(default)]
     pub ecma_target: EcmaTarget,
-    /// Validated module format and (in ES module mode) code-splitting configuration.
-    pub module: ModuleConfig,
+    /// Validated ES module code-splitting configuration.
+    pub module: EsmConfig,
     /// How the runtime shim is supplied to the linked program.
     #[serde(default)]
     pub runtime: RuntimeDelivery,
@@ -514,7 +474,7 @@ impl Default for Opts {
             source_map: false,
             minify: MinifyMode::Off,
             ecma_target: EcmaTarget::Latest,
-            module: ModuleConfig::Script,
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::default(),
             dts: false,
             optimizer: OptimizerConfig::default(),
@@ -568,7 +528,7 @@ impl Opts {
 
     /// Whether unbundled per-partition ES module output is active for this compilation.
     pub const fn use_dev_modules(&self) -> bool {
-        !self.is_optimized() && self.is_esm() && self.dev_modules
+        !self.is_optimized() && self.dev_modules
     }
 
     /// The optimizer mode (`Off` or `On`).
@@ -581,37 +541,14 @@ impl Opts {
         self.optimizer.weight_alloc()
     }
 
-    /// The module output mode (`Script` or `Esm`).
-    pub const fn modules(&self) -> Modules {
-        self.module.modules()
-    }
-
-    /// Whether ES module output is selected.
-    pub const fn is_esm(&self) -> bool {
-        self.module.is_esm()
-    }
-
-    /// Borrows the ES module configuration when `js-modules=esm`.
-    pub const fn esm(&self) -> Option<&EsmConfig> {
-        self.module.esm()
-    }
-
-    /// Mutably borrows the ES module configuration when `js-modules=esm`.
-    pub fn esm_mut(&mut self) -> Option<&mut EsmConfig> {
-        self.module.esm_mut()
-    }
-
-    /// Explicit split chunks (`&[]` in script mode).
+    /// Explicit split chunks.
     pub fn chunks(&self) -> &[(String, String)] {
-        self.esm().map_or(&[], |esm| esm.chunks.as_slice())
+        self.module.chunks.as_slice()
     }
 
-    /// File extension for emitted chunks (`.js` in script mode).
+    /// File extension for emitted chunks.
     pub const fn chunk_ext(&self) -> ChunkExt {
-        match &self.module {
-            ModuleConfig::Script => ChunkExt::Js,
-            ModuleConfig::Esm(esm) => esm.chunk_ext,
-        }
+        self.module.chunk_ext
     }
 
     /// The runtime delivery mode (`External`, `Inline`, or `None`).
@@ -619,13 +556,9 @@ impl Opts {
         self.runtime.mode()
     }
 
-    /// The external shim module specifier when emitting an ES module with an external runtime.
+    /// The external shim module specifier when emitting with an external runtime.
     pub fn esm_shim_module(&self) -> Option<&str> {
-        if self.is_esm() {
-            self.runtime.shim_module()
-        } else {
-            None
-        }
+        self.runtime.shim_module()
     }
 
     /// Whether module-level ESM `ItemKind::Static` `let` bindings should be rewritten to `var`.
@@ -680,7 +613,6 @@ pub struct RawOpts {
     pub source_map: bool,
     pub minify: MinifyMode,
     pub ecma_target: EcmaTarget,
-    pub modules: Modules,
     pub runtime: RuntimeMode,
     pub shim_module: String,
     pub chunks: Vec<(String, String)>,
@@ -712,7 +644,6 @@ impl Default for RawOpts {
             source_map: false,
             minify: MinifyMode::Off,
             ecma_target: EcmaTarget::Latest,
-            modules: Modules::Script,
             runtime: RuntimeMode::External,
             shim_module: "./shim.js".to_owned(),
             chunks: Vec::new(),
@@ -805,13 +736,6 @@ impl RawOpts {
 
     fn collect_validation_errors(&self, errors: &mut Vec<String>) {
         if !self.chunks.is_empty() {
-            if self.modules != Modules::Esm {
-                errors.push(
-                    "`-Cllvm-args=js-chunk` needs `-Cllvm-args=js-modules=esm`: a chunk imports \
-                     what the other chunks hold, and a plain script cannot"
-                        .to_owned(),
-                );
-            }
             for (index, (name, _)) in self.chunks.iter().enumerate() {
                 if name == &self.shared_chunk {
                     errors.push(format!(
@@ -827,14 +751,6 @@ impl RawOpts {
                 }
             }
         }
-
-        if self.discover_chunks == DiscoverChunks::On && self.modules != Modules::Esm {
-            errors.push(
-                "`-Cllvm-args=js-discover-chunks=on` needs `-Cllvm-args=js-modules=esm`: a chunk \
-                 imports what the other chunks hold, and a plain script cannot"
-                    .to_owned(),
-            );
-        }
     }
 
     fn into_validated_unchecked(self) -> Opts {
@@ -843,14 +759,11 @@ impl RawOpts {
         } else {
             self.comments
         };
-        let module = match self.modules {
-            Modules::Script => ModuleConfig::Script,
-            Modules::Esm => ModuleConfig::Esm(EsmConfig {
-                chunks: self.chunks,
-                shared_chunk: self.shared_chunk,
-                discover_chunks: self.discover_chunks,
-                chunk_ext: self.chunk_ext,
-            }),
+        let module = EsmConfig {
+            chunks: self.chunks,
+            shared_chunk: self.shared_chunk,
+            discover_chunks: self.discover_chunks,
+            chunk_ext: self.chunk_ext,
         };
         let runtime = match self.runtime {
             RuntimeMode::External => RuntimeDelivery::External {
@@ -975,9 +888,11 @@ fn parse_flag(arg: &str, opts: &mut RawOpts, dcx: &dyn Diagnostics) {
         },
         "js-dts" => set_on_off(dcx, key, value, &mut opts.dts),
         "js-modules" => match value {
-            Some("esm") => opts.modules = Modules::Esm,
-            Some("script") => opts.modules = Modules::Script,
-            other => bad_value(dcx, key, other, "esm`, `script"),
+            Some("esm") => {}
+            Some("script") => dcx.err(
+                "`-Cllvm-args=js-modules=script` was retired; Mires emits ES modules universally",
+            ),
+            other => bad_value(dcx, key, other, "esm"),
         },
         "js-runtime" => match value.and_then(RuntimeMode::parse) {
             Some(mode) => opts.runtime = mode,
@@ -1658,11 +1573,16 @@ mod tests {
             RuntimeDelivery::Inline
         );
         assert_eq!(opts_of("js-runtime=none").runtime, RuntimeDelivery::None);
-        assert_eq!(opts_of("js-runtime=external").esm_shim_module(), None);
+        assert_eq!(
+            opts_of("js-runtime=external").esm_shim_module(),
+            Some("./shim.js")
+        );
         assert_eq!(
             opts_of("js-modules=esm js-runtime=external js-shim-module=./rt.mjs").esm_shim_module(),
             Some("./rt.mjs")
         );
+        assert_eq!(opts_of("js-runtime=inline").esm_shim_module(), None);
+        assert_eq!(opts_of("js-runtime=none").esm_shim_module(), None);
 
         assert_eq!(RuntimeMode::External.as_str(), "external");
         assert_eq!(RuntimeMode::Inline.as_str(), "inline");
@@ -1685,30 +1605,21 @@ mod tests {
 
     #[test]
     fn discover_chunks_is_parsed_validated_and_link_only() {
-        assert_eq!(opts_of("").module, ModuleConfig::Script);
+        assert_eq!(opts_of("").module.discover_chunks, DiscoverChunks::Auto);
         assert_eq!(
-            opts_of("js-modules=esm").esm().unwrap().discover_chunks,
+            opts_of("js-modules=esm").module.discover_chunks,
             DiscoverChunks::Auto
         );
         assert_eq!(
-            opts_of("js-modules=esm js-discover-chunks=auto")
-                .esm()
-                .unwrap()
-                .discover_chunks,
+            opts_of("js-discover-chunks=auto").module.discover_chunks,
             DiscoverChunks::Auto
         );
         assert_eq!(
-            opts_of("js-modules=esm js-discover-chunks=off")
-                .esm()
-                .unwrap()
-                .discover_chunks,
+            opts_of("js-discover-chunks=off").module.discover_chunks,
             DiscoverChunks::Off
         );
         assert_eq!(
-            opts_of("js-modules=esm js-discover-chunks=on")
-                .esm()
-                .unwrap()
-                .discover_chunks,
+            opts_of("js-discover-chunks=on").module.discover_chunks,
             DiscoverChunks::On
         );
 
@@ -1720,11 +1631,11 @@ mod tests {
         assert_eq!(DiscoverChunks::parse("off"), Some(DiscoverChunks::Off));
         assert_eq!(DiscoverChunks::parse("always"), None);
 
-        // `on` requires `js-modules=esm`.
-        let (_, collected) = parse_line("js-discover-chunks=on");
+        // `js-modules=script` is retired and rejected.
+        let (_, collected) = parse_line("js-modules=script");
         let errors = collected.errors.borrow();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("js-modules=esm"), "{errors:?}");
+        assert!(errors[0].contains("retired"), "{errors:?}");
 
         for line in [
             "js-discover-chunks=always",
@@ -1742,19 +1653,8 @@ mod tests {
     }
 
     #[test]
-    fn raw_opts_validate_rejects_script_chunks_and_collisions() {
-        let mut bad_script = RawOpts::default();
-        bad_script
-            .chunks
-            .push(("main".to_owned(), "entry".to_owned()));
-        let errs = bad_script.validate().unwrap_err();
-        assert_eq!(errs.len(), 1);
-        assert!(errs[0].contains("js-modules=esm"), "{errs:?}");
-
-        let mut bad_collision = RawOpts {
-            modules: Modules::Esm,
-            ..RawOpts::default()
-        };
+    fn raw_opts_validate_rejects_chunk_collisions() {
+        let mut bad_collision = RawOpts::default();
         bad_collision
             .chunks
             .push(("shared".to_owned(), "entry".to_owned()));
@@ -1765,15 +1665,11 @@ mod tests {
             "{errs:?}"
         );
 
-        let mut valid_esm = RawOpts {
-            modules: Modules::Esm,
-            ..RawOpts::default()
-        };
+        let mut valid_esm = RawOpts::default();
         valid_esm
             .chunks
             .push(("app".to_owned(), "entry".to_owned()));
         let opts = valid_esm.validate().expect("valid ESM chunk opts");
-        assert!(opts.is_esm());
         assert_eq!(opts.chunks(), &[("app".to_owned(), "entry".to_owned())]);
     }
 
@@ -1805,25 +1701,23 @@ mod tests {
         assert_eq!(ThinLtoMode::parse("maybe"), None);
 
         assert_eq!(Profile::parse("release-fast"), Some(Profile::ReleaseFast));
-        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), None);
 
         let expected_passes = OptimizerPassMask::ALL.without(OptimizerPass::LinkDedup);
-        for name in ["release-fast", "fast-release"] {
-            let opts = opts_of(&format!("js-profile={name}"));
-            assert_eq!(opts.profile, Some(Profile::ReleaseFast), "{name}");
-            assert_eq!(opts.optimizer_mode(), OptimizerMode::On, "{name}");
-            assert!(opts.is_optimized(), "{name}");
-            assert_eq!(opts.optimizer.pass_mask(), expected_passes, "{name}");
-            assert!(!opts.applies(OptimizerPass::LinkDedup), "{name}");
-            assert_eq!(opts.minify, MinifyMode::Locals, "{name}");
-            assert!(opts.minify.is_enabled(), "{name}");
-            assert!(!opts.minify.renames_items(), "{name}");
-            assert_eq!(opts.ecma_target, EcmaTarget::Es2020, "{name}");
-            assert!(!opts.comments, "{name}");
-            assert!(!opts.esm_var_statics(), "{name}");
-            assert_eq!(opts.thin_lto, ThinLtoMode::Auto, "{name}");
-            assert!(opts.use_thin_lto(), "{name}");
-        }
+        let opts = opts_of("js-profile=release-fast");
+        assert_eq!(opts.profile, Some(Profile::ReleaseFast));
+        assert_eq!(opts.optimizer_mode(), OptimizerMode::On);
+        assert!(opts.is_optimized());
+        assert_eq!(opts.optimizer.pass_mask(), expected_passes);
+        assert!(!opts.applies(OptimizerPass::LinkDedup));
+        assert_eq!(opts.minify, MinifyMode::Locals);
+        assert!(opts.minify.is_enabled());
+        assert!(!opts.minify.renames_items());
+        assert_eq!(opts.ecma_target, EcmaTarget::Es2020);
+        assert!(!opts.comments);
+        assert!(!opts.esm_var_statics());
+        assert_eq!(opts.thin_lto, ThinLtoMode::Auto);
+        assert!(opts.use_thin_lto());
 
         // `release-fast` explicitly disables comments even if minification is overridden off,
         // while an explicit `js-comments=on` still wins.
@@ -1851,7 +1745,6 @@ mod tests {
         for line in [
             "js-profile=release-fast js-thin-lto=off",
             "js-thin-lto=off js-profile=release-fast",
-            "js-profile=fast-release js-thin-lto=off",
         ] {
             let opts = opts_of(line);
             assert_eq!(opts.thin_lto, ThinLtoMode::Off, "{line}");
@@ -1863,20 +1756,14 @@ mod tests {
             assert_eq!(collected.errors.borrow().len(), 1, "{bad}");
         }
 
-        // Both `js-profile=release-fast`/`fast-release` and `js-thin-lto=...` are strictly
+        // Both `js-profile=release-fast` and `js-thin-lto=...` are strictly
         // link-only and must never join normalized emit args or sysroot keys.
-        for profile in ["release-fast", "fast-release"] {
-            for mode in ["auto", "on", "off"] {
-                let args = [
-                    format!("js-profile={profile}"),
-                    format!("js-thin-lto={mode}"),
-                ];
-                assert_eq!(
-                    mires_config::normalized_emit_args(&args),
-                    "",
-                    "{profile}/{mode}"
-                );
-            }
+        for mode in ["auto", "on", "off"] {
+            let args = [
+                "js-profile=release-fast".to_owned(),
+                format!("js-thin-lto={mode}"),
+            ];
+            assert_eq!(mires_config::normalized_emit_args(&args), "", "{mode}");
         }
     }
 
@@ -1901,20 +1788,15 @@ mod tests {
         assert!(!opts_of("js-profile=release-speed").use_fast_dev());
         assert!(!opts_of("js-profile=release-size").use_fast_dev());
 
-        // `use_dev_modules()` requires unoptimized ESM mode plus `js-dev-modules=on`.
-        assert!(!opts_of("js-dev-modules=on").use_dev_modules());
+        // `use_dev_modules()` requires unoptimized builds plus `js-dev-modules=on`.
+        assert!(opts_of("js-dev-modules=on").use_dev_modules());
         assert!(opts_of("js-dev-modules=on").dev_modules);
-        assert!(!opts_of("js-modules=script js-dev-modules=on").use_dev_modules());
-        assert!(!opts_of("js-modules=esm js-dev-modules=off").use_dev_modules());
+        assert!(!opts_of("js-dev-modules=off").use_dev_modules());
         assert!(opts_of("js-modules=esm js-dev-modules=on").use_dev_modules());
-        assert!(opts_of("js-profile=dev js-modules=esm js-dev-modules=on").use_dev_modules());
-        assert!(!opts_of("js-opt=on js-modules=esm js-dev-modules=on").use_dev_modules());
-        assert!(
-            !opts_of("js-profile=release-fast js-modules=esm js-dev-modules=on").use_dev_modules()
-        );
-        assert!(
-            !opts_of("js-profile=release-speed js-modules=esm js-dev-modules=on").use_dev_modules()
-        );
+        assert!(opts_of("js-profile=dev js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-opt=on js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-profile=release-fast js-dev-modules=on").use_dev_modules());
+        assert!(!opts_of("js-profile=release-speed js-dev-modules=on").use_dev_modules());
 
         for bad in [
             "js-fast-dev=auto",

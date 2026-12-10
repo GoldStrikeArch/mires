@@ -13,14 +13,14 @@ When enabled (`js-opt=on`), the optimizer may change internal value layouts (suc
 
 ## Profiles and build options
 
-Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `scripts/mires.mjs`):
+Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `cargo-mires`):
 
 | Profile | Optimizer | Minification | Syntax ceiling | Purpose |
 | --- | --- | --- | --- | --- |
 | `dev` | `off` | `off` | `latest` | Fast compiles (uses `fast_dev` lowering), unoptimized readable JS |
 | `release-size` | `on` | `on` (locals + items) | `2018` | Smallest minified and compressed bundle size, all passes enabled |
 | `release-speed` (alias `release`) | `on` | `on` (locals + items) | `2020` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
-| `release-fast` (alias `fast-release`) | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
+| `release-fast` | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
 Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
 
@@ -37,7 +37,7 @@ Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-lin
 | `js-opt-report=PATH` | Write the version-6 whole-program JSON size and optimization report. |
 | `js-lane-sidecar=on\|off` | Write the `<out>.lane.json` per-item JIR lane telemetry sidecar. |
 
-All valid `-Cllvm-args` options are link-only and share one cached sysroot (`scripts/sysroot-cache.sh`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.
+All valid `-Cllvm-args` options are link-only and share one cached sysroot (`mires-config/src/sysroot.rs`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.
 
 `mires-build` exposes profile and emit controls through `Crate` and `SingleFile` (`profile`, `release`, `release_size`, `debug_names`, `profile_from_cargo`, `panic_mode`, `source_map`).
 

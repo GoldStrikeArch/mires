@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
-import { minimalShim } from './minimal-shim.mjs'
+import { minimalShim } from './test-runtime-shim.mjs'
 
 function runtime(source) {
   const jobs = [], context = vm.createContext({ queueMicrotask: callback => jobs.push(callback) })

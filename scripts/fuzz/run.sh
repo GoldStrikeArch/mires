@@ -32,8 +32,6 @@ set -uo pipefail
 fuzz_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 script_dir=$(cd -- "$fuzz_dir/.." && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=../sysroot-cache.sh disable=SC1091
-source "$script_dir/sysroot-cache.sh"
 
 # Always enable optimizer witness verification by default during fuzzing.
 : "${RCGJS_WITNESS_CHECK:=1}"
@@ -286,14 +284,18 @@ compile_and_run_oracle() {
 # Prints exit class on stdout. Returns 0 on compiled+ran, 2 on compile error.
 compile_and_run_js() {
 	local src=$1 pdir=$2 extra_args=$3 mir_inline=$4 rust_opt=$5 panic_mode=$6 str_prov=$7 emit_pass_logs=${8:-0}
-	local shim="$root/runtime/shim.js"
-	local entry="$script_dir/entry.js"
+	local esm_shim="$root/build/fuzz/shim.mjs"
 	local eng="${MIRES_JS_ENGINE:-node}"
 	local eng_bin="${MIRES_JS_ENGINE_BIN:-$eng}"
 	local secs="${MIRES_RUN_TIMEOUT:-30}"
 	mkdir -p "$pdir"
 
-	local final_extra="$extra_args"
+	if [ ! -f "$esm_shim" ]; then
+		mkdir -p "$root/build/fuzz"
+		"${JSC_LINK_BIN:-$root/target/release/jsc-link}" --emit-runtime --module --full --source "$root/runtime/shim.js" "$esm_shim" || return 2
+	fi
+
+	local final_extra="${extra_args:+$extra_args }js-shim-module=./shim.mjs"
 	local env_cmd=(
 		env
 		"JS_EXTRA_ARGS=$final_extra"
@@ -317,13 +319,14 @@ compile_and_run_js() {
 	fi
 
 	if ! "${env_cmd[@]}" \
-		"$script_dir/compile_core.sh" "$src" "$pdir/prog.js" \
+		"$script_dir/compile_core.sh" "$src" "$pdir/prog.mjs" \
 		>"$pdir/js.compile.log" 2>&1; then
 		return 2
 	fi
 
-	cat "$shim" "$pdir/prog.js" "$entry" >"$pdir/bundle.js"
-	run_js_bundle "$eng" "$eng_bin" "$pdir/bundle.js" "$secs" >"$pdir/js.out" 2>"$pdir/js.err"
+	ln -sf "$esm_shim" "$pdir/shim.mjs"
+	printf 'import { rust_entry } from "./prog.mjs";\nrust_entry();\n' >"$pdir/bundle.mjs"
+	run_js_bundle "$eng" "$eng_bin" "$pdir/bundle.mjs" "$secs" >"$pdir/js.out" 2>"$pdir/js.err"
 	classify_exit $?
 	return 0
 }
@@ -375,16 +378,16 @@ pred_opt_diff() {
 	return "$rc"
 }
 
-# Inspect `.js.lane.json`, `js.compile.log`, and `prog.js` for pass-trigger telemetry.
+# Inspect `.mjs.lane.json`, `js.compile.log`, and `prog.mjs` for pass-trigger telemetry.
 record_pass_telemetry() {
 	local pdir=$1 out_json=$2 seed=$3 family=$4 prof=$5
 	node - "$pdir" "$out_json" "$seed" "$family" "$prof" <<'NODE'
 const fs = require('node:fs')
 const path = require('node:path')
 const [pdir, outJson, seedStr, family, prof] = process.argv.slice(2)
-const lanePath = path.join(pdir, 'prog.js.lane.json')
+const lanePath = path.join(pdir, 'prog.mjs.lane.json')
 const logPath = path.join(pdir, 'js.compile.log')
-const jsPath = path.join(pdir, 'prog.js')
+const jsPath = path.join(pdir, 'prog.mjs')
 
 const lane = fs.existsSync(lanePath) ? JSON.parse(fs.readFileSync(lanePath, 'utf8')) : null
 const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''
@@ -1061,22 +1064,17 @@ for p in "${selected_profiles[@]}"; do
 done
 
 # ---------------------------------------------------------------------------
-# Setup: lock, backend check, sequential sysroot pre-build, wasm target check
+# Setup: backend check, ESM shim, sequential sysroot pre-build, wasm target
 # ---------------------------------------------------------------------------
-
-# Hold integration-lock.sh once in the parent so sequential sysroot builds never
-# race external scripts while parallel compile_core.sh workers run without contention.
-# shellcheck source=../integration-lock.sh disable=SC1091
-source "$script_dir/integration-lock.sh"
-jsc_target_name=""
-jsc_select_mode "$root" || exit 2
 
 work_root="$root/build/fuzz"
 mkdir -p "$work_root"
 rm -rf "$work_root/.results" "$work_root/.shrinks" "$work_root/.passes"
 mkdir -p "$work_root/.results" "$work_root/.shrinks" "$work_root/.passes"
 
-channel=$(jsc_pinned_channel "$root")
+channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' \
+	"$root/rust-toolchain.toml" | head -n 1)
+: "${channel:=nightly}"
 
 case "$(uname -s)" in
 Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
@@ -1087,51 +1085,45 @@ if [ ! -f "$dylib" ]; then
 	exit 1
 fi
 
-# Collect all (panic_mode, rust_opt, override_args) tuples that will run so every needed
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+if ! "$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_root/shim.mjs"; then
+	echo "run.sh: failed emitting ES module runtime shim" >&2
+	exit 1
+fi
+
+# Collect all (panic_mode, rust_opt) tuples that will run so every needed
 # keyed sysroot is pre-built sequentially BEFORE spawning parallel workers.
 last=$((first_seed + count - 1))
 sysroot_combos=()
 if [ "$flag_matrix" -eq 1 ]; then
 	seed=$first_seed
 	while [ "$seed" -le "$last" ]; do
-		IFS='|' read -r _ fm_opt fm_panic _ fm_extra <<<"$(flag_matrix_preset "$gen_mode" "$seed")"
-		combo="${fm_panic}|${fm_opt}|${fm_extra}"
+		IFS='|' read -r _ fm_opt fm_panic _ _ <<<"$(flag_matrix_preset "$gen_mode" "$seed")"
+		combo="${fm_panic}|${fm_opt}"
 		if ! item_in_list "$combo" ${sysroot_combos[@]+"${sysroot_combos[@]}"}; then
 			sysroot_combos+=("$combo")
 		fi
 		seed=$((seed + 1))
 	done
 else
-	sysroot_combos+=("${JSC_PANIC:-unwind}|${JSC_RUST_OPT_LEVEL:-}|")
+	sysroot_combos+=("${JSC_PANIC:-unwind}|${JSC_RUST_OPT_LEVEL:-}")
 fi
 
-built_keys=()
 for combo in "${sysroot_combos[@]}"; do
-	IFS='|' read -r c_panic c_opt c_override <<<"$combo"
-	JSC_PANIC="$c_panic" jsc_select_mode "$root" || exit 2
+	IFS='|' read -r c_panic c_opt <<<"$combo"
+	if ! sysroot=$(JSC_RUST_OPT_LEVEL="$c_opt" "$root/target/release/cargo-mires" sysroot \
+		--profile dev \
+		--panic "$c_panic" \
+		--panic-fmt "${JSC_PANIC_FMT:-full}" \
+		--mires-root "$root" \
+		2>"$work_root/build_sysroot.${c_panic}.${c_opt:-default}.log"); then
+		echo "run.sh: could not build sysroot (panic=$c_panic opt=${c_opt:-default})" >&2
+		echo "run.sh: see $work_root/build_sysroot.${c_panic}.${c_opt:-default}.log" >&2
+		exit 1
+	fi
+	sysroot_key=$(basename -- "$sysroot")
 	for p in "${selected_profiles[@]}"; do
-		extra_args=$(profile_extra_args "$p" "$base_extra_args" "$c_override")
-		sysroot_args=$(JSC_PANIC="$c_panic" JS_EXTRA_ARGS="$extra_args" jsc_sysroot_args) || exit 1
-		sysroot_key=$(JSC_PANIC="$c_panic" JSC_RUST_OPT_LEVEL="$c_opt" JS_EXTRA_ARGS="$extra_args" jsc_sysroot_key "$root" "$jsc_target_name" "$dylib") || exit 1
-		sysroot=$(JSC_PANIC="$c_panic" JSC_RUST_OPT_LEVEL="$c_opt" JS_EXTRA_ARGS="$extra_args" jsc_sysroot_path "$root" "$jsc_target_name" "$dylib") || exit 1
-
-		if ! item_in_list "$sysroot_key" ${built_keys[@]+"${built_keys[@]}"}; then
-			if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
-				echo "==> building keyed sysroot for '$p' (panic=$c_panic opt=${c_opt:-default} args='${sysroot_args:-<default>}', key=${sysroot_key:0:12})"
-				if ! SKIP_BUILD=1 JSC_PANIC="$c_panic" JSC_RUST_OPT_LEVEL="$c_opt" JS_EXTRA_ARGS="$extra_args" \
-					"$script_dir/build_sysroot.sh" \
-					>"$work_root/build_sysroot.$sysroot_key.log" 2>&1; then
-					echo "run.sh: could not build sysroot for '$p' (panic=$c_panic opt=${c_opt:-default})" >&2
-					echo "run.sh: see $work_root/build_sysroot.$sysroot_key.log" >&2
-					exit 1
-				fi
-			fi
-			if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
-				echo "run.sh: no sysroot at $sysroot" >&2
-				exit 1
-			fi
-			built_keys+=("$sysroot_key")
-		fi
+		extra_args=$(profile_extra_args "$p" "$base_extra_args" "")
 		echo "==> profile '$p' (panic=$c_panic opt=${c_opt:-default}): args='${extra_args:-<default>}' mir_inline=$(profile_mir_inline "$p") sysroot=${sysroot_key:0:12}"
 	done
 done
