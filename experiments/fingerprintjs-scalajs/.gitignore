@@ -1,6 +1,0 @@
-.scala-build/
-.bsp/
-target/
-dist/raw/
-*.class
-/dist/

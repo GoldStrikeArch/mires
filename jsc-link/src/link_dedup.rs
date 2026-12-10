@@ -51,7 +51,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, LinkJir};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
 use crate::jir::summary::{merge_aliases, MergeDecision, Side};
-use crate::opts::OptimizerPass;
+use crate::opt::pass_config::PassConfig;
 
 /// Fast fixed-key 64-bit hasher for ephemeral in-memory dedup lookup tables (never serialized).
 #[derive(Default)]
@@ -386,7 +386,7 @@ pub(crate) fn merge_duplicates(
     mut conflicts: Option<&mut Vec<ConflictRecord>>,
 ) -> DedupSummary {
     let mut summary = DedupSummary::default();
-    if !opts.applies(OptimizerPass::LinkDedup) || reachable.len() < 2 {
+    if !PassConfig::from_opts(opts).link_dedup() || reachable.len() < 2 {
         return summary;
     }
 
@@ -408,8 +408,8 @@ pub(crate) fn merge_duplicates(
             reach_map.entry(name.as_str()).or_insert(name);
         }
         let mut extra_roots_set: FastSet<&str> =
-            FastSet::with_capacity_and_hasher(opts.link.roots.len(), FastBuildHasher::default());
-        for root in &opts.link.roots {
+            FastSet::with_capacity_and_hasher(opts.roots.len(), FastBuildHasher::default());
+        for root in &opts.roots {
             extra_roots_set.insert(root.as_str());
         }
 
@@ -1034,7 +1034,9 @@ fn commit(
             // this pass has already compared. Choose one deterministic alias body for the survivor
             // instead of running the same-name duplicate merge, which would treat distinct generic
             // instantiations as a conflict and drop late-IR availability.
-            choose_alias_body(&mut winner, duplicate, conflicts.as_deref_mut());
+            if decide_alias_body(&winner, &winner.jir, duplicate, conflicts.as_deref_mut()) {
+                winner.jir = std::mem::take(&mut duplicate.jir);
+            }
             // The analyses that produced their metadata ran in two compilation contexts and may
             // have found different facts; the union is what is kept.
             winner.merge_duplicate_metadata(duplicate);
@@ -1097,18 +1099,6 @@ fn commit(
         for victim in &group.victims {
             live.remove(victim);
         }
-    }
-}
-
-/// Applies [`merge_aliases`] to the winner and one of the duplicates it absorbed.
-#[cfg(test)]
-fn choose_alias_body(
-    winner: &mut LinkItem,
-    duplicate: &mut LinkItem,
-    conflicts: Option<&mut Vec<ConflictRecord>>,
-) {
-    if decide_alias_body(winner, &winner.jir, duplicate, conflicts) {
-        winner.jir = std::mem::take(&mut duplicate.jir);
     }
 }
 
@@ -1654,19 +1644,15 @@ mod tests {
             caller,
         ]);
         let reachable: Vec<JsName> = table.keys().cloned().collect();
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             source_map: true,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let summary = merge_duplicates(&mut table, &reachable, &BTreeSet::new(), &opts, None);
         assert!(summary.references_changed());
         assert_eq!(summary.records().count(), 2);
-        assert!(table[&JsName::new("a$h1".to_owned())]
-            .optimization
-            .misses
-            .is_empty());
 
         let caller = &table[&JsName::new("caller$h0".to_owned())];
         assert_eq!(
@@ -1852,11 +1838,11 @@ mod tests {
 
         let mut tbl = table(items);
         let reachable: Vec<JsName> = tbl.keys().cloned().collect();
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             source_map: true,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let summary = merge_duplicates(&mut tbl, &reachable, &BTreeSet::new(), &opts, None);
         assert_eq!(summary.records().count(), 120);
@@ -1973,18 +1959,18 @@ mod tests {
         // Include a duplicate entry in `reachable` to verify deduplication parity.
         reachable.push(reachable[0].clone());
 
-        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             roots: vec!["l0_c_002$h00000000000000ca".to_owned()],
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
 
         let fast_summary = merge_duplicates(&mut fast_table, &reachable, &pinned, &opts, None);
 
         // Run the reference round-by-round oracle on `ref_table`.
         let mut ref_summary = DedupSummary::default();
         let mut ref_live: BTreeSet<JsName> = reachable.iter().cloned().collect();
-        let mut ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.link.roots);
+        let mut ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.roots);
         for group in &ref_groups {
             if let Some(item) = ref_table.get_mut(&group.winner) {
                 item.optimization.select(
@@ -2008,7 +1994,7 @@ mod tests {
                 &mut ref_summary,
                 None,
             );
-            ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.link.roots);
+            ref_groups = duplicate_groups(&ref_table, &ref_live, &pinned, &opts.roots);
         }
 
         assert_eq!(fast_summary.records, ref_summary.records);

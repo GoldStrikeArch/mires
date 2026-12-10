@@ -79,10 +79,7 @@ fn main() {
         std::process::exit(1);
     }
     println!("objects\t{}", objects.len());
-    let items: usize = objects
-        .iter()
-        .map(|(_, object)| object.summaries.len())
-        .sum();
+    let items: usize = objects.iter().map(|(_, object)| object.records.len()).sum();
     println!("items\t{items}");
 
     // Every object in one program has to agree on the header. A disagreement is the real cause of
@@ -149,8 +146,10 @@ fn main() {
     if let Some(path) = expect {
         let mut present: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, object) in &objects {
-            for summary in &object.summaries {
-                *present.entry(summary.key.link_name.as_str()).or_default() += 1;
+            for record in &object.records {
+                *present
+                    .entry(record.summary.key.link_name.as_str())
+                    .or_default() += 1;
             }
         }
         report_expected(&path, &verdicts, &present);
@@ -212,9 +211,9 @@ struct Group {
 fn group(objects: &[(String, RawObject)]) -> Vec<Group> {
     let mut table: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
     for (object_index, (_, object)) in objects.iter().enumerate() {
-        for (item_index, summary) in object.summaries.iter().enumerate() {
+        for (item_index, record) in object.records.iter().enumerate() {
             table
-                .entry(summary.key.link_name.as_str())
+                .entry(record.summary.key.link_name.as_str())
                 .or_default()
                 .push(Entry {
                     object: object_index,
@@ -237,7 +236,7 @@ fn group(objects: &[(String, RawObject)]) -> Vec<Group> {
 }
 
 fn summary_of(objects: &[(String, RawObject)], entry: Entry) -> &ItemSummary {
-    &objects[entry.object].1.summaries[entry.item]
+    &objects[entry.object].1.records[entry.item].summary
 }
 
 /// Decides what a group of same-named items is, decoding only what it has to.
@@ -282,7 +281,7 @@ fn judge(objects: &[(String, RawObject)], mut group: Group) -> Group {
     let mut bodies: Vec<(usize, Entry, Body, OriginTable)> = Vec::new();
     for (entry_index, entry) in group.entries.iter().enumerate() {
         let (_, object) = &objects[entry.object];
-        let summary = &object.summaries[entry.item];
+        let summary = &object.records[entry.item].summary;
         match object.decode_verified(summary) {
             Ok(Some((body, origins))) => bodies.push((entry_index, *entry, body, origins)),
             Ok(None) => {}
@@ -366,7 +365,7 @@ fn judge(objects: &[(String, RawObject)], mut group: Group) -> Group {
 /// The item's path as its origin table records it, prefixed by the object it came from.
 fn item_path(objects: &[(String, RawObject)], entry: Entry) -> String {
     let (label, object) = &objects[entry.object];
-    let summary = &object.summaries[entry.item];
+    let summary = &object.records[entry.item].summary;
     let path = object
         .origins(summary)
         .ok()

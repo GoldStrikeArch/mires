@@ -37,12 +37,8 @@ set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=integration-lock.sh
-source "$script_dir/integration-lock.sh"
-# shellcheck source=sysroot-cache.sh
-source "$script_dir/sysroot-cache.sh"
-# JSC_PANIC selects the build mode (sysroot-cache.sh); the suite resolves that mode's sysroot.
-jsc_select_mode "$root" || exit 2
+jsc_panic_mode=${JSC_PANIC:-unwind}
+jsc_panic_fmt=${JSC_PANIC_FMT:-full}
 
 core_dir="$root/examples/core-tests"
 build_dir="$root/build/chunks"
@@ -57,18 +53,13 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 	fi
 fi
 
-case "$(uname -s)" in
-Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
-*) dylib="$root/target/release/librustc_codegen_mires.so" ;;
-esac
-sysroot=$(jsc_resolve_sysroot "$root" "$jsc_target_name" "$dylib") || exit 1
-if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
-	echo "==> building matching keyed sysroot: $sysroot"
-	if ! JS_EXTRA_ARGS="$(jsc_sysroot_args)" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" \
-		>"$log_dir/chunk-sysroot.log" 2>&1; then
-		echo "    sysroot build failed, see $log_dir/chunk-sysroot.log"
-		exit 1
-	fi
+if ! "$root/target/release/cargo-mires" sysroot \
+	--profile dev \
+	--panic "$jsc_panic_mode" \
+	--panic-fmt "$jsc_panic_fmt" \
+	--mires-root "$root" >"$log_dir/chunk-sysroot.log" 2>&1; then
+	echo "    sysroot build failed, see $log_dir/chunk-sysroot.log"
+	exit 1
 fi
 
 if [ "$#" -gt 0 ]; then
@@ -99,7 +90,7 @@ compile() {
 	done
 	rm -rf "$out"
 	mkdir -p "$out"
-	JS_EXTRA_ARGS="${JS_EXTRA_ARGS:-} js-modules=esm$chunk_args" \
+	JS_EXTRA_ARGS="${JS_EXTRA_ARGS:-}$chunk_args" \
 		"$script_dir/compile_core.sh" "$src" "$out/program.js" >"$out/compile.log" 2>&1
 }
 

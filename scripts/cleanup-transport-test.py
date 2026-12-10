@@ -31,13 +31,14 @@ def skip(name, reason):
 if len(sys.argv) == 1:
     work = root / "build/cleanup-transport"
     shutil.rmtree(work, ignore_errors=True)
-    subprocess.run(["cargo", "build", "-p", "js-extern-macro", "--locked"], cwd=root, check=True,
+    subprocess.run(["cargo", "build", "-p", "mires-macro", "--locked"], cwd=root, check=True,
                    capture_output=True)
-    built = subprocess.run(["bash", "scripts/build_sysroot.sh"], cwd=root, check=True,
-                           capture_output=True, text=True,
-                           env=dict(os.environ, SKIP_BUILD="1",
-                                    JS_EXTRA_ARGS="js-profile=release-speed"))
-    sysroot = Path(re.findall(r"^==> (?:reusing )?sysroot: (.+)$", built.stdout, re.MULTILINE)[-1])
+    built = subprocess.run([
+        str(root / "target/release/cargo-mires"), "sysroot",
+        "--profile", "dev", "--panic", panic_mode, "--panic-fmt", "full",
+        "--mires-root", str(root),
+    ], cwd=root, check=True, capture_output=True, text=True)
+    sysroot = Path(built.stdout.strip().splitlines()[-1])
     mode = "on"
 else:
     work, sysroot = (Path(value).resolve() for value in sys.argv[1:3])
@@ -46,17 +47,18 @@ assert mode in ["off", "on"]
 work.mkdir()
 suffix = ".dylib" if platform.system() == "Darwin" else ".so"
 backend = root / ("target/release/librustc_codegen_mires" + suffix)
-macro = work / "proc-macro" / ("libjs_extern_macro" + suffix)
+macro = work / "proc-macro" / ("libmires_macro" + suffix)
 macro.parent.mkdir()
 shutil.copyfile(root / "target/debug" / macro.name, macro)
-library = work / "libmires_js.rlib"
+library = work / "libmires.rlib"
 channel = re.search(r'channel\s*=\s*"([^"]+)"', (root / "rust-toolchain.toml").read_text())[1]
 producer = work / "provider.rs"
 client = work / "client.rs"
 for target, name in [(producer, "cleanup_provider.rs"), (client, "cleanup_client.rs")]:
     shutil.copyfile(root / "examples/cross-crate-tests" / name, target)
 original_source = producer.read_text()
-subprocess.run(["node", "scripts/make-esm-shim.mjs", str(work / "shim.mjs")], cwd=root, check=True)
+jsc_link = os.environ.get("JSC_LINK_BIN") or str(root / "target/release/jsc-link")
+subprocess.run([jsc_link, "--emit-runtime", "--module", "--full", "--source", str(root / "runtime/shim.js"), str(work / "shim.mjs")], cwd=root, check=True)
 checker = root / "scripts/active-poll-cleanup-check.mjs"
 changed_checker = work / "changed-check.mjs"
 changed_checker.write_text(re.sub(r"\b80\b", "180", checker.read_text()))
@@ -75,7 +77,7 @@ base = [
 env = dict(os.environ, JSC_LINK_BIN=str(root / "target/release/jsc-link"), JSC_JIR_SELFCHECK="1")
 archive = work / "libcleanup_provider.rlib"
 program = work / "program.mjs"
-dependencies = ["--extern", "mires_js=" + str(library),
+dependencies = ["--extern", "mires=" + str(library),
                 "-Ldependency=" + str(work), "-Ldependency=" + str(macro.parent)]
 provider_command = base + dependencies + [
     "--crate-type=rlib", "--crate-name=cleanup_provider", "-Cllvm-args=" + flags,
@@ -83,7 +85,7 @@ provider_command = base + dependencies + [
 ]
 client_command = base + dependencies + [
     "--crate-type=cdylib", "--crate-name=cleanup_client", "--extern", "cleanup_provider=" + str(archive),
-    "-Cllvm-args=" + flags + " js-lane-sidecar=on js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
+    "-Cllvm-args=" + flags + " js-opt-report=" + str(program.with_suffix(".mjs.report.json")) + " js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
     "-o", str(program), str(client),
 ]
 rows = []
@@ -108,16 +110,16 @@ def run(name, command, error=None, extra_env=None):
 
 def check(name, changed=False):
     run(name + "-runtime", ["node", str(changed_checker if changed else checker), str(program)])
-    report = json.loads(program.with_suffix(".mjs.lane.json").read_text())
+    report = json.loads(program.with_suffix(".mjs.report.json").read_text())["jir_lane"]
     assert report["declined_count"] == 0
     run(name + "-map", ["node", "scripts/check-sourcemap.js", str(program)])
-    for extension in [".mjs", ".mjs.map", ".mjs.lane.json"]:
+    for extension in [".mjs", ".mjs.map", ".mjs.report.json"]:
         shutil.copyfile(program.with_suffix(extension), work / (name + extension))
 
 
-run("library", base + ["--crate-type=rlib", "--crate-name=mires_js",
-                      "--extern", "js_extern_macro=" + str(macro), "-Cllvm-args=" + flags,
-                      "-o", str(library), str(root / "mires-js/src/lib.rs")])
+run("library", base + ["--crate-type=rlib", "--crate-name=mires",
+                      "--extern", "mires_macro=" + str(macro), "-Cllvm-args=" + flags,
+                      "-o", str(library), str(root / "mires/src/lib.rs")])
 for stage in ["cold", "warm", "changed", "changed-warm"]:
     if stage == "changed":
         assert "Guard(80)" in original_source
@@ -135,7 +137,6 @@ for stage in ["cold", "warm", "changed", "changed-warm"]:
         check(stage + "-relinked", stage.startswith("changed"))
 
 original = (work / "cold-provider.rlib").read_bytes()
-assert b"RCGJS-MIR-3\0" not in original, "rlib must not carry legacy cleanup MIR members"
 
 archive.write_bytes(original)
 producer.rename(work / "removed-provider.rs")
@@ -148,7 +149,7 @@ assert (work / "changed.mjs").read_bytes() == (work / "changed-warm.mjs").read_b
 client.write_text("""#![no_std]
 #![no_main]
 #![deny(unsafe_code)]
-use mires_js::js_export;
+use mires::js_export;
 #[js_export]
 pub fn calc() -> u32 { cleanup_provider::identity(42) }
 #[panic_handler]
@@ -158,7 +159,7 @@ run("runtime-only-client", client_command)
 run("runtime-only-execute", ["node", "--input-type=module", "-e",
     "import {calc} from " + json.dumps(program.as_uri()) +
     "; if (calc() !== 42) throw Error('wrong result'); console.log(42);"])
-assert json.loads(program.with_suffix(".mjs.lane.json").read_text())["declined_count"] == 0
+assert json.loads(program.with_suffix(".mjs.report.json").read_text())["jir_lane"]["declined_count"] == 0
 
 metadata = work / "metadata"
 metadata.mkdir()
@@ -180,29 +181,32 @@ def middle(name, provider, error=None):
 
 
 middle("metadata-middle", metadata)
-metadata_program = metadata / "program.js"
-lane_sidecar = metadata / "program.js.lane.json"
+shutil.copyfile(work / "shim.mjs", metadata / "shim.mjs")
+(metadata / "test-shim.mjs").write_text(
+    "export * from './shim.mjs';\n"
+    "export function js_log_f64(v) { return globalThis.__test_js_log_f64(v); }\n"
+    "export function host_throw() { return globalThis.__test_host_throw(); }\n"
+)
+metadata_program = metadata / "program.mjs"
+opt_report = metadata / "program.mjs.report.json"
 run("metadata-client", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
     "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
-    "-Ldependency=" + str(metadata), "-Cllvm-args=js-lane-sidecar=on",
+    "-Ldependency=" + str(metadata), "-Cllvm-args=js-opt-report=" + str(opt_report) + " js-shim-module=./test-shim.mjs",
     "-o", str(metadata_program), str(fixtures / "cleanup_metadata_client.rs")])
-run("metadata-execute", ["node", "-e", r"""
-const fs = require('node:fs')
-const vm = require('node:vm')
-const [program, shim] = process.argv.slice(1)
-const context = vm.createContext({ TextDecoder, TextEncoder })
-vm.runInContext(fs.readFileSync(shim, 'utf8'), context)
+run("metadata-execute", ["node", "--input-type=module", "-e", r"""
+import { pathToFileURL } from 'node:url'
+const [program] = process.argv.slice(1)
 const drops = []
-context.__rt.js_log_f64 = (value) => drops.push(Number(value))
+globalThis.__test_js_log_f64 = (value) => drops.push(Number(value))
 const marker = new Error('host marker')
-context.__rt.host_throw = () => { throw marker }
-vm.runInContext(fs.readFileSync(program, 'utf8'), context)
+globalThis.__test_host_throw = () => { throw marker }
+const mod = await import(pathToFileURL(program).href)
 const cases = [
-  ['single copy', 7, 12, (throwing) => context.metadata_host_throw(throwing)],
-  ['middle copy call', 9, 14, (throwing) => context.shared_host_throw(throwing, false)],
-  ['client copy call', 11, 16, (throwing) => context.shared_host_throw(throwing, true)],
+  ['single copy', 7, 12, (throwing) => mod.metadata_host_throw(throwing)],
+  ['middle copy call', 9, 14, (throwing) => mod.shared_host_throw(throwing, false)],
+  ['client copy call', 11, 16, (throwing) => mod.shared_host_throw(throwing, true)],
 ]
 for (const [name, guard, value, call] of cases) {
   drops.length = 0
@@ -218,28 +222,28 @@ for (const [name, guard, value, call] of cases) {
   }
 }
 console.log('metadata transport: destructors run on host throws')
-""", str(metadata_program), str(root / "runtime/shim.js")])
+""", str(metadata_program)])
 # Under `js-opt=on`, the link-time JIR inliner can fold `String::from_utf16le` -> `try_process` ->
 # `try_fold` directly into `utf16le_probe` and remove those standalone items before the lane report
 # is written. Link once more with link-time inlining disabled so the lane report exposes `alloc`'s
 # transported `core` generic items alongside the two `guarded` copies.
-metadata_program_no_inline = metadata / "program-no-inline.js"
-lane_sidecar_no_inline = metadata / "program-no-inline.js.lane.json"
+metadata_program_no_inline = metadata / "program-no-inline.mjs"
+opt_report_no_inline = metadata / "program-no-inline.mjs.report.json"
 run("metadata-client-no-inline", separate + [
     "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
     "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
     "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
     "-Ldependency=" + str(metadata),
-    "-Cllvm-args=js-lane-sidecar=on",
+    "-Cllvm-args=js-opt-report=" + str(opt_report_no_inline),
     "-o", str(metadata_program_no_inline), str(fixtures / "cleanup_metadata_client.rs")],
     extra_env={"RCGJS_JIR_PASSES": "constprop,pea,dce,slice-iter,range,devirt,host-args"})
 opt_guarded = [
-    row for row in json.loads(lane_sidecar.read_text())["items"]
+    row for row in json.loads(opt_report.read_text())["jir_lane"]["items"]
     if row["name"].startswith("cleanup_metadata_provider$guarded$")
 ]
 assert len(opt_guarded) == 2 and all("unwind" in row["class"] for row in opt_guarded), opt_guarded
 rows_by_prefix = {}
-for row in json.loads(lane_sidecar_no_inline.read_text())["items"]:
+for row in json.loads(opt_report_no_inline.read_text())["jir_lane"]["items"]:
     for prefix in [
         "cleanup_metadata_provider$guarded$",
         "core$iter$adapters$try_process$",

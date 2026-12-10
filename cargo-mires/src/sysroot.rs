@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mires_config::{PanicTarget, Sha256Hex};
+use mires_config::{PanicTarget, RustOptLevel, Sha256Hex, SysrootKeyInput};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{PanicFmt, PanicMode, Profile, ProfileSelection, SysrootCliOptions};
@@ -109,11 +109,12 @@ pub struct SysrootRequest<'a> {
     pub profile: Profile,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
+    pub rust_opt_level: Option<RustOptLevel>,
     pub clean: bool,
     pub verbose: bool,
 }
 
-/// Execute `cargo mires sysroot [--clean]`.
+/// Execute `cargo mires sysroot [--clean] [--print-path]`.
 pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
     let needs_meta = !matches!(opts.profile, Some(ProfileSelection::Explicit { .. }))
         || opts.panic.is_none()
@@ -134,18 +135,92 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
         .panic_fmt
         .or(meta_panic_fmt)
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
+    let rust_opt_level = match opts.rust_opt_level {
+        Some(level) => Some(level),
+        None => match env::var("JSC_RUST_OPT_LEVEL") {
+            Ok(raw) if !raw.is_empty() => Some(RustOptLevel::parse(&raw).ok_or_else(|| {
+                MiresError::Cli(format!(
+                    "invalid `JSC_RUST_OPT_LEVEL` value `{raw}` (expected 0|1|2|3|s|z)"
+                ))
+            })?),
+            _ => None,
+        },
+    };
 
-    let info = ensure_sysroot(&SysrootRequest {
+    let req = SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile,
         panic,
         panic_fmt,
+        rust_opt_level,
         clean: opts.clean,
         verbose: opts.verbose,
-    })?;
+    };
+
+    if opts.print_path {
+        let path = resolve_sysroot_path(&req)?;
+        println!("{}", path.display());
+        return Ok(());
+    }
+
+    let info = ensure_sysroot(&req)?;
 
     println!("{}", info.sysroot_dir.display());
     Ok(())
+}
+
+/// Compute the cached sysroot directory path for `req` without triggering a sysroot build.
+pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
+    match resolve_toolchain_source(req.mires_root_override)? {
+        ToolchainSource::SourceCheckout(checkout_root) => {
+            let channel = read_pinned_channel(&checkout_root);
+            let dylib_path = checkout_root
+                .join("target/release")
+                .join(toolchain::current_dylib_filename());
+            if !dylib_path.is_file() {
+                return Err(MiresError::Toolchain(format!(
+                    "backend not built at `{}`; run `scripts/build.sh` first",
+                    dylib_path.display()
+                )));
+            }
+            let spec_path = checkout_root.join("targets/mires32-unwind.json");
+            let target = resolve_target(&spec_path, req.panic)?;
+            let emit_args = format!("js-profile={}", req.profile.as_str());
+            let key = sysroot_build::compute_sysroot_key(&SysrootKeyInput {
+                sources_root: &checkout_root,
+                dylib_path: &dylib_path,
+                channel: &channel,
+                panic_target: target.panic_target(),
+                panic_fmt: req.panic_fmt,
+                emit_args_raw: &emit_args,
+                rust_opt_level: req.rust_opt_level,
+            })?;
+            Ok(checkout_root.join("build/sysroots").join(key.as_str()))
+        }
+        ToolchainSource::InstalledBundle { root, manifest } => {
+            let spec_path = manifest.target_spec.join_onto(&root);
+            let target = resolve_target(&spec_path, req.panic)?;
+            if req.rust_opt_level.is_none() && !req.clean {
+                let explicit_key =
+                    mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
+                if let Some(rel) = manifest.prebuilt_sysroots.get(&explicit_key) {
+                    return Ok(rel.join_onto(&root));
+                }
+            }
+            let dylib_path = manifest.dylib.join_onto(&root);
+            let emit_args = format!("js-profile={}", req.profile.as_str());
+            let key = sysroot_build::compute_sysroot_key(&SysrootKeyInput {
+                sources_root: &root,
+                dylib_path: &dylib_path,
+                channel: &manifest.channel,
+                panic_target: target.panic_target(),
+                panic_fmt: req.panic_fmt,
+                emit_args_raw: &emit_args,
+                rust_opt_level: req.rust_opt_level,
+            })?;
+            Ok(root.join("sysroots").join(key.as_str()))
+        }
+    }
 }
 
 /// Ensure the backend dylib, `jsc-link`, pinned nightly toolchain, and matching sysroot exist.
@@ -185,7 +260,7 @@ fn ensure_from_source_checkout(
         panic_target: target.panic_target(),
         panic_fmt: req.panic_fmt,
         emit_args_raw: &emit_args,
-        rust_opt_level: None,
+        rust_opt_level: req.rust_opt_level,
         clean: req.clean,
         verbose: req.verbose,
     })?;
@@ -242,7 +317,7 @@ fn ensure_from_installed_bundle(
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
     let explicit_key = mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
-    let lookup_entry = if !req.clean {
+    let lookup_entry = if !req.clean && req.rust_opt_level.is_none() {
         manifest
             .prebuilt_sysroots
             .get(&explicit_key)
@@ -305,7 +380,7 @@ fn ensure_from_installed_bundle(
         panic_target: target.panic_target(),
         panic_fmt: req.panic_fmt,
         emit_args_raw: &emit_args,
-        rust_opt_level: None,
+        rust_opt_level: req.rust_opt_level,
         clean: req.clean,
         verbose: req.verbose,
     })?;
@@ -468,6 +543,7 @@ profile = \"minimal\"
             profile: Profile::Dev,
             panic: PanicMode::Unwind,
             panic_fmt: PanicFmt::Full,
+            rust_opt_level: None,
             clean: false,
             verbose: false,
         };

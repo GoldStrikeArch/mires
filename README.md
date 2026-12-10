@@ -243,7 +243,7 @@ Prerequisites: macOS or Linux, Rustup, and Node.js 24+. [`rust-toolchain.toml`](
 ```sh
 npm ci --ignore-scripts
 bash scripts/build.sh --locked
-node scripts/mires.mjs build examples/standalone/hello.rs --out build/hello.mjs
+target/release/cargo-mires compile examples/standalone/hello.rs --out build/hello.mjs --mires-root .
 node --input-type=module -e 'import {sum_squares, greeting} from "./build/hello.mjs"; console.log(greeting(), sum_squares(5))'
 ```
 
@@ -270,13 +270,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 
 Running the Node command prints `Hello from Rust 30`.
 
-`scripts/mires.mjs` emits:
-- `build/hello.mjs` — the compiled ES module
-- `build/hello.runtime.mjs` — a trimmed `__rt` module containing only the helpers reached by the program
+`cargo-mires compile` emits:
+- `build/hello.mjs` — the compiled ES module (with inline or external trimmed `__rt` runtime)
+- `build/hello.d.mts` — TypeScript declarations
 - `build/hello.mjs.map` — a source map
-- an artifact manifest and build receipt with source/output SHA-256 digests
 
-Run `node scripts/mires.mjs --help` for profile and dependency flags (`--profile`, `--extern`, `--search`, `--skip-build`).
+Run `target/release/cargo-mires compile --help` for profile, runtime, and dependency flags (`--profile`, `--runtime`, `--extern`, `--search`).
 
 ### Using `mires-build` from a stable Cargo crate
 
@@ -288,35 +287,34 @@ cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
 
 That example's `build.rs` calls `mires_build::SingleFile` to drive `cargo-mires compile` from a normal stable Cargo build and emits Cargo rerun directives automatically. Set `MIRES_ROOT` to point at another checkout.
 
-### Driving `build_sysroot.sh` and `compile_core.sh` directly
+### Driving `cargo-mires sysroot` and `compile_core.sh` directly
 
 ```sh
-SKIP_BUILD=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/build_sysroot.sh
+target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root .
 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/compile_core.sh source.rs build/program.js
 ```
 
-Sysroots are cached under `build/sysroot-cache/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
+Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
 
 ## JavaScript and browser interop
 
-Three crates cover calling into JavaScript and browser APIs:
+Two crates cover calling into JavaScript and browser APIs:
 
-- **`mires-js`** — typed wrappers for host values (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, callback registration, and `Future` <-> `Promise` interop.
-- **`js_bindings!` (`js-extern-macro`)** — declares zero-marshalling bindings for constructors (`new`), methods, properties (`get`/`set`), indexed collections (`index`), and static/global calls, emitting direct JS syntax and ES module imports.
-- **`js!{}` (`js-macro`)** — embeds inline JavaScript expressions with lexically analyzed Rust variable captures for ad-hoc interop (such as options objects with hyphenated keys like `"content-type"`).
+- **`mires`** — typed wrappers for host values (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, callback registration, `Future` <-> `Promise` interop, and re-exports of the FFI proc macros.
+- **`mires-macro`** — proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `#[derive(ToJs, FromJs)]`, zero-marshalling `js_bindings!`, and lexically analyzed inline `js!{}` expressions.
 
 See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, and byte-buffer copy contracts.
 
 ## Profiles
 
-Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mjs`). Profiles expand before explicit flags, so any flag you pass after or before a profile overrides it.
+Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). Profiles expand before explicit flags, so any flag you pass after or before a profile overrides it.
 
 | Profile | Minification | Syntax ceiling | Intended use |
 | --- | --- | --- | --- |
 | `dev` | `off` | `latest` | Fast builds (`fast_dev` lowering) and readable JS output |
 | `release-size` | `on` | `2018` | Smallest transfer size (item/local renaming, compact print, conservative inlining, `link-dedup`) |
 | `release-speed` (alias `release`) | `on` | `2020` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices, partitioned ThinLTO) |
-| `release-fast` (alias `fast-release`) | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
+| `release-fast` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
 
 `js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
 
@@ -332,21 +330,19 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | --- | --- |
 | [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
-| [`rcgjs-object/`](rcgjs-object/) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 32`), and shared options |
+| [`rcgjs-object/`](rcgjs-object/) | Slim `rustc`-independent wire object format, JIR-S schemas, and shared options |
 | `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.ts`, and bundled `runtime/shim.js` emitter |
 | [`jsc-link/`](jsc-link/) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
-| [`mires/`](mires/) | Ergonomic facade crate (`#[js_export]`, `#[js_opaque]`, `JsFn`, `Promise`, `prelude`) |
+| [`mires/`](mires/) | Ergonomic host-interop crate (`#[js_export]`, `#[js_opaque]`, `JsValue`, `JsString`, `JsArray`, `JsUint8Array`, `JsFn`, `Promise`, collections, `prelude`) |
+| [`mires-macro/`](mires-macro/) | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `#[derive(ToJs, FromJs)]`, `js_bindings!`, and inline `js!{}` blocks |
 | [`mires-std/`](mires-std/) | Pure-Rust `std` sysroot crate (`HashMap`/`HashSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind`) |
 | [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (`Crate` and `SingleFile` builders) |
-| [`mires-js/`](mires-js/) | Host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), bindings, collections, and Promise interop |
-| `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_export]`, `#[js_opaque]`, `js_bindings!`, and inline `js!{}` blocks |
 | [`ecosystem/`](ecosystem/Cargo.toml) | Dedicated sub-workspace decoupled from the core compiler workspace (`mires-web`, `mires-bindgen`, `mires-react`, `mires-react-macro`) |
 | `runtime/` | Modular runtime shim sources (`runtime/shim/*.js`) assembled into `runtime/shim.js` via `scripts/build-shim.mjs`, trimmed per build |
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
 | [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
 | `scripts/`, `examples/` | Build drivers, test suites, differential AST/CFG fuzzers + structural shrinker (`scripts/fuzz/`), pass bisector (`scripts/bisect-pass.mjs`), standalone examples, and 4 multi-crate composed stress apps (`examples/apps/`) |
-| [`experiments/`](experiments/README.md) | OSS benchmarks, 9-compiler library matrix, and comparator ports |
 | `experiments-pro/` | Local-only private benchmarks (ignored by Git) |
 
 ## Verification
@@ -354,7 +350,6 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 ```sh
 bash scripts/check.sh
 SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core
-npm run test:standalone
 SKIP_BUILD=1 npm run test:cleanup
 
 # Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
@@ -371,13 +366,8 @@ bash scripts/apps-e2e.sh
 ## Documentation
 
 - [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, FFI contracts, and statically enforced Rust contract index
-- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 32`), body normalization, and duplicate/alias merging
-- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
+- [`JIR.md`](JIR.md) — JIR schema, body normalization, and duplicate/alias merging
+- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and optimization reports
 - [`AGENTS.md`](AGENTS.md) — Compiler architecture boundaries, Rust invariant patterns, and build/test workflows
 - [`oracle/README.md`](oracle/README.md), [`oracle/BENCHMARKS.md`](oracle/BENCHMARKS.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, 15-workload real-crate & ecosystem benchmark baseline, coverage ledger, and documented boundaries
 - [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` / native `rustc` output against `mires`
-- [`experiments/COMPARATORS.md`](experiments/COMPARATORS.md) — Running the eight other-language comparator builds
-
-## Experiments
-
-See [`experiments/README.md`](experiments/README.md) and [`experiments/library-matrix/README.md`](experiments/library-matrix/README.md) for the OSS reference builds, the 15-library (+ Explorer, `pilot`, `floor`) cross-language parity/size/timing harness, and comparator ports across ReScript, Melange, js_of_ocaml, Scala.js, Dart2JS, Kotlin/JS, Elm, and GopherJS.

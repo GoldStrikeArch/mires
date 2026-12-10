@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use jsc_runtime::rt_helper::{RtSymbol, ShimHelper, SysrootOp};
+use jsc_runtime::rt_helper::{RtSymbol, ShimHelper};
 use mires_jsast::jsast::{
     walk_assign_target, walk_expr, ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase, Visit,
 };
@@ -1749,12 +1749,7 @@ fn is_diverging_call(
                 && !shadowed(root)
                 && matches!(
                     RtSymbol::from_name(member),
-                    Some(
-                        RtSymbol::Shim(ShimHelper::JsAbort | ShimHelper::AllocError)
-                            | RtSymbol::Sysroot(
-                                SysrootOp::Abort | SysrootOp::Panic | SysrootOp::Unreachable
-                            )
-                    )
+                    Some(RtSymbol::Shim(ShimHelper::JsAbort | ShimHelper::AllocError))
                 )
         }
         _ => false,
@@ -2380,7 +2375,7 @@ mod tests {
 
     #[test]
     fn parse_disabled_passes_accepts_all_groups_and_normalizes_separators() {
-        use super::super::PassGroup;
+        use crate::opt::pass_config::PassGroup;
 
         let joined = PassGroup::ALL
             .iter()

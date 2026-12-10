@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use crate::lower::js::constant::{hoisted_name, HOIST_STRING_BYTES};
 use crate::lower::js::value::{self, TAG};
 use rcgjs_object::jir::semantic::{
     AggregateKind, BinaryOp, BorrowKind, CastKind, ConstTree, Constant, GlobalReference, LocalId,
@@ -930,18 +929,6 @@ pub(super) fn emit_string_literal(em: &mut Emitter<'_>, text: &str) -> String {
         out.push(')');
         return out;
     }
-    if text.len() >= HOIST_STRING_BYTES {
-        let s_name = hoisted_name("s", text);
-        if em.summary_deps().iter().any(|d| d.as_str() == s_name) {
-            let sym = if text.is_ascii() {
-                s_name
-            } else {
-                hoisted_name("bs", text)
-            };
-            em.record_ref(&sym);
-            return sym;
-        }
-    }
     let mut out = String::with_capacity(text.len() + 2);
     let encoded = crate::lower::bstr::byte_string(text);
     write_quoted_bstr(&mut out, &encoded);
@@ -1058,7 +1045,18 @@ fn emit_const_tree(
                 out.push(']');
                 Some(out)
             }
-            TypeKind::Array { element, .. } => {
+            TypeKind::Array { element, length } => {
+                if table.crosses_transparent_union(*element)
+                    && !table.needs_clone(*element)
+                    && fields.len() == *length as usize
+                    && *length >= 4
+                    && fields.iter().all(|sub| matches!(sub, ConstTree::Unit))
+                    && emit_const_tree(em, &ConstTree::Unit, *element, depth + 1).as_deref()
+                        == Some("undefined")
+                {
+                    em.record_ref("Array");
+                    return Some(format!("new Array({length}).fill(undefined)"));
+                }
                 let mut out = String::from("[");
                 for (i, sub) in fields.iter().enumerate() {
                     if i > 0 {

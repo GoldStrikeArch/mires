@@ -10,10 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
-use rcgjs_object::artifact::EntryRole;
-use rcgjs_object::item::{AllocShimBody, AllocatorProvider, SynthesizedItem, ZombieKind};
-use rcgjs_object::jir::decline::Decline;
+use rcgjs_object::item::{AllocShimBody, AllocatorProvider, SynthesizedItem};
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
 use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId};
 use rcgjs_object::jir::types::TypeId;
@@ -36,8 +35,8 @@ use crate::link::partition::cache::{exe_fingerprint, PartitionCache};
 use crate::link::partition::{
     self, needs_origins, partition_id_for_with_cgu, CguPartitionMap, PartitionId,
 };
-use crate::lower::js::PassGroup;
-use crate::opts::{EcmaTarget, OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::{EcmaTarget, Opts};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::partition_facts::{
     self, PartitionReprFacts, PARTITION_REPR_FACTS_SCHEMA,
@@ -497,11 +496,9 @@ fn solve_stage1_full_with_mode(
         .map(|&(name, _)| name.clone())
         .collect();
 
+    let passes = PassConfig::from_opts(opts);
     // 1a. Cached & parallel `PartitionReprFacts` (`EnumReprPlan` + `PodFlatPlan` + `SmiFields`).
-    let need_repr = opts.is_optimized()
-        && !PassGroup::EnumRepr.is_disabled()
-        && !has_missing_table_item
-        && !scan.any_missing_summary;
+    let need_repr = passes.enum_repr() && !has_missing_table_item && !scan.any_missing_summary;
     let repr_probe = if need_repr {
         crate::profile::time("thin_lto.stage1_repr", || {
             Some(probe_partition_repr_facts_s2(
@@ -713,7 +710,7 @@ fn solve_stage1_full_with_mode(
                 let iso_key = compute_heap_iso_key(
                     globals.str_prov,
                     allocator_provider,
-                    &opts.link.roots,
+                    &opts.roots,
                     &heap_keys,
                 );
                 let mut iso_val = cache.and_then(|c| c.read_heap_isolation(iso_key));
@@ -798,18 +795,18 @@ fn solve_stage1_full_with_mode(
     }
 
     // Bounded whole-program B1 eligibility (`native_types`, `FatStrRegion`, `SoaPlan`).
-    let may_run_native_types = opts.applies(OptimizerPass::NativeRepresentations)
+    let may_run_native_types = passes.native_representations()
         && part_heap_facts
             .as_deref()
             .is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
-    let may_run_fat_region = globals.fat_str && !PassGroup::BstrOpt.is_disabled();
+    let may_run_fat_region = globals.fat_str && passes.bstr_opt();
     let may_run_soa = globals.heap.native_vec_enabled
-        && !PassGroup::SoaVec.is_disabled()
+        && passes.soa_vec()
         && part_heap_facts
             .as_deref()
             .is_some_and(|facts| facts.iter().any(|f| !f.referenced_arr_vec_types.is_empty()));
     let full_release_profile = matches!(
-        opts.link.profile,
+        opts.profile,
         Some(crate::opts::Profile::ReleaseSize | crate::opts::Profile::ReleaseSpeed)
     );
     let whole_program_b1_active = entries_len <= max_full_strprov_items
@@ -915,7 +912,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         bigint_prefix,
     } = input;
 
-    let extra_roots: BTreeSet<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let extra_roots: BTreeSet<&str> = opts.roots.iter().map(String::as_str).collect();
     let sole_caller_of = if has_missing_table_item {
         vec![NO_SOLE_CALLER; entries.len()]
     } else {
@@ -1128,13 +1125,13 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.thin_lto.opts.v3\0");
     hasher.write(&partition::compute_opts_hash(opts).to_bytes());
-    let ecma_tag = match opts.link.ecma_target {
+    let ecma_tag = match opts.ecma_target {
         EcmaTarget::Es2018 => 0u8,
         EcmaTarget::Es2020 => 1u8,
         EcmaTarget::Latest => 2u8,
     };
     hasher.write(&[ecma_tag]);
-    let opt_tuple = (opts.link.flat_abi, opts.link.thin_lto);
+    let opt_tuple = (opts.flat_abi, opts.thin_lto);
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");
     hash_bytes(&mut hasher, &opt_bytes);
@@ -2245,7 +2242,7 @@ fn collect_partition_pre_slice<'a>(
     part_idx: u32,
     part_items: &[u32],
 ) -> PartitionPreSlice<'a> {
-    let thresholds = ImportThresholds::for_profile(ctx.opts.link.profile);
+    let thresholds = ImportThresholds::for_profile(ctx.opts.profile);
     let mut ext_reach: Vec<u32> = Vec::new();
     let mut ext_non_reach: Vec<&'a JsName> = Vec::new();
     let mut hop0_candidates: Vec<ImportCandidateIdx> = Vec::new();
@@ -2962,7 +2959,6 @@ fn hash_own_item(hasher: &mut Hasher128, item: &LinkItem, opts: &Opts, load_orig
     for z in &item.zombies {
         hash_str(hasher, &z.loc);
         hash_str(hasher, &z.message);
-        hash_zombie_kind(hasher, z.kind);
     }
 
     let offered = is_offered_item(item, opts);
@@ -3126,17 +3122,6 @@ fn hash_item_kind(hasher: &mut Hasher128, kind: ItemKind) {
     hasher.write(&[tag]);
 }
 
-fn hash_entry_role(hasher: &mut Hasher128, role: EntryRole) {
-    let tag: u8 = match role {
-        EntryRole::Main => 0,
-        EntryRole::Worker => 1,
-        EntryRole::Island => 2,
-        EntryRole::Procedure => 3,
-        EntryRole::Shared => 4,
-    };
-    hasher.write(&[tag]);
-}
-
 fn hash_linkage(hasher: &mut Hasher128, linkage: &Linkage) {
     match linkage {
         Linkage::Internal => hasher.write(&[0]),
@@ -3152,24 +3137,14 @@ fn hash_linkage(hasher: &mut Hasher128, linkage: &Linkage) {
             hasher.write(&[3]);
             hash_str(hasher, name.as_str());
             match chunk {
-                Some(target) => {
+                Some(chunk_name) => {
                     hasher.write(&[1]);
-                    hash_str(hasher, &target.name);
-                    hash_entry_role(hasher, target.role);
+                    hash_str(hasher, chunk_name);
                 }
                 None => hasher.write(&[0]),
             }
         }
     }
-}
-
-fn hash_zombie_kind(hasher: &mut Hasher128, kind: ZombieKind) {
-    let tag: u8 = match kind {
-        ZombieKind::Unsupported => 0,
-        ZombieKind::Constant => 1,
-        ZombieKind::Internal => 2,
-    };
-    hasher.write(&[tag]);
 }
 
 fn hash_item_id(hasher: &mut Hasher128, id: ItemId) {
@@ -3324,21 +3299,20 @@ fn repr_facts_opts_digest(opts: &Opts) -> Hash128 {
     hasher.write(b"mires.thin_lto.repr_opts.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&PARTITION_REPR_FACTS_SCHEMA.to_le_bytes());
-    let discover_tag: u8 = match opts.esm().map(|e| e.discover_chunks) {
-        None => 0,
-        Some(DiscoverChunks::Off) => 1,
-        Some(DiscoverChunks::Auto) => 2,
-        Some(DiscoverChunks::On) => 3,
+    let discover_tag: u8 = match opts.module.discover_chunks {
+        DiscoverChunks::Off => 1,
+        DiscoverChunks::Auto => 2,
+        DiscoverChunks::On => 3,
     };
+    let passes = PassConfig::from_opts(opts);
     hasher.write(&[
-        u8::from(opts.is_optimized()),
-        u8::from(opts.applies(OptimizerPass::AstDce)),
-        u8::from(opts.applies(OptimizerPass::FuturePoller)),
-        u8::from(opts.applies(OptimizerPass::NativeRepresentations)),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(passes.native_representations()),
         u8::from(opts.chunks().is_empty()),
         discover_tag,
-        u8::from(PassGroup::PodFlat.is_disabled()),
-        u8::from(PassGroup::EnumRepr.is_disabled()),
+        u8::from(!passes.pod_flat()),
+        u8::from(!passes.enum_repr()),
     ]);
     hasher.finish()
 }
@@ -3546,7 +3520,7 @@ fn probe_partition_repr_facts_s2(
     cache: Option<&PartitionCache>,
 ) -> PartitionReprProbe {
     let repr_opts_digest = repr_facts_opts_digest(opts);
-    let extra_roots: BTreeSet<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let extra_roots: BTreeSet<&str> = opts.roots.iter().map(String::as_str).collect();
     let any_non_offered_drop_glue = entries.iter().any(|&(_, item)| {
         item.jir
             .summary()
@@ -3796,9 +3770,7 @@ pub(crate) fn specialize_enum_subset_once(
     if todo.is_empty() {
         return;
     }
-    drop(partition_facts::apply_enum_plan_to_subset(
-        table, &todo, enum_repr, false,
-    ));
+    partition_facts::apply_enum_plan_to_subset(table, &todo, enum_repr);
     specialized_items.extend(todo);
 }
 
@@ -3863,7 +3835,7 @@ fn build_stage1_funcs_into(
             nested_clone: crate::lower::NestedClone::default(),
             str_repr: crate::lower::StrWireRepr::from_fat(false),
             track_panic_unwind: false,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
         };
         crate::lower::build_func(&input)
     });
@@ -3992,7 +3964,7 @@ fn compute_thin_program_strprov_key(
     hasher.write(b"mires.thin_lto.strprov.prog.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&[u8::from(opts.is_optimized())]);
-    let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let mut roots: Vec<&str> = opts.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
     hasher.write(&(roots.len() as u64).to_le_bytes());
     for root in roots {
@@ -4025,7 +3997,7 @@ fn compute_thin_strprov_witness_context_key(
         u8::from(has_type_id),
         u8::from(hook_install_reachable),
     ]);
-    let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let mut roots: Vec<&str> = opts.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
     hasher.write(&(roots.len() as u64).to_le_bytes());
     for root in roots {
@@ -4199,7 +4171,7 @@ fn probe_stage1_strprov_s2(
             item_part,
             core_and_alloc_ids,
             scan,
-            &opts.link.roots,
+            &opts.roots,
         )
     } else {
         None
@@ -4419,11 +4391,12 @@ fn heap_facts_opts_digest(opts: &Opts, std_crate_ids: &BTreeSet<u64>) -> Hash128
     hasher.write(b"mires.thin_lto.heap_opts.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&PARTITION_HEAP_FACTS_SCHEMA.to_le_bytes());
+    let passes = PassConfig::from_opts(opts);
     hasher.write(&[
-        u8::from(opts.is_optimized()),
-        u8::from(opts.applies(OptimizerPass::AstDce)),
-        u8::from(PassGroup::PodFlat.is_disabled()),
-        u8::from(PassGroup::EnumRepr.is_disabled()),
+        u8::from(passes.is_optimized()),
+        u8::from(passes.ast_dce()),
+        u8::from(!passes.pod_flat()),
+        u8::from(!passes.enum_repr()),
     ]);
     hasher.write(&(std_crate_ids.len() as u64).to_le_bytes());
     for &cid in std_crate_ids {
@@ -4860,7 +4833,7 @@ fn finish_heap_facts_with_misses(
 
             let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
             if any_miss_panic_hook {
-                let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+                let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
                     table,
                     all_custom_panic_hook_names,
                     prebuilt_funcs,
@@ -5042,7 +5015,7 @@ fn run_stage1_tier_a_isolation(
 
     let mut saved_hook_refs: Vec<(JsName, BTreeSet<JsName>)> = Vec::new();
     if !scan.hook_install_reachable && !all_custom_panic_hook_names.is_empty() {
-        let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+        let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
             table,
             all_custom_panic_hook_names,
             prebuilt_funcs,
@@ -6219,7 +6192,7 @@ mod tests {
 
         // 3. Changing ThinLtoMode or global flags invalidates P's full_key.
         let mut opts_explicit = opts.clone();
-        opts_explicit.link.thin_lto = ThinLtoMode::On;
+        opts_explicit.thin_lto = ThinLtoMode::On;
         let plan_opts = solve_stage1_with_str_prov_mode(
             &table_before,
             &reach_before,
@@ -6277,7 +6250,7 @@ mod tests {
         }
         let reachable: Vec<JsName> = table.keys().cloned().collect();
         let mut opts = Opts::for_profile(Profile::ReleaseFast);
-        opts.link.optimizer = OptimizerConfig::on();
+        opts.optimizer = OptimizerConfig::on();
 
         let plan = solve_stage1_with_str_prov_mode(
             &table,
@@ -7525,12 +7498,18 @@ mod tests {
 
     #[test]
     fn thin_lto_opts_hash_distinguishes_all_ecma_targets() {
-        let mut o2018 = Opts::default();
-        o2018.link.ecma_target = EcmaTarget::Es2018;
-        let mut o2020 = Opts::default();
-        o2020.link.ecma_target = EcmaTarget::Es2020;
-        let mut olatest = Opts::default();
-        olatest.link.ecma_target = EcmaTarget::Latest;
+        let o2018 = Opts {
+            ecma_target: EcmaTarget::Es2018,
+            ..Opts::default()
+        };
+        let o2020 = Opts {
+            ecma_target: EcmaTarget::Es2020,
+            ..Opts::default()
+        };
+        let olatest = Opts {
+            ecma_target: EcmaTarget::Latest,
+            ..Opts::default()
+        };
 
         let h2018 = thin_lto_opts_hash(&o2018);
         let h2020 = thin_lto_opts_hash(&o2020);
@@ -7568,7 +7547,7 @@ mod tests {
             JsName,
             Result<
                 mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::PreAbi>,
-                rcgjs_object::jir::decline::Decline,
+                crate::jir::decline::Decline,
             >,
         > {
             let items = crate::lower::js::host::ItemIndex::new();
@@ -7606,7 +7585,7 @@ mod tests {
                     nested_clone: crate::lower::NestedClone::default(),
                     str_repr: crate::lower::StrWireRepr::from_fat(false),
                     track_panic_unwind: false,
-                    phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+                    phase: crate::lower::LoweringPhase::BuildOnly,
                 };
                 let res = crate::lower::build_func(&input);
                 out.insert(name.clone(), res);
@@ -7627,7 +7606,7 @@ mod tests {
                 input.table,
                 &funcs,
                 input.complete_candidates,
-                &input.opts.link.roots,
+                &input.opts.roots,
                 input.s2_core_and_alloc_ids,
             )
         }
@@ -7643,7 +7622,7 @@ mod tests {
                 JsName,
                 Result<
                     mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::PreAbi>,
-                    rcgjs_object::jir::decline::Decline,
+                    crate::jir::decline::Decline,
                 >,
             >,
         ) -> super::super::stage2::ThinLtoStrProvAnalysis {
@@ -7663,7 +7642,7 @@ mod tests {
                     table,
                     prebuilt_funcs,
                     &empty_native_bodies,
-                    &opts.link.roots,
+                    &opts.roots,
                 );
                 super::super::stage2::ThinLtoStrProvAnalysis {
                     fat_str: !matches!(
@@ -7678,7 +7657,7 @@ mod tests {
                     table,
                     prebuilt_funcs,
                     &empty_native_bodies,
-                    &opts.link.roots,
+                    &opts.roots,
                     StrProvenanceMode::Auto,
                 );
                 super::super::stage2::ThinLtoStrProvAnalysis {
@@ -7712,7 +7691,7 @@ mod tests {
             JsName,
             Result<
                 mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::PreAbi>,
-                rcgjs_object::jir::decline::Decline,
+                crate::jir::decline::Decline,
             >,
         > {
             unreachable!("stage1 unit test does not invoke build_funcs")
@@ -7725,7 +7704,7 @@ mod tests {
                 JsName,
                 Result<
                     mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::PreAbi>,
-                    rcgjs_object::jir::decline::Decline,
+                    crate::jir::decline::Decline,
                 >,
             >,
             _env: &super::super::stage2::ThinLtoLowerEnv<'_>,

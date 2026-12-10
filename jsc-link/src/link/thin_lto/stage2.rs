@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{AbiRewritten, Func, OpKind, PreAbi, RBlockId, RCallee, VerifiedFunc};
 use rcgjs_object::index_vec::{Idx, IndexVec};
 use rcgjs_object::item::AllocatorProvider;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::OriginTable;
 use rcgjs_object::jir::semantic::{
@@ -31,8 +31,8 @@ use crate::analysis::heap::partition_facts as heap_partition_facts;
 use crate::analysis::heap::HeapPlan;
 use crate::analysis::type_escape::InternsKey;
 use crate::diag::Sink;
-use crate::item::{FlatZombie, ItemMap, JsName, LinkItem, LinkJir, Linkage};
-use crate::link::lane::fat_region::{FatRegionEnv, InstalledFatRegion};
+use crate::item::{ItemMap, JsName, LinkItem, LinkJir, Linkage, Zombie};
+use crate::link::compile::fat_region::{FatRegionEnv, InstalledFatRegion};
 use crate::link::partition::cache::{
     CachedItem, CachedPartition, CachedSynthesizedItem, PartitionCache, PARTITION_CACHE_SCHEMA,
 };
@@ -46,16 +46,16 @@ use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::opt::devirtualize::{DevirtStats, WorldClosure};
 use crate::opt::inline::{InlineConfig, InlineStats, Metadata};
-use crate::opt::pipeline::OPass;
+use crate::opt::pass_config::PassConfig;
 use crate::opt::OptStats;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::ir_cost::estimate_inline_cost;
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::pod_flat::PodFlatPlan;
 use crate::plan::soa_vec::SoaPlan;
-use crate::rt_helper::RtHelper;
+use crate::rt_helper::ShimHelper;
 
 use super::stage1::{ThinLtoPartitionSlice, ThinLtoPlan};
 
@@ -103,8 +103,6 @@ pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: &'a HeapPlan,
     pub(crate) pod_flat: &'a PodFlatPlan,
-    pub(crate) fat_region: &'a InstalledFatRegion,
-    pub(crate) has_native_map: bool,
     pub(crate) sentinel_none: Option<&'a JsName>,
     pub(crate) fat_str: bool,
     pub(crate) track_panic_unwind: bool,
@@ -188,7 +186,6 @@ pub(crate) struct ThinLtoLowerBatchInput<'a> {
     pub(crate) hit_hoist_synth_names: &'a BTreeSet<JsName>,
     pub(crate) has_int_to_ptr: bool,
     pub(crate) bigint_names: Option<&'a BigIntNames>,
-    pub(crate) bstr_const_items: Vec<LinkItem>,
     pub(crate) all_bigints: &'a mut BTreeSet<String>,
     /// Whether bounded whole-program B1 mode is active (all partitions decoded), enabling
     /// whole-program `hoist_consts::run` (slice pooling, internal tag encoding, const compaction).
@@ -223,7 +220,7 @@ pub(crate) struct ThinLtoIndexInput<'a> {
     pub(crate) any_missing_summary: bool,
 }
 
-/// Callback boundary implemented by `link/lane/driver.rs` so Stage 2 reuses the driver's exact
+/// Callback boundary implemented by `link/compile/driver.rs` so Stage 2 reuses the driver's exact
 /// index builders, `build_funcs`, `prepare_opt_func`, `lower_one_item`, and `prepare_apply`
 /// without duplicating driver lowering logic.
 pub(crate) trait ThinLtoLowerer: Sync {
@@ -283,7 +280,7 @@ struct PreparedCachedItem {
     refs: BTreeSet<JsName>,
     map: ItemMap,
     dts: Option<crate::dts::Dts>,
-    zombies: Vec<FlatZombie>,
+    zombies: Vec<Zombie>,
     refs_changed: bool,
 }
 
@@ -366,7 +363,7 @@ pub(crate) fn run_thin_lto_with_cgu(
     // Step 1: Stage 1 summary + cached PartitionReprFacts + precise `fat_str` solve.
     let cache = active_cache_dir_for_thin_lto(opts).map(PartitionCache::new);
     let bigint_names = crate::profile::time("thin_lto.bigint_alloc", || {
-        if !opts.link.ecma_target.supports_bigint_literals() {
+        if !opts.ecma_target.supports_bigint_literals() {
             BigIntNames::allocate(table, &[])
         } else {
             None
@@ -395,10 +392,6 @@ pub(crate) fn run_thin_lto_with_cgu(
     let (initial_live, mut extra_live) = crate::profile::time("thin_lto.defined_live", || {
         let initial: HashSet<&str> = reachable.iter().map(JsName::as_str).collect();
         (initial, HashSet::<JsName>::new())
-    });
-
-    let bstr_const_items = crate::profile::time("thin_lto.bstr_consts", || {
-        prepare_bstr_const_items_fast(table, &initial_live, &mut extra_live, opts, plan.fat_str)
     });
 
     // Step 2: Parallel disk cache probe + hit splicing.
@@ -476,8 +469,8 @@ pub(crate) fn run_thin_lto_with_cgu(
     }
 
     let had_misses = !spliced.miss_indices.is_empty() || !extra_miss_offered.is_empty();
-    let (bstr_const_items_pending, miss_reachable) = if had_misses {
-        let reachable_mut = run_thin_lto_misses(
+    let miss_reachable = had_misses.then(|| {
+        run_thin_lto_misses(
             ThinLtoMissCtx {
                 dcx,
                 table,
@@ -491,17 +484,13 @@ pub(crate) fn run_thin_lto_with_cgu(
                 cache: cache.as_ref(),
                 bigint_names: bigint_names.as_ref(),
             },
-            bstr_const_items,
             extra_miss_offered,
             &mut spliced,
             &mut stats,
-        );
-        (Vec::new(), Some(reachable_mut))
-    } else {
-        (bstr_const_items, None)
-    };
+        )
+    });
 
-    // Step 4: Stage 3 splice (global ES2018 BigInts on 100%-hit runs, `bs$h*`, `i64_pair`, and
+    // Step 4: Stage 3 splice (global ES2018 BigInts on 100%-hit runs, `i64_pair`, and
     // minimal `core` / `Location::caller` decode for export facades).
     crate::profile::time("thin_lto.splice", || {
         let combined_reachable: Cow<'_, [JsName]> = match &miss_reachable {
@@ -527,7 +516,6 @@ pub(crate) fn run_thin_lto_with_cgu(
             spliced.any_sentinel_err,
             bigint_names.as_ref(),
             &spliced.all_bigints,
-            bstr_const_items_pending,
             &mut spliced.added_items,
         );
     });
@@ -661,7 +649,7 @@ impl EffectiveHeapState {
             table,
             funcs,
             repr_bodies,
-            &opts.link.roots,
+            &opts.roots,
             Some(&plan.pod_flat),
         );
         let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_and_pod_flat_ex(
@@ -708,7 +696,6 @@ impl EffectiveHeapState {
 )]
 fn run_thin_lto_misses(
     ctx: ThinLtoMissCtx<'_>,
-    mut bstr_const_items: Vec<LinkItem>,
     mut extra_miss_offered: Vec<JsName>,
     spliced: &mut HitSpliceState,
     stats: &mut ThinLtoAccumulatedStats,
@@ -735,7 +722,7 @@ fn run_thin_lto_misses(
     reachable_mut.extend(extra_reachable.iter().cloned());
 
     let (mut defined, mut live) = crate::profile::time("thin_lto.defined_live", || {
-        materialize_defined_and_live(table, &reachable_mut, extra_live, &bstr_const_items)
+        materialize_defined_and_live(table, &reachable_mut, extra_live)
     });
 
     // Step 3a: Minimal decode set for miss partitions + their imports/deps/CHA targets.
@@ -801,7 +788,6 @@ fn run_thin_lto_misses(
             })
         });
 
-    let empty_fat_region = InstalledFatRegion::default();
     let mut built_funcs = std::mem::take(&mut plan.prebuilt_funcs);
     let missing_build_list: Vec<JsName> = build_list
         .iter()
@@ -817,8 +803,6 @@ fn run_thin_lto_misses(
             byte_views: plan.byte_views,
             heap: &plan.heap,
             pod_flat: &plan.pod_flat,
-            fat_region: &empty_fat_region,
-            has_native_map: false,
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -858,7 +842,7 @@ fn run_thin_lto_misses(
         && !plan.hook_install_reachable
         && !plan.unused_custom_panic_hook_names.is_empty()
     {
-        let folded_hooks = crate::link::lane::fold_unused_custom_panic_hook_in_funcs_for(
+        let folded_hooks = crate::link::compile::fold_unused_custom_panic_hook_in_funcs_for(
             table,
             &plan.unused_custom_panic_hook_names,
             &mut built_funcs,
@@ -921,8 +905,6 @@ fn run_thin_lto_misses(
             byte_views: eff_heap.byte_views,
             heap: &eff_heap.heap,
             pod_flat: &plan.pod_flat,
-            fat_region: &empty_fat_region,
-            has_native_map: repr.has_native_map(),
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -1030,7 +1012,6 @@ fn run_thin_lto_misses(
             &mut eff_heap,
             plan,
             opts,
-            &mut bstr_const_items,
             spliced,
             stats,
         )
@@ -1085,12 +1066,9 @@ fn run_thin_lto_misses(
         }
     }
 
+    let passes = PassConfig::from_opts(opts);
     // Step 3b-2: Parallel partition-local `AbiPlan` + `LocalAbiScreener` over immutable `table`.
-    let run_abi_flat = opts.is_optimized()
-        && opts.link.flat_abi
-        && opts.applies(OptimizerPass::Sroa)
-        && !crate::link::is_chunked(opts, table)
-        && !crate::lower::js::PassGroup::AbiFlat.is_disabled();
+    let run_abi_flat = passes.flat_abi() && !crate::link::is_chunked(opts, table);
     let part_abis: Vec<AbiPlan> = if run_abi_flat && !part_pre_abi.is_empty() {
         let base_abi_excluded = collect_base_abi_excluded(
             &part_pre_abi,
@@ -1107,8 +1085,6 @@ fn run_thin_lto_misses(
             byte_views: eff_heap.byte_views,
             heap: &eff_heap.heap,
             pod_flat: &plan.pod_flat,
-            fat_region: &fat_region,
-            has_native_map: repr.has_native_map(),
             sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
             fat_str: plan.fat_str,
             track_panic_unwind: plan.track_panic_unwind,
@@ -1149,7 +1125,7 @@ fn run_thin_lto_misses(
     let soa_plan = if run_whole_program_b1
         && plan.may_run_soa
         && eff_heap.heap.native_vec_enabled
-        && !crate::lower::js::PassGroup::SoaVec.is_disabled()
+        && passes.soa_vec()
     {
         let planned = crate::profile::time("thin_lto.b1_soa_plan", || {
             crate::plan::soa_vec::plan_with_pod_flat(
@@ -1208,8 +1184,6 @@ fn run_thin_lto_misses(
                 byte_views: eff_heap.byte_views,
                 heap: &eff_heap.heap,
                 pod_flat: &plan.pod_flat,
-                fat_region: &fat_region,
-                has_native_map: repr.has_native_map(),
                 sentinel_none: plan.enum_repr.sentinel_none.as_ref(),
                 fat_str: plan.fat_str,
                 track_panic_unwind: plan.track_panic_unwind,
@@ -1225,7 +1199,6 @@ fn run_thin_lto_misses(
             hit_hoist_synth_names: &spliced.hit_hoist_synth_names,
             has_int_to_ptr: eff_heap.has_int_to_ptr,
             bigint_names,
-            bstr_const_items,
             all_bigints: &mut spliced.all_bigints,
             whole_program_b1_active: run_whole_program_b1,
             cache_enabled,
@@ -1375,7 +1348,7 @@ fn run_whole_program_post_o_refresh(
                 table,
                 &all_refs,
                 &repr.bodies,
-                &opts.link.roots,
+                &opts.roots,
             );
             plan.str_prov
                 .observe_string_provenance(post_prov.string_provenance_observed());
@@ -1383,7 +1356,8 @@ fn run_whole_program_post_o_refresh(
         eff_heap.refresh_from_funcs(table, &all_refs, &repr.bodies, plan, opts);
     });
 
-    if !opts.applies(OptimizerPass::AstDce) {
+    let passes = PassConfig::from_opts(opts);
+    if !passes.o_group() {
         return 0;
     }
 
@@ -1414,9 +1388,9 @@ fn run_whole_program_post_o_refresh(
     let mut witnesses_failed = 0u32;
     if !post_pruned_drops.is_empty() {
         stats.dce_items.extend(post_pruned_drops);
-        if OPass::Dce.enabled() {
+        if passes.ssa_dce() {
             let pruned = crate::profile::time("thin_lto.b1_post_prune_invoke", || {
-                crate::opt::prune_invoke::run_checked(table, &mut all_funcs, live, &opts.link.roots)
+                crate::opt::prune_invoke::run_checked(table, &mut all_funcs, live, &opts.roots)
             });
             stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
             stats.witnesses_failed += u64::from(pruned.witnesses_failed);
@@ -1453,7 +1427,6 @@ fn run_whole_program_fat_region(
     eff_heap: &mut EffectiveHeapState,
     plan: &ThinLtoPlan,
     opts: &Opts,
-    bstr_const_items: &mut Vec<LinkItem>,
     spliced: &mut HitSpliceState,
     stats: &mut ThinLtoAccumulatedStats,
 ) -> (InstalledFatRegion, FatStrOptCtx) {
@@ -1476,7 +1449,7 @@ fn run_whole_program_fat_region(
             &all_funcs,
             &repr.bodies,
             vtable_index,
-            &opts.link.roots,
+            &opts.roots,
             eff_heap.heap.native_string_enabled,
             fast_direct_bytes,
         )
@@ -1497,7 +1470,7 @@ fn run_whole_program_fat_region(
                 )
             });
             if !fmt_touched.is_empty() {
-                if opts.applies(OptimizerPass::AstDce) && OPass::Dce.enabled() {
+                if PassConfig::from_opts(opts).ssa_dce() {
                     let mut excluded = PreAbiFuncMap::new();
                     for name in repr.bodies.keys() {
                         if let Some(entry) = all_funcs.remove(name) {
@@ -1508,7 +1481,7 @@ fn run_whole_program_fat_region(
                         table,
                         &mut all_funcs,
                         live,
-                        &opts.link.roots,
+                        &opts.roots,
                     );
                     stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
                     stats.witnesses_failed += u64::from(pruned.witnesses_failed);
@@ -1533,7 +1506,7 @@ fn run_whole_program_fat_region(
         opts,
     };
     let (fat_region, fat_str_opt) = crate::profile::time("thin_lto.b1_install_fat_region", || {
-        crate::link::lane::fat_region::install_fat_region_and_bodies_no_undo(
+        crate::link::compile::fat_region::install_fat_region_and_bodies_no_undo(
             &mut fat_env,
             &mut all_funcs,
             &mut repr.bodies,
@@ -1548,14 +1521,6 @@ fn run_whole_program_fat_region(
         extra_miss_offered.dedup();
     }
 
-    if plan.fat_str
-        && fat_region.is_enabled()
-        && !crate::lower::js::PassGroup::BstrOpt.is_disabled()
-    {
-        let extra_bstr = prepare_bstr_const_items_for_live(table, defined, live, opts);
-        bstr_const_items.extend(extra_bstr);
-    }
-
     for (name, res) in all_funcs {
         if let Some(&pos) = owner_part_pos.get(&name) {
             part_pre_abi[pos].funcs.insert(name, res);
@@ -1565,46 +1530,6 @@ fn run_whole_program_fat_region(
     }
 
     (fat_region, fat_str_opt)
-}
-
-fn prepare_bstr_const_items_for_live(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    defined: &mut BTreeSet<JsName>,
-    live: &mut BTreeSet<JsName>,
-    opts: &Opts,
-) -> Vec<LinkItem> {
-    let mut bstr_const_items = Vec::new();
-    for (name, item) in table
-        .range_mut::<str, _>(str_range_from("loc$h"))
-        .take_while(|(name, _)| name.as_str().starts_with("loc$h"))
-    {
-        if item.kind == ItemKind::Const && live.contains(name) {
-            if let Some(rewritten) =
-                crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
-            {
-                item.js = rewritten;
-            }
-        }
-    }
-    for (name, item) in table
-        .range::<str, _>(str_range_from("s$h"))
-        .take_while(|(name, _)| name.as_str().starts_with("s$h"))
-    {
-        if item.kind == ItemKind::Const && live.contains(name) {
-            if let Some(bs_item) =
-                crate::link::hoist_consts::synthesize_bstr_const_item(name.as_str(), &item.js, opts)
-            {
-                if !table.contains_key(&bs_item.name) && !defined.contains(&bs_item.name) {
-                    bstr_const_items.push(bs_item);
-                }
-            }
-        }
-    }
-    for bs_item in &bstr_const_items {
-        defined.insert(bs_item.name.clone());
-        live.insert(bs_item.name.clone());
-    }
-    bstr_const_items
 }
 
 #[expect(
@@ -1699,63 +1624,12 @@ fn prepare_partitions(
     }
 }
 
-fn prepare_bstr_const_items_fast(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    initial_live: &HashSet<&str>,
-    extra_live: &mut HashSet<JsName>,
-    opts: &Opts,
-    fat_str: bool,
-) -> Vec<LinkItem> {
-    let mut bstr_const_items = Vec::new();
-    if fat_str || crate::lower::js::PassGroup::BstrOpt.is_disabled() {
-        return bstr_const_items;
-    }
-    for (name, item) in table
-        .range_mut::<str, _>(str_range_from("loc$h"))
-        .take_while(|(name, _)| name.as_str().starts_with("loc$h"))
-    {
-        if item.kind == ItemKind::Const
-            && (initial_live.contains(name.as_str()) || extra_live.contains(name))
-        {
-            if let Some(rewritten) =
-                crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
-            {
-                item.js = rewritten;
-            }
-        }
-    }
-    for (name, item) in table
-        .range::<str, _>(str_range_from("s$h"))
-        .take_while(|(name, _)| name.as_str().starts_with("s$h"))
-    {
-        if item.kind == ItemKind::Const
-            && (initial_live.contains(name.as_str()) || extra_live.contains(name))
-        {
-            if let Some(bs_item) =
-                crate::link::hoist_consts::synthesize_bstr_const_item(name.as_str(), &item.js, opts)
-            {
-                if !table.contains_key(&bs_item.name) {
-                    bstr_const_items.push(bs_item);
-                }
-            }
-        }
-    }
-    for bs_item in &bstr_const_items {
-        extra_live.insert(bs_item.name.clone());
-    }
-    bstr_const_items
-}
-
 fn materialize_defined_and_live(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     extra_live: &HashSet<JsName>,
-    bstr_const_items: &[LinkItem],
 ) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
-    let mut defined: BTreeSet<JsName> = table.keys().cloned().collect();
-    for bs_item in bstr_const_items {
-        defined.insert(bs_item.name.clone());
-    }
+    let defined: BTreeSet<JsName> = table.keys().cloned().collect();
     let mut live_refs: Vec<&JsName> = Vec::with_capacity(reachable.len() + extra_live.len());
     live_refs.extend(reachable.iter());
     live_refs.extend(extra_live.iter());
@@ -2526,10 +2400,10 @@ fn run_one_partition_phase_o(
         crate::opt::type_id_fold::fold_const_type_id_branches(table, &part_scope, &mut part_funcs);
     }
 
-    let run_ast_dce = env.opts.applies(OptimizerPass::AstDce);
-    let run_inline = run_ast_dce && OPass::Inline.enabled();
-    let run_devirt = run_ast_dce && OPass::Devirt.enabled();
-    let run_dce = run_ast_dce && OPass::Dce.enabled();
+    let passes = PassConfig::from_opts(env.opts);
+    let run_inline = passes.inline();
+    let run_devirt = passes.devirt();
+    let run_dce = passes.ssa_dce();
 
     // 2. Partition-local no-op drop-glue pruning under active `native_string` / `native_vec` /
     //    `typed_heap` flags (depends strictly on `part_funcs` and `env.heap`).
@@ -2558,7 +2432,7 @@ fn run_one_partition_phase_o(
             &mut part_funcs,
             plan.track_panic_unwind,
             has_custom_allocator,
-            &env.opts.link.roots,
+            &env.opts.roots,
         );
         witnesses_recorded += pruned.witnesses_recorded;
         witnesses_failed += pruned.witnesses_failed;
@@ -2639,7 +2513,7 @@ fn run_one_partition_phase_o(
                 &mut part_funcs,
                 plan.track_panic_unwind,
                 has_custom_allocator,
-                &env.opts.link.roots,
+                &env.opts.roots,
             );
             witnesses_recorded += pruned.witnesses_recorded;
             witnesses_failed += pruned.witnesses_failed;
@@ -2673,7 +2547,7 @@ fn run_one_partition_phase_o(
                 &mut part_funcs,
                 plan.track_panic_unwind,
                 has_custom_allocator,
-                &env.opts.link.roots,
+                &env.opts.roots,
             );
             witnesses_recorded += pruned.witnesses_recorded;
             witnesses_failed += pruned.witnesses_failed;
@@ -2926,7 +2800,7 @@ fn run_partition_prune_invoke(
                 name: panic_name.clone(),
                 kind: ItemKind::Fn,
                 js: String::new(),
-                refs: BTreeSet::from([JsName::new(RtHelper::JsPanicError.js_name().to_owned())]),
+                refs: BTreeSet::from([JsName::new(ShimHelper::JsPanicError.js_name().to_owned())]),
                 zombies: Vec::new(),
                 linkage: Linkage::internal(),
                 debug_path: "thin_lto unwinding panic sentinel".to_owned(),
@@ -3387,7 +3261,7 @@ fn run_partition_inline(
                     program_bytes: part_bytes,
                     sizes: &sizes,
                     allow_std_post_repr: true,
-                    profile: opts.link.profile,
+                    profile: opts.profile,
                     call_retargets: None,
                     fat_str: inline_fat_str,
                 },
@@ -3909,7 +3783,6 @@ fn splice_stage3(
     any_sentinel_err: bool,
     bigint_names: Option<&BigIntNames>,
     all_bigints: &BTreeSet<String>,
-    bstr_const_items_pending: Vec<LinkItem>,
     added_items: &mut bool,
 ) {
     if enum_repr.sentinel_none.is_some() {
@@ -3961,14 +3834,6 @@ fn splice_stage3(
                         }
                     }
                 }
-            }
-        }
-        for bs_item in bstr_const_items_pending {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                table.entry(bs_item.name.clone())
-            {
-                slot.insert(bs_item);
-                *added_items = true;
             }
         }
     }
@@ -4588,7 +4453,7 @@ mod tests {
             &leaf_bytes,
         ]);
         let warm_opts = release_fast_opts(Some(cache_dir.clone()));
-        let warm_run = crate::link::lane::run(&dcx, &mut warm_table, &warm_reach, &warm_opts);
+        let warm_run = crate::link::compile::run(&dcx, &mut warm_table, &warm_reach, &warm_opts);
         assert_eq!(dcx.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         for sym in ["math_add$h2", "util_bump$h3", "leaf_bump$h5"] {
@@ -4613,7 +4478,7 @@ mod tests {
             &other_bytes,
             &leaf_bytes,
         ]);
-        let edit_run = crate::link::lane::run(&dcx2, &mut edit_table, &edit_reach, &warm_opts);
+        let edit_run = crate::link::compile::run(&dcx2, &mut edit_table, &edit_reach, &warm_opts);
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(edit_run.witnesses_failed(), 0);
         assert!(
@@ -4783,7 +4648,7 @@ mod tests {
             |out_name: &str, cdir: Option<PathBuf>, target: crate::opts::EcmaTarget| -> String {
                 let out_js = dir.join(out_name);
                 let mut opts = release_fast_opts(cdir);
-                opts.link.ecma_target = target;
+                opts.ecma_target = target;
                 let manifest = Manifest {
                     version: MANIFEST_VERSION,
                     crate_name: "crate_big".to_owned(),
@@ -5606,7 +5471,7 @@ mod tests {
         // Verify via `lane::run` that warm build hits BOTH `repr/` and `parts/` caches with ZERO decoding.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&repr_bytes, &other_v1]);
-        let warm_run = crate::link::lane::run(
+        let warm_run = crate::link::compile::run(
             &dcx_warm,
             &mut warm_table,
             &warm_reach,
@@ -5629,7 +5494,7 @@ mod tests {
         fs::write(&other_o, &other_v2).expect("write other v2");
         let dcx_v2 = Sink::new();
         let (mut v2_table, v2_reach) = read_items_table(&[&repr_bytes, &other_v2]);
-        let v2_run = crate::link::lane::run(
+        let v2_run = crate::link::compile::run(
             &dcx_v2,
             &mut v2_table,
             &v2_reach,
@@ -5954,7 +5819,7 @@ mod tests {
 
         let dcx_cold = Sink::new();
         let (mut cold_table, reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(
@@ -5964,7 +5829,7 @@ mod tests {
 
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&entry_bytes, &sink_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert!(!warm_run.fat_str());
         assert!(
@@ -6960,7 +6825,7 @@ mod tests {
         // 1. Cold build.
         let dcx_cold = Sink::new();
         let (mut cold_table, cold_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(cold_run.added_items());
@@ -7024,7 +6889,7 @@ mod tests {
         // 2. 100%-warm cache hit build: zero decoding, bit-identical JS, `$r1`/`$se`/`$n1` restored.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&crate_a_bytes, &crate_b_v1_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         assert!(warm_run.added_items());
@@ -7060,7 +6925,7 @@ mod tests {
         let (mut partial_table, partial_reach) =
             read_items_table(&[&crate_a_bytes, &crate_b_v2_bytes]);
         let partial_run =
-            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+            crate::link::compile::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
         assert_eq!(dcx_partial.errors(), 0);
         assert_eq!(partial_run.witnesses_failed(), 0);
         assert!(
@@ -7354,7 +7219,7 @@ mod tests {
         //    `$ht_h*`/`$hc_h*` binding, deduplicated to ONE table item, plus `unique_lut` for p1.
         let dcx_cold = Sink::new();
         let (mut cold_table, cold_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
-        let cold_run = crate::link::lane::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+        let cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
         assert_eq!(dcx_cold.errors(), 0);
         assert_eq!(cold_run.witnesses_failed(), 0);
         assert!(cold_run.added_items());
@@ -7384,7 +7249,7 @@ mod tests {
         // 2. 100%-warm cache hit build: zero decoding and all hoisted constants restored cleanly.
         let dcx_warm = Sink::new();
         let (mut warm_table, warm_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
-        let warm_run = crate::link::lane::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+        let warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
         assert_eq!(dcx_warm.errors(), 0);
         assert_eq!(warm_run.witnesses_failed(), 0);
         assert!(warm_run.added_items());
@@ -7410,7 +7275,7 @@ mod tests {
         let dcx_partial = Sink::new();
         let (mut partial_table, partial_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
         let partial_run =
-            crate::link::lane::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
+            crate::link::compile::run(&dcx_partial, &mut partial_table, &partial_reach, &opts);
         assert_eq!(dcx_partial.errors(), 0);
         assert_eq!(partial_run.witnesses_failed(), 0);
         assert!(
@@ -7432,7 +7297,7 @@ mod tests {
         let opts_cold_v2 = release_fast_opts(Some(cold_v2_cache));
         let dcx_cold_v2 = Sink::new();
         let (mut cold_v2_table, cold_v2_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
-        let cold_v2_run = crate::link::lane::run(
+        let cold_v2_run = crate::link::compile::run(
             &dcx_cold_v2,
             &mut cold_v2_table,
             &cold_v2_reach,

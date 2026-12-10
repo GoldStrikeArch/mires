@@ -5,13 +5,10 @@
 // foreign item to `__rt.<symbol_name>(args...)`, so the keys here are exactly
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
-// This file is also the single source of the ES module form a program compiled
-// with `-Cllvm-args=js-modules=esm` imports. That form is derived from this one
-// by scripts/make-esm-shim.mjs, which evaluates this script and appends an
-// export clause naming the members it installed — so a member added here is
-// exported by the next run, and there is nothing to keep in step by hand. Keep
+// This file is also the single source of the ES module form emitted by
+// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
-// which would stop every page that loads it with a plain `<script src>`.
+// which would stop the classic-script VM tests from loading it directly.
 
 globalThis.__rt = {
   js_log_i32: (x) => console.log(x),
@@ -11735,44 +11732,15 @@ globalThis.__rt.map_values = (m) => {
 };
 
 // ---------------------------------------------------------------------------
-// The executor (view-abi's `microtask` and `on_settled`)
+// Async executor & Promise settlement
 // ---------------------------------------------------------------------------
-//
-// Baseline builds keep the poll loop and owner policy in safe Rust. Optimized
-// builds hand one concrete future's poll and drop callbacks to the host drivers
-// below. The shared primitives here are scheduling and Promise settlement.
-
-// microtask(f): runs `f` after the current call stack unwinds and before the
-// browser paints.
-//
-// `queueMicrotask` rather than a timer: the pinned runtime's own deferral is a
-// microtask (`runHydrationEvents`), and a task woken during an update pass
-// should resume in the same frame that woke it.
-globalThis.__rt.microtask = (f) => {
-  queueMicrotask(f);
-};
 
 // settled(value, f): calls `f(x, ok)` when `value` settles.
 //
-// The thenable test is `typeof v.then === "function"` and NOT the runtime's own
-// `"then" in v`. Upstream's is a property test, so a thenable whose `then` is
-// inherited or is not callable passes it and then throws where it is called;
-// this one refuses to call what is not callable. The difference is recorded in
-// CONTRACT-DOM 14.9 and this is the safer half of it, which matters more here
-// because the value comes from a declared interface rather than from a fetcher
-// the runtime wrote.
-//
-// A non-thenable settles IMMEDIATELY and successfully, so awaiting a plain
-// value works and costs one microtask. It is not called synchronously: a future
-// that resolved without suspending would otherwise run inside its own first
-// poll, which is the one place an executor must not run user code.
-//
-// The rejection arm delivers the reason as a value with `ok === false` rather
-// than letting it stay a rejection. The pinned runtime has no asynchronous
-// error path at all -- `catchError` and `ErrorBoundary` are synchronous
-// try/catch -- so a rejection reaches nothing and becomes a host-level
-// unhandled rejection (CONTRACT-DOM 14.4). Handing it to `f` puts it back
-// inside the poll, where Rust sees an `Err`.
+// Tests `typeof v.then === "function"` (not `"then" in v`) so non-callable inherited
+// `then` properties are treated as plain values. A non-thenable settles in a microtask
+// rather than synchronously inside the caller's poll frame. Rejections deliver `ok === false`
+// so Rust sees `Err(reason)` instead of an unhandled host rejection.
 globalThis.__rt.settled = (value, f) => {
   const then = value !== null && value !== undefined ? value.then : undefined;
   if (typeof then === "function") {
@@ -11824,10 +11792,9 @@ globalThis.__rt.host_local_waker = (f) => ({
   })(globalThis.__rt.host_local_waker),
 });
 
-// Drives one concrete Rust Future without a Rust task allocation. `poll` and `drop` are
-// monomorphic callbacks emitted by the backend. `run` optionally restores a captured owner.
-globalThis.__rt.host_spawn = (future, poll, drop, defer, owner, run, cleanup) => {
-  const state = { future, scheduled: false, polling: false, done: false, cancelled: false };
+// Drives one concrete Rust Future directly via monomorphic `poll` and `drop` callbacks.
+globalThis.__rt.host_spawn = (future, poll, drop) => {
+  const state = { future, scheduled: false, polling: false, done: false };
   const finish = () => {
     if (state.done) return;
     state.done = true;
@@ -11838,7 +11805,7 @@ globalThis.__rt.host_spawn = (future, poll, drop, defer, owner, run, cleanup) =>
     }
   };
   const schedule = () => {
-    if (state.done || state.cancelled || state.scheduled) return;
+    if (state.done || state.scheduled) return;
     state.scheduled = true;
     queueMicrotask(step);
   };
@@ -11848,33 +11815,18 @@ globalThis.__rt.host_spawn = (future, poll, drop, defer, owner, run, cleanup) =>
     state.scheduled = false;
     state.polling = true;
     try {
-      const pollAndFinish = () => {
-        const ready = poll(state, waker);
-        if (ready || state.cancelled) finish();
-      };
-      if (run === undefined) pollAndFinish();
-      else run(owner, pollAndFinish);
+      if (poll(state, waker)) finish();
     } catch (error) {
       // A thrown poll is terminal too. Release the pinned future before propagating the host
-      // error, under the same owner that ran the poll. `finish` is idempotent, so a throwing drop
-      // reached from the ready path is not run twice here.
-      if (run === undefined) finish();
-      else run(owner, finish);
+      // error. `finish` is idempotent, so a throwing drop reached from the ready path is not run
+      // twice here.
+      finish();
       throw error;
     } finally {
       state.polling = false;
     }
   };
-  if (cleanup !== undefined && owner != null) {
-    run(owner, () => cleanup(() => {
-      if (state.done || state.cancelled) return;
-      state.cancelled = true;
-      // A pinned future cannot be dropped while its poll holds a mutable borrow.
-      if (!state.polling) run(owner, finish);
-    }));
-  }
-  if (defer) schedule();
-  else step();
+  step();
 };
 
 // The Promise terminal uses the same scheduler shape, but owns the resolver pair and settles only
@@ -12847,7 +12799,7 @@ globalThis.__rt.nstr_into_nvec = (s) => {
 };
 
 // Mires v5 Phase 1B monomorphic per-TypedArray-kind constructors & grow/reserve helpers
-// (each is a top-level `__rt.<name>` assignment so `minimal-shim.mjs` tree-shakes unused kinds).
+// (each is a top-level `__rt.<name>` assignment so `jsc-runtime` tree-shakes unused kinds).
 globalThis.__rt.nv_with_cap_u8 = (cap, maxElems) => {
   if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
   if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");

@@ -26,11 +26,11 @@ mod ptr;
 #[cfg(test)]
 mod tests;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr as js_ptr;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{ConstTree, DirectItemRef};
@@ -864,7 +864,7 @@ mod unwrap_slice_view_tests {
         AdtKind, AdtMeta, AllocatorIdentity, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
         RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
     };
-    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+    use rcgjs_object::opts::{OptimizerConfig, Opts, Profile};
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
@@ -920,11 +920,11 @@ mod unwrap_slice_view_tests {
         });
         let js_name = JsName::new("copy_test".to_owned());
         let summary = ItemSummary::synthetic_available(js_name.clone(), None);
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -938,7 +938,7 @@ mod unwrap_slice_view_tests {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: LoweringPhase::CostTrial { abi: None },
+            phase: LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views,
             heap: Some(&heap),

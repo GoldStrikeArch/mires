@@ -97,7 +97,7 @@ impl SingleFile {
 
     /// Override the emitted filename inside `out_dir` (e.g. `"app.mjs"` or `"widget.js"`).
     ///
-    /// Defaults to `<input_stem>.mjs` for ESM or `<input_stem>.js` for script format.
+    /// Defaults to `<input_stem>.mjs`.
     #[must_use]
     pub fn output_name(mut self, name: impl Into<String>) -> Self {
         self.output_name = Some(name.into());
@@ -115,7 +115,7 @@ impl SingleFile {
 
     /// Control TypeScript declaration emission (`--dts` / `--no-dts`).
     ///
-    /// Defaults to `true` for [`ModuleFormat::Esm`] and `false` for [`ModuleFormat::Script`].
+    /// Defaults to `true`.
     #[must_use]
     pub fn dts(mut self, on: bool) -> Self {
         self.common.dts = Some(on);

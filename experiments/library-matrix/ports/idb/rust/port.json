@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "library": "idb",
-  "language": "rust",
-  "entry": "src/lib.rs",
-  "crateName": "matrix_idb",
-  "boundary": "Rust decodes the script into typed steps; keys, values and options stay JsValue, idb's requests are host Promises awaited as futures, and the result is a JS object of log entries and database dumps."
-}

@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "library": "floor",
-  "language": "rust",
-  "entry": "src/lib.rs",
-  "crateName": "mires_bug_alloc_zeroed_large",
-  "boundary": "the floor boundary, allocating vec![0u8; 129 MiB] before returning the text"
-}

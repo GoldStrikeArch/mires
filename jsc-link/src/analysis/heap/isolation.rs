@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
@@ -2581,7 +2581,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     let is_external = |name: &JsName| -> bool {
         reach.has_fallback_fn
             || reach.addr_taken_items.contains(name)
-            || opts.link.roots.iter().any(|r| r == name.as_str())
+            || opts.roots.iter().any(|r| r == name.as_str())
             || table
                 .get(name)
                 .is_some_and(|item| item.linkage.is_root() || item.linkage.is_exported())
@@ -3437,8 +3437,8 @@ mod tests {
             let native_bodies: BTreeMap<JsName, crate::plan::native_types::NativeBody> =
                 BTreeMap::new();
             let mut opts = Opts::default();
-            opts.link.optimizer = opts.link.optimizer.enabled();
-            opts.link.roots.push(name.as_str().to_owned());
+            opts.optimizer = opts.optimizer.enabled();
+            opts.roots.push(name.as_str().to_owned());
             analyze_reachable_with_str_prov_and_pod_flat_ex(
                 &table,
                 &funcs,

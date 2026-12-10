@@ -13,33 +13,30 @@ When enabled (`js-opt=on`), the optimizer may change internal value layouts (suc
 
 ## Profiles and build options
 
-Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `scripts/mires.mjs`):
+Profiles are passed via `-Cllvm-args=js-profile=<name>` (or `--profile` in `cargo-mires`):
 
 | Profile | Optimizer | Minification | Syntax ceiling | Purpose |
 | --- | --- | --- | --- | --- |
 | `dev` | `off` | `off` | `latest` | Fast compiles (uses `fast_dev` lowering), unoptimized readable JS |
 | `release-size` | `on` | `on` (locals + items) | `2018` | Smallest minified and compressed bundle size, all passes enabled |
 | `release-speed` (alias `release`) | `on` | `on` (locals + items) | `2020` | Maximum runtime throughput, aggressive inlining, skips `link-dedup` |
-| `release-fast` (alias `fast-release`) | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
+| `release-fast` | `on` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-thin-lto=auto`) |
 
 Individual `-Cllvm-args` options parsed by the backend and forwarded to `jsc-link` in the manifest:
 
 | Option | Effect |
 | --- | --- |
 | `js-opt=off\|on` | Disable passes (`off`, default without a profile) or emit optimized code (`on`). |
-| `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `future-poller`, `native-representations`, `link-dedup`. |
+| `js-opt-passes=all\|none\|LIST` | Developer pass mask over `sroa`, `ast-dce`, `native-representations`, `link-dedup`. |
 | `js-ecma-target=2018\|2020\|latest` | Syntax ceiling for the JS printer. |
 | `js-minify=off\|locals\|on` | Rename local variables only (`locals`) or both locals and internal item names (`on`). |
 | `js-thin-lto=auto\|on\|off` | Partitioned ThinLTO linking (default `auto`: enabled on `release-fast`, `release-speed`, and `release-size`). |
 | `js-fast-dev=on\|off` | Fast dev lowering path (default `on` when `js-opt=off`). |
 | `js-dev-modules=on\|off` | Unbundled per-partition ESM dev output (default `off`). |
 | `js-jir-flat-abi=on\|off` | Toggle flat direct-call ABI planning (default `on`; useful for bisecting). |
-| `js-opt-report=PATH` | Write the version-6 whole-program JSON size and optimization report. |
-| `js-opt-warnings=on\|off` | Emit warnings for rejected optimization opportunities in workspace source (default `on`). |
-| `js-workspace-root=PATH` | Restrict optimization warnings to files inside this directory. |
-| `js-lane-sidecar=on\|off` | Write the `<out>.lane.json` per-item JIR lane telemetry sidecar. |
+| `js-opt-report=PATH` | Write the version-6 whole-program JSON size, pass, and lane telemetry report. |
 
-All valid `-Cllvm-args` options are link-only and share one cached sysroot (`scripts/sysroot-cache.sh`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.
+All valid `-Cllvm-args` options are link-only and share one cached sysroot (`mires-config/src/sysroot.rs`); sysroots are keyed by backend producer hash, panic mode/target, Rust opt-level, and patches.
 
 `mires-build` exposes profile and emit controls through `Crate` and `SingleFile` (`profile`, `release`, `release_size`, `debug_names`, `profile_from_cargo`, `panic_mode`, `source_map`).
 
@@ -47,7 +44,7 @@ For debugging and bisecting, `RCGJS_JIR_PASSES` takes a comma-separated subset o
 
 ## Pipeline overview
 
-`jsc-link/src/link/lane/driver.rs` runs whole-program optimization in three phases:
+`jsc-link/src/link/compile/driver.rs` runs whole-program optimization in three phases:
 
 1. **Phase A (SSA & whole-program analysis):** Builds JIR-R `Func`s (`lower/ssa/`) for reachable items, computes call graphs, effect/throw summaries (`analysis/effects.rs`), wide-byte-view reachability and lazy-proxy elision (`analysis/byte_views/`), typed-heap eligibility (`analysis/heap/`), selective `&str` pointer/offset provenance demand (`analysis/str_provenance/`), monotone arena proofs (`analysis/arena/`), and known-ASCII tracking (`analysis/ascii.rs`).
 2. **Phase B (interprocedural optimization & planning):**
@@ -66,9 +63,7 @@ If a Phase C function declines after Phase B reshaped its ABI, the driver retrie
 
 ## Reports and diagnostics
 
-- **`js-opt-report=<path>`** writes a deterministic version-6 JSON report listing per-crate and per-item byte counts, reachability parents, `link_dedup` merges, selected passes, and per-item JIR operation censuses (unsupported for chunked builds).
-- **`<out>.lane.json`** records per-phase pass counts, inlining/devirtualization/range/witness totals, flat-ABI decisions, and `native_types` commits.
-- Workspace-scoped optimization warnings are deduplicated to at most one warning per source span; `core`, `alloc`, and dependency misses remain in the JSON report only.
+- **`js-opt-report=<path>`** writes a deterministic version-6 JSON report listing per-crate and per-item byte counts, reachability parents, `link_dedup` merges, selected passes, per-item JIR operation censuses, and the embedded `jir_lane` telemetry payload (per-phase pass counts, inlining/devirtualization/range/witness totals, flat-ABI decisions, and `native_types` commits; unsupported for chunked builds).
 
 ## Verification
 

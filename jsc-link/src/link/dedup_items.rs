@@ -311,10 +311,8 @@ fn merge_summaries_fast(target: &mut LinkItem, other: &LinkItem) {
 
 fn merge_metadata_fast(target: &mut LinkItem, other: &LinkItem) {
     let opt_empty = other.optimization.selections.is_empty()
-        && other.optimization.misses.is_empty()
         && other.optimization.applied.is_empty()
         && target.optimization.selections.is_empty()
-        && target.optimization.misses.is_empty()
         && target.optimization.applied.is_empty();
     let merged_alloc = target.allocator_provider.merge(other.allocator_provider);
     if opt_empty
@@ -472,7 +470,7 @@ fn report_collision(dcx: &Sink, name: &JsName, existing_path: &str, item_path: &
     diag.note(
         "every object in a program must be compiled with the same `-Cllvm-args=js-*` \
          options; rebuild the sysroot with the ones this crate uses \
-         (`JS_EXTRA_ARGS='...' scripts/build_sysroot.sh`)",
+         (`cargo mires sysroot --clean`)",
     );
     diag.emit();
 }

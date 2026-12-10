@@ -2,12 +2,9 @@
 //!
 //! Computes O(|blocks| + |ops|) compact minified-JS byte estimates, live symbol reference sets,
 //! fast zero-String-allocation allocation counts, and direct/loop call sets directly over JIR-R
-//! [`Func`]s without running CFG structurization or JS AST lowering. Controlled by
-//! `MIRES_ANALYTICAL_COST` (`"exact"` | `"off"` | `"0"` selects exact lowering probes; default
-//! [`AnalyticalCostMode::Analytical`]).
+//! [`Func`]s without running CFG structurization or JS AST lowering.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use crate::analysis::alloc_sites;
 use crate::analysis::byte_views::intrinsic_never_uses_fallback;
@@ -24,30 +21,6 @@ use crate::jir::types::{
 use crate::jir::Interns;
 use crate::lower::fuse::{op_purity, Purity};
 use crate::opts::Opts;
-
-/// Controls whether inliner sizing and Phase B2 ABI screening use the analytical JIR-R model or
-/// fall back to exact JS lowering probes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AnalyticalCostMode {
-    Analytical,
-    Exact,
-}
-
-fn parse_cost_mode(raw: Option<&str>) -> AnalyticalCostMode {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("exact" | "off" | "0") => AnalyticalCostMode::Exact,
-        _ => AnalyticalCostMode::Analytical,
-    }
-}
-
-/// Reads `MIRES_ANALYTICAL_COST` (`"exact"` | `"off"` | `"0"` => `Exact`; default `Analytical`).
-pub(crate) fn cost_mode() -> AnalyticalCostMode {
-    static MODE: OnceLock<AnalyticalCostMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let raw = std::env::var("MIRES_ANALYTICAL_COST").ok();
-        parse_cost_mode(raw.as_deref())
-    })
-}
 
 /// Compact analytical lowering estimate for Phase B2 ABI screening (`LocalAbiScreener`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1310,7 +1283,7 @@ impl EstimateCx<'_> {
                     *needs_rt = true;
                 }
             }
-            OpKind::Assert { .. } | OpKind::Zombie(_) => {
+            OpKind::Assert { .. } => {
                 *needs_rt = true;
             }
             OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
@@ -1380,7 +1353,7 @@ impl EstimateCx<'_> {
             }
             OpKind::Copy(v) => {
                 if let Some(def) = self.func.values.get(*v) {
-                    if !matches!(def.carrier, Carrier::HostString | Carrier::NativeMap)
+                    if !matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
                         && table.needs_clone(def.ty)
                     {
                         *needs_rt = true;
@@ -1480,7 +1453,7 @@ impl EstimateCx<'_> {
             OpKind::Move(_) => 0,
             OpKind::Copy(v) => match self.func.values.get(*v) {
                 Some(def)
-                    if !matches!(def.carrier, Carrier::HostString | Carrier::NativeMap)
+                    if !matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
                         && table.needs_clone(def.ty) =>
                 {
                     12
@@ -1490,7 +1463,7 @@ impl EstimateCx<'_> {
             OpKind::Aggregate { ty, fields, .. } => {
                 if op.result.is_some_and(|v| {
                     self.func.values.get(v).is_some_and(|def| {
-                        matches!(def.carrier, Carrier::HostString | Carrier::NativeMap)
+                        matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap)
                     })
                 }) {
                     return 0;
@@ -1674,7 +1647,6 @@ impl EstimateCx<'_> {
                     0
                 }
             }
-            OpKind::Zombie(msg) => 18 + self.interns.str(*msg).map_or(0, str::len).min(48) as u64,
             OpKind::SpillRead(_) => 3,
             OpKind::SpillWrite { .. } => 6,
         }
@@ -1863,7 +1835,7 @@ impl EstimateCx<'_> {
 
     fn const_bytes(&self, root: &ConstTree, root_ty: Option<TypeId>) -> u64 {
         let table = self.table();
-        let es2018 = !self.opts.link.ecma_target.supports_bigint_literals();
+        let es2018 = !self.opts.ecma_target.supports_bigint_literals();
         let mut total: u64 = 0;
         let mut stack: Vec<(&ConstTree, Option<TypeId>)> = vec![(root, root_ty)];
 
@@ -2264,23 +2236,6 @@ mod tests {
                 result,
             },
         )
-    }
-
-    #[test]
-    fn parse_cost_mode_recognizes_exact_overrides_and_defaults_to_analytical() {
-        assert_eq!(parse_cost_mode(None), AnalyticalCostMode::Analytical);
-        assert_eq!(parse_cost_mode(Some("")), AnalyticalCostMode::Analytical);
-        assert_eq!(parse_cost_mode(Some("1")), AnalyticalCostMode::Analytical);
-        assert_eq!(
-            parse_cost_mode(Some("analytical")),
-            AnalyticalCostMode::Analytical
-        );
-        assert_eq!(parse_cost_mode(Some("exact")), AnalyticalCostMode::Exact);
-        assert_eq!(parse_cost_mode(Some("EXACT")), AnalyticalCostMode::Exact);
-        assert_eq!(parse_cost_mode(Some(" off ")), AnalyticalCostMode::Exact);
-        assert_eq!(parse_cost_mode(Some("0")), AnalyticalCostMode::Exact);
-        // Exercise the cached `cost_mode()` entrypoint as well.
-        let _ = cost_mode();
     }
 
     #[test]

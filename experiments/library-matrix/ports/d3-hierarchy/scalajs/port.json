@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "library": "d3-hierarchy",
-  "language": "scalajs",
-  "boundary": "The input is read in place through @js.native facades (JS strings, Doubles, js.UndefOr); nodes keep their datum, and the result is a js.Array of rows of strings, null and numbers."
-}

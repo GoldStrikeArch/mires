@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "library": "ky",
-  "language": "rust",
-  "entry": "src/lib.rs",
-  "crateName": "matrix_ky",
-  "boundary": "run(input) reads each corpus case in place through Reflect.get; the option values Ky checks stay JsValues until Ky's own checks read them, Fetch, AbortSignal and TextDecoder objects are typed Copy facades over the host objects, the adapter's transport and hooks are a Callbacks implementation, and each result is the JS array [trace, outcome], resolved by future_to_promise."
-}

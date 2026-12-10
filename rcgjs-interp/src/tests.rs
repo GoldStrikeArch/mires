@@ -1740,7 +1740,7 @@ fn repr_verifier_rejects_broken_functions() {
             .unwrap();
     }
 
-    let policy = CarrierPolicy::BASELINE.with(Carrier::HostString);
+    let policy = CarrierPolicy::BASELINE.with(Carrier::FmtKernel);
     let with_policy = |mutate: &dyn Fn(&mut Func), needle: &str| {
         let mut func = good.clone();
         mutate(&mut func);
@@ -1748,8 +1748,8 @@ fn repr_verifier_rejects_broken_functions() {
         assert!(error.message.contains(needle), "{needle:?} not in {error}");
     };
     with_policy(
-        &|f| f.values[ValueId(2)].carrier = Carrier::HostString,
-        "as Baseline to v2 as HostString",
+        &|f| f.values[ValueId(2)].carrier = Carrier::FmtKernel,
+        "as Baseline to v2 as FmtKernel",
     );
     expect(&|f| f.params_mut().clear(), "JavaScript parameters");
     expect(
@@ -1852,14 +1852,6 @@ fn repr_verifier_rejects_broken_functions() {
         &|f| f.blocks[RBlockId(3)].term = RTerm::Return(Some(ValueId(0))),
         "return",
     );
-}
-
-#[test]
-fn repr_round_trips_through_postcard() {
-    let func = enum_func();
-    let bytes = postcard::to_stdvec(&func).unwrap();
-    let back: Func = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(back, func);
 }
 
 #[test]
@@ -2245,8 +2237,6 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     b.terminate(unwind, RTerm::Throw(None));
     let func = b.finish();
     func.verify(&interns.types).unwrap();
-    let encoded = postcard::to_stdvec(&func).unwrap();
-    assert_eq!(postcard::from_bytes::<Func>(&encoded).unwrap(), func);
 
     // 1. Normal return skips unwind drops and delivers result in `normal`.
     let ok_hook =

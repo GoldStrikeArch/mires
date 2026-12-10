@@ -27,8 +27,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, ValueId};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::OriginId;
 use rcgjs_object::jir::semantic::{BodySemantic, DefinitionId, ItemId, TypeId};
@@ -294,7 +294,7 @@ struct BstrPlanner<'a, F> {
 impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     fn new(cx: BstrAugmentCx<'a, F>, plan: &PlannedAbi) -> Self {
         let mut probe_opts = cx.opts.clone();
-        probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
+        probe_opts.optimizer = probe_opts.optimizer.enabled();
         let mut planner = Self {
             cx,
             probe_opts,
@@ -2313,10 +2313,10 @@ mod tests {
             funcs.insert(JsName::new(name.to_owned()), Ok(func));
         }
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let empty = BTreeSet::new();
         // Exclude `inert_caller` from candidates so it exercises the non-candidate inert caller path.
         let excluded = BTreeSet::from([id_inert_caller]);

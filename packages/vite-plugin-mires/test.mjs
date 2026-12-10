@@ -95,7 +95,7 @@ function createFixtureDir(t) {
   fs.writeFileSync(runtimePath, "export const __rt = {};\n");
 
   const report = {
-    schema: 1,
+    schema: 2,
     package: "demo",
     profile: "dev",
     format: "esm",
@@ -114,13 +114,13 @@ function createFixtureDir(t) {
         "shared.mjs": { source_map: "shared.mjs.map" },
       },
       entries: {
-        counter: { program: "counter.mjs", role: "island" },
+        counter: { program: "counter.mjs", kind: "entry" },
       },
     },
     chunks: [
       {
         name: "counter",
-        role: "island",
+        kind: "entry",
         path: counterPath,
         source_map: counterMapPath,
         dts: counterDtsPath,
@@ -402,7 +402,7 @@ test("surfaces clear errors when cargo-mires fails or returns malformed JSON", a
     () =>
       runCargoMiresBuild({
         crateDir: fx.root,
-        execBuild: async () => ({ schema: 1, package: "demo" }),
+        execBuild: async () => ({ schema: 2, package: "demo" }),
       }),
     /missing non-empty string field "program"/
   );

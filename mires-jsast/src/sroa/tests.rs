@@ -3,10 +3,7 @@ use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
 
 use super::alias::{forward_stable_aliases, rewrite_expr, rewrite_stmt, FreshAllocations};
 use super::rewrite::split_locals;
-use super::{
-    has_sroa_candidates, optimize_jir_for_inline_probe_tracked, optimize_jir_for_probe_tracked,
-    optimize_jir_for_speed_tracked,
-};
+use super::{has_sroa_candidates, optimize_jir_for_speed_tracked};
 
 fn optimize_jir_default(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     optimize_jir_for_speed_tracked(decl, mode, EcmaTarget::Es2018, false)
@@ -1935,136 +1932,6 @@ fn pod_init_slot_verifies_many_candidates_and_control_flow_invalidation() {
     assert!(
         !printed.contains("a69 = []") && !printed.contains("pod_init_slot({ $b: a69"),
         "a69 (>64 bitset lane) untouched by branch must scalarize:\n{printed}"
-    );
-}
-
-#[test]
-fn inline_probe_scalarizes_small_shapes_and_skips_box_sink() {
-    // 1. Small object (2 fields) + small array (2 elements): scalarized directly in InlineProbe.
-    let small_fn = jsast::function(
-        "small",
-        vec!["a".to_owned(), "b".to_owned()],
-        vec![
-            jsast::lets(vec![("p".to_owned(), None), ("q".to_owned(), None)]),
-            jsast::assign_stmt(
-                AssignTarget::ident("p"),
-                jsast::object(vec![
-                    ("x".to_owned(), jsast::id("a")),
-                    ("y".to_owned(), jsast::id("b")),
-                ]),
-            ),
-            jsast::assign_stmt(
-                AssignTarget::ident("q"),
-                jsast::array(vec![
-                    jsast::member(jsast::id("p"), "x"),
-                    jsast::member(jsast::id("p"), "y"),
-                ]),
-            ),
-            jsast::ret(jsast::binary(
-                BinOp::Add,
-                jsast::index(jsast::id("q"), jsast::num(0.0)),
-                jsast::index(jsast::id("q"), jsast::num(1.0)),
-            )),
-        ],
-    );
-    let (inline_out, inline_changed) = optimize_jir_for_inline_probe_tracked(
-        small_fn.clone(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        false,
-    );
-    assert!(inline_changed);
-    let inline_js = jsast::stmt_to_string(&inline_out);
-    assert!(
-        !inline_js.contains("{ x:") && !inline_js.contains("q = ["),
-        "small object and array should both scalarize in InlineProbe:\n{inline_js}"
-    );
-    // Full / Probe still scalarize identically.
-    let (probe_out, probe_changed) =
-        optimize_jir_for_probe_tracked(small_fn, OptimizerMode::On, EcmaTarget::Es2018, false);
-    assert!(probe_changed);
-    assert_eq!(jsast::stmt_to_string(&probe_out), inline_js);
-
-    // 2. Oversized 5-element array: skipped in size-priority InlineProbe, split in speed_priority.
-    let big_arr_fn = jsast::function(
-        "big_arr",
-        vec!["a".to_owned()],
-        vec![
-            jsast::lets(vec![("arr".to_owned(), None)]),
-            jsast::assign_stmt(
-                AssignTarget::ident("arr"),
-                jsast::array(vec![
-                    jsast::id("a"),
-                    jsast::num(1.0),
-                    jsast::num(2.0),
-                    jsast::num(3.0),
-                    jsast::num(4.0),
-                ]),
-            ),
-            jsast::ret(jsast::binary(
-                BinOp::Add,
-                jsast::index(jsast::id("arr"), jsast::num(0.0)),
-                jsast::index(jsast::id("arr"), jsast::num(4.0)),
-            )),
-        ],
-    );
-    let (size_probe_out, size_probe_changed) = optimize_jir_for_inline_probe_tracked(
-        big_arr_fn.clone(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        false,
-    );
-    assert!(!size_probe_changed);
-    assert!(
-        jsast::stmt_to_string(&size_probe_out).contains("arr = [a, 1, 2, 3, 4]"),
-        "5-lane array must not split in non-speed InlineProbe"
-    );
-    let (speed_probe_out, speed_probe_changed) = optimize_jir_for_inline_probe_tracked(
-        big_arr_fn,
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        true,
-    );
-    assert!(speed_probe_changed);
-    assert!(
-        !jsast::stmt_to_string(&speed_probe_out).contains("arr = ["),
-        "5-lane array must split in speed_priority InlineProbe"
-    );
-
-    // 3. Boxed array init sinking is skipped in InlineProbe but preserved in Probe and Full.
-    let sink_fn = jsast::function(
-        "cold_box",
-        vec!["c".to_owned(), "v".to_owned()],
-        vec![
-            jsast::lets(vec![("b".to_owned(), Some(jsast::array(Vec::new())))]),
-            jsast::if_(
-                jsast::id("c"),
-                vec![
-                    jsast::assign_stmt(
-                        AssignTarget::index(jsast::id("b"), jsast::num(0.0)),
-                        jsast::id("v"),
-                    ),
-                    jsast::expr_stmt(jsast::call(jsast::id("use_box"), vec![jsast::id("b")])),
-                ],
-            ),
-        ],
-    );
-    let (inline_sink_out, _) = optimize_jir_for_inline_probe_tracked(
-        sink_fn.clone(),
-        OptimizerMode::On,
-        EcmaTarget::Es2018,
-        false,
-    );
-    assert!(
-        jsast::stmt_to_string(&inline_sink_out).contains("let b = [];"),
-        "InlineProbe must skip sink_boxed_array_inits_in_place"
-    );
-    let (probe_sink_out, _) =
-        optimize_jir_for_probe_tracked(sink_fn, OptimizerMode::On, EcmaTarget::Es2018, false);
-    assert!(
-        !jsast::stmt_to_string(&probe_sink_out).contains("let b = [];")
-            && jsast::stmt_to_string(&probe_sink_out).contains("b = [v];"),
-        "Probe must still sink boxed array inits"
     );
 }
 

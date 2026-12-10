@@ -1,5 +1,5 @@
 //! Wave 4 verification: order-unobserved `BTreeMap` (`NativeMap`), fail-closed ordered/dropful
-//! `BTreeMap`, optimized `mires_js::collections::{HashMap, HashSet}`, and native-friendly `Vec`
+//! `BTreeMap`, optimized `mires::collections::{HashMap, HashSet}`, and native-friendly `Vec`
 //! `collect`/`from_elem`/`to_vec`/`clone`/`extend`.
 
 #![no_std]
@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU32, Ordering};
-use mires_js::collections::{HashMap, HashSet};
+use mires::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Val {

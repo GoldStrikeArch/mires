@@ -137,26 +137,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "js-extern-macro"
-version = "0.1.0"
-dependencies = [
- "mires-marker-abi",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "js-macro"
-version = "0.1.0"
-dependencies = [
- "mires-marker-abi",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "jsc-link"
 version = "0.1.0"
 dependencies = [
@@ -217,8 +197,7 @@ dependencies = [
 name = "mires"
 version = "0.1.0"
 dependencies = [
- "js-macro",
- "mires-js",
+ "mires-macro",
 ]
 
 [[package]]
@@ -249,28 +228,29 @@ name = "mires-jir-ssa"
 version = "0.1.0"
 dependencies = [
  "rcgjs-object",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mires-js"
-version = "0.1.0"
-dependencies = [
- "js-extern-macro",
 ]
 
 [[package]]
 name = "mires-jsast"
 version = "0.1.0"
 dependencies = [
+ "mires-config",
  "mires-marker-abi",
  "postcard",
  "rcgjs-object",
  "serde",
  "serde_json",
- "sha2",
  "test-node",
+]
+
+[[package]]
+name = "mires-macro"
+version = "0.1.0"
+dependencies = [
+ "mires-marker-abi",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -327,7 +307,6 @@ name = "rcgjs-interp"
 version = "0.1.0"
 dependencies = [
  "mires-jir-ssa",
- "postcard",
  "rcgjs-object",
 ]
 

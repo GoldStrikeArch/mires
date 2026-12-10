@@ -45,8 +45,8 @@ mod emit;
 mod facades;
 // `pub(crate)`: the native-type planner (`plan/native_types.rs`) fills the sidecar's
 // `ReprBlock`, which is defined beside the sidecar it is rendered into.
+pub(crate) mod compile;
 mod hoist_consts;
-pub(crate) mod lane;
 pub(crate) mod partition;
 /// The initialization order of module level bindings, and the two-step form of a cycle of statics.
 mod statics;
@@ -107,10 +107,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
     let opts = &manifest.opts;
     let read_scope = crate::profile::scope("link.read");
 
-    let mut items = Read::new(
-        manifest.opts.link.source_map,
-        manifest.sources.iter().cloned(),
-    );
+    let mut items = Read::new(manifest.opts.source_map, manifest.sources.iter().cloned());
     let mut demoted_js_export_crates: BTreeSet<String> = BTreeSet::new();
     read_all_inputs(
         &dcx,
@@ -122,11 +119,7 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
         &mut demoted_js_export_crates,
     );
     let has_any_export = items.items.iter().any(|item| item.linkage.is_exported());
-    if opts.is_esm()
-        && test_main.is_none()
-        && !has_any_export
-        && !demoted_js_export_crates.is_empty()
-    {
+    if test_main.is_none() && !has_any_export && !demoted_js_export_crates.is_empty() {
         let crates: Vec<&str> = demoted_js_export_crates
             .iter()
             .map(String::as_str)
@@ -235,8 +228,7 @@ fn process_rlib_linkage(
 ) {
     let crate_from_path = rlib_crate_name(path);
     let reexport_crate = crate_from_path.as_ref().is_some_and(|c| {
-        opts.link
-            .reexport_crates
+        opts.reexport_crates
             .iter()
             .any(|r| r == c || r.replace('-', "_") == *c)
     });
@@ -247,7 +239,6 @@ fn process_rlib_linkage(
         let was_js_export = item.linkage.is_exported() && is_js_export_item(item);
         let promoted_root = item.linkage.is_exported()
             && opts
-                .link
                 .roots
                 .iter()
                 .any(|root| root == item.name.as_str() && test_main != Some(root.as_str()));
@@ -446,7 +437,7 @@ impl Read {
                     diag.note(
                         "every object in a program must be compiled with the same toolchain, \
                          target and `-Cllvm-args=js-*` options; rebuild the sysroot with the \
-                         ones this crate uses (`JS_EXTRA_ARGS='...' scripts/build_sysroot.sh`)",
+                         ones this crate uses (`cargo mires sysroot --clean`)",
                     );
                     diag.emit();
                 }
@@ -846,7 +837,7 @@ struct LoweredProgram<'a> {
     test_main: Option<&'a str>,
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
 }
@@ -869,7 +860,7 @@ struct FinalizedProgram<'a> {
     reachable: Vec<JsName>,
     parent_idx: Vec<u32>,
     dedup: crate::link_dedup::DedupSummary,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
     layout: Vec<FinalizedStep>,
     stubs: Vec<LinkItem>,
     precomputed_box_sym: Option<crate::runtime_emit::BoxSymMode>,
@@ -892,13 +883,13 @@ impl<'a> DedupedTable<'a> {
             }
         }
 
-        let mut conflicts = opts.link.jir_dump_conflicts.as_ref().map(|_| Vec::new());
+        let mut conflicts = opts.jir_dump_conflicts.as_ref().map(|_| Vec::new());
         let mut table =
             dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
         if let Some(main_sym) = test_main {
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
-                if main_sym == "main" && opts.is_esm() {
+                if main_sym == "main" {
                     item.linkage.promote_to_exported(sym);
                 } else {
                     item.linkage.ensure_fixed_name(sym);
@@ -993,7 +984,7 @@ impl<'a> DedupedTable<'a> {
                             Err(err) => {
                                 dcx.err(format!(
                                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                                     (`scripts/build_sysroot.sh --clean`)"
+                                     (`cargo mires sysroot --clean`)"
                                 ));
                             }
                         }
@@ -1042,11 +1033,10 @@ impl<'a> DedupedTable<'a> {
         }
         // Avoid calling `may_have_workspace_sources` on non-exported `.rlib` objects here so
         // warm cache-hit partitioned links never decompress S1 interns eagerly.
-        let keep_origins = match origin_policy {
-            partition::OriginPolicy::None => partition::OriginPolicy::None,
-            partition::OriginPolicy::WorkspaceOnly(_) | partition::OriginPolicy::All => {
-                partition::OriginPolicy::All
-            }
+        let keep_origins = if matches!(origin_policy, partition::OriginPolicy::None) {
+            partition::OriginPolicy::None
+        } else {
+            partition::OriginPolicy::All
         };
         release_table_object_sections(&self.table, true, keep_origins);
         DecodedProgram {
@@ -1067,15 +1057,15 @@ impl<'a> DedupedTable<'a> {
 impl<'a> DecodedProgram<'a> {
     fn run_lane(mut self, dcx: &Sink) -> LoweredProgram<'a> {
         materialize_synthesized_items(&mut self.table, &self.reachable, &self.config.opts);
-        let lane_run = lane::run_with_cgu(
+        let lane_run = compile::run_with_cgu(
             dcx,
             &mut self.table,
             &self.reachable,
             &self.config.opts,
             &self.cgu_map,
         );
-        // No Phase C retry is possible after `lane::run_with_cgu`; release compressed S3 (`bodies`)
-        // and S5 (`origins`) buffers on all backing `Object`s immediately.
+        // No Phase C retry is possible after `compile::run_with_cgu`; release compressed S3
+        // (`bodies`) and S5 (`origins`) buffers on all backing `Object`s immediately.
         release_table_object_sections(&self.table, false, partition::OriginPolicy::None);
         if crate::opt::witness::strict_zero_failures() {
             eprintln!(
@@ -1178,20 +1168,20 @@ fn render_synthesized_item(
                 }
             };
             let mut decl = crate::jsast::function(item.name.as_str(), params.clone(), body_stmts);
-            if opts.link.minify.is_enabled() {
+            if opts.minify.is_enabled() {
                 crate::minify::shorten_locals_for_measurement(&mut decl);
             }
             let mut stmts = Vec::with_capacity(2);
-            if opts.link.comments && !item.debug_path.is_empty() {
+            if opts.comments && !item.debug_path.is_empty() {
                 stmts.push(crate::jsast::comment(item.debug_path.clone()));
             }
             stmts.push(decl);
-            let style = if opts.link.minify.is_enabled() {
+            let style = if opts.minify.is_enabled() {
                 crate::jsast::Style::Compact
             } else {
                 crate::jsast::Style::Readable
             };
-            crate::jsast::program_to_string_styled_for_target(&stmts, style, opts.link.ecma_target)
+            crate::jsast::program_to_string_styled_for_target(&stmts, style, opts.ecma_target)
         }
         SynthesizedItem::ExternImport {
             exported_name,
@@ -1199,7 +1189,7 @@ fn render_synthesized_item(
         } => {
             let local = item.name.as_str();
             let mut out = String::new();
-            if opts.link.comments && !item.debug_path.is_empty() {
+            if opts.comments && !item.debug_path.is_empty() {
                 push_item_comment(&mut out, &item.debug_path);
             }
             if exported_name == local {
@@ -1219,7 +1209,7 @@ fn render_synthesized_item(
         }
         SynthesizedItem::GlobalAsmPoison { message } => {
             let mut out = String::new();
-            if opts.link.comments && !item.debug_path.is_empty() {
+            if opts.comments && !item.debug_path.is_empty() {
                 push_item_comment(&mut out, &item.debug_path);
             }
             out.push_str("let ");
@@ -1243,7 +1233,7 @@ impl<'a> LoweredProgram<'a> {
             &mut BTreeMap<JsName, LinkItem>,
             &mut Vec<JsName>,
             &Opts,
-            &lane::LaneRun,
+            &compile::LaneRun,
         ) -> Vec<(JsName, JsName)>,
     ) -> bool {
         let moved = install(
@@ -1260,10 +1250,10 @@ impl<'a> LoweredProgram<'a> {
 
     fn install_facades(&mut self, dcx: &Sink) -> bool {
         let fat_str = self.lane_run.fat_str();
-        let mode = crate::lower::StrWireRepr::from_fat(fat_str).host_mode();
+        let mode = crate::lower::StrWireRepr::from_fat(fat_str);
         let bstr_prefix = match mode {
-            crate::lower::bstr::StrHostMode::Bytes => "$bstr$",
-            crate::lower::bstr::StrHostMode::FatSlice => "$fstr$",
+            crate::lower::StrWireRepr::Bytes => "$bstr$",
+            crate::lower::StrWireRepr::FatSlice => "$fstr$",
         };
 
         // Pre-scan `reachable` once so programs without eligible exported JIR functions or
@@ -1389,7 +1379,7 @@ impl<'a> LoweredProgram<'a> {
             LinkTarget::Split { .. } => None,
         };
         let precomputed_box_sym =
-            if !self.config.is_split() && self.config.opts.link.optimization_report.is_none() {
+            if !self.config.is_split() && self.config.opts.optimization_report.is_none() {
                 if thin_lto_enabled(&self.config.opts) || !self.config.opts.is_optimized() {
                     Some(crate::runtime_emit::BoxSymMode::NonEnumerable)
                 } else {
@@ -1403,7 +1393,6 @@ impl<'a> LoweredProgram<'a> {
                         dest: self.config.target.unit_dest(),
                         items,
                         exports: BTreeSet::new(),
-                        entry: None,
                         test_main: unit_test_main,
                     };
                     Some(select_box_sym_mode(&self.config.opts, 1, &probe_unit))
@@ -1417,7 +1406,7 @@ impl<'a> LoweredProgram<'a> {
         // and `Interns` right after facade installation and `box_sym` probing (before
         // `link_dedup::merge_duplicates`, `layout`, and printing allocate peak buffers).
         if !self.config.is_split()
-            && self.config.opts.link.optimization_report.is_none()
+            && self.config.opts.optimization_report.is_none()
             && self.conflicts.is_none()
         {
             let _prof = crate::profile::scope("link.strip_jir");
@@ -1437,12 +1426,9 @@ impl<'a> LoweredProgram<'a> {
             (self.reachable, self.parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
             dedup.retain_reachable(&self.reachable);
         }
-        if self.config.opts.link.optimization_report.is_some()
-            || self.config.opts.needs_lane_telemetry()
-        {
+        if self.config.opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
         }
-        crate::report::warn_misses(dcx, &self.table, &self.reachable, &self.config.opts);
         // When a large fraction of `table` is reachable (typical on whole-program builds), scan
         // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
         // and the O(1) live membership set — avoiding 3 separate full `BTreeMap::get` passes and
@@ -1573,7 +1559,7 @@ fn prune_unreachable_table(
 fn release_table_object_sections(
     table: &BTreeMap<JsName, LinkItem>,
     keep_bodies: bool,
-    origin_policy: partition::OriginPolicy<'_>,
+    origin_policy: partition::OriginPolicy,
 ) {
     // Daemon mode caches `Arc<Object>` across links in `ObjectFileCache`; never hollow shared
     // section buffers while a daemon cache is active.
@@ -1618,7 +1604,8 @@ fn hollow_summary_for_emit(
             thin,
             ..
         } => (abi.take(), physical.take(), thin.take()),
-        rcgjs_object::jir::summary::SummaryPayload::Unavailable { .. } => (None, None, None),
+        rcgjs_object::jir::summary::SummaryPayload::Unavailable { .. }
+        | rcgjs_object::jir::summary::SummaryPayload::Synthesized(_) => (None, None, None),
     };
     DroppedSummaryPayload {
         link_name,
@@ -1816,7 +1803,7 @@ fn strip_item_jir_bodies(item: &mut LinkItem) {
 
 fn parallel_drop_cleanup(
     table: BTreeMap<JsName, LinkItem>,
-    lane_run: lane::LaneRun,
+    lane_run: compile::LaneRun,
     reachable: Vec<JsName>,
     layout: Vec<FinalizedStep>,
 ) {
@@ -1864,7 +1851,7 @@ impl FinalizedProgram<'_> {
         };
         if self.config.opts.use_dev_modules()
             && !self.config.is_split()
-            && self.config.opts.link.optimization_report.is_none()
+            && self.config.opts.optimization_report.is_none()
         {
             if let Some(out_path) = self.config.output() {
                 let out = crate::profile::time("link.dev_esm", || {
@@ -1910,7 +1897,7 @@ impl FinalizedProgram<'_> {
         // When `--jir-dump-conflicts` deferred JIR stripping until after `link_dedup`, finish
         // stripping before unit printing allocates the renamed corpus and final JS text.
         if !self.config.is_split()
-            && self.config.opts.link.optimization_report.is_none()
+            && self.config.opts.optimization_report.is_none()
             && self.conflicts.is_some()
         {
             let _prof = crate::profile::scope("link.strip_jir");
@@ -1922,7 +1909,6 @@ impl FinalizedProgram<'_> {
             dest: self.config.target.unit_dest(),
             items: self.ordered_items(),
             exports: BTreeSet::new(),
-            entry: None,
             test_main: unit_test_main,
         };
         let wide_byte_views = self.lane_run.wide_byte_views();
@@ -2079,7 +2065,7 @@ fn write_reports_and_sidecars(
 ) {
     let opts = &program_state.config.opts;
     if !program_state.config.is_split() {
-        if let (Some(report_path), Some(program)) = (&opts.link.optimization_report, printed) {
+        if let (Some(report_path), Some(program)) = (&opts.optimization_report, printed) {
             let parents = materialize_parents(&program_state.reachable, &program_state.parent_idx);
             crate::report::write(&crate::report::ReportInput {
                 dcx,
@@ -2100,13 +2086,7 @@ fn write_reports_and_sidecars(
         }
     }
 
-    if opts.needs_lane_telemetry() {
-        if let Some(sidecar) = program_state.config.output() {
-            lane::write_sidecar(dcx, sidecar, &program_state.lane_run);
-        }
-    }
-    if let (Some(dump_path), Some(conflicts)) =
-        (&opts.link.jir_dump_conflicts, &program_state.conflicts)
+    if let (Some(dump_path), Some(conflicts)) = (&opts.jir_dump_conflicts, &program_state.conflicts)
     {
         if let Err(err) = crate::jir::conflict::write(Path::new(dump_path), conflicts) {
             dcx.err(format!("error writing `{dump_path}`: {err}"));
@@ -2249,7 +2229,7 @@ fn decode_reachable_bodies(
                 Err(err) => {
                     dcx.err(format!(
                         "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                         (`scripts/build_sysroot.sh --clean`)"
+                         (`cargo mires sysroot --clean`)"
                     ));
                 }
             }
@@ -2292,7 +2272,7 @@ fn reach_indexed(
     table: &BTreeMap<JsName, LinkItem>,
     opts: &Opts,
 ) -> (Vec<JsName>, Vec<u32>) {
-    let extra_roots = &opts.link.roots;
+    let extra_roots = &opts.roots;
     for root in extra_roots {
         if !table.contains_key(root.as_str()) {
             dcx.warn(format!(
@@ -2719,7 +2699,7 @@ pub(crate) struct TestJirFnSpec<'a> {
 mod tests {
     use std::path::PathBuf;
 
-    use mires_jsast::artifact::{ArtifactManifest, EntryRole, ARTIFACT_SCHEMA};
+    use mires_jsast::artifact::{ArtifactManifest, EntryKind, ARTIFACT_SCHEMA};
 
     use crate::item::{ItemMap, Linkage, CLEANUP_LOWERING_REQUIRED, FORMAT_VERSION};
     use crate::jir::conflict::ConflictRelation;
@@ -3163,7 +3143,7 @@ mod tests {
     use crate::item::{ItemSummary, SummaryPayload};
     use crate::jir::hash::Hash128;
     use crate::jir::semantic::{DefinitionId, ItemId};
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, RuntimeDelivery};
 
     #[test]
     fn namer_shape_requires_the_exact_hash_suffix() {
@@ -3192,9 +3172,7 @@ mod tests {
             None => ItemSummary::synthetic_unavailable(
                 name.into(),
                 item_id,
-                crate::jir::decline::Decline::Encode(
-                    crate::jir::decline::EncodeDecline::Synthesized,
-                ),
+                crate::jir::decline::EncodeDecline::ThreadLocal,
             ),
         };
         LinkItem {
@@ -3302,10 +3280,9 @@ mod tests {
             Some(1),
             None,
         );
-        copy.zombies.push(crate::item::FlatZombie {
+        copy.zombies.push(crate::item::Zombie {
             loc: "src/lib.rs:1:1".to_owned(),
             message: format!("{CLEANUP_LOWERING_REQUIRED} (encoding: None)"),
-            kind: crate::item::ZombieKind::Unsupported,
         });
         copy
     }
@@ -3600,7 +3577,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::bstr::StrHostMode::Bytes,
+            crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
@@ -3845,7 +3822,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::bstr::StrHostMode::Bytes,
+            crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
@@ -3897,16 +3874,15 @@ mod tests {
             dest: UnitDest::File(out_path),
             items: vec![&item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]);
-        let opts = crate::opts::Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             source_map: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let dcx = Sink::new();
         let printed = print_units_with_opts(&dcx, &opts, &sources, &[unit], false);
@@ -3976,14 +3952,13 @@ mod tests {
             dest: UnitDest::File(PathBuf::from("/tmp/nonexistent-test-unit.js")),
             items: vec![&ext_item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
-        let inline_opts = crate::opts::Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let inline_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let _ = print_units_with_opts(&dcx, &inline_opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(dcx.errors(), 1, "external member in inline mode must error");
@@ -3993,14 +3968,13 @@ mod tests {
             dest: UnitDest::File(PathBuf::from("/tmp/nonexistent-test-unit.js")),
             items: vec![&ext_item],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
-        let none_opts = crate::opts::Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let none_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_none = Sink::new();
         let printed =
             print_units_with_opts(&dcx_none, &none_opts, &BTreeMap::new(), &[unit_none], false);
@@ -4106,14 +4080,13 @@ mod tests {
             dest: UnitDest::File(esm_path.clone()),
             items: items.clone(),
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
-        let esm_opts = crate::opts::Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed_esm =
             print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit_esm], false);
@@ -4189,56 +4162,6 @@ assert.strictEqual(get_drops(), 2);
         );
 
         // 2. Script + minified mode
-        let script_unit = Unit {
-            label: "program".to_owned(),
-            dest: UnitDest::Stdout,
-            items,
-            exports: BTreeSet::new(),
-            entry: None,
-            test_main: None,
-        };
-        let script_opts = crate::opts::Opts::from_link(LinkOpts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            minify: rcgjs_object::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
-        let dcx_s = Sink::new();
-        let printed_s = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[script_unit],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &printed_s[0].text;
-        assert!(!script_text.contains("export{"), "{script_text}");
-        assert!(script_text.contains("class Counter{"), "{script_text}");
-        assert!(
-            script_text.contains("globalThis.Counter=Counter;"),
-            "{script_text}"
-        );
-
-        let script_check = format!(
-            "const assert = require('assert');\n{script_text}\n\
-             const c = new globalThis.Counter(3);\n\
-             assert.strictEqual(c.increment(4), 7);\n\
-             c.free();\n\
-             assert.throws(() => c.value(), /Counter was already freed/);\n"
-        );
-        let out_s = Command::new("node")
-            .arg("-e")
-            .arg(&script_check)
-            .output()
-            .expect("node executable must be available");
-        assert!(
-            out_s.status.success(),
-            "node Script+Minified test failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out_s.stdout),
-            String::from_utf8_lossy(&out_s.stderr),
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4272,8 +4195,8 @@ assert.strictEqual(get_drops(), 2);
         counter_fn
             .refs
             .insert(JsName::new("shared_helper".to_owned()));
-        counter_fn.linkage = Linkage::exported("mount_counter".into())
-            .with_chunk("counter".to_owned(), EntryRole::Island);
+        counter_fn.linkage =
+            Linkage::exported("mount_counter".into()).with_chunk("counter".to_owned());
 
         let mut worker_fn = duplicate(
             "run_worker",
@@ -4284,35 +4207,21 @@ assert.strictEqual(get_drops(), 2);
         worker_fn
             .refs
             .insert(JsName::new("shared_helper".to_owned()));
-        worker_fn.linkage =
-            Linkage::exported("run_worker".into()).with_chunk("bg".to_owned(), EntryRole::Worker);
+        worker_fn.linkage = Linkage::exported("run_worker".into()).with_chunk("bg".to_owned());
 
         let table: BTreeMap<JsName, LinkItem> = [shared_helper, counter_fn, worker_fn]
             .into_iter()
             .map(|item| (item.name.clone(), item))
             .collect();
 
-        // 1. Auto + Script silently ignores discovered chunks.
-        let script_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Script,
-            ..LinkOpts::default()
-        });
-        assert!(!is_chunked(&script_opts, &table));
-        let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &script_opts, &table, None)
-            .expect("valid script opts");
-        assert_eq!(dcx.errors(), 0);
-        assert!(!cfg.is_split());
-        assert!(cfg.opts.chunks().is_empty());
-
-        // 2. Off + ESM ignores discovered chunks.
-        let off_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig {
+        // 1. Off ignores discovered chunks.
+        let off_opts = Opts {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Off,
                 ..EsmConfig::default()
-            }),
-            ..LinkOpts::default()
-        });
+            },
+            ..Opts::default()
+        };
         assert!(!is_chunked(&off_opts, &table));
         let dcx = Sink::new();
         let cfg =
@@ -4323,14 +4232,14 @@ assert.strictEqual(get_drops(), 2);
 
         // 3. Auto + ESM discovers both chunks in deterministic `(chunk.name, export_name)` order
         //    and requires an output path upfront before emitting chunks + shared chunk + roles.
-        let esm_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig {
+        let esm_opts = Opts {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Auto,
                 ..EsmConfig::default()
-            }),
+            },
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         assert!(is_chunked(&esm_opts, &table));
         let dcx_no_out = Sink::new();
         assert!(ResolvedLinkConfig::resolve(&dcx_no_out, &esm_opts, &table, None).is_none());
@@ -4368,21 +4277,17 @@ assert.strictEqual(get_drops(), 2);
             false,
         );
         assert_eq!(dcx.errors(), 0);
-        assert_eq!(deployment.entries["counter"].role, EntryRole::Island);
-        assert_eq!(deployment.entries["bg"].role, EntryRole::Worker);
-        assert_eq!(deployment.entries["shared"].role, EntryRole::Shared);
+        assert_eq!(deployment.entries["counter"].kind, EntryKind::Entry);
+        assert_eq!(deployment.entries["bg"].kind, EntryKind::Entry);
+        assert_eq!(deployment.entries["shared"].kind, EntryKind::Shared);
         assert!(dir.join("counter.js").exists());
         assert!(dir.join("bg.js").exists());
         assert!(dir.join("shared.js").exists());
 
-        // 4. Explicit `js-chunk=` matching discovered `(name, entry)` deduplicates cleanly and
-        //    preserves discovered role unless explicit `js-chunk-role=` overrides it.
+        // 4. Explicit `js-chunk=` matching discovered `(name, entry)` deduplicates cleanly.
         let mut dedup_opts = esm_opts.clone();
         dedup_opts
-            .link
             .module
-            .esm_mut()
-            .unwrap()
             .chunks
             .push(("counter".to_owned(), "mount_counter".to_owned()));
         let dcx = Sink::new();
@@ -4390,33 +4295,11 @@ assert.strictEqual(get_drops(), 2);
             .expect("dedup succeeds");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(cfg.opts.chunks().len(), 2);
-        let LinkTarget::Split { chunks, .. } = &cfg.target else {
-            panic!("expected split target");
-        };
-        assert_eq!(chunks["counter"].role, EntryRole::Island);
-        dedup_opts
-            .link
-            .module
-            .esm_mut()
-            .unwrap()
-            .chunk_roles
-            .push(("counter".to_owned(), EntryRole::Procedure));
-        let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &dedup_opts, &table, Some(&out_path))
-            .expect("override succeeds");
-        assert_eq!(dcx.errors(), 0);
-        let LinkTarget::Split { chunks, .. } = &cfg.target else {
-            panic!("expected split target");
-        };
-        assert_eq!(chunks["counter"].role, EntryRole::Procedure);
 
         // 5. Explicit `js-chunk=` pinning the same name to a different entry errors.
         let mut conflict_opts = esm_opts.clone();
         conflict_opts
-            .link
             .module
-            .esm_mut()
-            .unwrap()
             .chunks
             .push(("counter".to_owned(), "run_worker".to_owned()));
         let dcx = Sink::new();
@@ -4427,12 +4310,7 @@ assert.strictEqual(get_drops(), 2);
 
         // 6. Discovered chunk name colliding with `shared_chunk` errors.
         let mut shared_clash_opts = esm_opts.clone();
-        shared_clash_opts
-            .link
-            .module
-            .esm_mut()
-            .unwrap()
-            .shared_chunk = "counter".to_owned();
+        shared_clash_opts.module.shared_chunk = "counter".to_owned();
         let dcx = Sink::new();
         assert!(
             ResolvedLinkConfig::resolve(&dcx, &shared_clash_opts, &table, Some(&out_path))
@@ -4440,38 +4318,23 @@ assert.strictEqual(get_drops(), 2);
         );
         assert_eq!(dcx.errors(), 1);
 
-        // 7. Two different exported items claiming the same discovered chunk name with conflicting
-        //    roles errors.
-        let mut dup_table = table.clone();
-        dup_table
-            .get_mut(&JsName::new("run_worker".to_owned()))
-            .unwrap()
-            .linkage = Linkage::exported("run_worker".into())
-            .with_chunk("counter".to_owned(), EntryRole::Worker);
-        let dcx = Sink::new();
-        assert!(
-            ResolvedLinkConfig::resolve(&dcx, &esm_opts, &dup_table, Some(&out_path)).is_none()
-        );
-        assert_eq!(dcx.errors(), 1);
-
-        // 8. Two different exported items claiming the same discovered chunk name with the SAME
-        //    role group cleanly into one chunk, and `ChunkExt::Mjs` emits `.mjs` + `.d.mts`.
+        // 7. Two different exported items claiming the same discovered chunk name group cleanly
+        //    into one chunk, and `ChunkExt::Mjs` emits `.mjs` + `.d.mts`.
         let mut multi_table = table.clone();
         multi_table
             .get_mut(&JsName::new("run_worker".to_owned()))
             .unwrap()
-            .linkage = Linkage::exported("run_worker".into())
-            .with_chunk("counter".to_owned(), EntryRole::Island);
-        let mjs_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig {
+            .linkage = Linkage::exported("run_worker".into()).with_chunk("counter".to_owned());
+        let mjs_opts = Opts {
+            module: EsmConfig {
                 discover_chunks: DiscoverChunks::Auto,
                 chunk_ext: crate::opts::ChunkExt::Mjs,
                 ..EsmConfig::default()
-            }),
+            },
             runtime: RuntimeDelivery::None,
             dts: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let mjs_dir = dir.join("mjs");
         fs::create_dir_all(&mjs_dir).unwrap();
         let mjs_out = mjs_dir.join("app.mjs");
@@ -4570,7 +4433,6 @@ assert.strictEqual(get_drops(), 2);
                 dest: UnitDest::Stdout,
                 items: refs,
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             };
             let dcx = Sink::new();
@@ -4580,11 +4442,11 @@ assert.strictEqual(get_drops(), 2);
         };
 
         // Off: allocator shims render in readable form.
-        let off_opts = Opts::from_link(LinkOpts {
+        let off_opts = Opts {
             runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::Off,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let off_text = render(&off_opts);
         assert!(off_text.contains("function __rg_alloc(layout$size, layout$align) {"));
 
@@ -4593,12 +4455,12 @@ assert.strictEqual(get_drops(), 2);
             crate::opts::MinifyMode::Locals,
             crate::opts::MinifyMode::All,
         ] {
-            let opts = Opts::from_link(LinkOpts {
+            let opts = Opts {
                 runtime: RuntimeDelivery::None,
                 minify,
                 comments: false,
-                ..LinkOpts::default()
-            });
+                ..Opts::default()
+            };
             let text = render(&opts);
             assert!(
                 text.contains("function __rg_alloc(a,b){return __rt.alloc(a,b)}\n"),
@@ -4632,16 +4494,15 @@ assert.strictEqual(get_drops(), 2);
             dest: UnitDest::File(PathBuf::from("..")),
             items: vec![&entry],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
-        let opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             source_map: true,
             dts: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(printed.len(), 1);
         assert!(dcx.errors() > 0, "invalid output path must emit diagnostic");
@@ -4752,8 +4613,7 @@ assert.strictEqual(get_drops(), 2);
             TestJirFnSpec {
                 name: "mount_panel",
                 kind: TestJirFnKind::Const(2),
-                linkage: Linkage::exported("mount_panel".into())
-                    .with_chunk("panel".to_owned(), EntryRole::Island),
+                linkage: Linkage::exported("mount_panel".into()).with_chunk("panel".to_owned()),
                 debug_path: "mount_panel",
                 dts: Some(make_dts("mount_panel")),
             },
@@ -4810,16 +4670,16 @@ assert.strictEqual(get_drops(), 2);
             crate_type: "cdylib".to_owned(),
             output: Some(out_js.clone()),
             rlibs: vec![ui_rlib, other_rlib.clone(), core_rlib.clone()],
-            opts: Opts::from_link(LinkOpts {
-                module: ModuleConfig::Esm(EsmConfig {
+            opts: Opts {
+                module: EsmConfig {
                     discover_chunks: DiscoverChunks::Auto,
                     chunk_ext: crate::opts::ChunkExt::Mjs,
                     ..EsmConfig::default()
-                }),
+                },
                 runtime: RuntimeDelivery::None,
                 reexport_crates: vec!["my_ui".to_owned()],
-                ..LinkOpts::default()
-            }),
+                ..Opts::default()
+            },
         };
         assert_eq!(run(&manifest), 0);
         let program = fs::read_to_string(&out_js).expect("read linked program");
@@ -4874,7 +4734,7 @@ assert.strictEqual(get_drops(), 2);
         assert!(!core_link_items[0].linkage.is_exported());
         assert_eq!(demoted, BTreeSet::from(["other_dep".to_owned()]));
 
-        opts_none.link.reexport_crates.push("other_dep".to_owned());
+        opts_none.reexport_crates.push("other_dep".to_owned());
         let mut other_reexp = crate::item::read_object(&crate::item::write_object(
             &other_items,
             "other_dep",
@@ -4914,11 +4774,11 @@ assert.strictEqual(get_drops(), 2);
             .insert(JsName::new("__wbindgen_throw".to_owned()));
 
         let dcx = Sink::new();
-        let opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let text = resolve(
             &dcx,
             &opts,
@@ -5040,8 +4900,8 @@ assert.strictEqual(get_drops(), 2);
     }
 
     #[test]
-    fn workspace_only_origins_skips_external_s5_while_preserving_workspace_warnings() {
-        use crate::item::{JirItem, ObjectIdentity, OptimizationMiss};
+    fn origin_policy_skips_s5_when_minified_and_decodes_for_source_map() {
+        use crate::item::{JirItem, ObjectIdentity};
         use crate::jir::interns::Interns;
         use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact};
         use crate::jir::semantic::*;
@@ -5167,45 +5027,31 @@ assert.strictEqual(get_drops(), 2);
             };
 
         let make_table = || -> BTreeMap<JsName, LinkItem> {
-            let mut ws = make_fn_obj("ws_entry", 100, "/ws/app/src/lib.rs", Some("ext_dep"));
-            ws.optimization.misses.push(
-                OptimizationMiss::new("test-pass", "workspace miss")
-                    .at_source("/ws/app/src/lib.rs", "/ws/app/src/lib.rs:12:5"),
-            );
-            let mut ext = make_fn_obj(
+            let ws = make_fn_obj("ws_entry", 100, "/ws/app/src/lib.rs", Some("ext_dep"));
+            let ext = make_fn_obj(
                 "ext_dep",
                 200,
                 "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs",
                 None,
             );
-            ext.optimization.misses.push(
-                OptimizationMiss::new("test-pass", "external miss").at_source(
-                    "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs",
-                    "/Users/dev/.cargo/registry/src/dep-1.0/src/lib.rs:12:5",
-                ),
-            );
             BTreeMap::from([(ws.name.clone(), ws), (ext.name.clone(), ext)])
         };
 
-        // 1. Minified optimized build with `optimization_warnings = true`, `workspace_root = Some`,
-        //    and `source_map = false`: external object skips S5 decoding and releases S5 bytes;
-        //    workspace object decodes S5, retains S5 for retry, and still emits warnings.
-        let mut ws_opts = Opts::for_profile(Profile::ReleaseSpeed);
-        ws_opts.link.minify = MinifyMode::Locals;
-        ws_opts.link.source_map = false;
-        ws_opts.link.lane_sidecar = false;
-        ws_opts.link.optimization_report = None;
-        ws_opts.link.workspace_root = Some(PathBuf::from("/ws/app"));
-        assert!(ws_opts.optimization_warnings());
+        // 1. Minified optimized build with `source_map = false` and `optimization_report = None`:
+        //    both objects skip S5 decoding and release compressed S5 bytes immediately.
+        let mut min_opts = Opts::for_profile(Profile::ReleaseSpeed);
+        min_opts.minify = MinifyMode::Locals;
+        min_opts.source_map = false;
+        min_opts.optimization_report = None;
         assert_eq!(
-            partition::origin_policy(&ws_opts),
-            partition::OriginPolicy::WorkspaceOnly("/ws/app")
+            partition::origin_policy(&min_opts),
+            partition::OriginPolicy::None
         );
 
         let dcx = Sink::new();
         let mut table = make_table();
-        let (mut reachable, _) = reach_indexed(&dcx, &table, &ws_opts);
-        decode_reachable_bodies(&dcx, &mut table, &mut reachable, true, &ws_opts);
+        let (mut reachable, _) = reach_indexed(&dcx, &table, &min_opts);
+        decode_reachable_bodies(&dcx, &mut table, &mut reachable, true, &min_opts);
         assert_eq!(dcx.errors(), 0);
 
         let ws_name = JsName::new("ws_entry".to_owned());
@@ -5213,25 +5059,24 @@ assert.strictEqual(get_drops(), 2);
         assert!(table[&ws_name].jir.body().is_some());
         assert!(table[&ext_name].jir.body().is_some());
         assert!(
-            table[&ws_name].jir.origins().is_some(),
-            "workspace object must decode S5 origins"
+            table[&ws_name].jir.origins().is_none(),
+            "minified build without source maps or report must skip S5 origins"
         );
         assert!(
             table[&ext_name].jir.origins().is_none(),
-            "external object must skip S5 origins under WorkspaceOnly policy"
+            "minified build without source maps or report must skip S5 origins"
         );
 
-        // Releasing sections under `WorkspaceOnly` retains S5 on workspace objects and frees it
-        // on external objects.
-        release_table_object_sections(&table, true, partition::origin_policy(&ws_opts));
+        // Releasing sections under `OriginPolicy::None` frees compressed S5 bytes immediately.
+        release_table_object_sections(&table, true, partition::origin_policy(&min_opts));
         assert!(
             table
                 .get_mut(&ws_name)
                 .unwrap()
                 .jir
                 .redecode_origins_from_object()
-                .is_ok(),
-            "workspace object must retain compressed S5 bytes for retry"
+                .is_err(),
+            "OriginPolicy::None must release compressed S5 bytes immediately"
         );
         assert!(
             table
@@ -5240,30 +5085,13 @@ assert.strictEqual(get_drops(), 2);
                 .jir
                 .redecode_origins_from_object()
                 .is_err(),
-            "external object must release compressed S5 bytes immediately"
+            "OriginPolicy::None must release compressed S5 bytes immediately"
         );
 
-        // Workspace optimization warnings remain intact while external warnings stay filtered.
-        crate::report::warn_misses(&dcx, &table, &reachable, &ws_opts);
-        assert_eq!(dcx.errors(), 0);
-        assert!(crate::opts::is_workspace_source(
-            &ws_opts,
-            table[&ws_name].optimization.misses[0]
-                .source
-                .as_deref()
-                .expect("workspace miss source")
-        ));
-        assert!(!crate::opts::is_workspace_source(
-            &ws_opts,
-            table[&ext_name].optimization.misses[0]
-                .source
-                .as_deref()
-                .expect("external miss source")
-        ));
-
-        // 2. Enabling `source_map` promotes policy to `OriginPolicy::All` and decodes S5 for both.
-        let mut sm_opts = ws_opts;
-        sm_opts.link.source_map = true;
+        // 2. Enabling `source_map` promotes policy to `OriginPolicy::All`, decodes S5 for both,
+        //    and retains compressed S5 bytes for rare Phase C retries.
+        let mut sm_opts = min_opts;
+        sm_opts.source_map = true;
         assert_eq!(
             partition::origin_policy(&sm_opts),
             partition::OriginPolicy::All
@@ -5275,5 +5103,24 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(sm_dcx.errors(), 0);
         assert!(sm_table[&ws_name].jir.origins().is_some());
         assert!(sm_table[&ext_name].jir.origins().is_some());
+        release_table_object_sections(&sm_table, true, partition::origin_policy(&sm_opts));
+        assert!(
+            sm_table
+                .get_mut(&ws_name)
+                .unwrap()
+                .jir
+                .redecode_origins_from_object()
+                .is_ok(),
+            "OriginPolicy::All must retain compressed S5 bytes for retry"
+        );
+        assert!(
+            sm_table
+                .get_mut(&ext_name)
+                .unwrap()
+                .jir
+                .redecode_origins_from_object()
+                .is_ok(),
+            "OriginPolicy::All must retain compressed S5 bytes for retry"
+        );
     }
 }

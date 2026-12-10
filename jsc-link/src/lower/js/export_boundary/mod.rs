@@ -86,11 +86,6 @@ pub struct BoundaryCx<'a> {
 
 impl BoundaryCx<'_> {
     #[inline]
-    pub(super) const fn converts_str_refs(&self) -> bool {
-        true
-    }
-
-    #[inline]
     pub(super) fn str_ref_in(&self, expr: Expr) -> Expr {
         match self.str_repr {
             crate::lower::StrWireRepr::FatSlice => HostStrExpr::from_host(expr)
@@ -141,9 +136,8 @@ pub fn needs_js_export_wrapper_with_checks(
     if sig.abi.spread.is_some() {
         return false;
     }
-    let convert_str_refs = cx.converts_str_refs();
-    let in_mode = ConvertMode::export_in(convert_str_refs, boundary_checks);
-    let out_mode = ConvertMode::export_out(convert_str_refs);
+    let in_mode = ConvertMode::export_in(boundary_checks);
+    let out_mode = ConvertMode::export_out();
     let ret_needs = match classify_return(cx, sig.result) {
         ReturnPlan::Result(_) => return true,
         ReturnPlan::Zst => false,
@@ -284,11 +278,7 @@ pub fn lower_marshal_to_js_body(
         return vec![jsast::ret(jsast::undefined())];
     };
     let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
-    recorder.record_type(
-        cx,
-        target_ty,
-        ConvertMode::export_out(cx.converts_str_refs()),
-    );
+    recorder.record_type(cx, target_ty, ConvertMode::export_out());
     let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
@@ -319,11 +309,7 @@ pub fn lower_marshal_from_js_body(
         return vec![jsast::ret(jsast::undefined())];
     }
     let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
-    recorder.record_type(
-        cx,
-        ret_ty,
-        ConvertMode::export_in(cx.converts_str_refs(), false),
-    );
+    recorder.record_type(cx, ret_ty, ConvertMode::export_in(false));
     let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_wrapper(cx, &mut pool);
@@ -350,11 +336,7 @@ pub fn lower_codec_to_js_body(
         return vec![jsast::ret(jsast::null())];
     };
     let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
-    recorder.record_type(
-        cx,
-        target_ty,
-        ConvertMode::json_codec_out(cx.converts_str_refs()),
-    );
+    recorder.record_type(cx, target_ty, ConvertMode::json_codec_out());
     let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
@@ -386,11 +368,7 @@ pub fn lower_codec_from_js_body(
         "$msg".to_owned(),
         "$err".to_owned(),
     ]);
-    recorder.record_type(
-        cx,
-        res.ok_ty,
-        ConvertMode::json_codec_in(cx.converts_str_refs()),
-    );
+    recorder.record_type(cx, res.ok_ty, ConvertMode::json_codec_in());
     codec::record_decode_error(cx, res.err_ty, &mut recorder);
     let mut pool = recorder.finalize();
     let try_body = {
@@ -527,15 +505,11 @@ fn prepend_helpers(pool: FinalizedMarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt
 /// Whether a JS caller value of Rust type `ty` requires marshaling into Rust's representation.
 #[cfg(test)]
 pub fn needs_js_to_rust(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(
-        cx,
-        ty,
-        ConvertMode::export_in(cx.converts_str_refs(), false),
-    )
+    needs_conversion(cx, ty, ConvertMode::export_in(false))
 }
 
 /// Whether a Rust value of type `ty` requires marshaling into a JS value for JS callers.
 #[cfg(test)]
 pub fn needs_rust_to_js(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(cx, ty, ConvertMode::export_out(cx.converts_str_refs()))
+    needs_conversion(cx, ty, ConvertMode::export_out())
 }

@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "kotlin",
-  "boundary": "External interfaces view the JS input with no copy; the chart draws on a real canvas through external DOM declarations, and the frames return as Kotlin arrays, which are JS arrays."
-}

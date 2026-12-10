@@ -9,11 +9,11 @@ description = "Link-time JavaScript AST, printer, minifier, AST passes, source m
 crate-type = ["rlib"]
 
 [dependencies]
+mires-config = { path = "../mires-config", features = ["serde", "sha2"] }
 mires-marker-abi = { path = "../mires-marker-abi" }
 rcgjs-object = { path = "../rcgjs-object" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true

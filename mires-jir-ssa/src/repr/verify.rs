@@ -1343,7 +1343,7 @@ impl<'a> Verifier<'a> {
         what: &str,
     ) -> Result<(), VerifyError> {
         let base_def = self.func.values[base];
-        if base_def.carrier == Carrier::HostString {
+        if base_def.carrier == Carrier::FmtKernel {
             return Err(Self::err(format!(
                 "{what} base v{} has HostString carrier and cannot be field-projected",
                 base.0
@@ -1651,7 +1651,6 @@ impl<'a> Verifier<'a> {
             OpKind::Const(_)
             | OpKind::Host { .. }
             | OpKind::Assert { .. }
-            | OpKind::Zombie(_)
             | OpKind::SpillRead(_)
             | OpKind::SpillWrite { .. } => {}
         }
@@ -2324,91 +2323,7 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::Host { .. } => "Host",
         OpKind::Drop { .. } => "Drop",
         OpKind::Assert { .. } => "Assert",
-        OpKind::Zombie(_) => "Zombie",
         OpKind::SpillRead(_) => "SpillRead",
         OpKind::SpillWrite { .. } => "SpillWrite",
-    }
-}
-
-/// Compact bitset backed by `Vec<u64>` for verifier dataflow unit tests.
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct BitSet {
-    words: Vec<u64>,
-}
-
-#[cfg(test)]
-impl BitSet {
-    fn word_count(bits: usize) -> usize {
-        bits.div_ceil(64)
-    }
-
-    pub(super) fn empty(bits: usize) -> Self {
-        Self {
-            words: vec![0; Self::word_count(bits)],
-        }
-    }
-
-    pub(super) fn full(bits: usize) -> Self {
-        let mut words = vec![u64::MAX; Self::word_count(bits)];
-        let rem = bits % 64;
-        if rem != 0 {
-            if let Some(last) = words.last_mut() {
-                *last = (1u64 << rem) - 1;
-            }
-        }
-        Self { words }
-    }
-
-    #[inline]
-    pub(super) fn contains(&self, bit: usize) -> bool {
-        let word = bit / 64;
-        self.words
-            .get(word)
-            .is_some_and(|&w| (w & (1u64 << (bit % 64))) != 0)
-    }
-
-    #[inline]
-    pub(super) fn insert(&mut self, bit: usize) {
-        let word = bit / 64;
-        if let Some(slot) = self.words.get_mut(word) {
-            *slot |= 1u64 << (bit % 64);
-        }
-    }
-
-    #[inline]
-    pub(super) fn remove(&mut self, bit: usize) {
-        let word = bit / 64;
-        if let Some(slot) = self.words.get_mut(word) {
-            *slot &= !(1u64 << (bit % 64));
-        }
-    }
-
-    /// Sets `self |= other`. Returns whether any bit changed from 0 to 1.
-    #[inline]
-    pub(super) fn union_with(&mut self, other: &Self) -> bool {
-        let mut changed = false;
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            let next = *dst | src;
-            if next != *dst {
-                *dst = next;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    /// Sets `self &= other`. Returns whether any bit changed from 1 to 0.
-    #[inline]
-    pub(super) fn intersect_with(&mut self, other: &Self) -> bool {
-        let mut changed = false;
-        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
-            let next = *dst & src;
-            if next != *dst {
-                *dst = next;
-                changed = true;
-            }
-        }
-        changed
     }
 }

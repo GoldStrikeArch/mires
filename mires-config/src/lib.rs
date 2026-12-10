@@ -37,7 +37,6 @@ pub enum Profile {
     /// Fastest compile with optimizer and minification disabled.
     Dev,
     /// ThinLTO incremental release policy (parallel/incremental release links).
-    #[cfg_attr(feature = "serde", serde(alias = "fast-release"))]
     ReleaseFast,
     /// Speed-oriented release policy (default for Cargo release builds).
     #[cfg_attr(feature = "serde", serde(alias = "release"))]
@@ -71,13 +70,12 @@ impl Profile {
 
     /// Parse a profile from its CLI or backend spelling.
     ///
-    /// Accepts `"fast-release"` as an alias for [`Profile::ReleaseFast`], and `"release"`
-    /// as an alias for [`Profile::ReleaseSpeed`].
+    /// Accepts `"release"` as an alias for [`Profile::ReleaseSpeed`].
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
-            "release-fast" | "fast-release" => Some(Self::ReleaseFast),
+            "release-fast" => Some(Self::ReleaseFast),
             "release" | "release-speed" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
             _ => None,
@@ -100,42 +98,40 @@ impl fmt::Display for Profile {
     }
 }
 
-/// Output JavaScript module format (`js-modules=<esm|script>`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Output JavaScript module format (`js-modules=esm`).
+///
+/// Mires emits ES modules universally; classic script mode has been retired.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Modules {
     /// An ES module: imports the runtime (unless inlined) and exports items with `export`.
+    #[default]
     Esm,
-    /// A plain script: expects global `__rt` (unless inlined) and exposes global bindings.
-    Script,
 }
 
 impl Modules {
-    /// Canonical CLI spelling of this module format (`"esm"` or `"script"`).
+    /// Canonical CLI spelling of this module format (`"esm"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Esm => "esm",
-            Self::Script => "script",
         }
     }
 
-    /// Default output file extension without a leading dot (`"mjs"` for ESM, `"js"` for script).
+    /// Default output file extension without a leading dot (`"mjs"`).
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Esm => "mjs",
-            Self::Script => "js",
         }
     }
 
-    /// Parse a module format from its CLI or backend spelling.
+    /// Parse a module format from its CLI or backend spelling (`"esm"` only).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "esm" => Some(Self::Esm),
-            "script" => Some(Self::Script),
             _ => None,
         }
     }
@@ -196,11 +192,10 @@ impl fmt::Display for RuntimeMode {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum DiscoverChunks {
-    /// Discover attribute-declared chunks automatically when `js-modules=esm`; ignore them in
-    /// plain script builds.
+    /// Discover attribute-declared chunks automatically.
     #[default]
     Auto,
-    /// Require attribute-discovered chunk splitting (requires `js-modules=esm`).
+    /// Require attribute-discovered chunk splitting.
     On,
     /// Disable attribute chunk discovery; split only on explicit `-Cllvm-args=js-chunk=...`.
     Off,
@@ -592,55 +587,37 @@ impl From<Edition> for String {
     }
 }
 
-/// Deployment entry/chunk role shared across CLI options, linker manifests, and JSON IPC.
+/// Whether a deployment manifest or IPC entry is an executable entry chunk or the deduplicated
+/// shared chunk.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
-pub enum EntryRole {
-    /// Primary application entry module.
+pub enum EntryKind {
+    /// Executable entry chunk with one or more exported roots.
     #[default]
-    Main,
-    /// Dedicated Web Worker entry module.
-    Worker,
-    /// Lazy-loaded interactive island chunk.
-    Island,
-    /// Server/RPC procedure chunk.
-    Procedure,
+    Entry,
     /// Shared module holding items deduplicated across multiple chunks.
     Shared,
 }
 
-/// Alias for [`EntryRole`] in chunk-oriented APIs.
-pub type ChunkRole = EntryRole;
-
-impl EntryRole {
-    /// Canonical kebab-case wire spelling (`"main"`, `"worker"`, `"island"`, `"procedure"`, `"shared"`).
+impl EntryKind {
+    /// Canonical kebab-case wire spelling (`"entry"` or `"shared"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Main => "main",
-            Self::Worker => "worker",
-            Self::Island => "island",
-            Self::Procedure => "procedure",
+            Self::Entry => "entry",
             Self::Shared => "shared",
         }
     }
 
-    /// Parse a deployment entry role from its wire/CLI spelling.
+    /// Returns `true` when this entry is the deduplicated shared chunk.
     #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "main" => Some(Self::Main),
-            "worker" => Some(Self::Worker),
-            "island" => Some(Self::Island),
-            "procedure" => Some(Self::Procedure),
-            "shared" => Some(Self::Shared),
-            _ => None,
-        }
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
     }
 }
 
-impl fmt::Display for EntryRole {
+impl fmt::Display for EntryKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -717,17 +694,9 @@ pub fn prebuilt_sysroot_key(profile: Profile, panic: PanicMode, panic_fmt: Panic
     )
 }
 
-/// Backend `-Cllvm-args` option keys that can change what an emitted object file contains.
-///
-/// With JIR-S bodies lowered at link time, no valid `-Cllvm-args` option is emit-affecting; only
-/// unrecognized `js-profile=<value>` values survive normalization so typos cannot silently share
-/// a cached sysroot. Must stay in lockstep with `scripts/sysroot-cache.sh`.
-pub const EMIT_AFFECTING: &[&str] = &[];
-
 /// Normalize emit-affecting backend options into canonical spelling.
 ///
-/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args` and `rcgjs-object`'s object
-/// header compatibility check.
+/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args`.
 #[must_use]
 pub fn normalized_emit_args(args: &[String]) -> String {
     normalize_emit_tokens(args.iter().map(String::as_str))
@@ -1028,7 +997,7 @@ mod tests {
             assert_eq!(profile.is_release(), release);
             assert_eq!(Profile::parse(name), Some(profile));
         }
-        assert_eq!(Profile::parse("fast-release"), Some(Profile::ReleaseFast));
+        assert_eq!(Profile::parse("fast-release"), None);
         assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
         assert_eq!(Profile::parse("release-balanced"), None);
         assert_eq!(Profile::parse("report"), None);
@@ -1037,15 +1006,11 @@ mod tests {
 
     #[test]
     fn modules_runtime_discover_chunk_ext_and_panic_round_trip() {
-        for (format, name, ext) in [
-            (Modules::Esm, "esm", "mjs"),
-            (Modules::Script, "script", "js"),
-        ] {
-            assert_eq!(format.as_str(), name);
-            assert_eq!(format.to_string(), name);
-            assert_eq!(format.extension(), ext);
-            assert_eq!(Modules::parse(name), Some(format));
-        }
+        assert_eq!(Modules::Esm.as_str(), "esm");
+        assert_eq!(Modules::Esm.to_string(), "esm");
+        assert_eq!(Modules::Esm.extension(), "mjs");
+        assert_eq!(Modules::parse("esm"), Some(Modules::Esm));
+        assert_eq!(Modules::parse("script"), None);
         assert_eq!(Modules::parse("cjs"), None);
 
         assert_eq!(RuntimeMode::default(), RuntimeMode::External);
@@ -1207,7 +1172,6 @@ mod tests {
             "dev",
             "release",
             "release-fast",
-            "fast-release",
             "release-speed",
             "release-size",
         ] {
@@ -1519,7 +1483,7 @@ profile = \"minimal\"
         assert_serde::<MinifyMode>();
         assert_serde::<EcmaTarget>();
         assert_serde::<Edition>();
-        assert_serde::<EntryRole>();
+        assert_serde::<EntryKind>();
         assert_serde::<RustOptLevel>();
         assert_serde::<CfgSpec>();
         assert_serde::<SafeRelPath>();
@@ -1527,6 +1491,6 @@ profile = \"minimal\"
         assert_serde::<JsonChunkInfo>();
         assert_serde::<BuildJsonOutput>();
         assert_serde::<CompileJsonOutput>();
-        assert_eq!(IPC_JSON_SCHEMA, 1);
+        assert_eq!(IPC_JSON_SCHEMA, 2);
     }
 }

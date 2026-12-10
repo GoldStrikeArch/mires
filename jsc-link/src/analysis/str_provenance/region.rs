@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, RCallee};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     Body, BodySemantic, CastKind, ConstTree, DropGlue, GlobalReference, StandardOperation,

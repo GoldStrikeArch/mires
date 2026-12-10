@@ -12,11 +12,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, OFF};
 use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
 use rcgjs_object::jir::types::{AdtKind, TypeId, TypeKind};

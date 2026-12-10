@@ -403,8 +403,7 @@ impl MarshalEmitter<'_, '_> {
 
     fn map_entries_rust_to_js(&mut self, expr: Expr, info: &MapEntriesInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
-        let key_is_bstr_str =
-            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, info.key_ty);
+        let key_is_bstr_str = is_str_ref_ty(self.cx.table, info.key_ty);
         let key_is_zst = self.cx.table.is_zst(info.key_ty);
         let val_is_zst = self.cx.table.is_zst(info.val_ty);
         let pair_is_zst = self.cx.table.is_zst(info.pair_ty);
@@ -484,8 +483,7 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn set_entries_rust_to_js(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
-        let elem_is_bstr_str =
-            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, info.elem_ty);
+        let elem_is_bstr_str = is_str_ref_ty(self.cx.table, info.elem_ty);
         let elem_is_zst = self.cx.table.is_zst(info.elem_ty);
         let native = self.cx.heap.native_vec_enabled && info.is_global;
 
@@ -540,8 +538,7 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         let string_key = !is_set && is_string_key_ty(self.cx.table, map.key_ty);
         let key_is_zst = self.cx.table.is_zst(map.key_ty);
-        let key_is_bstr_str =
-            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, map.key_ty);
+        let key_is_bstr_str = is_str_ref_ty(self.cx.table, map.key_ty);
         let native = self.cx.heap.native_vec_enabled && map.slots_is_global;
 
         self.iife_block(prefix, expr, |this, root_id| {

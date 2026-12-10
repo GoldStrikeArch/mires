@@ -236,11 +236,6 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
         format,
         opts.shim_module.clone(),
     );
-    if !opts.chunks.is_empty() && format != OutputFormat::Esm {
-        return Err(MiresError::Cli(
-            "`--chunk` requires `--format esm`".to_owned(),
-        ));
-    }
 
     let profile = ProfileSelection::resolve_optional(opts.profile);
     let ecma_target = opts
@@ -462,7 +457,7 @@ mod tests {
             opt: Some(false),
             minify: Some(MinifyMode::Locals),
             runtime: Some(RuntimeMode::External),
-            ..base.clone()
+            ..base
         };
         let ov_cfg = resolve_link_config(&overridden).unwrap();
         assert_eq!(ov_cfg.profile, Some(Profile::ReleaseSize));
@@ -476,19 +471,13 @@ mod tests {
             }
         );
 
-        // Missing inputs and invalid chunk+script combinations are rejected.
+        // Missing inputs are rejected.
         let empty = LinkCliOptions {
             out: PathBuf::from("dist/app.mjs"),
             ..Default::default()
         };
         assert!(resolve_link_config(&empty).is_err());
-
-        let script_chunk = LinkCliOptions {
-            format: Some(OutputFormat::Script),
-            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
-            ..base
-        };
-        assert!(resolve_link_config(&script_chunk).is_err());
+        let _ = base;
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The pure binary object file: format 35.
+//! The pure binary object file: format 37.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
@@ -13,43 +13,43 @@
 //! | id | section | contents |
 //! | --- | --- | --- |
 //! | S1 | interns | `postcard(Packed { ulen, compress(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`, decoded lazily on first access. |
-//! | S2 | summaries | `postcard(Vec<ItemSummary>)`, uncompressed, decoded eagerly. |
+//! | S2 | summaries | `postcard(Vec<ItemRecord>)`, uncompressed, decoded eagerly (summaries plus per-item metadata: zombies, debug path, TypeScript signature, allocator provider). |
 //! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently compressed `postcard(Body)` blobs; two items with one body share one blob. |
-//! | S4 | item meta | Per-item metadata (zombies, debug path, TypeScript signature, allocator provider, synthesized item descriptor). |
-//! | S5 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
-//! | S6 | sources | Independently compressed source text, retained for later source-map emission. |
+//! | S4 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
+//! | S5 | sources | Independently compressed source text, retained for later source-map emission. |
 //!
 //! [`ItemSummary::body_blob`] addresses a blob in S3 and [`ItemSummary::origin_blob`] a blob in
-//! S5, both relative to their section's start. A reader inflates a body only when it asks for it,
+//! S4, both relative to their section's start. A reader inflates a body only when it asks for it,
 //! which is what makes "decode only the reachable bodies" a property of the reader rather than of
 //! the writer.
 //!
 //! [`FORMAT_VERSION`] is bumped whenever any of this changes shape; postcard is not
 //! self-describing, so an object written in another shape would parse into something else rather
-//! than fail. The header additionally pins the JIR schema, the rustc that produced the object, its
-//! data layout, and the emit-affecting options, so that a mismatch is a diagnostic naming the
-//! rebuild that fixes it instead of a miscompilation.
+//! than fail. The header additionally pins the JIR schema, the rustc that produced the object, and
+//! its data layout, so that a mismatch is a diagnostic naming the rebuild that fixes it instead of
+//! a miscompilation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dts::Dts;
 use crate::ident::JsName;
+use crate::item::{AllocatorProvider, SynthesizedItem, Zombie};
 use crate::jir::codec::{self, Codec, CodecError};
-use crate::jir::decline::Decline;
+use crate::jir::decline::EncodeDecline;
 use crate::jir::hash::{Hash128, HashAlgorithm};
-use crate::jir::interns::{Interns, StrId};
+use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
 use crate::jir::semantic::Body;
 use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayload};
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 35;
+pub const FORMAT_VERSION: u16 = 37;
 
 /// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -90,13 +90,6 @@ impl ItemKind {
     }
 }
 
-/// Attribute-declared code-split chunk target attached to an exported item.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ChunkTarget {
-    pub name: String,
-    pub role: crate::artifact::EntryRole,
-}
-
 /// How an item joins the program: its name, its rooting, and its visibility.
 ///
 /// The four legal combinations are represented directly as variants, making illegal boolean
@@ -121,10 +114,7 @@ pub enum Linkage {
     /// An item exposed to the host under `name` (`#[no_mangle]`, `#[export_name]`, `#[js_export]`):
     /// fixed name, DCE root, and named in ES module export clauses, optionally targeting a
     /// code-split chunk.
-    Exported {
-        name: JsName,
-        chunk: Option<ChunkTarget>,
-    },
+    Exported { name: JsName, chunk: Option<String> },
 }
 
 impl Linkage {
@@ -157,14 +147,11 @@ impl Linkage {
     /// # Panics
     ///
     /// Panics if called on a non-[`Linkage::Exported`] linkage.
-    pub fn with_chunk(self, chunk_name: String, role: crate::artifact::EntryRole) -> Self {
+    pub fn with_chunk(self, chunk_name: String) -> Self {
         match self {
             Linkage::Exported { name, .. } => Linkage::Exported {
                 name,
-                chunk: Some(ChunkTarget {
-                    name: chunk_name,
-                    role,
-                }),
+                chunk: Some(chunk_name),
             },
             other => panic!("cannot attach a chunk target to non-exported linkage {other:?}"),
         }
@@ -200,10 +187,10 @@ impl Linkage {
         self.fixed_name().map(JsName::as_str)
     }
 
-    /// The attribute-declared code-split chunk target, if exported into a chunk.
-    pub const fn chunk(&self) -> Option<&ChunkTarget> {
+    /// The attribute-declared code-split chunk name, if exported into a chunk.
+    pub fn chunk(&self) -> Option<&str> {
         match self {
-            Linkage::Exported { chunk, .. } => chunk.as_ref(),
+            Linkage::Exported { chunk, .. } => chunk.as_deref(),
             Linkage::Internal | Linkage::Fixed { .. } | Linkage::Rooted { .. } => None,
         }
     }
@@ -294,9 +281,6 @@ pub struct Header {
     pub rustc_version_hash: u64,
     /// The target's data layout string.
     pub data_layout: String,
-    /// The emit-affecting backend options, normalized (`key=value` pairs sorted by key, last
-    /// value per key), which every object in a program must have been compiled with.
-    pub emit_args: String,
     /// The Rust crate the object's items belong to.
     pub crate_name: String,
     pub codec: Codec,
@@ -309,17 +293,15 @@ pub enum SectionId {
     Interns = 1,
     Summaries = 2,
     Bodies = 3,
-    ItemMeta = 4,
-    Origins = 5,
-    Sources = 6,
+    Origins = 4,
+    Sources = 5,
 }
 
 impl SectionId {
-    pub const ALL: [SectionId; 6] = [
+    pub const ALL: [SectionId; 5] = [
         SectionId::Interns,
         SectionId::Summaries,
         SectionId::Bodies,
-        SectionId::ItemMeta,
         SectionId::Origins,
         SectionId::Sources,
     ];
@@ -329,9 +311,8 @@ impl SectionId {
             SectionId::Interns => "S1 interns",
             SectionId::Summaries => "S2 summaries",
             SectionId::Bodies => "S3 bodies",
-            SectionId::ItemMeta => "S4 item meta",
-            SectionId::Origins => "S5 origins",
-            SectionId::Sources => "S6 sources",
+            SectionId::Origins => "S4 origins",
+            SectionId::Sources => "S5 sources",
         }
     }
 
@@ -411,14 +392,14 @@ impl fmt::Display for ObjectError {
                 "this object holds an rcgjs item table in format {found}, and this backend reads \
                  format {FORMAT_VERSION}: it was written by another build of the backend. Rebuild \
                  everything this program links against, the sysroot included \
-                 (`scripts/build_sysroot.sh --clean`)"
+                 (`cargo mires sysroot --clean`)"
             ),
             ObjectError::Schema { found } => write!(
                 f,
                 "this object carries JIR schema {found}, and this backend reads schema \
                  {JIR_SCHEMA}: it was written by another build of the backend. Rebuild everything \
                  this program links against, the sysroot included \
-                 (`scripts/build_sysroot.sh --clean`)"
+                 (`cargo mires sysroot --clean`)"
             ),
             ObjectError::Corrupt(message) => write!(f, "corrupt rcgjs object: {message}"),
             ObjectError::Item { name, message } => {
@@ -440,6 +421,22 @@ impl From<CodecError> for ObjectError {
 // Writing
 // -------------------------------------------------------------------------------------------
 
+/// Per-item producer metadata stored beside [`ItemSummary`] inside section S2.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ItemMeta {
+    pub zombies: Vec<Zombie>,
+    pub debug_path: String,
+    pub dts: Option<Dts>,
+    pub allocator_provider: AllocatorProvider,
+}
+
+/// One row of section S2: eagerly read summary paired 1:1 with its per-item metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ItemRecord {
+    pub summary: ItemSummary,
+    pub meta: ItemMeta,
+}
+
 /// The JIR body input handed to [`Writer::push_item`].
 pub enum ItemInputBody<'a> {
     /// An encoded JIR-S body and its origin table.
@@ -447,8 +444,10 @@ pub enum ItemInputBody<'a> {
         body: &'a Body,
         origins: &'a OriginTable,
     },
-    /// No JIR body; `0` records why the item is unavailable.
-    Unavailable(Decline),
+    /// Compiler-synthesized item descriptor with no Rust MIR body.
+    Synthesized(&'a SynthesizedItem),
+    /// No JIR body; `0` records why encoding declined this item.
+    Unavailable(EncodeDecline),
 }
 
 /// What the producer knows about one item, before the writer places it.
@@ -459,17 +458,14 @@ pub struct ItemInput<'a> {
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
-    pub dts: bool,
+    pub meta: ItemMeta,
 }
 
 /// Builds one pure-binary object file.
-///
-/// Items are pushed in output order; the index [`Writer::push_item`] returns is the item's position
-/// in S2, which is also the position the producer writes its S4 record at.
 pub struct Writer {
     header: Header,
     interns: Interns,
-    summaries: Vec<ItemSummary>,
+    records: Vec<ItemRecord>,
     blobs: Vec<BlobEntry>,
     blob_index: BTreeMap<Hash128, usize>,
     /// The S3 blob bytes, before the table is prepended.
@@ -483,7 +479,7 @@ impl Writer {
         Writer {
             header,
             interns,
-            summaries: Vec::new(),
+            records: Vec::new(),
             blobs: Vec::new(),
             blob_index: BTreeMap::new(),
             body_bytes: Vec::new(),
@@ -491,8 +487,8 @@ impl Writer {
         }
     }
 
-    /// Appends the item's summary to the index, storing its body (content-addressed) and origins.
-    /// Returns the item's index.
+    /// Appends the item's summary and metadata to S2, storing its body (content-addressed) and
+    /// origins. Returns the item's index.
     pub fn push_item(&mut self, item: ItemInput<'_>) -> usize {
         let payload = match item.body {
             ItemInputBody::Available { body, origins } => {
@@ -541,27 +537,25 @@ impl Writer {
                     class,
                 }
             }
+            ItemInputBody::Synthesized(synth) => SummaryPayload::Synthesized(synth.clone()),
             ItemInputBody::Unavailable(decline) => SummaryPayload::Unavailable { decline },
         };
 
-        self.summaries.push(ItemSummary {
-            key: item.key,
-            payload,
-            deps: item.deps,
-            kind: item.kind,
-            linkage: item.linkage,
-            dts: item.dts,
+        self.records.push(ItemRecord {
+            summary: ItemSummary {
+                key: item.key,
+                payload,
+                deps: item.deps,
+                kind: item.kind,
+                linkage: item.linkage,
+            },
+            meta: item.meta,
         });
-        self.summaries.len() - 1
+        self.records.len() - 1
     }
 
-    /// The summaries pushed so far, for a producer that wants to check them.
-    pub fn summaries(&self) -> &[ItemSummary] {
-        &self.summaries
-    }
-
-    /// Finishes the object. `item_meta` is the producer's S4 payload.
-    pub fn finish(self, item_meta: &[u8], sources: &BTreeMap<String, String>) -> Vec<u8> {
+    /// Finishes the object.
+    pub fn finish(self, sources: &BTreeMap<String, String>) -> Vec<u8> {
         let codec = self.header.codec;
 
         let interns_plain = codec::encode(&self.interns);
@@ -578,27 +572,26 @@ impl Writer {
         s3.extend_from_slice(&(blob_table.len() as u32).to_le_bytes());
         s3.extend_from_slice(&blob_table);
         s3.extend_from_slice(&self.body_bytes);
-        let mut summaries = self.summaries;
-        for summary in &mut summaries {
-            if let Some(body) = summary.body_blob_mut() {
+        let mut records = self.records;
+        for record in &mut records {
+            if let Some(body) = record.summary.body_blob_mut() {
                 body.offset += table_span;
             }
         }
-        let s2 = codec::encode(&summaries);
-        let s5 = self.origin_bytes;
+        let s2 = codec::encode(&records);
+        let s4 = self.origin_bytes;
 
         let source_bytes = codec::encode(sources);
-        let s6 = codec::encode(&Packed {
+        let s5 = codec::encode(&Packed {
             ulen: source_bytes.len() as u64,
             data: codec.compress(&source_bytes),
         });
-        let sections: [(SectionId, &[u8]); 6] = [
+        let sections: [(SectionId, &[u8]); 5] = [
             (SectionId::Interns, &s1),
             (SectionId::Summaries, &s2),
             (SectionId::Bodies, &s3),
-            (SectionId::ItemMeta, item_meta),
-            (SectionId::Origins, &s5),
-            (SectionId::Sources, &s6),
+            (SectionId::Origins, &s4),
+            (SectionId::Sources, &s5),
         ];
 
         let header = codec::encode(&self.header);
@@ -664,7 +657,6 @@ pub struct Object {
     pub header: Header,
     interns_section: RwLock<Vec<u8>>,
     interns_cache: OnceLock<Result<Interns, ObjectError>>,
-    workspace_source_cache: OnceLock<(String, bool)>,
     /// The S3 blob table.
     pub blobs: Vec<BlobEntry>,
     /// The section table, for size reports.
@@ -689,7 +681,6 @@ impl Clone for Object {
                     .clone(),
             ),
             interns_cache,
-            workspace_source_cache: OnceLock::new(),
             blobs: self.blobs.clone(),
             sections: self.sections.clone(),
             bodies: RwLock::new(self.bodies.read().expect("bodies RwLock poisoned").clone()),
@@ -743,33 +734,28 @@ impl fmt::Debug for Object {
 /// The one-shot eagerly read tables separated from [`RawObject`] by [`RawObject::into_parts`].
 #[derive(Clone, Debug)]
 pub struct ObjectTables {
-    pub summaries: Vec<ItemSummary>,
-    /// The producer's S4 payload.
-    pub item_meta: Vec<u8>,
+    pub records: Vec<ItemRecord>,
 }
 
 /// A freshly read object file: the immutable [`Object`] backing paired with its one-shot
-/// `summaries` and `item_meta` buffers.
+/// `records` table from S2.
 ///
-/// Call [`RawObject::into_parts`] to move the one-shot buffers out by value before wrapping the
+/// Call [`RawObject::into_parts`] to move the one-shot table out by value before wrapping the
 /// [`Object`] in `Arc<Object>`.
 #[derive(Clone, Debug)]
 pub struct RawObject {
     pub object: Object,
-    pub summaries: Vec<ItemSummary>,
-    /// The producer's S4 payload.
-    pub item_meta: Vec<u8>,
+    pub records: Vec<ItemRecord>,
 }
 
 impl RawObject {
     /// Splits this raw object into its shared [`Object`] backing and one-shot [`ObjectTables`],
-    /// moving out `summaries` and `item_meta` without hollowing the `Object`.
+    /// moving out `records` without hollowing the `Object`.
     pub fn into_parts(self) -> (Object, ObjectTables) {
         (
             self.object,
             ObjectTables {
-                summaries: self.summaries,
-                item_meta: self.item_meta,
+                records: self.records,
             },
         )
     }
@@ -843,8 +829,7 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
 
     let interns_section = section(SectionId::Interns)?.to_vec();
 
-    let summaries: Vec<ItemSummary> =
-        codec::decode(section(SectionId::Summaries)?, "summary index")?;
+    let records: Vec<ItemRecord> = codec::decode(section(SectionId::Summaries)?, "summary index")?;
 
     let s3 = section(SectionId::Bodies)?;
     let mut s3_cursor = Cursor { bytes: s3, at: 0 };
@@ -856,15 +841,13 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
             header,
             interns_section: RwLock::new(interns_section),
             interns_cache: OnceLock::new(),
-            workspace_source_cache: OnceLock::new(),
             blobs,
             sections,
             bodies: RwLock::new(s3.to_vec()),
             origins: RwLock::new(section(SectionId::Origins)?.to_vec()),
             sources: RwLock::new(section(SectionId::Sources)?.to_vec()),
         },
-        summaries,
-        item_meta: section(SectionId::ItemMeta)?.to_vec(),
+        records,
     }))
 }
 
@@ -874,18 +857,6 @@ fn release_section_buf(lock: &RwLock<Vec<u8>>) {
         std::mem::take(&mut *guard)
     };
     drop(taken);
-}
-
-fn source_matches_workspace(workspace_root: &str, file: &str) -> bool {
-    if crate::opts::is_source_within(Path::new(workspace_root), Path::new(file)) {
-        return true;
-    }
-    if workspace_root.contains('\\') || file.contains('\\') {
-        let norm_root = workspace_root.replace('\\', "/");
-        let norm_file = file.replace('\\', "/");
-        return crate::opts::is_source_within(Path::new(&norm_root), Path::new(&norm_file));
-    }
-    false
 }
 
 impl Object {
@@ -915,7 +886,7 @@ impl Object {
     /// Only releases `interns_section` once `interns_cache` is populated so subsequent
     /// [`Self::interns`] calls can never fail. When `keep_bodies` is `true`, retains compressed
     /// `S3` body bytes so rare retries can re-decode evicted `Body::Function`s; `keep_origins`
-    /// similarly retains `S5` compressed origins.
+    /// similarly retains `S4` compressed origins.
     pub fn release_decoded_sections(&self, keep_bodies: bool, keep_origins: bool) {
         if self.interns_cache.get().is_some() {
             release_section_buf(&self.interns_section);
@@ -927,53 +898,6 @@ impl Object {
         if !keep_origins {
             release_section_buf(&self.origins);
         }
-    }
-
-    /// Returns whether any `SourceFact` in this object may lie inside `workspace_root`, without
-    /// decompressing section S5 (`OriginTable`) or S6 (`sources`).
-    ///
-    /// Fails closed (`true`) if section S1 fails to decode or names an unresolved file string, and
-    /// returns `false` when the object has no source facts or every source file lies outside
-    /// `workspace_root`.
-    pub fn may_have_workspace_sources(&self, workspace_root: &str) -> bool {
-        let (cached_root, cached_result) = self.workspace_source_cache.get_or_init(|| {
-            (
-                workspace_root.to_owned(),
-                self.compute_may_have_workspace_sources(workspace_root),
-            )
-        });
-        if cached_root == workspace_root {
-            *cached_result
-        } else {
-            self.compute_may_have_workspace_sources(workspace_root)
-        }
-    }
-
-    fn compute_may_have_workspace_sources(&self, workspace_root: &str) -> bool {
-        let Ok(interns) = self.interns() else {
-            return true;
-        };
-        if interns.source_facts.is_empty() {
-            return false;
-        }
-        let mut last_file: Option<StrId> = None;
-        let mut seen: BTreeSet<StrId> = BTreeSet::new();
-        for fact in interns.source_facts.iter() {
-            if last_file == Some(fact.file) {
-                continue;
-            }
-            last_file = Some(fact.file);
-            if !seen.insert(fact.file) {
-                continue;
-            }
-            let Some(file) = interns.str(fact.file) else {
-                return true;
-            };
-            if source_matches_workspace(workspace_root, file) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Source text captured when this object was compiled, decoded only for map emission.
@@ -1044,7 +968,7 @@ impl Object {
     }
 
     /// Decodes and verifies the item's body against the interns without decompressing or decoding
-    /// section S5 (`OriginTable`).
+    /// section S4 (`OriginTable`).
     pub fn decode_verified_body_only(
         &self,
         item: &ItemSummary,
@@ -1136,7 +1060,6 @@ pub fn test_header(crate_name: &str) -> Header {
         jir_schema: JIR_SCHEMA,
         rustc_version_hash: 0,
         data_layout: String::new(),
-        emit_args: String::new(),
         crate_name: crate_name.to_owned(),
         codec: Codec::Deflate,
         hash: HashAlgorithm::SipHash13x128,
@@ -1317,9 +1240,7 @@ mod tests {
             },
             body: match body {
                 Some((body, origins)) => ItemInputBody::Available { body, origins },
-                None => ItemInputBody::Unavailable(crate::jir::Decline::Encode(
-                    crate::jir::decline::EncodeDecline::Synthesized,
-                )),
+                None => ItemInputBody::Unavailable(EncodeDecline::ThreadLocal),
             },
             deps: deps
                 .iter()
@@ -1327,7 +1248,7 @@ mod tests {
                 .collect(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
-            dts: false,
+            meta: ItemMeta::default(),
         }
     }
 
@@ -1337,10 +1258,10 @@ mod tests {
             "src/lib.rs".to_owned(),
             "pub fn generic<T>(x: T) -> T { x }\n".to_owned(),
         )]);
-        let build = || Writer::new(test_header("generic"), Interns::new()).finish(b"", &sources);
+        let build = || Writer::new(test_header("generic"), Interns::new()).finish(&sources);
         let bytes = build();
         let object = read(&bytes).unwrap().unwrap();
-        assert!(object.summaries.is_empty());
+        assert!(object.records.is_empty());
         assert_eq!(object.sources().unwrap(), sources);
         assert_eq!(bytes, build());
         let section = object
@@ -1353,7 +1274,7 @@ mod tests {
         assert!(read(&corrupt)
             .unwrap_err()
             .to_string()
-            .contains("S6 sources"));
+            .contains("S5 sources"));
     }
 
     fn sample() -> (Vec<u8>, Vec<Body>) {
@@ -1370,7 +1291,7 @@ mod tests {
         writer.push_item(input("b", &["a", "x"], Some((&b, &origins_b))));
         writer.push_item(input("c", &["b"], Some((&c, &origins_c))));
         writer.push_item(input("d", &[], None));
-        (writer.finish(b"S4", &BTreeMap::new()), vec![a, b, c])
+        (writer.finish(&BTreeMap::new()), vec![a, b, c])
     }
 
     #[test]
@@ -1380,34 +1301,33 @@ mod tests {
         assert!(bytes.starts_with(&MAGIC));
         let object = read(&bytes).unwrap().unwrap();
         assert_eq!(object.header, test_header("crate"));
-        assert_eq!(object.item_meta, b"S4");
-        assert_eq!(object.summaries.len(), 4);
+        assert_eq!(object.records.len(), 4);
         assert_eq!(object.blobs.len(), 2, "identical bodies share one blob");
 
         let names: Vec<&str> = object
-            .summaries
+            .records
             .iter()
-            .map(|summary| summary.key.link_name.as_str())
+            .map(|record| record.summary.key.link_name.as_str())
             .collect();
         assert_eq!(names, ["a", "b", "c", "d"]);
-        assert_eq!(object.summaries[1].deps, ["a", "x"]);
+        assert_eq!(object.records[1].summary.deps, ["a", "x"]);
         assert_eq!(
-            object.summaries[0].body_hash(),
-            object.summaries[2].body_hash()
+            object.records[0].summary.body_hash(),
+            object.records[2].summary.body_hash()
         );
         assert_ne!(
-            object.summaries[0].body_hash(),
-            object.summaries[1].body_hash()
+            object.records[0].summary.body_hash(),
+            object.records[1].summary.body_hash()
         );
-        assert!(object.summaries[3].body_blob().is_none());
-        assert!(object.summaries[3].physical().is_none());
-        assert!(object.summaries[3].thin().is_none());
-        assert!(!object.summaries[3].is_available());
-        assert!(object.summaries[0].thin().is_some());
-        assert_eq!(object.summaries[0].class(), ItemClass::SCALAR_LEAF);
-        assert_eq!(object.summaries[1].class(), ItemClass::REFS);
+        assert!(object.records[3].summary.body_blob().is_none());
+        assert!(object.records[3].summary.physical().is_none());
+        assert!(object.records[3].summary.thin().is_none());
+        assert!(!object.records[3].summary.is_available());
+        assert!(object.records[0].summary.thin().is_some());
+        assert_eq!(object.records[0].summary.class(), ItemClass::SCALAR_LEAF);
+        assert_eq!(object.records[1].summary.class(), ItemClass::REFS);
         assert_eq!(
-            object.summaries[0].abi(),
+            object.records[0].summary.abi(),
             Some(AbiSignature {
                 parameters: 1,
                 spread: None,
@@ -1417,9 +1337,9 @@ mod tests {
         );
 
         let (shared_object, tables) = object.into_parts();
-        assert_eq!(tables.item_meta, b"S4");
         let decoded_interns = shared_object.interns().unwrap();
-        for (summary, expected) in tables.summaries.iter().zip(&bodies) {
+        for (record, expected) in tables.records.iter().zip(&bodies) {
+            let summary = &record.summary;
             let (body, origins) = shared_object.decode_verified(summary).unwrap().unwrap();
             assert_eq!(&body, expected);
             assert_eq!(origins.locals.len(), body.function_locals().len());
@@ -1434,7 +1354,7 @@ mod tests {
             assert_eq!(validated.summary(), physical);
         }
         assert!(shared_object
-            .decode_verified(&tables.summaries[3])
+            .decode_verified(&tables.records[3].summary)
             .unwrap()
             .is_none());
     }
@@ -1455,15 +1375,15 @@ mod tests {
         // Decoding an unavailable item does not force S1 decoding either.
         assert!(raw
             .object
-            .decode_verified_body_only(&raw.summaries[3])
+            .decode_verified_body_only(&raw.records[3].summary)
             .unwrap()
             .is_none());
         assert!(raw.object.interns_cache.get().is_none());
 
-        // `decode_verified_body_only` decodes and verifies the body (loading S1) without S5.
+        // `decode_verified_body_only` decodes and verifies the body (loading S1) without S4.
         let body = raw
             .object
-            .decode_verified_body_only(&raw.summaries[0])
+            .decode_verified_body_only(&raw.records[0].summary)
             .unwrap()
             .unwrap();
         assert_eq!(body, bodies[0]);
@@ -1491,12 +1411,14 @@ mod tests {
             let mut writer = Writer::new(header.clone(), interns);
             writer.push_item(input("a", &[], Some((&body, &origins))));
             let sources = BTreeMap::from([("src/lib.rs".to_owned(), "fn a() {}\n".to_owned())]);
-            let bytes = writer.finish(b"S4", &sources);
+            let bytes = writer.finish(&sources);
             let raw = read(&bytes).unwrap().unwrap();
             assert_eq!(raw.header.codec, codec);
             assert!(raw.object.interns_cache.get().is_none());
-            let (decoded_body, decoded_origins) =
-                raw.decode_verified(&raw.summaries[0]).unwrap().unwrap();
+            let (decoded_body, decoded_origins) = raw
+                .decode_verified(&raw.records[0].summary)
+                .unwrap()
+                .unwrap();
             assert_eq!(decoded_body, body);
             assert_eq!(decoded_origins, origins);
             assert_eq!(raw.sources().unwrap(), sources);
@@ -1525,10 +1447,13 @@ mod tests {
     fn a_body_whose_hash_disagrees_with_its_summary_is_rejected() {
         let (bytes, _) = sample();
         let mut object = read(&bytes).unwrap().unwrap();
-        if let SummaryPayload::Available { body_hash, .. } = &mut object.summaries[0].payload {
+        if let SummaryPayload::Available { body_hash, .. } = &mut object.records[0].summary.payload
+        {
             *body_hash = Hash128::of(b"nope");
         }
-        let err = object.decode_verified(&object.summaries[0]).unwrap_err();
+        let err = object
+            .decode_verified(&object.records[0].summary)
+            .unwrap_err();
         assert!(
             matches!(&err, ObjectError::Item { name, message } if name == "a" && message.contains("hashes to")),
             "{err}"
@@ -1556,7 +1481,7 @@ mod tests {
             message.contains(&format!("reads format {FORMAT_VERSION}")),
             "{message}"
         );
-        assert!(message.contains("build_sysroot.sh --clean"), "{message}");
+        assert!(message.contains("cargo mires sysroot --clean"), "{message}");
     }
 
     #[test]
@@ -1622,22 +1547,16 @@ mod tests {
     #[test]
     fn chunk_target_round_trips_and_clears_on_demote() {
         let mut linkage = Linkage::exported(JsName::new("mount_counter".to_owned()))
-            .with_chunk("counter".to_owned(), crate::artifact::EntryRole::Island);
-        assert_eq!(
-            linkage.chunk(),
-            Some(&ChunkTarget {
-                name: "counter".to_owned(),
-                role: crate::artifact::EntryRole::Island,
-            })
-        );
+            .with_chunk("counter".to_owned());
+        assert_eq!(linkage.chunk(), Some("counter"));
 
         let mut writer = Writer::new(test_header("crate"), Interns::new());
         let mut entry = input("mount_counter", &[], None);
         entry.linkage = linkage.clone();
         writer.push_item(entry);
-        let bytes = writer.finish(b"", &BTreeMap::new());
+        let bytes = writer.finish(&BTreeMap::new());
         let object = read(&bytes).unwrap().unwrap();
-        assert_eq!(object.summaries[0].linkage, linkage);
+        assert_eq!(object.records[0].summary.linkage, linkage);
 
         linkage.demote();
         assert_eq!(linkage.fixed_name_str(), Some("mount_counter"));
@@ -1678,8 +1597,10 @@ mod tests {
 
         // Cached interns, bodies, and origins all remain readable.
         assert!(obj.interns().unwrap().types.get(I32).is_some());
-        let (decoded_body, decoded_origins) =
-            obj.decode_verified(&tables.summaries[0]).unwrap().unwrap();
+        let (decoded_body, decoded_origins) = obj
+            .decode_verified(&tables.records[0].summary)
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded_body, bodies[0]);
         assert_eq!(
             decoded_origins.locals.len(),
@@ -1693,84 +1614,7 @@ mod tests {
         assert!(obj.origins.read().unwrap().is_empty());
         assert_eq!(obj.origins.read().unwrap().capacity(), 0);
         assert!(obj.interns().unwrap().types.get(I32).is_some());
-        assert!(obj.body(&tables.summaries[0]).is_err());
-        assert!(obj.origins(&tables.summaries[0]).is_err());
-    }
-
-    #[test]
-    fn may_have_workspace_sources_filters_external_objects_and_fails_closed() {
-        use crate::jir::origin::SourceFact;
-
-        let make_object = |files: &[&str]| -> Object {
-            let mut interns = interns();
-            for (line, file) in files.iter().enumerate() {
-                let file_id = interns.intern_str(file);
-                interns.intern_source_fact(SourceFact {
-                    file: file_id,
-                    line: (line + 1) as u32,
-                    col: 0,
-                });
-            }
-            let bytes = Writer::new(test_header("crate"), interns).finish(b"", &BTreeMap::new());
-            read(&bytes).unwrap().unwrap().into_parts().0
-        };
-
-        // Zero source facts -> false without needing S5 origins.
-        let empty = make_object(&[]);
-        empty.release_decoded_sections(false, false);
-        assert!(!empty.may_have_workspace_sources("/ws/app"));
-        assert!(!empty.may_have_workspace_sources("."));
-
-        // External dependencies (sysroot, registry, sibling dir, parent traversal) -> false.
-        let external = make_object(&[
-            "/rustc/abc123/library/core/src/option.rs",
-            "/Users/dev/.cargo/registry/src/index.crates.io-1/dep-1.0.0/src/lib.rs",
-            "mires-std/src/lib.rs",
-            "/ws/app-other/src/lib.rs",
-            "/ws/app/../other/src/lib.rs",
-        ]);
-        assert!(!external.may_have_workspace_sources("/ws/app"));
-        // Cached hit returns identical result; a different root recomputes accurately.
-        assert!(!external.may_have_workspace_sources("/ws/app"));
-        assert!(external.may_have_workspace_sources("/Users/dev/.cargo/registry"));
-
-        // Mixed external + workspace files -> true for workspace root, false for unrelated root.
-        let mixed = make_object(&[
-            "/rustc/abc123/library/core/src/option.rs",
-            "/ws/app/sub/../src/main.rs",
-        ]);
-        assert!(mixed.may_have_workspace_sources("/ws/app"));
-        assert!(mixed.may_have_workspace_sources("/ws/app/"));
-        assert!(!mixed.may_have_workspace_sources("/ws/other"));
-
-        // Relative root `.` matches clean relative paths and rejects parent/absolute paths.
-        let rel_ws = make_object(&["src/lib.rs"]);
-        assert!(rel_ws.may_have_workspace_sources("."));
-        let rel_outside = make_object(&["../dep/src/lib.rs", "/abs/dep/src/lib.rs"]);
-        assert!(!rel_outside.may_have_workspace_sources("."));
-
-        // Windows backslash normalization works across all host OSes.
-        let win_ws = make_object(&["C:\\ws\\app\\src\\lib.rs"]);
-        assert!(win_ws.may_have_workspace_sources("C:\\ws\\app"));
-        assert!(win_ws.may_have_workspace_sources("C:/ws/app"));
-        assert!(!win_ws.may_have_workspace_sources("C:\\ws\\app-other"));
-        let win_escape = make_object(&["C:\\ws\\app\\..\\other\\src\\lib.rs"]);
-        assert!(!win_escape.may_have_workspace_sources("C:\\ws\\app"));
-
-        // Fail closed on unresolved `StrId` in a `SourceFact`.
-        let mut bad_interns = interns();
-        bad_interns.intern_source_fact(SourceFact {
-            file: StrId(999),
-            line: 1,
-            col: 0,
-        });
-        let bad_bytes = Writer::new(test_header("bad"), bad_interns).finish(b"", &BTreeMap::new());
-        let bad_obj = read(&bad_bytes).unwrap().unwrap().into_parts().0;
-        assert!(bad_obj.may_have_workspace_sources("/ws/app"));
-
-        // Fail closed when S1 interns fails to decode.
-        let corrupt_obj = make_object(&["/rustc/abc/library/core/src/lib.rs"]);
-        *corrupt_obj.interns_section.write().unwrap() = vec![0xff, 0xff];
-        assert!(corrupt_obj.may_have_workspace_sources("/ws/app"));
+        assert!(obj.body(&tables.records[0].summary).is_err());
+        assert!(obj.origins(&tables.records[0].summary).is_err());
     }
 }

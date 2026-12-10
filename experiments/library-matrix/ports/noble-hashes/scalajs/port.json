@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "library": "noble-hashes",
-  "language": "scalajs",
-  "boundary": "A @js.native facade reads the input in place; each js.Array[Int] is copied into an Array[Byte], a create/update/digest state per call hashes them, and the hexadecimal digest is returned as a String."
-}

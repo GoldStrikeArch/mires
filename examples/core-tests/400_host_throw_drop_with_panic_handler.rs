@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::rc::Rc;
 use core::cell::Cell;
 
-use mires_js::{construct, js_bindings, throw_value, try_host, JsValue};
+use mires::{construct, js_bindings, throw_value, try_host, JsValue};
 
 unsafe extern "C-unwind" {
     fn js_log_str(s: &str);

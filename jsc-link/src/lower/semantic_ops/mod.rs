@@ -503,14 +503,11 @@ fn standard_effect_mask(operation: StandardOperation) -> Option<EffectMask> {
         | StandardOperation::StringFmtWriteChar
         | StandardOperation::VecPush
         | StandardOperation::VecPushMut
-        | StandardOperation::VecInsert
-        | StandardOperation::VecInsertMut
         | StandardOperation::VecReserve
         | StandardOperation::VecReserveExact
         | StandardOperation::VecResize
         | StandardOperation::VecRemove
         | StandardOperation::VecSwapRemove
-        | StandardOperation::VecExtend
         | StandardOperation::VecExtendFromSlice
         | StandardOperation::SliceSwap => THROWS_AND_MUTATES,
 

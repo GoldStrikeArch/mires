@@ -1,4 +1,4 @@
-//! Host calls: `#[js_extern]` declarations, `js!{}` blocks, and the `rcgjs.host.*`/`rcgjs.tc.*`/
+//! Host calls: `#[js_extern]` declarations, `js!{}` blocks, and the `rcgjs.host.*`/
 //! `rcgjs.map.*` marker functions.
 //!
 //! # Dispatch boundary
@@ -6,20 +6,18 @@
 //! `call/` owns the Rust calling convention and routes everything host-shaped here **before**
 //! it looks at the callee, so this module sees the call exactly as the encoder recorded it:
 //!
-//! - every `OpKind::Call` whose `host` is `Some(payload)` (that is every `CallSemantic::{Host,
-//!   ViewAbi, RawJavaScript}` call and every marker call), and
-//! - every `OpKind::Call` whose `Callee::Direct` link name is a `rcgjs.host.*`/`rcgjs.tc.*`/
-//!   `rcgjs.map.*` marker that arrived without a payload,
+//! - every `OpKind::Call` whose `host` is `Some(payload)`, and
+//! - every `OpKind::Call` whose `Callee::Direct` link name is a `rcgjs.host.*`/`rcgjs.map.*`
+//!   marker that arrived without a payload,
 //!
 //! through [`lower_call`]; and the payload-only op `OpKind::Host` through [`lower_host`].
 //!
-//! Both take the whole [`Op`] rather than its pieces: a host lowering needs the argument values
-//! (to spell them, and to look through their defining ops for the `&STATIC` a `rcgjs.tc.template`
-//! marker takes), the result value (to know the result type), and the origin. Everything else is
-//! reached through [`JsCx`] as in every other lowering module. The return value is the
-//! **expression** of the call, as `call/` returns: `emit/` binds it to the result's name, or
-//! emits it as an expression statement when the result is unused. A host lowering that has to
-//! emit statements hoists them with `JsCx::temp` (as `ptr/` does) and returns the temporary.
+//! Both take the whole [`Op`] rather than its pieces: a host lowering needs the argument values,
+//! the result value (to know the result type), and the origin. Everything else is reached through
+//! [`JsCx`] as in every other lowering module. The return value is the **expression** of the call,
+//! as `call/` returns: `emit/` binds it to the result's name, or emits it as an expression
+//! statement when the result is unused. A host lowering that has to emit statements hoists them
+//! with `JsCx::temp` (as `ptr/` does) and returns the temporary.
 //!
 //! Every unsupported shape is a [`decline`], never a panic.
 //!
@@ -31,39 +29,27 @@
 //!   [`super::super::LowerInput::drop_glue`] (a body says it is one: `BodySemantic::DropGlue`). A
 //!   type whose `LayoutFacts::needs_drop` is false has empty glue and needs no callback;
 //! * a marker's **sibling helper instances** — `poll_once::<F>`/`poll_result::<F>` for the async
-//!   markers, `display_to_str::<T>` for `rcgjs.tc.text` — off `HostPayload::helper`.
+//!   markers — off `HostPayload::helper`.
 
 use std::collections::BTreeMap;
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, RCallee, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{DefinitionId, HostPayload, ItemId, TypeId};
 use rcgjs_object::jir::types::{PointerForm, TypeKind, TypeTable};
 
 use crate::block::{self, Block};
 use crate::descriptor::{Descriptor, JsOp, ReturnKind, Root};
-use crate::rt_helper::RtHelper;
+use crate::rt_helper::ShimHelper;
 
 use super::{decline, value, JsCx, Res};
 
 /// The parameter that gives a loop-created thunk its own closure environment.
 const CAPTURED_ENVIRONMENT: &str = "$c";
-
-/// Whether a host marker has a safe Rust body that optimizer modes may replace.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "predicate exposed for host lowering tests and diagnostics"
-    )
-)]
-pub fn is_async_marker(marker: &str) -> bool {
-    HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_async_driver)
-}
 
 /// Whether a `Callee::Direct` link name is one of the host/map marker functions intercepted here.
 pub fn is_marker_name(name: &str) -> bool {
@@ -123,9 +109,6 @@ fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
 /// body.
 pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
     match family(cx, op) {
-        Some(Family::Host(intrinsic)) if intrinsic.is_async_driver() => cx
-            .opts
-            .applies(rcgjs_object::opts::OptimizerPass::FuturePoller),
         Some(Family::Host(HostIntrinsic::BoxVal)) => super::host_box::can_intercept_boxval(cx, op),
         Some(Family::Host(HostIntrinsic::VecArr)) => can_intercept_native_vec_arr(cx, op),
         Some(_) => true,
@@ -264,8 +247,6 @@ fn host_marker(
     intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    // The async markers keep their ordinary safe Rust bodies unless the optimizer's
-    // future-poller pass applies; `intercepts` gates that, so reaching here means the pass applies.
     if intrinsic.is_async_driver() {
         return future_driver(cx, op, intrinsic, args);
     }
@@ -298,9 +279,6 @@ fn host_marker(
         | HostIntrinsic::Callback3
         | HostIntrinsic::Callback4
         | HostIntrinsic::CallbackMut
-        | HostIntrinsic::Promise
-        | HostIntrinsic::LocalWaker
-        | HostIntrinsic::Microtask
         | HostIntrinsic::Task => {
             let [closure] = args else {
                 return wrong("takes one closure");
@@ -308,16 +286,9 @@ fn host_marker(
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             let value = match intrinsic {
                 HostIntrinsic::CallbackMut => {
-                    jsast::rt_call(RtHelper::CbMut.js_name(), vec![arrow])
+                    jsast::rt_call(ShimHelper::CbMut.js_name(), vec![arrow])
                 }
-                HostIntrinsic::Promise => jsast::new(jsast::id("Promise"), vec![arrow]),
-                HostIntrinsic::LocalWaker => {
-                    jsast::rt_call(RtHelper::HostLocalWaker.js_name(), vec![arrow])
-                }
-                HostIntrinsic::Microtask => {
-                    jsast::rt_call(RtHelper::Microtask.js_name(), vec![arrow])
-                }
-                HostIntrinsic::Task => jsast::rt_call(RtHelper::HostTask.js_name(), vec![arrow]),
+                HostIntrinsic::Task => jsast::rt_call(ShimHelper::HostTask.js_name(), vec![arrow]),
                 _ => arrow,
             };
             return Ok(super::ptr::sequenced(setup, value));
@@ -330,8 +301,8 @@ fn host_marker(
             let mut arguments = vec![arrow];
             arguments.extend(drop);
             let rt_helper = match intrinsic {
-                HostIntrinsic::CallbackOnce => RtHelper::CbOnce,
-                HostIntrinsic::CallbackDisposable => RtHelper::CbDisposable,
+                HostIntrinsic::CallbackOnce => ShimHelper::CbOnce,
+                HostIntrinsic::CallbackDisposable => ShimHelper::CbDisposable,
                 _ => unreachable!(),
             };
             return Ok(super::ptr::sequenced(
@@ -350,9 +321,9 @@ fn host_marker(
             // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
             let (setup_scope, scope_arrow, _) = closure_thunk_with(cx, *scope, false, false)?;
             let rt_helper = match intrinsic {
-                HostIntrinsic::CallbackScoped => RtHelper::CbScoped,
-                HostIntrinsic::CallbackScopedMut => RtHelper::CbScopedMut,
-                HostIntrinsic::CallbackScopedOnce => RtHelper::CbScopedOnce,
+                HostIntrinsic::CallbackScoped => ShimHelper::CbScoped,
+                HostIntrinsic::CallbackScopedMut => ShimHelper::CbScopedMut,
+                HostIntrinsic::CallbackScopedOnce => ShimHelper::CbScopedOnce,
                 _ => unreachable!(),
             };
             let call = jsast::rt_call(rt_helper.js_name(), vec![f_arrow, scope_arrow]);
@@ -374,7 +345,7 @@ fn host_marker(
             arguments.extend(drop);
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call(RtHelper::HostTry.js_name(), arguments),
+                jsast::rt_call(ShimHelper::HostTry.js_name(), arguments),
             ));
         }
         HostIntrinsic::Settled => {
@@ -385,7 +356,7 @@ fn host_marker(
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             return Ok(super::ptr::sequenced(
                 setup,
-                jsast::rt_call(RtHelper::Settled.js_name(), vec![value, arrow]),
+                jsast::rt_call(ShimHelper::Settled.js_name(), vec![value, arrow]),
             ));
         }
         HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
@@ -399,7 +370,7 @@ fn host_marker(
                 return wrong("takes one Vec argument");
             };
             return Ok(jsast::rt_call(
-                RtHelper::NvToArr.js_name(),
+                ShimHelper::NvToArr.js_name(),
                 vec![cx.expr_of(*vec_id)?],
             ));
         }
@@ -422,7 +393,7 @@ fn host_marker(
     };
     match intrinsic {
         HostIntrinsic::IsError => Ok(jsast::rt_call(
-            RtHelper::HostIsError.js_name(),
+            ShimHelper::HostIsError.js_name(),
             vec![one()?],
         )),
         HostIntrinsic::BadRead => {
@@ -986,8 +957,7 @@ fn closure_drop_with_env(
     )))
 }
 
-/// `spawn`/`spawnscoped`/the Promise terminals: the monomorphic poller backed by native
-/// JavaScript task state.
+/// `spawn` and `futurepromise`: the monomorphic poller backed by native JavaScript task state.
 ///
 /// The poller and the drop callback are the concrete future's own: `poll_once::<F>` /
 /// `poll_result::<F>` are the marker's sibling instances the encoder recorded on the payload
@@ -999,28 +969,13 @@ fn future_driver(
     args: &[ValueId],
 ) -> Res<Expr> {
     let promise = intrinsic == HostIntrinsic::FuturePromise;
-    let (future, scoped_args) = match intrinsic {
-        HostIntrinsic::SpawnScoped => {
-            let [future, defer, owner, run, cleanup] = args else {
-                return Err(decline(
-                    OpClass::Host,
-                    format!(
-                        "`{intrinsic}` takes five arguments (future, defer, owner, run, cleanup)"
-                    ),
-                ));
-            };
-            (*future, Some((*defer, *owner, *run, *cleanup)))
-        }
-        _ => {
-            let [future] = args else {
-                return Err(decline(
-                    OpClass::Host,
-                    format!("`{intrinsic}` takes one future"),
-                ));
-            };
-            (*future, None)
-        }
+    let [future] = args else {
+        return Err(decline(
+            OpClass::Host,
+            format!("`{intrinsic}` takes one future"),
+        ));
     };
+    let future = *future;
     let helper = match &op.kind {
         OpKind::Call {
             semantic: rcgjs_object::jir::semantic::CallSemantic::Host(payload),
@@ -1061,32 +1016,12 @@ fn future_driver(
         None => jsast::undefined(),
     };
     let future = cx.expr_of(future)?;
-    if promise {
-        return Ok(jsast::rt_call(
-            RtHelper::HostFuturePromise.js_name(),
-            vec![future, poll, drop],
-        ));
-    }
-    let arguments = match scoped_args {
-        Some((defer, owner, run, cleanup)) => vec![
-            future,
-            poll,
-            drop,
-            cx.expr_of(defer)?,
-            cx.expr_of(owner)?,
-            cx.expr_of(run)?,
-            cx.expr_of(cleanup)?,
-        ],
-        None => vec![
-            future,
-            poll,
-            drop,
-            jsast::boolean(false),
-            jsast::undefined(),
-            jsast::undefined(),
-        ],
+    let helper_name = if promise {
+        ShimHelper::HostFuturePromise.js_name()
+    } else {
+        ShimHelper::HostSpawn.js_name()
     };
-    Ok(jsast::rt_call(RtHelper::HostSpawn.js_name(), arguments))
+    Ok(jsast::rt_call(helper_name, vec![future, poll, drop]))
 }
 
 /// Applies the representation rules a typed JavaScript result must satisfy before Rust sees it.
@@ -1108,8 +1043,8 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
 /// a `String` the plan keeps as its host string — is decoded to host UTF-16 text; everything else
 /// crosses as it is.
 fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    let mode = cx.str_host_mode();
-    if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
+    let mode = cx.str_repr;
+    if mode.is_bytes() && cx.is_known_ascii(arg) {
         return Ok(value);
     }
     let carrier = cx
@@ -1118,7 +1053,7 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .get(arg)
         .map(|v| v.carrier)
         .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
-    if carrier == mires_jir_ssa::repr::Carrier::HostString {
+    if carrier == mires_jir_ssa::repr::Carrier::FmtKernel {
         return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
     let ty = cx.ty_of(arg)?;
@@ -1146,7 +1081,7 @@ pub(super) fn crossing(
     value: Expr,
     direction: crate::lower::bstr::Crossing,
 ) -> Res<Expr> {
-    let mode = cx.str_host_mode();
+    let mode = cx.str_repr;
     crate::lower::bstr::host_convert_for(cx.table, cx.interns, ty, value, direction, mode).map_err(
         |why| {
             decline(
@@ -1464,24 +1399,26 @@ fn js_extern_value(
     match descriptor.return_kind() {
         ReturnKind::Fallible => {
             // The destination a `#[js(fallible)]` declaration promises is
-            // `Result<T, mires_js::JsValue>`, and nothing else. A lookalike error type would
+            // `Result<T, mires::JsValue>`, and nothing else. A lookalike error type would
             // silently receive a JavaScript exception it has no representation for. The type table
-            // marks `mires_js` nominal types with `PinnedBoundary::Host`.
+            // marks `mires` host handle types with `PinnedBoundary::Host`.
             let Some(ok_ty) = result_value_ty(cx, result_ty) else {
                 return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires_js::JsValue>`, and this                  declaration does not"
+                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                     declaration does not"
                         .to_owned(),
                 ));
             };
             if !fallible_error_is_host_value(cx, result_ty) {
                 return Ok(cx.zombie(
-                    "`#[js(fallible)]` returns a `Result<T, mires_js::JsValue>`, and this                  declaration returns another error type"
+                    "`#[js(fallible)]` returns a `Result<T, mires::JsValue>`, and this \
+                     declaration returns another error type"
                         .to_owned(),
                 ));
             }
             let value = boundary_value(cx, ok_ty, value)?;
             Ok(jsast::rt_call(
-                RtHelper::HostTry.js_name(),
+                ShimHelper::HostTry.js_name(),
                 vec![jsast::arrow(Vec::new(), value)],
             ))
         }
@@ -1678,7 +1615,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
         }
         MapIntrinsic::Keys => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            let call = jsast::rt_call(RtHelper::MapKeys.js_name(), vec![map]);
+            let call = jsast::rt_call(ShimHelper::MapKeys.js_name(), vec![map]);
             if cx.is_fat_str() {
                 if let Some(res_id) = op.result {
                     let res_ty = cx.ty_of(res_id)?;
@@ -1691,7 +1628,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
         }
         MapIntrinsic::Values => {
             let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
-            jsast::rt_call(RtHelper::MapValues.js_name(), vec![map])
+            jsast::rt_call(ShimHelper::MapValues.js_name(), vec![map])
         }
         MapIntrinsic::TryGet | MapIntrinsic::TryGetMut => {
             let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
@@ -1948,7 +1885,7 @@ mod tests {
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
-    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
+    use rcgjs_object::opts::{OptimizerConfig, Opts};
 
     use crate::lower::js::ProgramPlans;
     use crate::lower::plan::{Plan, NO_ORIGIN};
@@ -2003,34 +1940,13 @@ mod tests {
     }
 
     #[test]
-    fn is_async_marker_recognizes_spawnscoped() {
-        assert!(is_async_marker("spawn"));
-        assert!(is_async_marker("spawnscoped"));
-        assert!(is_async_marker("futurepromise"));
-        assert!(!is_async_marker("invoke"));
-        assert!(!is_async_marker("callback0"));
-    }
-
-    #[test]
-    fn spawnscoped_lowers_to_host_spawn_with_owner_hooks() {
+    fn spawn_intercepts_unconditionally_and_lowers_to_three_arg_host_spawn() {
         const UNIT: TypeId = TypeId(1);
-        const BOOL: TypeId = TypeId(2);
-        const JS_VAL: TypeId = TypeId(3);
         const INDIRECT_FUT: TypeId = TypeId(4);
         const DIRECT_FUT: TypeId = TypeId(5);
 
         let mut interns = Interns::default();
         interns.intern_type(type_desc(UNIT, TypeKind::Tuple(Vec::new()), true, false));
-        interns.intern_type(type_desc(BOOL, TypeKind::Bool, false, false));
-        interns.intern_type(type_desc(
-            JS_VAL,
-            TypeKind::Integer {
-                signed: false,
-                width: rcgjs_object::jir::types::IntWidth::W32,
-            },
-            false,
-            false,
-        ));
         interns.intern_type(type_desc(
             INDIRECT_FUT,
             TypeKind::Tuple(Vec::new()),
@@ -2047,8 +1963,8 @@ mod tests {
             false,
         ));
 
-        let section = interns.intern_str("rcgjs.host.spawnscoped");
-        let marker_link = interns.intern_str("host_spawn_scoped");
+        let section = interns.intern_str("rcgjs.host.spawn");
+        let marker_link = interns.intern_str("host_spawn");
         let poll_key = interns.intern_str("poll_once");
         let poll_link = interns.intern_str("poll_once_f");
 
@@ -2058,31 +1974,27 @@ mod tests {
         let cases = [
             (
                 INDIRECT_FUT,
-                "__rt.host_spawn(fut, ($s, $w) => poll_once_f($s.future, $w), ($s) => drop_future_f($s.future), defer, owner, run, cleanup)",
+                "__rt.host_spawn(fut, ($s, $w) => poll_once_f($s.future, $w), ($s) => drop_future_f($s.future))",
             ),
             (
                 DIRECT_FUT,
-                "__rt.host_spawn(fut, ($s, $w) => poll_once_f({ $b: $s, $o: \"future\" }, $w), undefined, defer, owner, run, cleanup)",
+                "__rt.host_spawn(fut, ($s, $w) => poll_once_f({ $b: $s, $o: \"future\" }, $w), undefined)",
             ),
         ];
 
         for (future_ty, expected) in cases {
             let sig = Signature {
                 abi: AbiSignature {
-                    parameters: 5,
+                    parameters: 1,
                     spread: None,
                     caller_location: false,
                     inline: InlineHint::None,
                 },
-                arguments: vec![future_ty, BOOL, JS_VAL, JS_VAL, JS_VAL],
+                arguments: vec![future_ty],
                 result: UNIT,
             };
             let mut b = FuncBuilder::new(item(1), sig);
             let p_fut = b.param(future_ty, NO_ORIGIN);
-            let p_defer = b.param(BOOL, NO_ORIGIN);
-            let p_owner = b.param(JS_VAL, NO_ORIGIN);
-            let p_run = b.param(JS_VAL, NO_ORIGIN);
-            let p_cleanup = b.param(JS_VAL, NO_ORIGIN);
             let _call = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
@@ -2090,7 +2002,7 @@ mod tests {
                         item: item(2),
                         link_name: marker_link,
                     },
-                    args: vec![p_fut, p_defer, p_owner, p_run, p_cleanup],
+                    args: vec![p_fut],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host(HostPayload::Marker {
                         section,
@@ -2112,62 +2024,43 @@ mod tests {
             let op = func.blocks[RBlockId(0)]
                 .all_ops()
                 .next()
-                .expect("spawnscoped call op");
+                .expect("spawn call op");
 
             let mut plan = Plan::default();
-            for (v, name) in [
-                (p_fut, "fut"),
-                (p_defer, "defer"),
-                (p_owner, "owner"),
-                (p_run, "run"),
-                (p_cleanup, "cleanup"),
-            ] {
-                plan.names.insert(v, name.to_owned());
-            }
+            plan.names.insert(p_fut, "fut".to_owned());
 
             let summary = empty_summary();
-            let opts_off = Opts::default();
-            let cx_off = JsCx::new(
-                &func,
-                &plan,
-                &interns.types,
-                &interns,
-                &opts_off,
-                &summary,
-                None,
-            );
-            assert!(
-                !intercepts(&cx_off, op),
-                "spawnscoped must not intercept when FuturePoller is disabled"
-            );
-
-            let opts_on = Opts::from_link(LinkOpts {
-                optimizer: OptimizerConfig::on(),
-                ..LinkOpts::default()
-            });
-            let mut cx = JsCx::with_plans(
-                &func,
-                &plan,
-                &interns.types,
-                &interns,
-                &opts_on,
-                &summary,
-                ProgramPlans {
-                    drop_glue: &drop_glue,
-                    ..ProgramPlans::default()
+            for opts in [
+                Opts::default(),
+                Opts {
+                    optimizer: OptimizerConfig::on(),
+                    ..Opts::default()
                 },
-            );
-            assert!(
-                intercepts(&cx, op),
-                "spawnscoped must intercept when FuturePoller is enabled"
-            );
-            let expr = lower_call(&mut cx, op).expect("spawnscoped lowering should succeed");
-            assert_eq!(jsast::expr_to_string(&expr), expected);
+            ] {
+                let mut cx = JsCx::with_plans(
+                    &func,
+                    &plan,
+                    &interns.types,
+                    &interns,
+                    &opts,
+                    &summary,
+                    ProgramPlans {
+                        drop_glue: &drop_glue,
+                        ..ProgramPlans::default()
+                    },
+                );
+                assert!(
+                    intercepts(&cx, op),
+                    "spawn must intercept unconditionally in both dev and optimized modes"
+                );
+                let expr = lower_call(&mut cx, op).expect("spawn lowering should succeed");
+                assert_eq!(jsast::expr_to_string(&expr), expected);
+            }
         }
     }
 
     #[test]
-    fn spawnscoped_declines_wrong_arity() {
+    fn spawn_declines_wrong_arity() {
         const UNIT: TypeId = TypeId(1);
         const DIRECT_FUT: TypeId = TypeId(2);
 
@@ -2182,23 +2075,24 @@ mod tests {
             false,
             false,
         ));
-        let section = interns.intern_str("rcgjs.host.spawnscoped");
-        let marker_link = interns.intern_str("host_spawn_scoped");
+        let section = interns.intern_str("rcgjs.host.spawn");
+        let marker_link = interns.intern_str("host_spawn");
         let poll_key = interns.intern_str("poll_once");
         let poll_link = interns.intern_str("poll_once_f");
 
         let sig = Signature {
             abi: AbiSignature {
-                parameters: 1,
+                parameters: 2,
                 spread: None,
                 caller_location: false,
                 inline: InlineHint::None,
             },
-            arguments: vec![DIRECT_FUT],
+            arguments: vec![DIRECT_FUT, DIRECT_FUT],
             result: UNIT,
         };
         let mut b = FuncBuilder::new(item(1), sig);
         let p_fut = b.param(DIRECT_FUT, NO_ORIGIN);
+        let p_extra = b.param(DIRECT_FUT, NO_ORIGIN);
         let _call = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
@@ -2206,7 +2100,7 @@ mod tests {
                     item: item(2),
                     link_name: marker_link,
                 },
-                args: vec![p_fut],
+                args: vec![p_fut, p_extra],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Host(HostPayload::Marker {
                     section,
@@ -2228,12 +2122,10 @@ mod tests {
         let op = func.blocks[RBlockId(0)].all_ops().next().expect("call op");
         let mut plan = Plan::default();
         plan.names.insert(p_fut, "fut".to_owned());
+        plan.names.insert(p_extra, "extra".to_owned());
 
         let summary = empty_summary();
-        let opts = Opts::from_link(LinkOpts {
-            optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+        let opts = Opts::default();
         let mut cx = JsCx::new(
             &func,
             &plan,
@@ -2244,7 +2136,7 @@ mod tests {
             None,
         );
         let err = lower_call(&mut cx, op).expect_err("wrong arity must decline");
-        assert!(err.to_string().contains("five arguments"), "{err}");
+        assert!(err.to_string().contains("one future"), "{err}");
     }
 
     fn closure_entry(
@@ -3154,7 +3046,7 @@ mod tests {
             ExternCaseOpts {
                 opts: &opts,
                 fat_str: false,
-                last_carrier: Some(Carrier::HostString),
+                last_carrier: Some(Carrier::FmtKernel),
             },
         )
         .expect_err("unsupported slice carrier must decline");
@@ -3526,10 +3418,10 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         plan.inline.insert(c42);
 
         let summary = empty_summary();
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let mut cx = JsCx::new(
             &func,
             &plan,

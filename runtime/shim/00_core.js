@@ -5,13 +5,10 @@
 // foreign item to `__rt.<symbol_name>(args...)`, so the keys here are exactly
 // the `extern "C"` symbol names declared by examples/mini_core.rs.
 //
-// This file is also the single source of the ES module form a program compiled
-// with `-Cllvm-args=js-modules=esm` imports. That form is derived from this one
-// by scripts/make-esm-shim.mjs, which evaluates this script and appends an
-// export clause naming the members it installed — so a member added here is
-// exported by the next run, and there is nothing to keep in step by hand. Keep
+// This file is also the single source of the ES module form emitted by
+// `jsc-runtime::runtime_emit` (`jsc-link --emit-runtime --module`). Keep
 // installing members on `globalThis.__rt`; do not add an `export` to this file,
-// which would stop every page that loads it with a plain `<script src>`.
+// which would stop the classic-script VM tests from loading it directly.
 
 globalThis.__rt = {
   js_log_i32: (x) => console.log(x),

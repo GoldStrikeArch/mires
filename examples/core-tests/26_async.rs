@@ -18,7 +18,7 @@
 //! `__rt.spawn` with a microtask waker would do for it, and `Waker::noop` is what stands in for a
 //! real waker. What this fixture pins is the lowering: that a state machine rustc built runs, and
 //! that a local really does survive a suspension. Nothing here schedules anything, and per
-//! CONTRACT-DOM section 14 an island's SETUP must stay synchronous whatever an executor later does.
+//! Setup must stay synchronous whatever an executor later does.
 
 #![no_std]
 #![no_main]
@@ -28,7 +28,7 @@ mod prelude;
 use prelude::*;
 
 use core::future::Future;
-use core::pin::{Pin, pin};
+use core::pin::{pin, Pin};
 use core::task::{Context, Poll, Waker};
 
 /// A leaf future that pends exactly once, so there is a real suspension rather than one the
@@ -72,7 +72,10 @@ async fn two_awaits(x: i32) -> i32 {
 /// A local of a type with no `Copy`, held across the suspension: the saved local is an object, so a
 /// resume that read the wrong field would answer `undefined` rather than a wrong number.
 async fn holds_a_struct(x: i32) -> i32 {
-    let pair = Pair { left: x, right: x * 10 };
+    let pair = Pair {
+        left: x,
+        right: x * 10,
+    };
     let waited = PendOnce { polled: false }.await;
     pair.left + pair.right + waited
 }

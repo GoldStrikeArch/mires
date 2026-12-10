@@ -2,20 +2,20 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::jir::decline::{Decline, OpClass};
 use mires_jir_ssa::repr::Func;
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
-use rcgjs_object::jir::decline::{Decline, OpClass};
 use rcgjs_object::jir::semantic::{BodySemantic, VtableMethod};
 use structurizer::Region;
 
-use crate::opts::OptimizerPass;
+use crate::opt::pass_config::PassConfig;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
-use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem, LoweringPhase};
-use super::{decline, emit, fn_opt, value, ErasedCastInfo, JsCx, PassGroup, ProgramPlans};
+use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem};
+use super::{decline, emit, fn_opt, value, ErasedCastInfo, JsCx, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 #[expect(
@@ -818,15 +818,16 @@ fn lower_body_regions(
 }
 
 fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
-    if !PassGroup::FnOpt.is_disabled() {
+    let passes = PassConfig::from_opts(input.opts);
+    if passes.fn_opt() {
         fn_opt::run_local_passes(
             &mut lowered_body.body,
             &mut lowered_body.declarations,
             &mut lowered_body.local_names,
             fn_opt::LocalOptConfig {
-                ast_dce: input.opts.applies(OptimizerPass::AstDce),
+                ast_dce: passes.ast_dce(),
                 needs_byte_slice_ref: cx.needs_byte_slice_ref(),
-                bstr_enabled: cx.bstr_enabled() && !PassGroup::BstrOpt.is_disabled(),
+                bstr_enabled: cx.bstr_enabled() && passes.bstr_opt(),
             },
         );
     }
@@ -1713,7 +1714,7 @@ fn finish(
     input: &LowerInput<'_>,
     decl: Stmt,
     originals: Vec<(String, String)>,
-    zombies: Vec<rcgjs_object::item::FlatZombie>,
+    zombies: Vec<rcgjs_object::item::Zombie>,
     js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
     bigints: Option<&crate::lower::bigint::BigIntNames>,
     immutable_slices: &HashSet<String>,
@@ -1724,90 +1725,59 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa)
-        && !PassGroup::Sroa.is_disabled()
-    {
-        let speed_priority =
-            input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
-        crate::profile::time("finish.sroa", || match input.phase {
-            LoweringPhase::Final { .. } => mires_jsast::sroa::optimize_jir_for_speed_tracked(
+    let passes = PassConfig::from_opts(input.opts);
+    let decl = if passes.sroa_ast() {
+        let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
+        crate::profile::time("finish.sroa", || {
+            mires_jsast::sroa::optimize_jir_for_speed_tracked(
                 decl,
                 input.opts.optimizer_mode(),
-                input.opts.link.ecma_target,
+                input.opts.ecma_target,
                 speed_priority,
-            ),
-            LoweringPhase::CostTrial { .. } => mires_jsast::sroa::optimize_jir_for_probe_tracked(
-                decl,
-                input.opts.optimizer_mode(),
-                input.opts.link.ecma_target,
-                speed_priority,
-            ),
-            LoweringPhase::InlineSizingProbe => {
-                mires_jsast::sroa::optimize_jir_for_inline_probe_tracked(
-                    decl,
-                    input.opts.optimizer_mode(),
-                    input.opts.link.ecma_target,
-                    speed_priority,
-                )
-            }
+            )
+            .0
         })
     } else {
-        (decl, false)
+        decl
     };
-    let (mut decl, ast_opt_changed) = if input.opts.applies(OptimizerPass::AstDce) {
+    let mut decl = if passes.ast_dce() {
         crate::profile::time("finish.ast_opt", || {
-            mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode())
+            mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
         })
     } else {
-        (decl, false)
+        decl
     };
-    if input.opts.applies(OptimizerPass::AstDce) {
-        let run_fn_opt = !PassGroup::FnOpt.is_disabled();
-        let run_post_opt = !PassGroup::PostOpt.is_disabled();
-        let run_post_sroa_fn_opt = match input.phase {
-            LoweringPhase::Final { .. } => true,
-            LoweringPhase::CostTrial { .. } => sroa_changed || ast_opt_changed,
-            LoweringPhase::InlineSizingProbe => false,
-        };
-        if run_fn_opt && run_post_sroa_fn_opt {
+    if passes.ast_dce() {
+        if passes.fn_opt() {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
-        let is_size_profile =
-            input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
+        let is_size_profile = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
         let mut post_opt_changed = false;
-        if run_post_opt {
-            match input.phase {
-                LoweringPhase::Final { .. } => {
-                    let mode = if is_size_profile {
-                        super::post_opt::PostOptMode::SizeFirst
-                    } else {
-                        super::post_opt::PostOptMode::SpeedFirst
-                    };
-                    let _ro_guard = super::ReadonlyCalleesGuard::enter(readonly_callees.cloned());
-                    post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
-                        &mut decl,
-                        mode,
-                        immutable_slices,
-                    );
-                }
-                LoweringPhase::InlineSizingProbe => {}
-                LoweringPhase::CostTrial { .. } => {
-                    post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
-                        &mut decl,
-                        super::post_opt::PostOptMode::Probe,
-                        immutable_slices,
-                    );
-                }
-            }
+        if passes.post_opt() {
+            let mode = if is_size_profile {
+                super::post_opt::PostOptMode::SizeFirst
+            } else {
+                super::post_opt::PostOptMode::SpeedFirst
+            };
+            post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
+                &mut decl,
+                mode,
+                immutable_slices,
+                readonly_callees.map(std::sync::Arc::as_ref),
+            );
         }
-        if input.phase.is_final() && run_fn_opt {
+        if input.phase.is_final() && passes.fn_opt() {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
-        if run_post_opt && input.phase.is_final() && input.opts.is_optimized() && !is_size_profile {
+        if passes.post_opt()
+            && input.phase.is_final()
+            && input.opts.is_optimized()
+            && !is_size_profile
+        {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms(
                     &mut decl,
@@ -1818,7 +1788,7 @@ fn finish(
         }
     }
     let mut verified_in_finish = false;
-    if crate::opt::witness::enabled() && !input.phase.is_inline_sizing_probe() {
+    if crate::opt::witness::enabled() {
         let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
         let spills = input.phase.spills();
         for spill in spills {
@@ -1884,7 +1854,7 @@ fn finish(
             .to_owned();
         let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
         names.extend(originals);
-        let loc = if input.opts.link.source_map {
+        let loc = if input.opts.source_map {
             input
                 .origins
                 .and_then(|origins| origins.root)
@@ -1989,6 +1959,7 @@ fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower::LoweringPhase;
     use std::collections::BTreeMap;
 
     use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
@@ -2853,7 +2824,7 @@ mod tests {
     fn monomorphized_direct_slice_sort_respects_opt_mode_and_indirect() {
         use crate::lower::NestedClone;
         use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
-        use rcgjs_object::opts::{OptimizerMode, Opts};
+        use rcgjs_object::opts::OptimizerMode;
 
         let base_js = |id| JsFacts {
             int: None,
@@ -3009,14 +2980,14 @@ mod tests {
                 blocks: IndexVec::new(),
                 semantic: BodySemantic::Standard(StandardOperation::SliceSort),
             });
-            let opts = Opts::from_link(crate::opts::LinkOpts {
+            let opts = crate::opts::Opts {
                 optimizer: if optimizer == OptimizerMode::On {
                     crate::opts::OptimizerConfig::on()
                 } else {
                     crate::opts::OptimizerConfig::default()
                 },
-                ..crate::opts::LinkOpts::default()
-            });
+                ..crate::opts::Opts::default()
+            };
             let drop_glue = DropGlueIndex::default();
             let vtables = VtableIndex::default();
             let call_retargets = CallRetargets::default();

@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "d3-hierarchy",
-  "language": "dart",
-  "entry": "src/main.dart",
-  "boundary": "The input is read in place through dart:js_interop extension types (JS strings, doubles); nodes keep their datum, and the result is a JSArray of rows of strings, null and numbers."
-}

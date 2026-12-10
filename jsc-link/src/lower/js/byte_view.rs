@@ -3595,7 +3595,7 @@ mod tests {
             items: super::super::host::EMPTY_ITEMS,
             drop_glue: super::super::host::EMPTY_DROP_GLUE,
             vtables: &super::super::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,

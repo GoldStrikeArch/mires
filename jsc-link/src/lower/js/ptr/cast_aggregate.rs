@@ -1,10 +1,10 @@
 //! Aggregate, POD-element, offset-0 prefix, field-projection, and unsized-tail pointer casts.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{CellId, OpKind, Root};
 use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
 use mires_jsast::ptr::{self, PtrProp, BUF, OFF};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{
     AdtKind, EnumRepr, FieldKey, IntWidth, TypeId, TypeKind, TypeTable,
 };

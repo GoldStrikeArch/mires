@@ -494,8 +494,6 @@ impl SiteCollector<'_> {
                 {
                     Some(InlineDecline::TrackCallerUnavailable)
                 }
-                // The original item owes the linker its compile-time required-by diagnostic.
-                OpKind::Zombie(_) => Some(InlineDecline::Zombie),
                 OpKind::Intrinsic {
                     name,
                     track_caller: inner_tc,

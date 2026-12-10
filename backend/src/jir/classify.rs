@@ -568,8 +568,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "capacity" => Some(StandardOperation::VecCapacity),
                 "push" => Some(StandardOperation::VecPush),
                 "push_mut" => Some(StandardOperation::VecPushMut),
-                "insert" => Some(StandardOperation::VecInsert),
-                "insert_mut" => Some(StandardOperation::VecInsertMut),
                 "clear" => Some(StandardOperation::VecClear),
                 "reserve_exact" => Some(StandardOperation::VecReserveExact),
                 "shrink_to_fit" => Some(StandardOperation::VecShrinkToFit),
@@ -582,7 +580,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "extend_from_slice" => vec_elem_ty(tcx, owner)
                     .is_some_and(is_trivial_clone_primitive_ty)
                     .then_some(StandardOperation::VecExtendFromSlice),
-                "swap" => Some(StandardOperation::VecSwap),
                 _ => None,
             };
         }
@@ -633,15 +630,6 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         }
         if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::VecDrop);
-        }
-        if call.has_trait_item_diag("rcgjs_extend")
-            && call
-                .signature
-                .inputs()
-                .get(1)
-                .is_some_and(|arg| standard_owner(tcx, *arg) == Some(RepresentationCandidate::Vec))
-        {
-            return Some(StandardOperation::VecExtend);
         }
         return None;
     }
@@ -1295,20 +1283,29 @@ fn classify_known_path_parts(
     crate_name: &str,
     item_name: &str,
 ) -> Option<KnownType> {
-    if !matches!(crate_name, "mires_std" | "std") {
+    if !matches!(crate_name, "alloc" | "mires_std" | "std") {
         return None;
     }
-    let mod_sym = tcx.opt_parent(did).and_then(|p| tcx.opt_item_name(p));
+    let parent = tcx.opt_parent(did);
+    let mod_sym = parent.and_then(|p| tcx.opt_item_name(p));
     let mod_name = mod_sym.as_ref().map(Symbol::as_str);
 
     match (crate_name, mod_name, item_name) {
         ("mires_std" | "std", Some("hash_map" | "map"), "HashMap") => Some(KnownType::StdHashMap),
         ("mires_std" | "std", Some("hash_set" | "set"), "HashSet") => Some(KnownType::StdHashSet),
+        ("alloc", Some("map"), "BTreeMap")
+            if parent
+                .and_then(|p| tcx.opt_parent(p))
+                .and_then(|gp| tcx.opt_item_name(gp))
+                .is_some_and(|s| s.as_str() == "btree") =>
+        {
+            Some(KnownType::BTreeMap)
+        }
         _ => None,
     }
 }
 
-fn classify_mires_js_item(item_name: &str) -> Option<BoundaryKind> {
+fn classify_mires_item(item_name: &str) -> Option<BoundaryKind> {
     Some(match item_name {
         "JsValue" | "HostHandle" => BoundaryKind::HostAny,
         "JsUint8Array" => BoundaryKind::JsUint8Array,
@@ -1361,9 +1358,9 @@ pub(crate) fn classify_known_type(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownTy
     let item_sym = tcx.item_name(did);
     let item_name = item_sym.as_str();
 
-    // 1. Canonical `mires_js` host handle and boundary adapter types.
-    if crate_name == "mires_js" {
-        if let Some(kind) = classify_mires_js_item(item_name) {
+    // 1. Canonical `mires` host handle and boundary adapter types.
+    if crate_name == "mires" {
+        if let Some(kind) = classify_mires_item(item_name) {
             return Some(KnownType::MiresJs(kind));
         }
     }
@@ -1403,10 +1400,10 @@ pub(crate) fn classify_known_type(tcx: TyCtxt<'_>, did: DefId) -> Option<KnownTy
         return classify_std_path_fallback(tcx, did, crate_name, item_name);
     }
 
-    // 5. Re-exported `mires_js` path suffix fallback (only invoke `def_path_str` on matching leaf).
-    if classify_mires_js_item(item_name).is_some() {
+    // 5. Re-exported `mires` path suffix fallback (only invoke `def_path_str` on matching leaf).
+    if classify_mires_item(item_name).is_some() {
         let path = tcx.def_path_str(did);
-        if let Some(kind) = classify_mires_js_path(&path) {
+        if let Some(kind) = classify_mires_path(&path) {
             return Some(KnownType::MiresJs(kind));
         }
     }
@@ -1470,53 +1467,53 @@ pub(crate) fn classify_boundary_cached(
         .or_insert_with(|| classify_boundary(tcx, did))
 }
 
-fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
+fn classify_mires_path(path: &str) -> Option<BoundaryKind> {
     const TABLE: &[(&str, BoundaryKind)] = &[
-        ("mires_js::host::JsValue", BoundaryKind::HostAny),
-        ("mires_js::HostHandle", BoundaryKind::HostAny),
-        ("mires_js::web::JsUint8Array", BoundaryKind::JsUint8Array),
-        ("mires_js::host_value::JsString", BoundaryKind::JsString),
-        ("mires_js::host_value::JsArray", BoundaryKind::JsArray),
-        ("mires_js::codec::JsObject", BoundaryKind::JsObject),
-        ("mires_js::JsObject", BoundaryKind::JsObject),
-        ("mires_js::host_box::HostBox", BoundaryKind::HostBox),
-        ("mires_js::HostBox", BoundaryKind::HostBox),
+        ("mires::host::JsValue", BoundaryKind::HostAny),
+        ("mires::HostHandle", BoundaryKind::HostAny),
         (
-            "mires_js::host::DisposableCallback",
+            "mires::typed_array::JsUint8Array",
+            BoundaryKind::JsUint8Array,
+        ),
+        ("mires::host_value::JsString", BoundaryKind::JsString),
+        ("mires::host_value::JsArray", BoundaryKind::JsArray),
+        ("mires::codec::JsObject", BoundaryKind::JsObject),
+        ("mires::JsObject", BoundaryKind::JsObject),
+        ("mires::host_box::HostBox", BoundaryKind::HostBox),
+        ("mires::HostBox", BoundaryKind::HostBox),
+        (
+            "mires::host::DisposableCallback",
             BoundaryKind::DisposableCallback,
         ),
         (
-            "mires_js::DisposableCallback",
+            "mires::DisposableCallback",
             BoundaryKind::DisposableCallback,
         ),
-        ("mires_js::promise::Promise", BoundaryKind::Promise),
+        ("mires::promise::Promise", BoundaryKind::Promise),
+        ("mires::promise::TypedPromise", BoundaryKind::TypedPromise),
+        ("mires::host::JsFn", BoundaryKind::JsFn),
         (
-            "mires_js::promise::TypedPromise",
-            BoundaryKind::TypedPromise,
-        ),
-        ("mires_js::host::JsFn", BoundaryKind::JsFn),
-        (
-            "mires_js::map_entries::JsMapEntries",
+            "mires::map_entries::JsMapEntries",
             BoundaryKind::JsMapEntries,
         ),
         (
-            "mires_js::map_entries::JsBTreeMapEntries",
+            "mires::map_entries::JsBTreeMapEntries",
             BoundaryKind::JsBTreeMapEntries,
         ),
         (
-            "mires_js::map_entries::JsSetEntries",
+            "mires::map_entries::JsSetEntries",
             BoundaryKind::JsSetEntries,
         ),
         (
-            "mires_js::map_entries::JsBTreeSetEntries",
+            "mires::map_entries::JsBTreeSetEntries",
             BoundaryKind::JsBTreeSetEntries,
         ),
         (
-            "mires_js::collections::map::HashMap",
+            "mires::collections::map::HashMap",
             BoundaryKind::HostHashMap,
         ),
         (
-            "mires_js::collections::set::HashSet",
+            "mires::collections::set::HashSet",
             BoundaryKind::HostHashSet,
         ),
     ];
@@ -1726,9 +1723,9 @@ pub(crate) fn enum_tag_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Stri
     crate::naming::export_enum_tag(tcx, def.did())
 }
 
-/// Whether `ty` is a host-boundary type: either any ADT defined in `mires_js` or any
+/// Whether `ty` is a host-boundary handle type: either `mires::HostHandle` or any
 /// `#[repr(transparent)]` struct from any crate whose single non-ZST field recursively resolves
-/// (through transparent single-field structs) to a host-boundary type.
+/// (through transparent single-field structs) to `mires::HostHandle`.
 fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
     let mut visited = FxHashSet::default();
     for _ in 0..32 {
@@ -1739,7 +1736,10 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
         let ty::Adt(definition, arguments) = peeled.kind() else {
             return false;
         };
-        if tcx.crate_name(definition.did().krate).as_str() == "mires_js" {
+        let did = definition.did();
+        if tcx.crate_name(did.krate).as_str() == "mires"
+            && tcx.item_name(did).as_str() == "HostHandle"
+        {
             return true;
         }
         if !definition.is_struct() || !definition.repr().transparent() {
@@ -1817,50 +1817,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_wave4_mires_js_boundary_paths() {
+    fn classifies_wave4_mires_boundary_paths() {
         assert_eq!(
-            classify_mires_js_path("mires_js::codec::JsObject"),
+            classify_mires_path("mires::codec::JsObject"),
             Some(BoundaryKind::JsObject)
         );
         assert_eq!(
-            classify_mires_js_path("mires_js::JsObject"),
+            classify_mires_path("mires::JsObject"),
             Some(BoundaryKind::JsObject)
         );
         assert_eq!(
-            classify_mires_js_path("wrapper::mires_js::codec::JsObject"),
+            classify_mires_path("wrapper::mires::codec::JsObject"),
             Some(BoundaryKind::JsObject)
         );
         assert_eq!(
-            classify_mires_js_path("mires_js::host_box::HostBox"),
+            classify_mires_path("mires::host_box::HostBox"),
             Some(BoundaryKind::HostBox)
         );
         assert_eq!(
-            classify_mires_js_path("mires_js::HostBox"),
+            classify_mires_path("mires::HostBox"),
             Some(BoundaryKind::HostBox)
         );
         assert_eq!(
-            classify_mires_js_path("mires_js::host::DisposableCallback"),
+            classify_mires_path("mires::host::DisposableCallback"),
             Some(BoundaryKind::DisposableCallback)
         );
         assert_eq!(
-            classify_mires_js_path("mires_js::DisposableCallback"),
+            classify_mires_path("mires::DisposableCallback"),
             Some(BoundaryKind::DisposableCallback)
         );
         assert_eq!(
-            classify_mires_js_path("wrapper::mires_js::host::DisposableCallback"),
+            classify_mires_path("wrapper::mires::host::DisposableCallback"),
             Some(BoundaryKind::DisposableCallback)
         );
 
         // Unrelated user types with matching item names must not misclassify.
-        assert_eq!(classify_mires_js_path("user_crate::JsObject"), None);
-        assert_eq!(classify_mires_js_path("user_crate::HostBox"), None);
-        assert_eq!(
-            classify_mires_js_path("user_crate::DisposableCallback"),
-            None
-        );
-        assert_eq!(
-            classify_mires_js_path("not_mires_js::codec::JsObject"),
-            None
-        );
+        assert_eq!(classify_mires_path("user_crate::JsObject"), None);
+        assert_eq!(classify_mires_path("user_crate::HostBox"), None);
+        assert_eq!(classify_mires_path("user_crate::DisposableCallback"), None);
+        assert_eq!(classify_mires_path("not_mires::codec::JsObject"), None);
     }
 }

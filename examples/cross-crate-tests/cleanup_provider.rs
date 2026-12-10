@@ -1,7 +1,7 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-use mires_js::{await_promise, js_bindings, JsValue};
+use mires::{await_promise, js_bindings, JsValue};
 
 pub fn identity<T>(value: T) -> T {
     value

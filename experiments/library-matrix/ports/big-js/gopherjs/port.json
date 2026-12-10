@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "big-js",
-  "language": "gopherjs",
-  "package": "./src",
-  "boundary": "*js.Object reads each case; number options become *float64 (undefined and null nil), operands pass through the host String() with -0 as \"-0\", and the results join with newlines."
-}

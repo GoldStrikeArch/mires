@@ -1039,7 +1039,7 @@ pub(super) fn record_decode_error(
     err_ty: TypeId,
     recorder: &mut MarshalRecorder,
 ) {
-    let mode = ConvertMode::export_in(cx.converts_str_refs(), false);
+    let mode = ConvertMode::export_in(false);
     let Some(desc) = cx.table.get(err_ty) else {
         return;
     };

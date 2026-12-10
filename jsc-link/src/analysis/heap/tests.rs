@@ -300,11 +300,11 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
 
     let native = BTreeMap::new();
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = analyze_reachable(&table, &funcs, &native, &speed_opts, bv_clean);
     assert!(plan.typed_heap_enabled);
     assert!(plan.raw_alloc_reachable);
@@ -316,29 +316,29 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
 
     // ReleaseSize also uses Gen-2 universal Tier A when optimized; OptimizerMode::Off disables
     // Tier A even if a release profile is set (`js-profile=release-speed js-opt=off`).
-    let size_opts = Opts::from_link(crate::opts::LinkOpts {
+    let size_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSize),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let size_plan = analyze_reachable(&table, &funcs, &native, &size_opts, bv_clean);
     assert!(size_plan.typed_heap_enabled);
     assert!(!size_plan.non_rc_raw_alloc_reachable);
 
-    let dev_opts = Opts::from_link(crate::opts::LinkOpts {
+    let dev_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
         profile: Some(Profile::Dev),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let dev_plan = analyze_reachable(&table, &funcs, &native, &dev_opts, bv_clean);
     assert!(!dev_plan.typed_heap_enabled);
     assert!(dev_plan.non_rc_raw_alloc_reachable);
 
-    let opt_off_speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let opt_off_speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let opt_off_plan = analyze_reachable(&table, &funcs, &native, &opt_off_speed_opts, bv_clean);
     assert!(!opt_off_plan.typed_heap_enabled);
     assert!(opt_off_plan.non_rc_raw_alloc_reachable);
@@ -981,11 +981,11 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         &table,
         &funcs,
         &BTreeMap::new(),
-        &Opts::from_link(crate::opts::LinkOpts {
+        &crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        }),
+            ..crate::opts::Opts::default()
+        },
         ByteViewPlan::proxy_free_elide_scalar(),
     );
     assert!(plan.native_vec_enabled);
@@ -1140,11 +1140,11 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     funcs.insert(hook_name, Ok(hook_func));
 
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
     assert!(plan.non_rc_raw_alloc_reachable);
     assert!(
@@ -1543,11 +1543,11 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
     let mut funcs = BTreeMap::new();
     funcs.insert(root_name, Ok(func));
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
     let clean_plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
     assert!(clean_plan.typed_heap_enabled);
@@ -1661,11 +1661,11 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
         .insert(make_ptr_desc(8, byte_struct_ty, true, true));
     interns.types.insert(make_ptr_desc(9, bool_ty, true, true));
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let bv_raw = ByteViewPlan::RawByteDerefs;
 
     for (label, target_ptr_ty) in [
@@ -2098,11 +2098,11 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
     funcs.insert(entry_name, Ok(entry_fn));
     funcs.insert(do_alloc_name, Ok(do_alloc_fn));
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv)
 }
 
@@ -2231,11 +2231,11 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(entry_fn));
-        let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        let speed_opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable(
             &table,
             &funcs,
@@ -2406,11 +2406,11 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
     );
     let mut funcs = BTreeMap::new();
     funcs.insert(entry_name, Ok(internal_fn));
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let accessed = analyze_reachable(
         &table,
         &funcs,
@@ -2697,11 +2697,11 @@ fn decoupled_fat_str_preserves_native_string_only_when_string_prov_unobserved() 
     table.insert(JsName::new("root".into()), root_item);
     funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let bv = ByteViewPlan::default();
 
     let decoupled =
@@ -2966,11 +2966,11 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -3197,11 +3197,11 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -3411,11 +3411,11 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let analysis = analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -4150,11 +4150,11 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         let mut funcs = BTreeMap::new();
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         (
             analyze_reachable_with_str_prov_ex(
                 &table,
@@ -4352,11 +4352,11 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(func));
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable(
             &table,
             &funcs,
@@ -5337,11 +5337,11 @@ fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
             borrow_ret_fn,
         );
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let analysis = analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -5993,11 +5993,11 @@ fn windowed_chunk_slice_params_fixpoint_and_adversarial_escapes() {
         leaf_fn,
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let analysis = analyze_reachable_with_str_prov_ex(
         &table,
         &funcs,
@@ -6314,11 +6314,11 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
             );
         }
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
@@ -6612,11 +6612,11 @@ fn windowed_chunk_slice_params_accepts_pointer_preserving_transmute_and_rejects_
         funcs.insert(js, Ok(f));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let analysis = analyze_reachable_with_str_prov_ex(
         &table,
         &funcs,
@@ -6767,16 +6767,16 @@ fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
         funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
 
         let opts = match case {
-            Case::UnisolatedRawAllocDev => Opts::from_link(crate::opts::LinkOpts {
+            Case::UnisolatedRawAllocDev => crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::default(),
                 profile: Some(Profile::Dev),
-                ..crate::opts::LinkOpts::default()
-            }),
-            _ => Opts::from_link(crate::opts::LinkOpts {
+                ..crate::opts::Opts::default()
+            },
+            _ => crate::opts::Opts {
                 optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..crate::opts::LinkOpts::default()
-            }),
+                ..crate::opts::Opts::default()
+            },
         };
         let bv = match case {
             Case::UnisolatedRawAllocWithRawByteDerefs => ByteViewPlan::RawByteDerefs,
@@ -7662,11 +7662,11 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             );
         }
 
-        let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        let speed_opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         analyze_reachable(
             &table,
             &funcs,
@@ -8063,11 +8063,11 @@ fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_bo
             funcs.insert(js, Ok(f));
         }
 
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let plan = analyze_reachable(
             &table,
             &funcs,

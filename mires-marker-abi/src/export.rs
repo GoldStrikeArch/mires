@@ -499,41 +499,6 @@ pub fn parse_default_export(name: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Deployment role declared on an attribute-discovered chunk entry point.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub enum ChunkRole {
-    #[default]
-    Main,
-    Island,
-    Worker,
-    Procedure,
-}
-
-impl ChunkRole {
-    /// Canonical lowercase wire spelling matching `rcgjs_object::artifact::EntryRole`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Island => "island",
-            Self::Worker => "worker",
-            Self::Procedure => "procedure",
-        }
-    }
-
-    /// Parses a chunk role from its wire or attribute spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "main" => Some(Self::Main),
-            "island" => Some(Self::Island),
-            "worker" => Some(Self::Worker),
-            "procedure" => Some(Self::Procedure),
-            _ => None,
-        }
-    }
-}
-
 /// Error returned when parsing an invalid [`ChunkName`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChunkNameError {
@@ -607,13 +572,6 @@ impl fmt::Display for ChunkName {
     }
 }
 
-/// Chunk metadata carried in a `#[js_export]` `link_section`.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct ChunkSpec {
-    pub name: ChunkName,
-    pub role: ChunkRole,
-}
-
 /// Decoded meaning of a `#[js_export]` `link_section`.
 ///
 /// Every variant is encodable: a raw export with no chunk emits no `link_section`, so the
@@ -624,8 +582,8 @@ pub enum ExportSection {
     MarshalOnly,
     /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
     Chunk {
-        /// Validated chunk name and deployment role.
-        spec: ChunkSpec,
+        /// Validated chunk name.
+        name: ChunkName,
         /// Whether JS↔Rust boundary marshaling wraps this export.
         marshal: bool,
     },
@@ -635,10 +593,10 @@ impl ExportSection {
     /// Builds an [`ExportSection`] if a `link_section` is required (`None` for raw exports with
     /// no chunk).
     #[must_use]
-    pub fn from_parts(marshal: bool, chunk: Option<ChunkSpec>) -> Option<Self> {
+    pub fn from_parts(marshal: bool, chunk: Option<ChunkName>) -> Option<Self> {
         match (marshal, chunk) {
             (true, None) => Some(Self::MarshalOnly),
-            (marshal, Some(spec)) => Some(Self::Chunk { spec, marshal }),
+            (marshal, Some(name)) => Some(Self::Chunk { name, marshal }),
             (false, None) => None,
         }
     }
@@ -652,21 +610,21 @@ impl ExportSection {
         }
     }
 
-    /// Borrows the declared chunk specification, if any.
+    /// Borrows the declared chunk name, if any.
     #[must_use]
-    pub const fn chunk(&self) -> Option<&ChunkSpec> {
+    pub const fn chunk(&self) -> Option<&ChunkName> {
         match self {
             Self::MarshalOnly => None,
-            Self::Chunk { spec, .. } => Some(spec),
+            Self::Chunk { name, .. } => Some(name),
         }
     }
 
-    /// Consumes this section and returns its chunk specification, if any.
+    /// Consumes this section and returns its chunk name, if any.
     #[must_use]
-    pub fn into_chunk(self) -> Option<ChunkSpec> {
+    pub fn into_chunk(self) -> Option<ChunkName> {
         match self {
             Self::MarshalOnly => None,
-            Self::Chunk { spec, .. } => Some(spec),
+            Self::Chunk { name, .. } => Some(name),
         }
     }
 
@@ -676,13 +634,13 @@ impl ExportSection {
         match self {
             Self::MarshalOnly => EXPORT_MARSHAL_SECTION.to_owned(),
             Self::Chunk {
-                spec,
+                name,
                 marshal: true,
-            } => format!("{EXPORT_CHUNK_PREFIX}{}.{}", spec.role.as_str(), spec.name),
+            } => format!("{EXPORT_CHUNK_PREFIX}{name}"),
             Self::Chunk {
-                spec,
+                name,
                 marshal: false,
-            } => format!("{RAW_CHUNK_PREFIX}{}.{}", spec.role.as_str(), spec.name),
+            } => format!("{RAW_CHUNK_PREFIX}{name}"),
         }
     }
 }
@@ -706,27 +664,20 @@ pub fn parse_export_section(section: &str) -> Option<ExportSection> {
         return Some(ExportSection::MarshalOnly);
     }
     if let Some(rest) = section.strip_prefix(EXPORT_CHUNK_PREFIX) {
-        let spec = parse_role_and_name(rest)?;
+        let name = ChunkName::parse(rest).ok()?;
         return Some(ExportSection::Chunk {
-            spec,
+            name,
             marshal: true,
         });
     }
     if let Some(rest) = section.strip_prefix(RAW_CHUNK_PREFIX) {
-        let spec = parse_role_and_name(rest)?;
+        let name = ChunkName::parse(rest).ok()?;
         return Some(ExportSection::Chunk {
-            spec,
+            name,
             marshal: false,
         });
     }
     None
-}
-
-fn parse_role_and_name(rest: &str) -> Option<ChunkSpec> {
-    let (role_raw, name_raw) = rest.split_once('.')?;
-    let role = ChunkRole::parse(role_raw)?;
-    let name = ChunkName::parse(name_raw).ok()?;
-    Some(ChunkSpec { name, role })
 }
 
 /// Per-field behavioral flags carried in a unified export/codec schema (`#[js(skip)]`,
@@ -1234,28 +1185,15 @@ mod tests {
         assert_eq!(ExportSection::MarshalOnly.chunk(), None);
 
         let chunk_name = ChunkName::parse("counter-1").expect("valid chunk name");
-        for role in [
-            ChunkRole::Main,
-            ChunkRole::Island,
-            ChunkRole::Worker,
-            ChunkRole::Procedure,
-        ] {
-            for marshal in [true, false] {
-                let section = ExportSection::Chunk {
-                    spec: ChunkSpec {
-                        name: chunk_name.clone(),
-                        role,
-                    },
-                    marshal,
-                };
-                let encoded = encode_export_section(&section);
-                assert_eq!(parse_export_section(&encoded), Some(section.clone()));
-                assert_eq!(section.is_marshaled(), marshal);
-                assert_eq!(
-                    section.chunk().map(|c| (c.name.as_str(), c.role)),
-                    Some(("counter-1", role))
-                );
-            }
+        for marshal in [true, false] {
+            let section = ExportSection::Chunk {
+                name: chunk_name.clone(),
+                marshal,
+            };
+            let encoded = encode_export_section(&section);
+            assert_eq!(parse_export_section(&encoded), Some(section.clone()));
+            assert_eq!(section.is_marshaled(), marshal);
+            assert_eq!(section.chunk().map(ChunkName::as_str), Some("counter-1"));
         }
     }
 
@@ -1280,15 +1218,9 @@ mod tests {
         );
         assert!(is_valid_chunk_name("counter_1-a$b"));
 
-        assert_eq!(
-            parse_export_section("rcgjs.export.v1.chunk.bogus.foo"),
-            None
-        );
-        assert_eq!(parse_export_section("rcgjs.export.v1.chunk.island."), None);
-        assert_eq!(
-            parse_export_section("rcgjs.export.v1.chunk.island.a.b"),
-            None
-        );
+        assert_eq!(parse_export_section("rcgjs.export.v1.chunk."), None);
+        assert_eq!(parse_export_section("rcgjs.export.v1.chunk.a.b"), None);
+        assert_eq!(parse_export_section("rcgjs.chunk.v1."), None);
         assert_eq!(parse_export_section("rcgjs.chunk.v1.shared.foo"), None);
         assert_eq!(parse_export_section("rcgjs.export.out.v1"), None);
     }

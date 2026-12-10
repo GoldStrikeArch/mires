@@ -92,10 +92,10 @@ impl HostStrExpr {
 
     /// Encodes this host string into the active non-UTF-16 Rust `&str` representation.
     #[inline]
-    pub(crate) fn encode_for(self, mode: StrHostMode) -> Expr {
-        match mode {
-            StrHostMode::Bytes => self.encode_to_bytes().into_expr(),
-            StrHostMode::FatSlice => self.encode_to_fat_slice().into_expr(),
+    pub(crate) fn encode_for(self, repr: crate::lower::StrWireRepr) -> Expr {
+        match repr {
+            crate::lower::StrWireRepr::Bytes => self.encode_to_bytes().into_expr(),
+            crate::lower::StrWireRepr::FatSlice => self.encode_to_fat_slice().into_expr(),
         }
     }
 
@@ -197,7 +197,7 @@ impl ByteStrExpr {
 }
 
 /// Zero-cost carrier for a JavaScript expression holding a fat `{ $b, $o, $l }` UTF-8 byte slice
-/// (`StrHostMode::FatSlice`).
+/// (`StrWireRepr::FatSlice`).
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FatStrSliceExpr(Expr);
@@ -271,26 +271,18 @@ impl FatStrSliceExpr {
     }
 }
 
-/// How Rust `&str` values cross between Rust and the JavaScript host.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum StrHostMode {
-    /// Default: `&str` is a Latin-1 byte string (`bstr_in` / `bstr_out`).
-    Bytes,
-    /// Selective `&str` provenance: `&str` is a `{ $b, $o, $l }` UTF-8 byte slice
-    /// (`bstr_utf8_bytes` / `fstr_out`).
-    FatSlice,
+/// Host text becoming a Rust `&str` under `repr`.
+pub fn host_in_for(value: Expr, repr: crate::lower::StrWireRepr) -> Expr {
+    HostStrExpr::from_host(value).encode_for(repr)
 }
 
-/// Host text becoming a Rust `&str` under `mode`.
-pub fn host_in_for(value: Expr, mode: StrHostMode) -> Expr {
-    HostStrExpr::from_host(value).encode_for(mode)
-}
-
-/// Rust `&str` becoming host UTF-16 text under `mode`.
-pub fn host_out_for(value: Expr, mode: StrHostMode) -> Expr {
-    match mode {
-        StrHostMode::Bytes => ByteStrExpr::from_bytes(value).decode_to_host().into_expr(),
-        StrHostMode::FatSlice => FatStrSliceExpr::from_slice(value)
+/// Rust `&str` becoming host UTF-16 text under `repr`.
+pub fn host_out_for(value: Expr, repr: crate::lower::StrWireRepr) -> Expr {
+    match repr {
+        crate::lower::StrWireRepr::Bytes => {
+            ByteStrExpr::from_bytes(value).decode_to_host().into_expr()
+        }
+        crate::lower::StrWireRepr::FatSlice => FatStrSliceExpr::from_slice(value)
             .decode_to_host()
             .into_expr(),
     }

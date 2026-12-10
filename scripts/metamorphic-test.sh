@@ -33,8 +33,6 @@ set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=sysroot-cache.sh disable=SC1091
-source "$script_dir/sysroot-cache.sh"
 
 # Always replay optimizer proof witnesses during metamorphic checks.
 : "${RCGJS_WITNESS_CHECK:=1}"
@@ -335,8 +333,8 @@ llvm_wasm32_skip_reason() {
 		printf 'mires-runtime-guard'
 		return 1
 	fi
-	if grep -q 'mires_js' "$src"; then
-		printf 'uses-mires-js'
+	if grep -qE '\bmires::|\buse mires\b' "$src"; then
+		printf 'uses-mires'
 		return 1
 	fi
 	if grep -q 'host_throw' "$src"; then
@@ -361,8 +359,7 @@ run_fixture_worker() {
 	local name=$5
 
 	local core_dir="$root/examples/core-tests"
-	local shim="$root/runtime/shim.js"
-	local entry="$script_dir/entry.js"
+	local esm_shim="$work_dir/shim.mjs"
 	local src="$core_dir/$name.rs"
 	local expected="$core_dir/$name.expected"
 	local expect_fail="$core_dir/$name.expect_fail"
@@ -383,9 +380,9 @@ run_fixture_worker() {
 		[ -n "$p" ] && profiles+=("$p")
 	done
 
-	local uses_mires_js=0
-	if grep -q 'mires_js' "$src"; then
-		uses_mires_js=1
+	local uses_mires=0
+	if grep -qE '\bmires::|\buse mires\b' "$src"; then
+		uses_mires=1
 	fi
 
 	local expected_class=ok
@@ -485,16 +482,16 @@ run_fixture_worker() {
 		mir_inline=$(profile_mir_inline "$prof")
 
 		local extern_args=()
-		if [ "$uses_mires_js" -eq 1 ]; then
-			local mires_js_rlib=""
-			IFS= read -r mires_js_rlib <"$work_dir/meta/mires_js.$prof"
-			extern_args=(--extern "mires_js=$mires_js_rlib" --search "$proc_macro_dir")
+		if [ "$uses_mires" -eq 1 ]; then
+			local mires_rlib=""
+			IFS= read -r mires_rlib <"$work_dir/meta/mires.$prof"
+			extern_args=(--extern "mires=$mires_rlib" --search "$proc_macro_dir")
 		fi
 
 		if [ -f "$expect_fail" ]; then
-			if JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+			if JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" JSC_RUST_MIR_INLINE="$mir_inline" \
 				JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
-				"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.js" \
+				"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.mjs" \
 				${extern_args[@]+"${extern_args[@]}"} \
 				>"$prof_dir/compile.log" 2>&1; then
 				printf '%s\t%s\tFAIL\tunexpected-compile-success\n' "$name" "$prof" >>"$result_file"
@@ -524,9 +521,9 @@ run_fixture_worker() {
 			continue
 		fi
 
-		if ! JS_EXTRA_ARGS="$extra_args" JSC_RUST_MIR_INLINE="$mir_inline" \
+		if ! JS_EXTRA_ARGS="$extra_args js-shim-module=./shim.mjs" JSC_RUST_MIR_INLINE="$mir_inline" \
 			JSC_RUST_OPT_LEVEL="${JSC_RUST_OPT_LEVEL:-}" \
-			"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.js" \
+			"$script_dir/compile_core.sh" "$src" "$prof_dir/prog.mjs" \
 			${extern_args[@]+"${extern_args[@]}"} \
 			>"$prof_dir/compile.log" 2>&1; then
 			printf '%s\t%s\tFAIL\tcompile-error\n' "$name" "$prof" >>"$result_file"
@@ -535,8 +532,9 @@ run_fixture_worker() {
 			continue
 		fi
 
-		cat "$shim" "$prof_dir/prog.js" "$entry" >"$prof_dir/bundle.js"
-		run_js_bundle "$eng" "$eng_bin" "$prof_dir/bundle.js" "$secs" >"$prof_dir/stdout" 2>"$prof_dir/stderr"
+		ln -sf "$esm_shim" "$prof_dir/shim.mjs"
+		printf 'import { rust_entry } from "./prog.mjs";\nrust_entry();\n' >"$prof_dir/bundle.mjs"
+		run_js_bundle "$eng" "$eng_bin" "$prof_dir/bundle.mjs" "$secs" >"$prof_dir/stdout" 2>"$prof_dir/stderr"
 		local js_status=$?
 		local js_class=ok
 		if [ "$js_status" -eq 124 ]; then
@@ -831,14 +829,15 @@ fi
 # Setup: lock, compiler build, sequential sysroots, mires-js rlibs, wasm target
 # ---------------------------------------------------------------------------
 
-# Acquire the shared integration lock once in the parent so sequential sysroot
-# preparation is serialized against other scripts while parallel compile_core.sh
-# workers inherit RCGJS_INTEGRATION_LOCK_HELD and compile concurrently.
-# shellcheck source=integration-lock.sh disable=SC1091
-source "$script_dir/integration-lock.sh"
-jsc_target_name=""
-jsc_panic_mode=""
-jsc_select_mode "$root" || exit 2
+jsc_panic_mode=${JSC_PANIC:-unwind}
+case "$jsc_panic_mode" in
+unwind | abort) ;;
+*)
+	echo "metamorphic-test.sh: invalid JSC_PANIC: $jsc_panic_mode (expected unwind or abort)" >&2
+	exit 2
+	;;
+esac
+jsc_panic_fmt=${JSC_PANIC_FMT:-full}
 
 work_dir="$root/build/metamorphic"
 rm -rf "$work_dir"
@@ -864,10 +863,12 @@ if [ ! -f "$dylib" ]; then
 	exit 1
 fi
 
-channel=$(jsc_pinned_channel "$root")
+channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' \
+	"$root/rust-toolchain.toml" | head -n 1)
+: "${channel:=nightly}"
 
-# Check whether any selected fixture needs mires_js or llvm-wasm32.
-need_mires_js=0
+# Check whether any selected fixture needs mires or llvm-wasm32.
+need_mires=0
 need_llvm=0
 for p in "${selected_profiles[@]}"; do
 	if [ "$p" = "llvm-wasm32" ]; then
@@ -876,8 +877,8 @@ for p in "${selected_profiles[@]}"; do
 done
 
 for name in "${fixtures[@]}"; do
-	if grep -q 'mires_js' "$core_dir/$name.rs"; then
-		need_mires_js=1
+	if grep -qE '\bmires::|\buse mires\b' "$core_dir/$name.rs"; then
+		need_mires=1
 		break
 	fi
 done
@@ -894,7 +895,7 @@ if [ "$need_llvm" -eq 1 ]; then
 	cp "$core_dir/prelude.rs" "$work_dir/llvm-src/examples/core-tests/prelude.rs"
 fi
 
-# Pre-build js-extern-macro once if any selected fixture imports mires_js.
+# Pre-build mires-macro once if any selected fixture imports mires.
 proc_macro=""
 proc_macro_dir="$work_dir/proc-macro"
 has_mires_profile=0
@@ -905,64 +906,59 @@ for p in "${selected_profiles[@]}"; do
 	fi
 done
 
-if [ "$need_mires_js" -eq 1 ] && [ "$has_mires_profile" -eq 1 ]; then
-	echo "==> building js-extern-macro for mires-js"
-	if ! (cd -- "$root" && cargo build -p js-extern-macro) >"$work_dir/js-extern-macro.log" 2>&1; then
-		echo "metamorphic-test.sh: failed to build js-extern-macro (see $work_dir/js-extern-macro.log)" >&2
-		cat "$work_dir/js-extern-macro.log" >&2
+if [ "$need_mires" -eq 1 ] && [ "$has_mires_profile" -eq 1 ]; then
+	echo "==> building mires-macro for mires"
+	if ! (cd -- "$root" && cargo build -p mires-macro) >"$work_dir/mires-macro.log" 2>&1; then
+		echo "metamorphic-test.sh: failed to build mires-macro (see $work_dir/mires-macro.log)" >&2
+		cat "$work_dir/mires-macro.log" >&2
 		exit 1
 	fi
 	mkdir -p "$proc_macro_dir"
 	case "$(uname -s)" in
-	Darwin) proc_macro="$root/target/debug/libjs_extern_macro.dylib" ;;
-	*) proc_macro="$root/target/debug/libjs_extern_macro.so" ;;
+	Darwin) proc_macro="$root/target/debug/libmires_macro.dylib" ;;
+	*) proc_macro="$root/target/debug/libmires_macro.so" ;;
 	esac
 	ln -sf "$proc_macro" "$proc_macro_dir/$(basename -- "$proc_macro")"
 fi
 
-# CRITICAL: pre-build all required keyed sysroots (and per-sysroot mires_js
-# rlibs) SEQUENTIALLY before spawning parallel fixture workers so build_sysroot.sh
-# locks never collide.
-built_keys=()
-for p in "${selected_profiles[@]}"; do
-	[ "$p" = "llvm-wasm32" ] && continue
-	extra_args=$(profile_extra_args "$p")
-	sysroot_key=$(JS_EXTRA_ARGS="$extra_args" jsc_sysroot_key "$root" "$jsc_target_name" "$dylib") || exit 1
-	sysroot=$(JS_EXTRA_ARGS="$extra_args" jsc_sysroot_path "$root" "$jsc_target_name" "$dylib") || exit 1
-
-	if ! item_in_list "$sysroot_key" ${built_keys[@]+"${built_keys[@]}"}; then
-		if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
-			echo "==> building keyed sysroot for profile '$p' (key=${sysroot_key:0:12})"
-			if ! SKIP_BUILD=1 JS_EXTRA_ARGS="$extra_args" "$script_dir/build_sysroot.sh" \
-				>"$work_dir/build_sysroot.$sysroot_key.log" 2>&1; then
-				echo "metamorphic-test.sh: failed building sysroot for '$p'" >&2
-				echo "metamorphic-test.sh: see $work_dir/build_sysroot.$sysroot_key.log" >&2
-				exit 1
-			fi
-		fi
-		if [ "$need_mires_js" -eq 1 ]; then
-			mires_js_dir="$work_dir/mires-js/$sysroot_key"
-			mkdir -p "$mires_js_dir"
-			mires_js_rlib="$mires_js_dir/libmires_js.rlib"
-			emit_args=$(jsc_normalize_emit_args "$extra_args")
-			echo "==> building mires-js rlib for sysroot ${sysroot_key:0:12} ($p)"
-			if ! JS_EXTRA_ARGS="$emit_args" "$script_dir/compile_core.sh" \
-				"$root/mires-js/src/lib.rs" "$mires_js_rlib" \
-				--crate-type rlib --crate-name mires_js \
-				--extern "js_extern_macro=$proc_macro" \
-				>"$mires_js_dir/build.log" 2>&1; then
-				echo "metamorphic-test.sh: failed building mires-js for '$p'" >&2
-				cat "$mires_js_dir/build.log" >&2
-				exit 1
-			fi
-		fi
-		built_keys+=("$sysroot_key")
+# Pre-build the shared ESM runtime shim, keyed sysroot, and mires rlib once
+# before spawning parallel fixture workers.
+if [ "$has_mires_profile" -eq 1 ]; then
+	jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+	if ! "$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work_dir/shim.mjs"; then
+		echo "metamorphic-test.sh: failed emitting ES module runtime shim" >&2
+		exit 1
 	fi
-
-	if [ "$need_mires_js" -eq 1 ]; then
-		printf '%s\n' "$work_dir/mires-js/$sysroot_key/libmires_js.rlib" >"$work_dir/meta/mires_js.$p"
+	if ! sysroot=$("$root/target/release/cargo-mires" sysroot \
+		--profile dev \
+		--panic "$jsc_panic_mode" \
+		--panic-fmt "$jsc_panic_fmt" \
+		--mires-root "$root" 2>"$work_dir/build_sysroot.log"); then
+		echo "metamorphic-test.sh: failed building sysroot (see $work_dir/build_sysroot.log)" >&2
+		cat "$work_dir/build_sysroot.log" >&2
+		exit 1
 	fi
-done
+	sysroot_key=$(basename -- "$sysroot")
+	if [ "$need_mires" -eq 1 ]; then
+		mires_dir="$work_dir/mires/$sysroot_key"
+		mkdir -p "$mires_dir"
+		mires_rlib="$mires_dir/libmires.rlib"
+		echo "==> building mires rlib for sysroot ${sysroot_key:0:12}"
+		if ! JS_EXTRA_ARGS="" "$script_dir/compile_core.sh" \
+			"$root/mires/src/lib.rs" "$mires_rlib" \
+			--crate-type rlib --crate-name mires \
+			--extern "mires_macro=$proc_macro" \
+			>"$mires_dir/build.log" 2>&1; then
+			echo "metamorphic-test.sh: failed building mires" >&2
+			cat "$mires_dir/build.log" >&2
+			exit 1
+		fi
+		for p in "${selected_profiles[@]}"; do
+			[ "$p" = "llvm-wasm32" ] && continue
+			printf '%s\n' "$mires_rlib" >"$work_dir/meta/mires.$p"
+		done
+	fi
+fi
 
 echo "==> metamorphic oracle: ${#fixtures[@]} fixture(s), profiles=[$normalized_profiles_csv], engine=$MIRES_JS_ENGINE, timeout=${MIRES_RUN_TIMEOUT}s, rust_opt=${JSC_RUST_OPT_LEVEL:-default}, jobs=$jobs, panic=$jsc_panic_mode, witness=$RCGJS_WITNESS_CHECK"
 

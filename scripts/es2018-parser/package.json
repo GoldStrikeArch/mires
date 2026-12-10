@@ -1,8 +1,0 @@
-{
-  "name": "rustc-codegen-js-v2-es2018-parser",
-  "private": true,
-  "version": "1.0.0",
-  "dependencies": {
-    "acorn": "8.15.0"
-  }
-}

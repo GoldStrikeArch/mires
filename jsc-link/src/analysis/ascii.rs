@@ -30,7 +30,7 @@ use crate::plan::native_types::ReprOutcome;
 #[derive(Clone, Debug, Default)]
 pub struct AsciiFacts {
     /// Per-function set of SSA `ValueId`s proven to contain only ASCII bytes (`&str` or
-    /// `Carrier::HostString`). Anything absent is `MaybeNonAscii`.
+    /// `Carrier::FmtKernel`). Anything absent is `MaybeNonAscii`.
     pub funcs: BTreeMap<JsName, BTreeSet<ValueId>>,
     /// Live `core::str::slice_error_fail` JS name when lowered with exact 4-arg `#[track_caller]`
     /// signature `(s, start, end, $loc)`.
@@ -153,7 +153,7 @@ impl EnumStrSpec {
 enum AsciiType {
     /// Shared string slice `&str` (peeling transparent wrappers).
     SharedStr,
-    /// Owned `String` lowered as `Carrier::HostString` (byte string holding UTF-8 code units).
+    /// Owned `String` lowered as `Carrier::FmtKernel` (byte string holding UTF-8 code units).
     HostString,
     /// Owned `String` with `Carrier::Baseline` (`RepresentationCandidate::String`, including
     /// universal native `{ s, cap }` `String`). Tracked internally to propagate ASCII across
@@ -980,7 +980,7 @@ fn solve_ascii_fixpoints(
     );
     let grounded = lfp_solver.into_states();
 
-    // Publish only scalar `&str` and `Carrier::HostString` values proven in both phases.
+    // Publish only scalar `&str` and `Carrier::FmtKernel` values proven in both phases.
     let mut out = BTreeMap::new();
     for (f_idx, state) in states.iter_enumerated() {
         let mut known = BTreeSet::new();
@@ -1864,7 +1864,7 @@ fn classify_value_type(
     ty: TypeId,
     carrier: Carrier,
 ) -> AsciiType {
-    if carrier == Carrier::HostString {
+    if carrier == Carrier::FmtKernel {
         return AsciiType::HostString;
     }
     if carrier != Carrier::Baseline {
@@ -2334,7 +2334,7 @@ mod tests {
         );
         other_str_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(base_as_str)));
         let mut string_cases_func = other_str_b.finish();
-        string_cases_func.values[host_mutated].carrier = Carrier::HostString;
+        string_cases_func.values[host_mutated].carrier = Carrier::FmtKernel;
 
         let int_str = caller_b.op(
             FuncBuilder::ENTRY,
@@ -2477,7 +2477,7 @@ mod tests {
             },
         );
         let mut caller_func = caller_b.finish();
-        caller_func.values[int_str].carrier = Carrier::HostString;
+        caller_func.values[int_str].carrier = Carrier::FmtKernel;
 
         let fail_path = interns.intern_str("str::slice_error_fail");
 

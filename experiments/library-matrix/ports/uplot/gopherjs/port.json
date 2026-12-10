@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "gopherjs",
-  "package": "./src",
-  "boundary": "Each frame is read through js.Object into Go slices (a JSON null is a nil *float64); the chart draws on a real canvas through the js package, and the frames return as js.S."
-}

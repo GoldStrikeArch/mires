@@ -843,7 +843,6 @@ impl Facts {
                     self.summary.may_abort = true;
                 }
             }
-            OpKind::Zombie(_) => self.opaque(),
             OpKind::SpillRead(_) => self.purity(Purity::Read),
             OpKind::SpillWrite { .. } => self.purity(Purity::Effect),
             OpKind::Intrinsic { name, .. } => {
@@ -2697,7 +2696,8 @@ mod corpus {
         let table = &interns.types;
         let mut bodies = Vec::new();
 
-        for item in &object.summaries {
+        for record in &object.records {
+            let item = &record.summary;
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
@@ -3092,18 +3092,26 @@ mod corpus {
                         },
                     });
                 } else if exit == "unsupported" {
+                    let p1 = callee.params()[1];
                     callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
-                        kind: OpKind::Zombie(name),
+                        kind: OpKind::SpillWrite {
+                            index: crate::jir::repr::SpillSlot::new(1).unwrap(),
+                            v: p1,
+                        },
                     });
                 } else if exit == "unsupported-before-write" {
+                    let p1 = callee.params()[1];
                     callee.blocks[entry].plain_ops.insert(
                         0,
                         Op {
                             result: None,
                             origin,
-                            kind: OpKind::Zombie(name),
+                            kind: OpKind::SpillWrite {
+                                index: crate::jir::repr::SpillSlot::new(1).unwrap(),
+                                v: p1,
+                            },
                         },
                     );
                 } else if exit == "hook" {

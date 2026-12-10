@@ -153,7 +153,7 @@ fn func_mentions_type_id(
 fn program_uses_type_id<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
 ) -> bool {
     let empty_tid = BTreeMap::new();
     let empty_bool = BTreeMap::new();
@@ -879,7 +879,7 @@ fn fold_function(
 pub(crate) fn fold_const_type_id_branches<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
-    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, crate::jir::decline::Decline>>,
 ) {
     if !program_uses_type_id(table, live, funcs) {
         return;
@@ -1297,10 +1297,9 @@ mod tests {
         );
         hb.terminate(b_merge, RTerm::Return(Some(merge_param)));
 
-        // caller(): if use_special_svd2() { Zombie } else { return 7 }
+        // caller(): if use_special_svd2() { Assert(false) } else { return 7 }
         let mut c_interns = make_interns();
         let s_helper = c_interns.intern_str(helper_name.as_str());
-        let s_zombie = c_interns.intern_str("dead transmute");
         let mut cb_fn = FuncBuilder::new(item_id(4), sig(vec![], I32_TY));
         let ce = FuncBuilder::ENTRY;
         let b_dead = cb_fn.block();
@@ -1328,7 +1327,16 @@ mod tests {
                 default: BlockTarget::bare(b_dead),
             },
         );
-        cb_fn.effect(b_dead, OpKind::Zombie(s_zombie), OriginId(1));
+        cb_fn.effect(
+            b_dead,
+            OpKind::Assert {
+                cond,
+                expected: false,
+                msg: crate::jir::repr::RAssertMessage::NullPointer,
+                track_caller: CallerLocation::None,
+            },
+            OriginId(1),
+        );
         cb_fn.terminate(b_dead, RTerm::Unreachable);
         let seven = cb_fn.op(
             b_live,
@@ -1400,14 +1408,14 @@ mod tests {
         fold_const_type_id_branches(&table, &live, &mut funcs);
 
         let caller_fn = funcs.get(&caller_name).unwrap().as_ref().unwrap();
-        let has_zombie = caller_fn
+        let has_dead_assert = caller_fn
             .blocks
             .iter()
             .flat_map(|b| b.all_ops())
-            .any(|op| matches!(op.kind, OpKind::Zombie(_)));
+            .any(|op| matches!(op.kind, OpKind::Assert { .. }));
         assert!(
-            !has_zombie,
-            "dead TypeId branch with Zombie should have been pruned from caller"
+            !has_dead_assert,
+            "dead TypeId branch should have been pruned from caller"
         );
     }
 }

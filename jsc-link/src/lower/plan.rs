@@ -54,13 +54,6 @@
 //!   are spelled as tag literals.
 //! * **Switch cases** in the region tree are sign-biased: spell a case or
 //!   test bound through [`decode`]/[`case_value`] with the scrutinee's type.
-//! * **Consumed marker arguments.** An argument read directly at lowering time rather than lowered
-//!   as a runtime operand (the `&root` of `hole`/`handler`/`effect`/`component`, the
-//!   `&list` of `push`/`pushkeyed`, the `&signal` of `signal`, the `&STATIC` of `template`) is
-//!   passed to the marker call as the borrowed value itself when it borrows a local — the value the
-//!   `template` call defined — never as a `BorrowView` and never through a box; a `&STATIC` is the
-//!   `Const(Global)` it always was. The host lowering identifies the instantiation by that value
-//!   and must not spell such an argument as an ordinary operand.
 //! * **Store-back idiom.** `discriminant(*p) = k` on an object-form enum lowers to `v = Deref(p);
 //!   SetDiscriminant{v}` and nothing else: under the baseline carrier the `Deref` of a pointer to
 //!   an indirect pointee is the object itself, so the write lands on the pointee. A primitive

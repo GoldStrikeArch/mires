@@ -59,10 +59,8 @@ const DYNAMIC_ENV_VARS: &[&str] = &[
     "MIRES_CACHE_DISABLE",
     "JSC_STR_PROVENANCE",
     "JSC_FAT_STR_REGION",
-    "JSC_DISABLE_PASSES",
     "JSC_JIR_SELFCHECK",
     "JSC_JIR_ABI_FAULT",
-    "RCGJS_LANE_SIDECAR",
     "RCGJS_SUMMARY_REPORT",
     "RCGJS_TYPEID_DEBUG",
     "RCGJS_STR_PROV_DEBUG",
@@ -78,7 +76,7 @@ const STICKY_ENV_VARS: &[&str] = &[
     "RCGJS_WITNESS_CHECK",
     "RCGJS_WITNESS_FAULT",
     "RCGJS_JIR_PASSES",
-    "MIRES_ANALYTICAL_COST",
+    "JSC_DISABLE_PASSES",
     "RCGJS_OPT_DEBUG_FUNC",
     "RCGJS_REPR_DEBUG_SOLVE",
     "RCGJS_REPR_DEBUG",
@@ -1280,13 +1278,10 @@ fn resolve_manifest_paths(manifest: &mut Manifest, cwd: &Path) {
     for rlib in &mut manifest.rlibs {
         resolve_path(cwd, rlib);
     }
-    if let Some(root) = manifest.opts.link.workspace_root.as_mut() {
-        resolve_path(cwd, root);
-    }
-    if let Some(cache_dir) = manifest.opts.link.cache_dir.as_mut() {
+    if let Some(cache_dir) = manifest.opts.cache_dir.as_mut() {
         resolve_path(cwd, cache_dir);
     }
-    if let Some(raw) = manifest.opts.link.optimization_report.as_mut() {
+    if let Some(raw) = manifest.opts.optimization_report.as_mut() {
         let p = Path::new(raw.as_str());
         if !raw.is_empty() && p.is_relative() {
             *raw = cwd.join(p).to_string_lossy().into_owned();
@@ -1688,7 +1683,7 @@ mod tests {
         CachedItem, CachedSynthesizedItem, PARTITION_CACHE_SCHEMA,
     };
     use crate::link::{test_jir_i32_object_items, TestJirFnKind, TestJirFnSpec};
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, Opts, RuntimeDelivery};
+    use crate::opts::{EsmConfig, Opts, RuntimeDelivery};
 
     use super::*;
 
@@ -2218,11 +2213,11 @@ mod tests {
 
         let manifest = Manifest {
             version: MANIFEST_VERSION,
-            opts: Opts::from_link(LinkOpts {
-                module: ModuleConfig::Esm(EsmConfig::default()),
+            opts: Opts {
+                module: EsmConfig::default(),
                 runtime: RuntimeDelivery::Inline,
-                ..LinkOpts::default()
-            }),
+                ..Opts::default()
+            },
             crate_name: "demo".to_owned(),
             crate_type: "cdylib".to_owned(),
             output: Some(out_path.clone()),

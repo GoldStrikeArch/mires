@@ -116,7 +116,7 @@ impl Storage {
     pub fn get_json<T: FromJs>(self, key: &str) -> Result<Option<T>, JsError> {
         match self.get(key) {
             None => Ok(None),
-            Some(raw) => from_json_str(&raw).map(Some).map_err(JsError::from),
+            Some(raw) => from_json_str(&raw).map(Some),
         }
     }
 }

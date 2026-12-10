@@ -5,7 +5,7 @@
 //! deterministic, postcard-serializable [`PartitionReprFacts`] blob without requiring a
 //! whole-program `global_types` map or decoding sibling partitions. Merging all partitions' facts
 //! in [`solve_repr_plans_from_partition_facts`] reproduces whole-program
-//! [`super::specialize_table_with_undo`] and [`PodFlatPlan::analyze`] decisions (failing closed if
+//! [`super::specialize_table`] and [`PodFlatPlan::analyze`] decisions (failing closed if
 //! any cross-partition fact is missing).
 
 use std::borrow::{Borrow, Cow};
@@ -34,8 +34,8 @@ use crate::analysis::type_escape::{
     InternsKey, TypeCycleGuard, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
-use crate::lower::js::PassGroup;
-use crate::opts::{OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::Opts;
 use crate::plan::names::find_suffixed;
 use crate::plan::pod_flat::{
     check_local_universe_completeness, descriptors_structurally_agree, is_raw_alloc_symbol,
@@ -52,7 +52,7 @@ use super::scan::{
     bits_to_flags, collect_interns_map_entry_options, flags_to_bits,
     is_representation_opaque_runtime, reachable_mir_blocks,
 };
-use super::{EnumReprPlan, EnumUndoSnapshot};
+use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
 pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 2;
@@ -1279,7 +1279,7 @@ where
 
         let reachable_blocks = reachable_mir_blocks(
             body,
-            item_is_offered && self.opts.applies(OptimizerPass::AstDce),
+            item_is_offered && PassConfig::from_opts(self.opts).fold_runtime_checks(),
         );
         if let Some(fn_body) = body.as_fn() {
             let locals = &fn_body.locals;
@@ -1904,9 +1904,6 @@ where
             | HostIntrinsic::CallbackOnce
             | HostIntrinsic::CallbackMut
             | HostIntrinsic::CallbackDisposable
-            | HostIntrinsic::Promise
-            | HostIntrinsic::LocalWaker
-            | HostIntrinsic::Microtask
             | HostIntrinsic::Task
             | HostIntrinsic::Try
                 if call.arguments.len() == 1 =>
@@ -2034,14 +2031,12 @@ where
         local: &TypeTable,
         interns: &'a Interns,
     ) -> bool {
-        let (is_promise, expected_args) = match intrinsic {
-            HostIntrinsic::FuturePromise => (true, 1usize),
-            HostIntrinsic::Spawn => (false, 1usize),
-            HostIntrinsic::SpawnScoped => (false, 5usize),
+        let is_promise = match intrinsic {
+            HostIntrinsic::FuturePromise => true,
+            HostIntrinsic::Spawn => false,
             _ => return false,
         };
-        if !self.opts.applies(OptimizerPass::FuturePoller) || call.arguments.len() != expected_args
-        {
+        if call.arguments.len() != 1 {
             return false;
         }
         let Some(host) = call.semantic.host_payload() else {
@@ -4674,7 +4669,7 @@ pub fn solve_repr_plans_from_partition_facts(
     }
 
     let skip_pod_flat = !POD_FLAT_LOWERING_READY
-        || PassGroup::PodFlat.is_disabled()
+        || !PassConfig::from_opts(opts).pod_flat()
         || facts.iter().any(|p| p.conservative_pod_flat);
 
     let (
@@ -4852,7 +4847,7 @@ pub fn solve_repr_plans_from_partition_facts(
         (audit, static_defs, static_field_names)
     });
 
-    // Phase ordering matches monolithic `specialize_table_with_undo` verbatim.
+    // Phase ordering matches monolithic `specialize_table` verbatim.
     let enum_plan = crate::profile::time("repr_solve.select", || {
         // 1. Smi selection (pre-newtype-erasure).
         let mut smi_u32_fields =
@@ -4867,9 +4862,7 @@ pub fn solve_repr_plans_from_partition_facts(
 
         // 3. Bottom-up enum representation selection with deterministic sentinel allocation.
         let is_chunked = !opts.chunks().is_empty()
-            || (opts
-                .esm()
-                .is_some_and(|esm| !matches!(esm.discover_chunks, DiscoverChunks::Off))
+            || (!matches!(opts.module.discover_chunks, DiscoverChunks::Off)
                 && any_discovered_chunk);
         let sentinel_candidate = (!is_chunked)
             .then(|| find_suffixed("$sn", &taken_sentinel_names))
@@ -5604,9 +5597,8 @@ pub fn apply_enum_plan_to_subset(
     table: &mut BTreeMap<JsName, LinkItem>,
     subset: &[JsName],
     plan: &EnumReprPlan,
-    record_undo: bool,
-) -> EnumUndoSnapshot {
-    rewrite_subset_interns(table, subset, plan, record_undo)
+) {
+    rewrite_subset_interns(table, subset, plan);
 }
 
 #[cfg(test)]
@@ -5641,15 +5633,15 @@ mod tests {
 
     use super::*;
     use crate::item::{ItemMap, LinkJir, Linkage};
-    use crate::opts::{LinkOpts, OptimizerConfig, Profile};
-    use crate::plan::enum_repr::specialize_table_with_undo;
+    use crate::opts::{OptimizerConfig, Profile};
+    use crate::plan::enum_repr::specialize_table;
 
     fn speed_opts() -> Opts {
-        Opts::from_link(LinkOpts {
+        Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        })
+            ..Opts::default()
+        }
     }
 
     fn base_js(id: TypeId, is_indirect: bool) -> JsFacts {
@@ -6557,15 +6549,13 @@ mod tests {
         let extra_excluded = BTreeSet::new();
 
         // Whole-program reference plan.
-        let whole_plan = specialize_table_with_undo(
+        let whole_plan = specialize_table(
             &mut table.clone(),
             &reachable,
             &reachable,
             &extra_excluded,
             &opts,
-            false,
-        )
-        .plan;
+        );
 
         // Partitioned scan (with sibling partitions stripped of decoded bodies!) + wire round-trip.
         let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
@@ -6620,7 +6610,7 @@ mod tests {
 
         assert_eq!(
             part_plan, whole_plan,
-            "partition-facts EnumReprPlan must be 100% identical to whole-program specialize_table_with_undo"
+            "partition-facts EnumReprPlan must be 100% identical to whole-program specialize_table"
         );
 
         // Sanity-check every single optimization feature exercised by this fixture.
@@ -7058,7 +7048,7 @@ mod tests {
         table.insert(f_b.clone(), item_b);
         table.insert(f_exp.clone(), item_exp);
 
-        let mut funcs: BTreeMap<JsName, Result<Func, rcgjs_object::jir::decline::Decline>> =
+        let mut funcs: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> =
             BTreeMap::new();
         funcs.insert(f_a.clone(), Ok(func_a));
         funcs.insert(f_b.clone(), Ok(func_b));
@@ -7542,20 +7532,18 @@ mod tests {
 
         let reachable = vec![f_a1.clone(), f_a2.clone(), f_b.clone()];
         let opts = speed_opts();
-        let full_spec = specialize_table_with_undo(
+        let full_plan = specialize_table(
             &mut full_table,
             &reachable,
             &reachable,
             &BTreeSet::new(),
             &opts,
-            false,
         );
 
-        let undo = apply_enum_plan_to_subset(
+        apply_enum_plan_to_subset(
             &mut subset_table,
             &[f_a1.clone(), f_a1.clone()], // duplicate in subset must not double-rewrite
-            &full_spec.plan,
-            true,
+            &full_plan,
         );
 
         // `fn_a1` matches full rewrite verbatim (both TypeTable and unwrapped ConstTree).
@@ -7615,10 +7603,6 @@ mod tests {
         );
         assert_eq!(subset_table[&f_b].jir.body(), Some(&orig_b_body));
         assert_eq!(t_unit, TypeId(1));
-
-        // Undo restores `fn_a1`'s original pre-erasure ConstTree body.
-        undo.restore(&mut subset_table);
-        assert_eq!(subset_table[&f_a1].jir.body(), Some(&orig_a1_body));
     }
 
     #[test]
@@ -7756,15 +7740,13 @@ mod tests {
         }
 
         let opts = speed_opts();
-        let whole_plan = specialize_table_with_undo(
+        let whole_plan = specialize_table(
             &mut table.clone(),
             &reachable,
             &reachable,
             &BTreeSet::new(),
             &opts,
-            false,
-        )
-        .plan;
+        );
 
         let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
         let items_by_id = build_items_by_id(&table);
@@ -7972,15 +7954,13 @@ mod tests {
 
         let reachable = vec![f_caller.clone(), f_closure.clone()];
         let opts = speed_opts();
-        let whole_plan = specialize_table_with_undo(
+        let whole_plan = specialize_table(
             &mut table.clone(),
             &reachable,
             &reachable,
             &BTreeSet::new(),
             &opts,
-            false,
-        )
-        .plan;
+        );
 
         let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
         let items_by_id = build_items_by_id(&table);
@@ -8500,13 +8480,12 @@ mod tests {
 
         let opts = speed_opts();
         let mut whole_table = table.clone();
-        let whole_spec = specialize_table_with_undo(
+        let whole_plan = specialize_table(
             &mut whole_table,
             &reachable,
             &reachable,
             &BTreeSet::new(),
             &opts,
-            true,
         );
 
         let offered: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
@@ -8522,15 +8501,15 @@ mod tests {
 
         assert_eq!(
             merged_plan.decisions.get(&t_opt),
-            whole_spec.plan.decisions.get(&t_opt)
+            whole_plan.decisions.get(&t_opt)
         );
         assert_eq!(
             merged_plan.newtype_erasures.get(&t_wrap),
-            whole_spec.plan.newtype_erasures.get(&t_wrap)
+            whole_plan.newtype_erasures.get(&t_wrap)
         );
-        // Verify parallel `rewrite_shared_interns_inner` updated every unique `Interns` and undo restores cleanly.
+        // Verify parallel `rewrite_shared_interns_inner` updated every unique `Interns`.
         let mut subset_table = table.clone();
-        let undo = apply_enum_plan_to_subset(&mut subset_table, &reachable, &merged_plan, true);
+        apply_enum_plan_to_subset(&mut subset_table, &reachable, &merged_plan);
         for name in &reachable {
             assert_eq!(
                 subset_table[name]
@@ -8547,10 +8526,6 @@ mod tests {
                     .enum_repr(t_opt),
             );
             assert_eq!(subset_table[name].jir.body(), whole_table[name].jir.body());
-        }
-        undo.restore(&mut subset_table);
-        for name in &reachable {
-            assert_eq!(subset_table[name].jir.body(), table[name].jir.body());
         }
     }
 }

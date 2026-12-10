@@ -18,6 +18,7 @@ pub(crate) use jsc_runtime::{rt_helper, runtime_shim};
 pub(crate) use mires_marker_abi::{block, descriptor};
 
 mod analysis;
+pub(crate) mod decline;
 mod link;
 mod link_dedup;
 mod lower;
@@ -31,6 +32,7 @@ mod report;
 pub(crate) use mires_jsast::{dts, jsast, minify, ptr, sourcemap};
 pub(crate) use rcgjs_object::{item, jslex, manifest, opts};
 pub(crate) mod jir {
+    pub(crate) use crate::decline;
     pub(crate) use mires_jir_ssa::{conflict, repr};
     pub(crate) use rcgjs_object::jir::*;
 }

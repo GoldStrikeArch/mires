@@ -11,7 +11,9 @@
 //! - `jsc-link --print-manifest <path>` dumps a manifest for inspection;
 //! - `jsc-link --verify-artifacts <path>` checks an emitted artifact manifest;
 //! - `jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>`
-//!   extracts a minimal (or full) canonical runtime shim from an artifact manifest.
+//!   extracts a minimal (or full) canonical runtime shim from an artifact manifest;
+//! - `jsc-link --emit-runtime [--module] [--minify] [--source <shim.js>] [--json] (--full | --members <csv>) <out.js|->`
+//!   emits a standalone full or minimal runtime shim directly (use `-` for stdout).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -32,12 +34,13 @@ usage:
   jsc-link --manifest <path> [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
 [--chunk <name:entry>]... [--profile dev|release|release-fast|release-speed|release-size] \
-[--opt on|off] [--minify on|locals|off] [--ecma-target 2018|2020|latest] [--modules esm|script] \
+[--opt on|off] [--minify on|locals|off] [--ecma-target 2018|2020|latest] [--modules esm] \
 [--runtime inline|external|none] [--shim-module <spec>] [--dts] [--source-map] \
 [--test-main <crate>] [--assert-zero-witness-failures]
   jsc-link --print-manifest <path>
   jsc-link --verify-artifacts <path>
-  jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>";
+  jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>
+  jsc-link --emit-runtime [--module] [--minify] [--source <shim.js>] [--json] (--full | --members <csv>) <out.js|->";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -243,7 +246,10 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
     let mut module = false;
     let mut full = false;
     let mut minify = false;
+    let mut json_out = false;
     let mut manifest_path: Option<PathBuf> = None;
+    let mut source_path: Option<PathBuf> = None;
+    let mut members_arg: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -252,6 +258,7 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
             "--module" => module = true,
             "--full" => full = true,
             "--minify" => minify = true,
+            "--json" => json_out = true,
             "--manifest" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -263,6 +270,37 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 manifest_path = Some(PathBuf::from(path));
+            }
+            "--source" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: `--source` requires a path");
+                    return ExitCode::from(2);
+                };
+                if source_path.is_some() {
+                    eprintln!("error: `--source` was given more than once");
+                    return ExitCode::from(2);
+                }
+                source_path = Some(PathBuf::from(path));
+            }
+            "--members" => {
+                i += 1;
+                let Some(csv) = args.get(i) else {
+                    eprintln!("error: `--members` requires a comma-separated member list");
+                    return ExitCode::from(2);
+                };
+                if members_arg.is_some() {
+                    eprintln!("error: `--members` was given more than once");
+                    return ExitCode::from(2);
+                }
+                members_arg = Some(csv.clone());
+            }
+            "-" => {
+                if out_path.is_some() {
+                    eprintln!("error: unexpected positional argument `-`");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(PathBuf::from("-"));
             }
             opt if opt.starts_with("--") => {
                 eprintln!("error: unknown option `{opt}`");
@@ -279,24 +317,144 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let (Some(manifest_path), Some(out_path)) = (manifest_path, out_path) else {
+    let Some(out_path) = out_path else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
-    match jsc_link::runtime_emit::emit_runtime_from_manifest_with_options(
-        &manifest_path,
-        &out_path,
-        jsc_link::runtime_emit::EmitRuntimeOptions {
-            module,
-            full,
+    if let Some(manifest_path) = manifest_path {
+        if members_arg.is_some() || source_path.is_some() || json_out {
+            eprintln!(
+                "error: `--members`, `--source`, and `--json` cannot be combined with `--manifest`"
+            );
+            return ExitCode::from(2);
+        }
+        return match jsc_link::runtime_emit::emit_runtime_from_manifest_with_options(
+            &manifest_path,
+            &out_path,
+            jsc_link::runtime_emit::EmitRuntimeOptions {
+                module,
+                full,
+                minify,
+            },
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: emit-runtime failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if !full && members_arg.is_none() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if full && members_arg.is_some() {
+        eprintln!("error: `--full` and `--members` are mutually exclusive");
+        return ExitCode::from(2);
+    }
+
+    let source_override = match source_path {
+        Some(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(err) => {
+                eprintln!("error: reading `--source` `{}`: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let direct: Option<std::collections::BTreeSet<String>> = members_arg.map(|csv| {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    let format = if module {
+        jsc_link::runtime_emit::RuntimeFormat::EsmModule
+    } else {
+        jsc_link::runtime_emit::RuntimeFormat::Script
+    };
+    let emitted = match jsc_link::runtime_emit::emit_standalone_shim(
+        source_override.as_deref(),
+        direct.as_ref(),
+        format,
+        jsc_link::runtime_emit::RuntimeBundleOptions {
             minify,
+            ..Default::default()
         },
     ) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(emitted) => emitted,
         Err(error) => {
             eprintln!("error: emit-runtime failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let payload = if json_out {
+        format_standalone_shim_json(&emitted.names, &emitted.source)
+    } else {
+        emitted.source
+    };
+
+    if out_path.as_os_str() == "-" {
+        if let Err(err) = std::io::stdout().write_all(payload.as_bytes()) {
+            eprintln!("error: writing runtime to stdout: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("error: creating `{}`: {err}", parent.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    match std::fs::write(&out_path, payload.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: writing `{}`: {err}", out_path.display());
             ExitCode::FAILURE
         }
     }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_standalone_shim_json(names: &[String], source: &str) -> String {
+    let mut out = String::with_capacity(source.len() + names.len() * 16 + 32);
+    out.push_str("{\"names\":[");
+    for (idx, name) in names.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, name);
+    }
+    out.push_str("],\"source\":");
+    push_json_str(&mut out, source);
+    out.push('}');
+    out
 }

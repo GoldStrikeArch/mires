@@ -197,9 +197,7 @@ pub(super) fn stmt_has_render_side_effect(stmt: &Stmt, env: &BindingEnv) -> bool
             .is_some_and(|i| expr_is_impure(&i.expr, env, false)),
         Stmt::Expr(e, Some(_)) => expr_is_impure(e, env, false) || matches!(e, Expr::Call(_)),
         Stmt::Expr(e, None) => expr_is_impure(e, env, false),
-        Stmt::Macro(m) => {
-            path_ends_with(&m.mac.path, "js") || path_ends_with(&m.mac.path, "js_raw")
-        }
+        Stmt::Macro(m) => path_ends_with(&m.mac.path, "js"),
         Stmt::Item(_) => false,
     }
 }
@@ -220,7 +218,7 @@ pub(super) fn expr_is_impure_inner(
     }
     match expr {
         Expr::Macro(mac) => {
-            if path_ends_with(&mac.mac.path, "js") || path_ends_with(&mac.mac.path, "js_raw") {
+            if path_ends_with(&mac.mac.path, "js") {
                 return true;
             }
             if is_rsx_macro(mac) {
@@ -419,7 +417,7 @@ pub(super) fn block_is_impure(
                 }
             }
             Stmt::Macro(m) => {
-                if path_ends_with(&m.mac.path, "js") || path_ends_with(&m.mac.path, "js_raw") {
+                if path_ends_with(&m.mac.path, "js") {
                     return true;
                 }
             }

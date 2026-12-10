@@ -185,7 +185,7 @@ impl AllocSites {
 fn has_non_allocating_carrier(func: &Func, value: ValueId) -> bool {
     func.values
         .get(value)
-        .is_some_and(|def| matches!(def.carrier, Carrier::HostString | Carrier::NativeMap))
+        .is_some_and(|def| matches!(def.carrier, Carrier::FmtKernel | Carrier::NativeMap))
 }
 
 /// What one op allocates, with the type it allocates it at.
@@ -342,7 +342,7 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
     }
 }
 
-/// Multiplier matching [`crate::analysis::js_alloc::JsAllocSites::weighted_term`]:
+/// Depth-weighted allocation multiplier:
 /// straight-line sites pay `1` (`4^0`), looped sites pay `4^min(depth, 3)`.
 #[inline]
 pub(crate) fn weighted_alloc_units(depth: u32) -> u64 {
@@ -357,8 +357,7 @@ pub(crate) fn loop_depths_of(func: &Func) -> IndexVec<RBlockId, u32> {
 /// Counts `(total_allocs, in_loop_allocs, weighted_alloc_term)` directly over reachable JIR-R
 /// blocks without formatting site strings or allocating [`AllocSite`] records.
 ///
-/// Depth weighting matches [`crate::analysis::js_alloc::JsAllocSites::weighted_term`]
-/// (`weight_alloc * 4^min(depth, 3)` per site).
+/// Depth weighting pays `weight_alloc * 4^min(depth, 3)` per site.
 pub(crate) fn count_fast(func: &Func, table: &TypeTable, weight_alloc: u64) -> (u64, u64, u64) {
     let (depths, reachable) = loop_depths_with_reachability(func);
     let mut total: u64 = 0;
@@ -860,7 +859,7 @@ mod tests {
         b.terminate(dead, RTerm::Unreachable);
 
         let mut func = b.finish();
-        // Mark `inside`'s copy source/result as `Carrier::HostString` on a clone to verify
+        // Mark `inside`'s copy source/result as `Carrier::FmtKernel` on a clone to verify
         // non-baseline native carriers do not allocate or clone.
         assert_eq!(
             count_fast(&func, &world.types, 24),
@@ -871,8 +870,8 @@ mod tests {
         assert_eq!(depths[body], 1);
         assert_eq!(depths[dead], 0);
 
-        func.values[inside].carrier = Carrier::HostString;
-        func.values[native_copy].carrier = Carrier::HostString;
+        func.values[inside].carrier = Carrier::FmtKernel;
+        func.values[native_copy].carrier = Carrier::FmtKernel;
         assert_eq!(
             count_fast(&func, &world.types, 24),
             (1, 0, 24),

@@ -1,8 +1,8 @@
 //! Binary and unary rvalue lowering (integer/float/pointer arithmetic, overflow pairs, i64 pairs).
 
+use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, UnaryOp};
 use rcgjs_object::jir::types::{IntRepr, TypeId};
 

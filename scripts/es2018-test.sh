@@ -4,15 +4,12 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=sysroot-cache.sh
-source "$script_dir/sysroot-cache.sh"
-parser_root=$script_dir/es2018-parser
-parser=${ES2018_PARSER:-$parser_root/node_modules/acorn/dist/acorn.mjs}
+parser=${ES2018_PARSER:-$root/node_modules/acorn/dist/acorn.mjs}
 work=$root/build/es2018
 
 if [ ! -f "$parser" ]; then
 	echo "es2018-test.sh: pinned Acorn parser is missing: $parser" >&2
-	echo "es2018-test.sh: install it with: npm ci --prefix $parser_root" >&2
+	echo "es2018-test.sh: install it with: npm ci --ignore-scripts" >&2
 	exit 1
 fi
 
@@ -20,36 +17,34 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 	"$script_dir/build.sh" >/dev/null
 fi
 
-jsc_select_mode "$root" || exit 2
-case "$(uname -s)" in
-Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
-*) dylib="$root/target/release/librustc_codegen_mires.so" ;;
-esac
-sysroot=$(jsc_resolve_sysroot "$root" "$jsc_target_name" "$dylib") || exit 1
-if [ ! -d "$sysroot/lib/rustlib/$jsc_target_name/lib" ]; then
-	JS_EXTRA_ARGS="$(jsc_sysroot_args)" SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >/dev/null
-fi
+jsc_panic_mode=${JSC_PANIC:-unwind}
+jsc_panic_fmt=${JSC_PANIC_FMT:-full}
+"$root/target/release/cargo-mires" sysroot \
+	--profile dev \
+	--panic "$jsc_panic_mode" \
+	--panic-fmt "$jsc_panic_fmt" \
+	--mires-root "$root" >/dev/null
 
 rm -rf "$work"
 mkdir -p "$work"
 
-script=$work/bigint-script.js
+plain=$work/bigint-plain.js
 module=$work/bigint-module.js
 compact=$work/bigint-compact.js
 chunks=$work/chunks.js
 
 JS_EXTRA_ARGS='js-ecma-target=2018' "$script_dir/compile_core.sh" \
-	"$script_dir/fixtures/es2018_bigint.rs" "$script"
-JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-source-map=on' "$script_dir/compile_core.sh" \
+	"$script_dir/fixtures/es2018_bigint.rs" "$plain"
+JS_EXTRA_ARGS='js-ecma-target=2018 js-source-map=on' "$script_dir/compile_core.sh" \
 	"$script_dir/fixtures/es2018_bigint.rs" "$module"
 JS_EXTRA_ARGS='js-ecma-target=2018 js-minify=on' "$script_dir/compile_core.sh" \
 	"$script_dir/fixtures/es2018_bigint.rs" "$compact"
-JS_EXTRA_ARGS='js-ecma-target=2018 js-modules=esm js-chunk=a:__island_a js-chunk=b:__island_b js-chunk-shared=shared' \
+JS_EXTRA_ARGS='js-ecma-target=2018 js-chunk=a:__island_a js-chunk=b:__island_b js-chunk-shared=shared' \
 	"$script_dir/compile_core.sh" "$script_dir/fixtures/es2018_chunks.rs" "$chunks"
 
-cat "$root/runtime/shim.js" "$script" "$script_dir/entry.js" | node - >"$work/script.actual"
-diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/script.actual"
-cat "$root/runtime/shim.js" "$compact" "$script_dir/entry.js" | node - >"$work/compact.actual"
+"$script_dir/run-esm.sh" "$plain" es2018-bigint-plain >"$work/plain.actual"
+diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/plain.actual"
+"$script_dir/run-esm.sh" "$compact" es2018-bigint-compact >"$work/compact.actual"
 diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/compact.actual"
 "$script_dir/run-esm.sh" "$module" es2018-bigint >"$work/module.actual"
 diff -u "$script_dir/fixtures/es2018_bigint.expected" "$work/module.actual"
@@ -62,8 +57,8 @@ node "$script_dir/es2018-gate.mjs" \
 	--root "$root" \
 	--output "$work/receipt.json" \
 	--script "$root/runtime/shim.js" \
-	--script "$script" \
-	--script "$compact" \
+	--module "$plain" \
+	--module "$compact" \
 	--module "$module" \
 	--module "$work/a.js" \
 	--module "$work/b.js" \
@@ -71,7 +66,7 @@ node "$script_dir/es2018-gate.mjs" \
 	>"$work/gate.stdout.json"
 
 if rg -n --pcre2 '(?<![A-Za-z0-9_$])(?:0[xX][0-9A-Fa-f]+|[0-9]+)n\b|\|\|=|&&=|\?\?=' \
-	"$root/runtime/shim.js" "$script" "$compact" "$module" "$work/a.js" "$work/b.js" "$work/shared.js"; then
+	"$root/runtime/shim.js" "$plain" "$compact" "$module" "$work/a.js" "$work/b.js" "$work/shared.js"; then
 	echo 'es2018-test.sh: a forbidden post-ES2018 token survived' >&2
 	exit 1
 fi

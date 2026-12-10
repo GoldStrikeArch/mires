@@ -607,21 +607,6 @@ fn type_table_helpers_answer_like_v1() {
         saved.key,
         FieldKey::Name(interns.string_index_for_test("$s1"))
     );
-
-    // Host parameter classes are computed from the encoded type.
-    assert_eq!(HostParameterClass::of(I32, types), HostParameterClass::Sink);
-    assert_eq!(
-        HostParameterClass::of(REF_I32, types),
-        HostParameterClass::Sink
-    );
-    assert_eq!(
-        HostParameterClass::of(OPTION_I32, types),
-        HostParameterClass::Pin
-    );
-    assert_eq!(
-        HostParameterClass::of(UNIT, types),
-        HostParameterClass::Sink
-    );
 }
 
 #[test]
@@ -794,7 +779,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 32);
+    assert_eq!(super::JIR_SCHEMA, 33);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
@@ -958,41 +943,6 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
 }
 
 #[test]
-fn script_manifest_versions_match_rust_constants() {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("rcgjs-object sits directly under workspace root");
-
-    let artifact_manifest =
-        std::fs::read_to_string(repo_root.join("scripts/artifact-manifest.mjs"))
-            .expect("read scripts/artifact-manifest.mjs");
-    let expected_check = format!(
-        "manifest.schema !== {} || manifest.object_format !== {} || manifest.jir_schema !== {}",
-        crate::artifact::ARTIFACT_SCHEMA,
-        crate::object::FORMAT_VERSION,
-        super::JIR_SCHEMA,
-    );
-    assert!(
-        artifact_manifest.contains(&expected_check),
-        "scripts/artifact-manifest.mjs is out of sync with Rust schema constants; expected `{expected_check}`"
-    );
-
-    let minimal_shim_test =
-        std::fs::read_to_string(repo_root.join("scripts/minimal-shim.test.mjs"))
-            .expect("read scripts/minimal-shim.test.mjs");
-    let expected_fixture = format!(
-        "schema: {}, object_format: {}, jir_schema: {}",
-        crate::artifact::ARTIFACT_SCHEMA,
-        crate::object::FORMAT_VERSION,
-        super::JIR_SCHEMA,
-    );
-    assert!(
-        minimal_shim_test.contains(&expected_fixture),
-        "scripts/minimal-shim.test.mjs is out of sync with Rust schema constants; expected `{expected_fixture}`"
-    );
-}
-
-#[test]
 fn core_docs_stay_synced_with_schema_and_repo_paths() {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1133,11 +1083,9 @@ fn check_backtick_paths(
         "mires-config/",
         "mires-marker-abi/",
         "structurizer/",
-        "mires-js/",
         "mires/",
         "cargo-mires/",
-        "js-extern-macro/",
-        "js-macro/",
+        "mires-macro/",
         "test-node/",
         "mires-std/",
         "mires-test/",
@@ -1506,7 +1454,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
 
 #[test]
 fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 32);
+    assert_eq!(super::JIR_SCHEMA, 33);
 
     let mut interns = build_interns();
     let drop_name = interns.intern_str("drop_glue$h1");

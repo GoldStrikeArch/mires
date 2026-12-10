@@ -6,7 +6,6 @@
 #     - Generic `#[js_opaque(ts = "Signal<T>")]` with concrete TS substitution
 #     - `#[js_opaque(ts = "Element", extends = DomNode)]` safe zero-cost `From` upcast
 #     - `#[js_export(default)]` on both a free function and an ES6 class (`DefaultCounter`)
-#     - `SpawnScope` + `spawn_local_scoped`: owner restored across `.await` + disposal cancels/drops
 #   Wave 2:
 #     - `HostBox<T>` stored through SolidJS `createSignal`, `with_ref`/`with_mut`/`clone`/`is_alive`/
 #       `take`/`drop_now` + deterministic `Drop` tracking
@@ -17,7 +16,7 @@
 #       `marshal_to_json`/`marshal_from_json`) on plain unannotated structs
 #   Wave 3:
 #     - `#[js_interface]` lazy zero-copy JS props views, `#[js(rename = "data-id")]`,
-#       `#[js(mutable)]`, and Rust-side getter-capable builder
+#       `#[js(mutable)]`, and Rust-side typed builder
 #     - `#[js(variadic)]` spread calls (`h(tag, props, ...children)`)
 #     - `js_init` (runs once at module load) and `js_once` (runs lazily on first call)
 #     - `import_chunk` dynamic lazy chunk loading + `.artifacts.json` import mapping
@@ -396,15 +395,6 @@ js_bindings! {
     #[js(call = "batch")]
     fn solid_batch(f: JsFn<(), ()>);
 
-    #[js(call = "getOwner")]
-    fn get_owner() -> JsValue;
-
-    #[js(get = "runWithOwner")]
-    fn run_with_owner_fn() -> JsFn<(JsValue, JsFn<(), ()>), ()>;
-
-    #[js(get = "onCleanup")]
-    fn on_cleanup_fn() -> JsFn<(JsFn<(), ()>,), ()>;
-
     #[js(call = "template")]
     fn solid_template(html: &str) -> JsValue;
 
@@ -418,7 +408,7 @@ js_bindings! {
 }
 
 // -----------------------------------------------------------------------------
-// Wave 1: Generic `#[js_opaque]`, `extends`, `#[js_export(default)]`, `SpawnScope`
+// Wave 1: Generic `#[js_opaque]`, `extends`, `#[js_export(default)]`
 // -----------------------------------------------------------------------------
 #[js_opaque(ts = "Signal<T>")]
 pub struct Signal<T>(HostHandle, PhantomData<T>);
@@ -466,48 +456,6 @@ impl Drop for DropGuard {
     fn drop(&mut self) {
         self.drops.set(self.drops.get() + 1);
     }
-}
-
-/// Verifies `SpawnScope` + `spawn_local_scoped` restores the reactive owner across `.await`.
-#[js_export(rename_all = "camelCase")]
-pub fn spawn_scoped_owner_check(gate: Promise, on_done: JsFn<(JsValue, JsValue), ()>) {
-    let initial_owner = get_owner();
-    let scope = SpawnScope {
-        owner: initial_owner,
-        run_with_owner: run_with_owner_fn(),
-        on_cleanup: Some(on_cleanup_fn()),
-        defer: false,
-    };
-    spawn_local_scoped(
-        async move {
-            let _ = gate.await;
-            let resumed_owner = get_owner();
-            on_done.call2(initial_owner, resumed_owner);
-        },
-        scope,
-    );
-}
-
-/// Verifies disposing the `createRoot` owner cancels and drops a pending `spawn_local_scoped` future.
-#[js_export(rename_all = "camelCase")]
-pub fn spawn_scoped_cancel_check(never_resolves: Promise) -> JsFn<(), u32> {
-    let drops = Rc::new(Cell::new(0u32));
-    let drops_read = Rc::clone(&drops);
-    let guard = DropGuard { drops };
-    let scope = SpawnScope {
-        owner: get_owner(),
-        run_with_owner: run_with_owner_fn(),
-        on_cleanup: Some(on_cleanup_fn()),
-        defer: false,
-    };
-    spawn_local_scoped(
-        async move {
-            let _guard = guard;
-            let _ = never_resolves.await;
-        },
-        scope,
-    );
-    JsFn::new(move || drops_read.get())
 }
 
 // -----------------------------------------------------------------------------
@@ -781,11 +729,11 @@ pub fn inspect_counter_props_lazy(
     (read_count, read_data_id, has_label, write_step)
 }
 
-/// Builds a `CounterProps` object from Rust with a real JS getter via `CounterProps::builder()`.
+/// Builds a `CounterProps` object from Rust via `CounterProps::builder()`.
 #[js_export(rename_all = "camelCase")]
 pub fn build_counter_props_from_rust(base: i32) -> CounterProps {
     CounterProps::builder()
-        .count_getter(move || base * 2)
+        .count(base * 2)
         .data_id(JsString::new("rust"))
         .step(3)
         .build()
@@ -814,8 +762,8 @@ pub fn get_lazy_token() -> JsValue {
     js_once(|| make_lazy_token())
 }
 
-/// Code-split lazy island loaded dynamically via `import_chunk("lazy_panel")`.
-#[js_export(chunk = "lazy_panel", role = "island")]
+/// Code-split lazy chunk loaded dynamically via `import_chunk("lazy_panel")`.
+#[js_export(chunk = "lazy_panel")]
 pub fn lazy_panel_answer() -> i32 {
     42
 }
@@ -1080,9 +1028,7 @@ import fs from "node:fs";
 import {
   batch,
   createEffect,
-  createRoot,
   createSignal,
-  getOwner,
   templateStats,
 } from "mock-solid";
 
@@ -1091,7 +1037,7 @@ const defaultClsBuild = JSON.parse(process.env.DEFAULT_CLS_JSON);
 const relinkPath = process.env.RELINK_OUT;
 
 // -- JSON build report & rich npm package.json checks -------------------------
-assert.equal(solidBuild.schema, 1);
+assert.equal(solidBuild.schema, 2);
 assert.equal(solidBuild.package, "solid-demo");
 assert.deepEqual(
   solidBuild.external_imports,
@@ -1188,44 +1134,6 @@ assert.equal(dc.increment(7), 12);
 assert.equal(dc.value, 12);
 dc.free();
 
-// Wave 1: SpawnScope + spawn_local_scoped preserves owner across .await
-let resolveGate;
-const gate = new Promise((resolve) => {
-  resolveGate = resolve;
-});
-let ownerPair = null;
-createRoot(() => {
-  solidMod.spawnScopedOwnerCheck(gate, (before, after) => {
-    ownerPair = [before, after];
-  });
-});
-assert.equal(getOwner(), null, "owner must be null outside createRoot");
-resolveGate(1);
-await new Promise((resolve) => setTimeout(resolve, 15));
-assert.ok(ownerPair !== null, "spawn_local_scoped task must complete after gate resolves");
-assert.ok(ownerPair[0] !== null, "initial reactive owner must be non-null");
-assert.strictEqual(
-  ownerPair[1],
-  ownerPair[0],
-  "spawn_local_scoped must restore the exact reactive owner across .await"
-);
-
-// Wave 1: SpawnScope + spawn_local_scoped cancels & drops pending future on root disposal
-let disposeRoot;
-let readCancelDrops;
-const neverResolves = new Promise(() => {});
-createRoot((dispose) => {
-  disposeRoot = dispose;
-  readCancelDrops = solidMod.spawnScopedCancelCheck(neverResolves);
-});
-assert.equal(readCancelDrops(), 0, "pending future must not be dropped before root disposal");
-disposeRoot();
-assert.equal(
-  readCancelDrops(),
-  1,
-  "disposing createRoot must cancel and drop the pending async future"
-);
-
 // -- Wave 2: HostBox<T>, closure bridge, Cart getters/setters, tag="kind", MarshalPool --
 assert.equal(solidMod.verifyHostBoxLifecycle(), "Groceries:milk+eggs");
 
@@ -1312,11 +1220,6 @@ const [, , hasLabelPresent] = solidMod.inspectCounterPropsLazy({
 assert.equal(hasLabelPresent(), true);
 
 const builtProps = solidMod.buildCounterPropsFromRust(21);
-const countDesc = Object.getOwnPropertyDescriptor(builtProps, "count");
-assert.ok(
-  countDesc && typeof countDesc.get === "function",
-  "CounterProps::builder().count_getter(...) must define a real JS getter descriptor"
-);
 assert.equal(builtProps.count, 42);
 assert.equal(builtProps["data-id"], "rust");
 assert.equal(builtProps.step, 3);

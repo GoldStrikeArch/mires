@@ -28,9 +28,10 @@ Darwin) dylib="$root/target/release/librustc_codegen_mires.dylib" ;;
 esac
 
 linker="$root/target/release/jsc-link"
+cli="$root/target/release/cargo-mires"
 
 cd "$root"
-cargo build --release -p rustc_codegen_mires -p jsc-link "$@"
+cargo build --release -p rustc_codegen_mires -p jsc-link -p cargo-mires "$@"
 
 if [ ! -f "$dylib" ]; then
 	echo "build.sh: cargo succeeded but $dylib is missing" >&2
@@ -41,6 +42,12 @@ fi
 if [ ! -f "$linker" ]; then
 	echo "build.sh: cargo succeeded but $linker is missing" >&2
 	echo "build.sh: check that jsc-link/Cargo.toml declares [[bin]] jsc-link" >&2
+	exit 1
+fi
+
+if [ ! -f "$cli" ]; then
+	echo "build.sh: cargo succeeded but $cli is missing" >&2
+	echo "build.sh: check that cargo-mires/Cargo.toml declares [[bin]] cargo-mires" >&2
 	exit 1
 fi
 

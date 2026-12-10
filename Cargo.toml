@@ -13,11 +13,9 @@ members = [
     "mires-config",
     "mires-marker-abi",
     "structurizer",
-    "mires-js",
     "mires",
     "cargo-mires",
-    "js-extern-macro",
-    "js-macro",
+    "mires-macro",
     "test-node",
 ]
 
@@ -33,10 +31,11 @@ sha2 = "0.10.9"
 syn = { version = "2.0.117", default-features = false }
 
 # The project rule is safe Rust only. `deny` rather than `forbid` so the host
-# FFI seam (`mires-js::collections`) and the backend's exported entry point can
+# FFI seam (`mires::collections`) and the backend's exported entry point can
 # `#[allow]` it at the smallest scope.
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }
 
 [workspace.lints.clippy]
 # Every `unsafe` block must carry an explicit `// SAFETY:` justification.
@@ -61,9 +60,9 @@ redundant_clone = "warn"
 # planner), and opt-level 2 runs them as fast as 3. Workspace members stay at opt-level 0,
 # and so do the proc macros and everything under them: a package's profile is part of the
 # identity of everything built on it, and the scripts hand rustc
-# `target/debug/libjs_extern_macro.dylib` and `libjs_macro.dylib`, which must not change.
+# `target/debug/libmires_macro.dylib`, which must not change.
 # `"*"` outranks `build-override`, hence the list: the registry packages that
-# `cargo tree -e normal,build -p <macro>` prints for js-extern-macro, js-macro, serde_derive
+# `cargo tree -e normal,build -p <macro>` prints for mires-macro, serde_derive
 # and thiserror-impl. Only `dev` is touched: the release backend dylib keys every sysroot.
 [profile.dev.package."*"]
 opt-level = 2

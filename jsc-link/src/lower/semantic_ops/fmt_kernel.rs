@@ -13,7 +13,7 @@
 //! a proven site frees the consumer's edges to the machinery items, prices the machinery the
 //! commit would drop, and — when the destination labels native — **marks** the site in band by
 //! committing carriers onto the constructor calls' results (`Arguments::new` → the concatenated
-//! [`Carrier::HostString`]; each `Argument::new_display` → the argument's host text; each single-use
+//! [`Carrier::FmtKernel`]; each `Argument::new_display` → the argument's host text; each single-use
 //! rename between those results and their consumers, [`Site::renames`], → the mark of the value
 //! it renames). The marks travel
 //! with the `Func` through phase C's optimizer, so [`intercept`] — the emission hook in
@@ -1533,7 +1533,7 @@ fn sweep_dead_spine_ops(
 /// `Carrier::Baseline` universally and every `&str` is already a UTF-8 byte string. Proven sites
 /// (both `Arguments::new` call chains and rustc 1.99 MIR-inlined `Arguments`/`Placeholder`
 /// aggregates) rewrite their constructor ops into flattened `Callee::Nop` `FormatArgumentNew*`
-/// and `FormatArgsNew` calls carrying `Carrier::HostString`, then sweep the now-dead argument
+/// and `FormatArgsNew` calls carrying `Carrier::FmtKernel`, then sweep the now-dead argument
 /// array / `Placeholder` / `RawView` / `Transmute` spine ops so neither dead array literals nor
 /// stale `&String -> NonNull<()>` raw erasures remain. Each rewritten function is carrier-verified
 /// before installation.
@@ -1655,7 +1655,7 @@ fn commit_universal_native_string_sites_impl<S>(
                                 semantic: CallSemantic::Standard(arg.format.standard_op()),
                             });
                         }
-                        candidate.values[arg.value].carrier = Carrier::HostString;
+                        candidate.values[arg.value].carrier = Carrier::FmtKernel;
                     }
 
                     // Rewrite the `Arguments` constructor (`Arguments::new` call or MIR-inlined
@@ -1674,7 +1674,7 @@ fn commit_universal_native_string_sites_impl<S>(
                             semantic: CallSemantic::Standard(StandardOperation::FormatArgsNew),
                         });
                     }
-                    candidate.values[site.args_value].carrier = Carrier::HostString;
+                    candidate.values[site.args_value].carrier = Carrier::FmtKernel;
 
                     // Tag the consumer with its standard op so `prune_invoke` and `intercept`
                     // recognize it directly without requiring `ItemIndex`. When `dead_derefs` were
@@ -1977,9 +1977,9 @@ fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Si
 
 // -- emit-time inlining ------------------------------------------------------------------------
 
+use crate::jir::decline::OpClass;
 use crate::lower::js::call::Lowered;
 use crate::lower::js::{decline, JsCx, Res};
-use rcgjs_object::jir::decline::OpClass;
 
 /// The kernel's emission hook (`lower/js/call.rs`): the inline lowering of a marked format call,
 /// `None` for every call the plan did not commit.
@@ -2392,7 +2392,7 @@ fn format_text(
             ),
         },
         (ArgFormat::Display, DisplayKind::String) => match mark {
-            Carrier::HostString if cx.heap().native_string_enabled => jsast::member(loaded, "s"),
+            Carrier::FmtKernel if cx.heap().native_string_enabled => jsast::member(loaded, "s"),
             _ => loaded,
         },
         _ => return Err(kernel_decline("unsupported format/kind combination")),
@@ -4100,10 +4100,8 @@ mod tests {
                 "{fname} must rewrite Arguments::new to RCallee::Nop"
             );
             assert!(
-                f.values
-                    .iter()
-                    .any(|val| val.carrier == Carrier::HostString),
-                "{fname} must stamp Carrier::HostString"
+                f.values.iter().any(|val| val.carrier == Carrier::FmtKernel),
+                "{fname} must stamp Carrier::FmtKernel"
             );
         }
     }

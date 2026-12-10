@@ -64,7 +64,7 @@ impl History {
         if raw.is_null() || raw.is_undefined() {
             return Ok(None);
         }
-        T::from_js(raw).map(Some).map_err(JsError::from)
+        T::from_js(raw).map(Some)
     }
 
     /// Pushes a new history entry (`history.pushState(state, "", url)`).

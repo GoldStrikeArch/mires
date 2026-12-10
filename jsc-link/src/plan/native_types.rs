@@ -25,12 +25,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
     Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_jsast::jsast;
 use rcgjs_object::item::AllocatorProvider;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, GlobalReference,
@@ -43,7 +43,7 @@ use rcgjs_object::jir::types::{
 
 use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
-use crate::link::lane::{ReprBlock, ReprDecision};
+use crate::link::compile::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 
@@ -1320,7 +1320,7 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     maps: &BTreeMap<TypeId, MapPlanEntry>,
 ) -> BTreeSet<JsName> {
-    let extra_roots = &cx.opts.link.roots;
+    let extra_roots = &cx.opts.roots;
     let heap = cx.heap;
     let drop_glue = cx.drop_glue;
     let mut queue: VecDeque<JsName> = live

@@ -4,7 +4,7 @@ use std::{
 };
 
 pub use mires_config::{
-    CfgSpec, DiscoverChunks, Edition, EntryRole, Modules as ModuleFormat, PanicFmt, PanicMode,
+    CfgSpec, DiscoverChunks, Edition, EntryKind, Modules as ModuleFormat, PanicFmt, PanicMode,
     Profile, RuntimeMode, Sha256Hex,
 };
 
@@ -78,7 +78,7 @@ mod tests {
         }
         assert_eq!(RuntimeMode::parse("invalid"), None);
         assert_eq!(ModuleFormat::Esm.as_str(), "esm");
-        assert_eq!(ModuleFormat::Script.as_str(), "script");
+        assert_eq!(ModuleFormat::parse("script"), None);
     }
 
     #[test]

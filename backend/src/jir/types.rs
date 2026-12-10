@@ -139,8 +139,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         self.txn.interns_mut()
     }
 
-    /// Commits the type transaction permanently and returns any monomorphic `Default::default`
-    /// instances discovered while recording export schemas.
+    pub(crate) fn queue_pending_instance(&mut self, inst: Instance<'tcx>) {
+        self.pending_defaults.push(inst);
+    }
+
+    /// Commits the type transaction permanently and returns any monomorphic on-demand instances
+    /// discovered while encoding this item (`Default::default`, async future pollers).
     pub(crate) fn commit(self) -> Vec<Instance<'tcx>> {
         let Self {
             txn,

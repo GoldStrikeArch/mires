@@ -6,9 +6,9 @@ use mires_jsast::ptr;
 use rcgjs_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId, TypeKind, TypeTable};
 
 use super::classify::{
-    field_key_str, has_export_schema, is_str_ref_ty, is_string_key_ty, is_tuple_fields,
-    raw_vec_layout, string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan,
-    MiresJsHashMapInfo, MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
+    field_key_str, has_export_schema, is_string_key_ty, is_tuple_fields, raw_vec_layout,
+    string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
+    MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
 };
 use super::helpers::{
     and_all, guard_array_len, guard_plain_object, guard_type_error, is_array_expr,
@@ -159,13 +159,7 @@ impl MarshalEmitter<'_, '_> {
             expr,
             |v| typeof_ne(v, "string"),
             "expected string",
-            |this, s_id| {
-                if this.convert_str_refs {
-                    this.cx.str_ref_in(s_id)
-                } else {
-                    s_id
-                }
-            },
+            |this, s_id| this.cx.str_ref_in(s_id),
         )
     }
 
@@ -750,9 +744,6 @@ impl MarshalEmitter<'_, '_> {
 
     fn map_entries_js_to_rust(&mut self, expr: Expr, info: &MapEntriesInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
-        let key_is_bstr_str = self.cx.converts_str_refs()
-            && !self.convert_str_refs
-            && is_str_ref_ty(self.cx.table, info.key_ty);
         let pair_is_plain_tuple = !self.cx.table.is_zst(info.pair_ty)
             && !self.cx.table.is_zst(info.key_ty)
             && !self.cx.table.is_zst(info.val_ty)
@@ -774,7 +765,7 @@ impl MarshalEmitter<'_, '_> {
             && info.is_global
             && pair_is_plain_tuple
         {
-            return self.native_map_entries_js_to_rust(expr, info, string_key, key_is_bstr_str);
+            return self.native_map_entries_js_to_rust(expr, info, string_key);
         }
         let entries_expr = if self.is_export_checked() {
             self.iife_block("m", expr, |_, m_id| {
@@ -786,17 +777,6 @@ impl MarshalEmitter<'_, '_> {
         } else {
             self.bind_once(expr, "m", |_, v| map_entries_array_expr(v, string_key))
         };
-        let entries_expr = if key_is_bstr_str {
-            let p_name = self.fresh("p");
-            let p_id = jsast::id(p_name.clone());
-            let k_conv = self
-                .cx
-                .str_ref_in(jsast::index(p_id.clone(), jsast::num(0)));
-            let pair = jsast::array(vec![k_conv, jsast::index(p_id, jsast::num(1))]);
-            jsast::method_call(entries_expr, "map", vec![jsast::arrow(vec![p_name], pair)])
-        } else {
-            entries_expr
-        };
         self.vec_js_to_rust(entries_expr, info.vec_ty, info.pair_ty, info.is_global)
     }
 
@@ -805,17 +785,11 @@ impl MarshalEmitter<'_, '_> {
         expr: Expr,
         info: &MapEntriesInfo,
         string_key: bool,
-        key_is_bstr_str: bool,
     ) -> Expr {
         let (pair_info, _, _) = self.vec_elem_layout(info.pair_ty);
         let convert_pair = |this: &mut Self, k_raw: Expr, v_raw: Expr| -> Expr {
-            let k_in = if key_is_bstr_str {
-                this.cx.str_ref_in(k_raw)
-            } else {
-                k_raw
-            };
             jsast::array(vec![
-                this.js_to_rust(k_in, info.key_ty),
+                this.js_to_rust(k_raw, info.key_ty),
                 this.js_to_rust(v_raw, info.val_ty),
             ])
         };
@@ -932,15 +906,12 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
-        let elem_is_bstr_str = self.cx.converts_str_refs()
-            && !self.convert_str_refs
-            && is_str_ref_ty(self.cx.table, info.elem_ty);
         if !self.input_policy().check_shape
             && self.cx.heap.native_vec_enabled
             && info.is_global
             && !self.cx.table.is_zst(info.elem_ty)
         {
-            return self.native_set_entries_js_to_rust(expr, info, elem_is_bstr_str);
+            return self.native_set_entries_js_to_rust(expr, info);
         }
         let items_expr = if self.is_export_checked() {
             self.iife_block("s", expr, |_, s_id| {
@@ -958,37 +929,16 @@ impl MarshalEmitter<'_, '_> {
                 )
             })
         };
-        let items_expr = if elem_is_bstr_str {
-            let e_name = self.fresh("e");
-            let e_id = jsast::id(e_name.clone());
-            jsast::method_call(
-                items_expr,
-                "map",
-                vec![jsast::arrow(vec![e_name], self.cx.str_ref_in(e_id))],
-            )
-        } else {
-            items_expr
-        };
         self.vec_js_to_rust(items_expr, info.vec_ty, info.elem_ty, info.is_global)
     }
 
-    fn native_set_entries_js_to_rust(
-        &mut self,
-        expr: Expr,
-        info: &SetEntriesInfo,
-        elem_is_bstr_str: bool,
-    ) -> Expr {
+    fn native_set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
         let (elem_info, _, _) = self.vec_elem_layout(info.elem_ty);
         let convert_elem = |this: &mut Self, raw: Expr| -> Expr {
-            let in_e = if elem_is_bstr_str {
-                this.cx.str_ref_in(raw)
+            if elem_info.elem_needs {
+                this.js_to_rust(raw, info.elem_ty)
             } else {
                 raw
-            };
-            if elem_info.elem_needs {
-                this.js_to_rust(in_e, info.elem_ty)
-            } else {
-                in_e
             }
         };
 
@@ -1762,7 +1712,7 @@ mod tests {
         assert!(!needs_js_to_rust(&cx, explicit_tag_ev));
         assert!(!needs_rust_to_js(&cx, explicit_tag_ev));
 
-        let in_mode = ConvertMode::export_in(false, false);
+        let in_mode = ConvertMode::export_in(false);
         assert!(matches!(
             classify(&cx, custom_ev, in_mode).1,
             MarshalPlan::EnumTagged { js_tag: "kind", .. }

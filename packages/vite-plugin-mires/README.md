@@ -43,7 +43,7 @@ export default defineConfig({
 // Main entry module (external imports like `solid-js` or `react` are resolved by Vite)
 import App, { createCounterStore } from "virtual:mires";
 
-// Code-split island / chunk declared with `#[js_export(chunk = "counter", role = "island")]`
+// Code-split chunk declared with `#[js_export(chunk = "counter")]`
 import { mountCounter } from "virtual:mires/counter";
 ```
 

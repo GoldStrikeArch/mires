@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mires_jsast::artifact::{
-    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, RuntimeRequirement,
+    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, EntryKind, RuntimeRequirement,
     ValidatedManifest, ARTIFACT_SCHEMA,
 };
 
@@ -21,7 +21,6 @@ use crate::jslex::TokenKind;
 use crate::opts::{Opts, RuntimeMode};
 use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions, RuntimeFormat};
 
-use super::chunks::chunk_registration;
 use super::classes::{synthesize_classes, ExportWireName};
 use super::SHIM_NAMESPACE;
 
@@ -100,9 +99,8 @@ fn prepare_unit_items<'a>(
     opts: &Opts,
     renames: &BTreeMap<String, String>,
 ) -> PreparedItems<'a> {
-    let needs_static_var = opts.is_esm()
-        && opts.esm_var_statics()
-        && items.iter().any(|item| item.kind == ItemKind::Static);
+    let needs_static_var =
+        opts.esm_var_statics() && items.iter().any(|item| item.kind == ItemKind::Static);
     if renames.is_empty() && !needs_static_var {
         return PreparedItems::Borrowed(items);
     }
@@ -124,7 +122,6 @@ struct UnitFragments<'a> {
     wide_bv_js: &'a str,
     classes_js: &'a str,
     exports_js: &'a str,
-    chunk_reg_js: &'a str,
     test_main_js: Option<&'a str>,
 }
 
@@ -143,7 +140,6 @@ fn assemble_unit_program(
         + fragments.wide_bv_js.len()
         + fragments.classes_js.len()
         + fragments.exports_js.len()
-        + fragments.chunk_reg_js.len()
         + fragments.test_main_js.map_or(0, |s| s.len() + 1)
         + sm_reserve;
     let mut text = String::with_capacity(total_cap);
@@ -173,7 +169,6 @@ fn assemble_unit_program(
     text.push_str(fragments.wide_bv_js);
     text.push_str(fragments.classes_js);
     text.push_str(fragments.exports_js);
-    text.push_str(fragments.chunk_reg_js);
     if let Some(snippet) = fragments.test_main_js {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -187,7 +182,6 @@ struct InlineRuntimeTails<'a> {
     wide_bv_js: &'a mut String,
     classes_js: &'a mut String,
     exports_js: &'a str,
-    chunk_reg_js: &'a str,
     test_main_js: Option<&'a str>,
 }
 
@@ -221,8 +215,6 @@ pub(super) struct Unit<'a> {
     /// Names the export clause must carry beyond the items' own linkage, because another unit
     /// imports them from this one.
     pub(super) exports: BTreeSet<&'a JsName>,
-    /// The entry a named chunk publishes for a module-script loader.
-    pub(super) entry: Option<&'a JsName>,
     /// Optional test-harness `main` symbol for which ES module output synthesizes
     /// `export function main() { return <sym>(); }` before source-map attachment and hashing.
     pub(super) test_main: Option<&'a str>,
@@ -251,7 +243,7 @@ pub(super) fn build_deployment_manifest(
         object_format: FORMAT_VERSION,
         jir_schema: crate::jir::JIR_SCHEMA,
         semantic_policy: "faithful".to_owned(),
-        syntax_ceiling: opts.link.ecma_target.as_str().to_owned(),
+        syntax_ceiling: opts.ecma_target.as_str().to_owned(),
         entries: BTreeMap::new(),
         artifacts: printed
             .first_mut()
@@ -262,12 +254,7 @@ pub(super) fn build_deployment_manifest(
         if let Some(file) = path.and_then(|path| ArtifactPath::from_file_name(path).ok()) {
             let mut roots = BTreeMap::new();
             for item in unit.items.iter().filter(|item| {
-                item.linkage.is_root()
-                    || opts
-                        .link
-                        .roots
-                        .iter()
-                        .any(|name| name == item.name.as_str())
+                item.linkage.is_root() || opts.roots.iter().any(|name| name == item.name.as_str())
             }) {
                 roots.insert(item.name.to_string(), root_identity(item));
             }
@@ -275,7 +262,7 @@ pub(super) fn build_deployment_manifest(
                 deployment.entries.insert(
                     label.to_owned(),
                     Entry {
-                        role: opts.link.entry_role,
+                        kind: EntryKind::Entry,
                         program: file.into_string(),
                         roots,
                     },
@@ -346,7 +333,7 @@ pub(super) fn print_units_with_box_sym_mode(
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
-    let renames = match opts.link.minify.renames_items() {
+    let renames = match opts.minify.renames_items() {
         false => BTreeMap::new(),
         true => {
             let items: Vec<&LinkItem> = units
@@ -381,15 +368,13 @@ pub(super) fn print_units_with_box_sym_mode(
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
-        let chunk_reg_js = chunk_registration(opts, unit, &renames);
-        let test_main_js = test_main_export(opts, unit);
+        let test_main_js = test_main_export(unit);
 
         let mut unit_members = item_members;
         for snippet in [
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
-            chunk_reg_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ] {
             crate::plan::cost::runtime_members_into(snippet, &mut unit_members);
@@ -402,7 +387,6 @@ pub(super) fn print_units_with_box_sym_mode(
                 wide_bv_js: &mut wide_bv_js,
                 classes_js: &mut classes_js,
                 exports_js: &exports_js,
-                chunk_reg_js: &chunk_reg_js,
                 test_main_js: test_main_js.as_deref(),
             };
             let prelude = prepare_inline_runtime(
@@ -421,14 +405,13 @@ pub(super) fn print_units_with_box_sym_mode(
         };
 
         let renamed_refs = prepared.as_refs();
-        let need_source_map = opts.link.source_map && matches!(unit.dest, UnitDest::File(_));
+        let need_source_map = opts.source_map && matches!(unit.dest, UnitDest::File(_));
         let fragments = UnitFragments {
             inline_prelude: inline_prelude.as_deref(),
             prologue: &prologue_str,
             wide_bv_js: &wide_bv_js,
             classes_js: &classes_js,
             exports_js: &exports_js,
-            chunk_reg_js: &chunk_reg_js,
             test_main_js: test_main_js.as_deref(),
         };
         let AssembledUnit { mut text, starts } =
@@ -440,7 +423,6 @@ pub(super) fn print_units_with_box_sym_mode(
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
-            chunk_reg_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ];
         let (item_bytes, artifacts) = finalize_unit_outputs(
@@ -458,7 +440,7 @@ pub(super) fn print_units_with_box_sym_mode(
                 synthesized_test_main: test_main_js.is_some(),
             },
         );
-        let item_total: usize = if opts.link.optimization_report.is_some() {
+        let item_total: usize = if opts.optimization_report.is_some() {
             item_bytes.values().sum()
         } else {
             renamed_refs.iter().map(|item| item.js.len()).sum()
@@ -601,7 +583,7 @@ fn rename_unit_items(
 /// or to `const` bindings). Both `"let"` and `"var"` are 3 UTF-16 code units, so `item.map`
 /// columns remain unchanged.
 fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
-    if item.kind != ItemKind::Static || !opts.is_esm() || !opts.esm_var_statics() {
+    if item.kind != ItemKind::Static || !opts.esm_var_statics() {
         return;
     }
     let Some(tok) = crate::jslex::Lexer::new(&item.js).find(|tok| !tok.is_trivia()) else {
@@ -736,7 +718,7 @@ pub(super) fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'
         }
         let is_entry = item.linkage.is_exported()
             || item.linkage.is_root()
-            || opts.link.roots.iter().any(|r| r == item.name.as_str())
+            || opts.roots.iter().any(|r| r == item.name.as_str())
             || unit.test_main == Some(item.name.as_str());
         if !is_entry {
             continue;
@@ -844,13 +826,12 @@ fn prepare_inline_runtime(
         return None;
     }
 
-    let minify_runtime = opts.link.minify != crate::opts::MinifyMode::Off;
+    let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
     if minify_runtime {
         let extra_tails = [
             tails.wide_bv_js.as_str(),
             tails.classes_js.as_str(),
             tails.exports_js,
-            tails.chunk_reg_js,
             tails.test_main_js.unwrap_or(""),
         ];
         let direct_lookup: HashSet<&str> = direct.iter().map(String::as_str).collect();
@@ -1385,10 +1366,7 @@ pub(super) fn root_identity(item: &LinkItem) -> String {
     }
 }
 
-fn test_main_export(opts: &Opts, unit: &Unit<'_>) -> Option<String> {
-    if !opts.is_esm() {
-        return None;
-    }
+fn test_main_export(unit: &Unit<'_>) -> Option<String> {
     let main_sym = unit.test_main?;
     let already_exports_main = main_sym == "main"
         || unit.items.iter().any(|item| {
@@ -1623,7 +1601,7 @@ fn finalize_unit_outputs(
     renamed_refs: &[&LinkItem],
     mut ctx: FinalizeUnitContext<'_>,
 ) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
-    let want_item_bytes = opts.link.optimization_report.is_some();
+    let want_item_bytes = opts.optimization_report.is_some();
     let UnitDest::File(path) = &unit.dest else {
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
@@ -1633,7 +1611,6 @@ fn finalize_unit_outputs(
         return (item_bytes, BTreeMap::new());
     };
     let source_map_plan = opts
-        .link
         .source_map
         .then(|| prepare_source_map_plan(dcx, path))
         .flatten();
@@ -1647,7 +1624,7 @@ fn finalize_unit_outputs(
                     program_file
                         .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())))
                 });
-                let dts_handle = opts.link.dts.then(|| {
+                let dts_handle = opts.dts.then(|| {
                     scope.spawn(|| write_and_hash_declarations(prepare_declarations(path, unit)))
                 });
                 let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
@@ -1668,7 +1645,6 @@ fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let dts_outcome = opts
-                .link
                 .dts
                 .then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
@@ -1701,7 +1677,7 @@ fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+            let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
             let map_bytes = sm_handle.join().expect("source map worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
@@ -1714,7 +1690,7 @@ fn finalize_unit_outputs(
             BTreeMap::new()
         };
         let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-        let dts_prep = opts.link.dts.then(|| prepare_declarations(path, unit));
+        let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
         (map_bytes, item_bytes, meta, dts_prep)
     };
 
@@ -1892,7 +1868,7 @@ fn collect_dynamic_relative_imports_into(text: &str, out: &mut BTreeSet<String>)
 pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
     let source = shim_module.to_owned();
     let decl = jsast::import_namespace(SHIM_NAMESPACE, source.clone());
-    let style = match opts.link.minify.is_enabled() {
+    let style = match opts.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
@@ -1903,7 +1879,7 @@ pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
         js: jsast::program_to_string_styled_for_target(
             std::slice::from_ref(&decl),
             style,
-            opts.link.ecma_target,
+            opts.ecma_target,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
@@ -2043,26 +2019,6 @@ fn export_clause(
         }
     }
 
-    if !opts.is_esm() {
-        if let Some(DefaultExport::Item {
-            local_ident,
-            local_name,
-        }) = default_export
-        {
-            if !names.contains(local_name) {
-                return match opts.link.minify.is_enabled() {
-                    true => format!(
-                        "if(typeof globalThis!==\"undefined\")globalThis.{local_name}={local_ident};\n"
-                    ),
-                    false => format!(
-                        "if (typeof globalThis !== \"undefined\") globalThis.{local_name} = {local_ident};\n"
-                    ),
-                };
-            }
-        }
-        return String::new();
-    }
-
     for exported in &unit.exports {
         names.insert(
             renames
@@ -2078,7 +2034,7 @@ fn export_clause(
     if specs.is_empty() {
         return String::new();
     }
-    match opts.link.minify.is_enabled() {
+    match opts.minify.is_enabled() {
         true => format!("export{{{}}};\n", specs.join(",")),
         false => format!("export {{ {} }};\n", specs.join(", ")),
     }
@@ -2136,7 +2092,7 @@ const GETRANDOM_V02_CUSTOM: &str = "__getrandom_custom";
 /// - referencing `SHIM_NAMESPACE` (`__rt`) ensures external ESM runtime imports stay live when
 ///   `js_getrandom_bytes` is the only runtime helper used.
 pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts: &Opts) {
-    let compact = opts.link.minify.is_enabled();
+    let compact = opts.minify.is_enabled();
     let specs: [(&str, &str, &str); 2] = [
         (
             GETRANDOM_V03_CUSTOM,
@@ -2413,7 +2369,7 @@ mod tests {
     use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::jir::Body;
-    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
+    use crate::opts::{EsmConfig, OptimizerConfig, RuntimeDelivery};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {
         LinkItem {
@@ -2460,18 +2416,17 @@ mod tests {
         );
 
         let esm_path = dir.join("entry.mjs");
-        let esm_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let unit = Unit {
             label: "entry".to_owned(),
             dest: UnitDest::File(esm_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed = print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit], false);
@@ -2489,19 +2444,18 @@ mod tests {
 
         // Minified ESM keeps valid `as default` syntax.
         let min_path = dir.join("entry.min.mjs");
-        let min_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let min_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_m = Sink::new();
         let min_unit = Unit {
             label: "entry".to_owned(),
             dest: UnitDest::File(min_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let min_printed =
@@ -2536,41 +2490,11 @@ assert.strictEqual(helperMin(), 7);
             String::from_utf8_lossy(&out.stderr),
         );
 
-        // Script mode attaches globalThis.<local_name> without emitting ESM export syntax.
-        let script_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
-        let dcx_s = Sink::new();
-        let script_unit = Unit {
-            label: "entry".to_owned(),
-            dest: UnitDest::Stdout,
-            items: vec![&default_fn, &helper_fn],
-            exports: BTreeSet::new(),
-            entry: None,
-            test_main: None,
-        };
-        let script_printed = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[script_unit],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &script_printed[0].text;
-        assert!(!script_text.contains("export "), "{script_text}");
-        assert!(
-            script_text.contains("globalThis.greet = __mires_default$greet;"),
-            "{script_text}"
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn default_export_class_emits_clean_class_esm_script_and_manifest_exports() {
+    fn default_export_class_emits_clean_class_esm_and_manifest_exports() {
         let dir = temp_dir("default-cls");
         let wire_cls = try_encode_default_export("App").unwrap();
         let drop_sym = try_encode_class_export(&wire_cls, ClassExportOp::Drop).unwrap();
@@ -2620,11 +2544,11 @@ assert.strictEqual(helperMin(), 7);
             &state, &cls_drop, &cls_ctor, &cls_get, &cls_from, &helper_fn,
         ];
         let esm_path = dir.join("app.mjs");
-        let esm_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -2635,7 +2559,6 @@ assert.strictEqual(helperMin(), 7);
                 dest: UnitDest::File(esm_path.clone()),
                 items: items.clone(),
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2681,34 +2604,6 @@ assert.strictEqual(helper(), 42);
             String::from_utf8_lossy(&out.stderr),
         );
 
-        // Script + minified mode attaches globalThis.App = App without ESM export clause.
-        let script_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Script,
-            runtime: RuntimeDelivery::None,
-            minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
-        let dcx_s = Sink::new();
-        let script_printed = print_units_with_opts(
-            &dcx_s,
-            &script_opts,
-            &BTreeMap::new(),
-            &[Unit {
-                label: "app".to_owned(),
-                dest: UnitDest::Stdout,
-                items,
-                exports: BTreeSet::new(),
-                entry: None,
-                test_main: None,
-            }],
-            false,
-        );
-        assert_eq!(dcx_s.errors(), 0);
-        let script_text = &script_printed[0].text;
-        assert!(script_text.contains("class App{"), "{script_text}");
-        assert!(script_text.contains("globalThis.App=App;"), "{script_text}");
-        assert!(!script_text.contains("export{"), "{script_text}");
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2738,11 +2633,11 @@ assert.strictEqual(helper(), 42);
             "function __b_ctor() {}\n".to_owned(),
         );
 
-        let esm_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Two default functions -> 1 error, only 1 `as default`.
         let dcx1 = Sink::new();
@@ -2755,7 +2650,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&fn_a, &fn_b],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2774,7 +2668,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &cls_b_drop, &cls_b_ctor],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2793,7 +2686,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &fn_a],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -2839,11 +2731,11 @@ assert.strictEqual(helper(), 42);
             "inc".to_owned(),
             "function inc(x) { return x + 1; }\n".to_owned(),
         );
-        let opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::None,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let units = vec![
             Unit {
@@ -2851,7 +2743,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::File(entry_path.clone()),
                 items: vec![&load_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             },
             Unit {
@@ -2859,7 +2750,6 @@ assert.strictEqual(helper(), 42);
                 dest: UnitDest::File(counter_path),
                 items: vec![&counter_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             },
         ];
@@ -2933,11 +2823,11 @@ assert.strictEqual(helper(), 42);
     #[test]
     fn getrandom_weak_fallbacks_resolve_respect_overrides_and_tree_shake() {
         let dir = temp_dir("getrandom-fallbacks");
-        let inline_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let inline_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Referenced `__getrandom_v03_custom` + `__getrandom_custom` with no user definition
         //    synthesize weak fallbacks and inline `__rt.js_getrandom_bytes`.
@@ -3055,13 +2945,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         caller_ext
             .refs
             .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
-        let ext_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let ext_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_ext = Sink::new();
         let text_ext = super::super::resolve(
             &dcx_ext,
@@ -3089,11 +2979,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             "call_wbg".to_owned(),
             "function call_wbg() { return __rt.__wbindgen_throw(1, 2); }\n".to_owned(),
         );
-        let inline_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let inline_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_inline = Sink::new();
         let _ = print_units_with_opts(
             &dcx_inline,
@@ -3104,7 +2994,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3125,7 +3014,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&mixed],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3137,11 +3025,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         );
 
         // 2. External runtime mode also rejects `__rt.__wbg_*` symbols at link time.
-        let ext_opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let ext_opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::default(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx_ext = Sink::new();
         let _ = print_units_with_opts(
             &dcx_ext,
@@ -3152,7 +3040,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3225,13 +3112,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             ],
         };
         let out_path = dir.join("direct.mjs");
-        let opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
             source_map: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -3242,7 +3129,6 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
                 dest: UnitDest::File(out_path.clone()),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             true,
@@ -3276,19 +3162,18 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         let dcx_b = Sink::new();
         let printed_b = print_units_with_opts(
             &dcx_b,
-            &Opts::from_link(LinkOpts {
-                module: ModuleConfig::Esm(EsmConfig::default()),
+            &Opts {
+                module: EsmConfig::default(),
                 runtime: RuntimeDelivery::Inline,
                 minify: crate::opts::MinifyMode::All,
-                ..LinkOpts::default()
-            }),
+                ..Opts::default()
+            },
             &BTreeMap::new(),
             &[Unit {
                 label: "bare".to_owned(),
                 dest: UnitDest::File(bare_path.clone()),
                 items: vec![&bare_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3357,12 +3242,12 @@ assert.strictEqual(bare('ok'), 'ok');
         let s_const = make_static("$c1", "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed (optimized) rewrites `let ` -> `var ` for `ItemKind::Static`, keeps `const `.
-        let esm_speed = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_speed = Opts {
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_esm = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_speed,
@@ -3378,37 +3263,22 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `esm_var_statics`).
-        let esm_speed_unopt = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_speed_unopt = Opts {
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
             optimizer: OptimizerConfig::default(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
         assert_eq!(renamed_unopt[0].js, "let $r1;\n");
 
-        // Script + ReleaseSpeed must NEVER rewrite `let ` -> `var `.
-        let script_speed = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Script,
-            profile: Some(crate::opts::Profile::ReleaseSpeed),
-            optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
-        let renamed_script = rename_unit_items(
-            &[&s_let, &s_let_init, &s_const],
-            &script_speed,
-            &BTreeMap::new(),
-        );
-        assert_eq!(renamed_script[0].js, "let $r1;\n");
-        assert_eq!(renamed_script[1].js, "// hi\nlet $__mires_i64_hi = 0;\n");
-
         // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
-        let esm_size = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let esm_size = Opts {
+            module: EsmConfig::default(),
             profile: Some(crate::opts::Profile::ReleaseSize),
             optimizer: OptimizerConfig::on(),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let renamed_size = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_size,
@@ -3521,19 +3391,19 @@ assert.strictEqual(bare('ok'), 'ok');
             item
         };
 
-        let opt_inline = Opts::from_link(LinkOpts {
+        let opt_inline = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
-        let unopt_inline = Opts::from_link(LinkOpts {
+            ..Opts::default()
+        };
+        let unopt_inline = Opts {
             optimizer: OptimizerConfig::default(),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         // 1. Scalar-only exported JIR function under optimized single-unit build -> FastDirect.
         let scalar_fn = mk_jir_export("bench_run", vec![u32_ty], u32_ty, BodySemantic::Ordinary);
@@ -3542,7 +3412,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&scalar_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3561,20 +3430,19 @@ assert.strictEqual(bare('ok'), 'ok');
             "FastDirect inline runtime must set `$rt__fast_sym = true`:\n{}",
             printed[0].text
         );
-        let opt_min = Opts::from_link(LinkOpts {
+        let opt_min = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            module: ModuleConfig::Esm(EsmConfig::default()),
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let scalar_unit_min = Unit {
             label: "bench".to_owned(),
             dest: UnitDest::Stdout,
             items: vec![&scalar_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed_min =
@@ -3593,7 +3461,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&agg_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3612,7 +3479,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&agg_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         let printed_agg_min =
@@ -3633,7 +3499,6 @@ assert.strictEqual(bare('ok'), 'ok');
             dest: UnitDest::Stdout,
             items: vec![&plain_fn],
             exports: BTreeSet::new(),
-            entry: None,
             test_main: None,
         };
         assert_eq!(
@@ -3793,15 +3658,15 @@ assert.strictEqual(bare('ok'), 'ok');
             }],
         };
         let sources = BTreeMap::from([("src/main.rs".to_owned(), "pub fn run() {}\n".to_owned())]);
-        let opts = Opts::from_link(LinkOpts {
-            module: ModuleConfig::Esm(EsmConfig::default()),
+        let opts = Opts {
+            module: EsmConfig::default(),
             runtime: RuntimeDelivery::External {
                 shim_module: "./shim.mjs".to_owned(),
             },
             source_map: true,
             dts: true,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let dcx = Sink::new();
         let printed = print_units_with_opts(
@@ -3813,7 +3678,6 @@ assert.strictEqual(bare('ok'), 'ok');
                 dest: UnitDest::File(out_path),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             true,
@@ -3856,7 +3720,6 @@ assert.strictEqual(bare('ok'), 'ok');
                 dest: UnitDest::File(bad_path),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
-                entry: None,
                 test_main: None,
             }],
             false,
@@ -3970,10 +3833,10 @@ assert.strictEqual(bare('ok'), 'ok');
         assert!(!parallel_renames.contains_key("$a"));
         assert!(parallel_renames.values().all(|v| v != "$a" && v != "$b"));
 
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             minify: crate::opts::MinifyMode::All,
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let parallel_renamed = rename_unit_items(&refs, &opts, &parallel_renames);
         assert_eq!(parallel_renamed.len(), refs.len());
         for (orig, got) in refs.iter().zip(&parallel_renamed) {

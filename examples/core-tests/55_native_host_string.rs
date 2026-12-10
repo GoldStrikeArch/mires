@@ -7,7 +7,7 @@
 extern crate alloc;
 
 use alloc::string::String;
-use mires_js::{js_bindings, js_export, JsValue};
+use mires::{js_bindings, js_export, JsValue};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

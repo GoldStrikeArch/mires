@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "noble-hashes",
-  "language": "jsoo",
-  "entry": "src/main.ml",
-  "boundary": "The input is read through a class type; each JS byte array is copied into an OCaml int array (Js.to_array), a create/update/digest state per call hashes them, and the hexadecimal digest returns through Js.string."
-}

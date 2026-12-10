@@ -13,7 +13,8 @@ publish = false
 [features]
 default = []
 serde = ["dep:serde"]
-sysroot = ["dep:sha2"]
+sha2 = ["dep:sha2"]
+sysroot = ["sha2"]
 
 [dependencies]
 serde = { workspace = true, optional = true }

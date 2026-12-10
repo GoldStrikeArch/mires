@@ -243,9 +243,7 @@ impl InterceptedOpPolicy {
             | S::VecAsMutSlice
             | S::VecPop
             | S::VecIsEmpty
-            | S::VecExtend
             | S::VecRemove
-            | S::VecSwap
             | S::VecIndex
             | S::VecIndexMut
             | S::VecDrop
@@ -265,8 +263,6 @@ impl InterceptedOpPolicy {
             | S::VecIterMut
             | S::VecReplace
             | S::VecMemSwap
-            | S::VecInsert
-            | S::VecInsertMut
             | S::StringNew
             | S::StringWithCapacity
             | S::StringLen

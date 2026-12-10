@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { parse } from 'acorn';
-import { minimalShim } from './minimal-shim.mjs';
+import { minimalShim } from './test-runtime-shim.mjs';
 
 const source = readFileSync(new URL('../runtime/shim.js', import.meta.url), 'utf8');
 const direct = ['js_abort', 'abort_error', 'is_abort', 'prefix'];

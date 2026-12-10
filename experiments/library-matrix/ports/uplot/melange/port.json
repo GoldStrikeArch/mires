@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "melange",
-  "entry": "src/index.ml",
-  "boundary": "The input is read in place behind an abstract JS value type with Melange externals; the shared OCaml chart draws on a real canvas through externals and builds JS arrays."
-}

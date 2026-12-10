@@ -531,7 +531,7 @@ mod tests {
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{Opts, Profile};
+    use crate::opts::Profile;
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
@@ -739,11 +739,11 @@ mod tests {
         });
         let summary = ItemSummary::synthetic_available(JsName::from("test_nstr"), None);
         let js_name = JsName::new("test_nstr".to_owned());
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..crate::opts::LinkOpts::default()
-        });
+            ..crate::opts::Opts::default()
+        };
         let items = host::ItemIndex::new();
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
@@ -757,7 +757,7 @@ mod tests {
             items: &items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(&heap),

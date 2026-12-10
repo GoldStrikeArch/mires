@@ -64,8 +64,6 @@ pub use ops::{
 
 use std::num::NonZeroU32;
 
-use serde::{Deserialize, Serialize};
-
 use rcgjs_object::index_vec::{Idx, IndexVec};
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::OriginId;
@@ -73,7 +71,7 @@ use rcgjs_object::jir::semantic::{CallSemantic, DropGlue, ItemId, Signature, Typ
 use rcgjs_object::jir::types::{SigTable, TypeTable};
 use rcgjs_object::jir::verify::VerifyError;
 /// An SSA value: an index into [`Func::values`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ValueId(pub u32);
 
 impl Idx for ValueId {
@@ -87,7 +85,7 @@ impl Idx for ValueId {
 }
 
 /// A storage cell: an index into [`Func::cells`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CellId(pub u32);
 
 impl Idx for CellId {
@@ -101,7 +99,7 @@ impl Idx for CellId {
 }
 
 /// A JIR-R block: an index into [`Func::blocks`]. Block 0 is the entry.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RBlockId(pub u32);
 
 impl Idx for RBlockId {
@@ -117,7 +115,7 @@ impl Idx for RBlockId {
 /// A one-based module-scope spill register slot (`$r1`, `$r2`, ...).
 ///
 /// Backed by [`NonZeroU32`] so invalid slot `0` is unrepresentable at compile time.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SpillSlot(pub NonZeroU32);
 
 impl SpillSlot {
@@ -159,7 +157,7 @@ impl SpillSlot {
 }
 
 /// One lowered function.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Func {
     pub item: ItemId,
     /// The Rust signature and JavaScript ABI shape, exactly the JIR-S body's.
@@ -536,7 +534,7 @@ impl<S> std::borrow::Borrow<Func> for VerifiedFunc<S> {
 }
 
 /// The definition-site facts of one SSA value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ValueDef {
     pub ty: TypeId,
     pub carrier: Carrier,
@@ -546,7 +544,7 @@ pub struct ValueDef {
 }
 
 /// One storage cell: a MIR local that stays memory rather than becoming SSA values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CellDef {
     pub ty: TypeId,
     /// Whether the cell is a `[v]` box in the baseline lowering: an address-taken direct value
@@ -561,12 +559,11 @@ pub struct CellDef {
 ///
 /// `Baseline` is the canonical ABI shape of the value's Rust type; the remaining variants name
 /// committed native carriers accepted by [`Func::verify_carriers`].
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Carrier {
-    /// Append-only: postcard serializes this enum by index.
     Baseline,
-    /// A `String` (or format-kernel argument) carried as a host string.
-    HostString,
+    /// A format-kernel argument or `fmt::Arguments` value carried as a host string.
+    FmtKernel,
     /// A default-allocator `Box<T>` whose pointer shape stays canonical while compiler-owned
     /// drop glue releases it without observable allocator or address effects.
     NativeBox,
@@ -578,7 +575,7 @@ impl Carrier {
     /// Every carrier variant in discriminant order.
     const ALL: [Self; 4] = [
         Self::Baseline,
-        Self::HostString,
+        Self::FmtKernel,
         Self::NativeBox,
         Self::NativeMap,
     ];
@@ -599,7 +596,7 @@ impl Carrier {
 
         match self {
             Self::Baseline => const { checked_bit(Self::Baseline) },
-            Self::HostString => const { checked_bit(Self::HostString) },
+            Self::FmtKernel => const { checked_bit(Self::FmtKernel) },
             Self::NativeBox => const { checked_bit(Self::NativeBox) },
             Self::NativeMap => const { checked_bit(Self::NativeMap) },
         }

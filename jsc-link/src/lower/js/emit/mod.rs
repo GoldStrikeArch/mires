@@ -35,11 +35,11 @@ mod terms;
 #[cfg(test)]
 mod tests;
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, RBlockId, RTerm, ValueId};
 use mires_jsast::jsast::{self, Expr, Loc, Stmt};
 use rcgjs_object::item::JsName;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::TypeId;
 use structurizer::{Label, Region, Scrut, SelId, TmpId};
 

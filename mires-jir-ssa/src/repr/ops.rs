@@ -2,8 +2,6 @@
 
 use std::ops::Deref;
 
-use serde::{Deserialize, Serialize};
-
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::semantic::{
@@ -82,10 +80,8 @@ use super::{CellId, SpillSlot, ValueId};
 ///     host: None,
 /// };
 /// ```
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RCallee {
-    /// Append-only: postcard serializes this enum by index.
-    ///
     /// A resolved monomorphic instance with a body of its own.
     Direct { item: ItemId, link_name: StrId },
     /// A foreign (`extern` block) item with the Rust ABI and a plain-identifier symbol.
@@ -144,9 +140,8 @@ impl RCallee {
 ///
 /// Non-throwing operations (`Const`, `Copy`, `Binary`, `Field`, ...) do not exist in this enum,
 /// making non-throwing [`super::RTerm::Invoke`] terminators unrepresentable at compile time.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ThrowingOpKind {
-    /// Append-only: postcard serializes this enum by index.
     Call {
         callee: RCallee,
         args: Vec<ValueId>,
@@ -358,8 +353,8 @@ impl TryFrom<OpKind> for ThrowingOpKind {
     }
 }
 
-/// Borrowed view of a [`ThrowingOpKind`] (variant order matches [`ThrowingOpKind`] for serde).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+/// Borrowed view of a [`ThrowingOpKind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThrowingOpRef<'a> {
     Call {
         callee: &'a RCallee,
@@ -657,40 +652,8 @@ impl TryFrom<Op> for InvokeOp {
     }
 }
 
-#[derive(Serialize)]
-struct InvokeOpWireRef<'a> {
-    result: Option<ValueId>,
-    origin: OriginId,
-    kind: ThrowingOpRef<'a>,
-}
-
-#[derive(Deserialize)]
-struct InvokeOpWire {
-    result: Option<ValueId>,
-    origin: OriginId,
-    kind: ThrowingOpKind,
-}
-
-impl Serialize for InvokeOp {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        InvokeOpWireRef {
-            result: self.op.result,
-            origin: self.op.origin,
-            kind: self.as_throwing(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for InvokeOp {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = InvokeOpWire::deserialize(deserializer)?;
-        Ok(Self::new(wire.result, wire.origin, wire.kind))
-    }
-}
-
 /// One operation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Op {
     /// The value defined, for an op that produces one. Which kinds do is fixed by
     /// [`OpKind::produces_value`]; the verifier checks the agreement.
@@ -742,7 +705,7 @@ impl Op {
 }
 
 /// The operations. See the module documentation for the value semantics.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OpKind {
     /// Append-only: postcard serializes this enum by index.
     ///
@@ -870,8 +833,6 @@ pub enum OpKind {
         msg: RAssertMessage,
         track_caller: CallerLocation,
     },
-    /// A construct the lowering could not translate: emits a runtime abort with `msg`.
-    Zombie(StrId),
     /// Reads spill register `slot` (preferred name `$r{slot}`, allocated unique by the plan):
     /// the extra out-parameter of a flat direct call (`jsc_link::plan::abi_flat`). Registers
     /// are one-based ([`SpillSlot`]) and module-scope `let`s, so a read is only meaningful between
@@ -1027,7 +988,6 @@ impl OpKind {
             | Self::StoreThrough { .. }
             | Self::Drop { .. }
             | Self::Assert { .. }
-            | Self::Zombie(_)
             | Self::SpillWrite { .. } => false,
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => return None,
         })
@@ -1053,11 +1013,7 @@ impl OpKind {
     #[inline]
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
-            Self::Const(_)
-            | Self::CellAlloc(_)
-            | Self::CellLoad(_)
-            | Self::Zombie(_)
-            | Self::SpillRead(_) => {}
+            Self::Const(_) | Self::CellAlloc(_) | Self::CellLoad(_) | Self::SpillRead(_) => {}
             Self::Copy(v)
             | Self::Move(v)
             | Self::Repeat { v, .. }
@@ -1115,11 +1071,7 @@ impl OpKind {
     /// Mutably visits every [`ValueId`] operand read by this op, in operand order.
     pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
-            Self::Const(_)
-            | Self::CellAlloc(_)
-            | Self::CellLoad(_)
-            | Self::Zombie(_)
-            | Self::SpillRead(_) => {}
+            Self::Const(_) | Self::CellAlloc(_) | Self::CellLoad(_) | Self::SpillRead(_) => {}
             Self::Copy(v)
             | Self::Move(v)
             | Self::Repeat { v, .. }
@@ -1206,10 +1158,8 @@ impl OpKind {
 }
 
 /// The base of a borrowed, raw-viewed, or dropped place.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Root {
-    /// Append-only: postcard serializes this enum by index.
-    ///
     /// The storage of an SSA value. With an empty path the value's type must be indirect (an
     /// aggregate: something with storage to point at); a reference to a primitive needs a cell.
     Value(ValueId),
@@ -1218,9 +1168,8 @@ pub enum Root {
 
 /// One step of a place path. Mirrors [`rcgjs_object::jir::semantic::Projection`] with the index operand an
 /// SSA value and the binder casts (which change no storage) left out.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Proj {
-    /// Append-only: postcard serializes this enum by index.
     Deref,
     /// Field `field` of the current place; `ty` is the field's type.
     Field {

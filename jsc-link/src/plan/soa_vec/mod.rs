@@ -484,7 +484,7 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
             eprintln!(
                 "[soa] disabled: opt={:?} profile={:?} native_vec={}",
                 opts.optimizer_mode(),
-                opts.link.profile,
+                opts.profile,
                 heap.native_vec_enabled
             );
         }

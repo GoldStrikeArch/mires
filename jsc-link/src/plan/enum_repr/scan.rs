@@ -22,7 +22,8 @@ use crate::analysis::type_escape::{
     ChildTypeMode, InternsKey, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
-use crate::opts::{OptimizerPass, Opts};
+use crate::opt::pass_config::PassConfig;
+use crate::opts::Opts;
 use crate::plan::smi_fields::{SmiEscapeSink, SmiFuncScanner, SmiScanState};
 
 use super::analyze::{is_zst_global, single_non_zst_field};
@@ -351,7 +352,7 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
 }
 
 /// Immutable whole-program indexes shared across parallel chunk workers during
-/// `specialize_table_with_undo`.
+/// `specialize_table`.
 pub(super) struct ScanSharedCtx<'a> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) offered_set: BTreeSet<&'a str>,
@@ -630,7 +631,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         // 3. Scan reachable MIR blocks for calls, drops, and constant trees crossing boundaries.
         let reachable_blocks = reachable_mir_blocks(
             body,
-            item_is_offered && self.ctx.opts.applies(OptimizerPass::AstDce),
+            item_is_offered && PassConfig::from_opts(self.ctx.opts).fold_runtime_checks(),
         );
         let Some(fn_body) = body.as_fn() else {
             return;
@@ -1103,9 +1104,6 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             | HostIntrinsic::CallbackOnce
             | HostIntrinsic::CallbackMut
             | HostIntrinsic::CallbackDisposable
-            | HostIntrinsic::Promise
-            | HostIntrinsic::LocalWaker
-            | HostIntrinsic::Microtask
             | HostIntrinsic::Task
             | HostIntrinsic::Try
                 if call.arguments.len() == 1 =>
@@ -1142,15 +1140,12 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
 
         // 2. Async-driver markers: JS stores `state.future` opaquely.
-        let (is_promise, expected_args) = match intrinsic {
-            HostIntrinsic::FuturePromise => (true, 1usize),
-            HostIntrinsic::Spawn => (false, 1usize),
-            HostIntrinsic::SpawnScoped => (false, 5usize),
+        let is_promise = match intrinsic {
+            HostIntrinsic::FuturePromise => true,
+            HostIntrinsic::Spawn => false,
             _ => return false,
         };
-        if !self.ctx.opts.applies(OptimizerPass::FuturePoller)
-            || call.arguments.len() != expected_args
-        {
+        if call.arguments.len() != 1 {
             return false;
         }
         let Some(host) = call.semantic.host_payload() else {

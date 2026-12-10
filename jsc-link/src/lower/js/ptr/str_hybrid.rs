@@ -1,9 +1,9 @@
 //! Hybrid/fat/native `str` pointer views, length folding, and `str` pointer casts.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr::{self, LEN};
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{TypeId, TypeKind};
 
 use super::super::value::{self, size_of};

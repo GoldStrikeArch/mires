@@ -2,8 +2,6 @@
 
 use std::ops::Deref;
 
-use serde::{Deserialize, Serialize};
-
 use rcgjs_object::jir::origin::OriginId;
 use rcgjs_object::jir::semantic::TypeId;
 
@@ -16,7 +14,7 @@ use super::{
 /// The block's [`RBlockId`] is its index inside [`super::Func::blocks`] (no duplicate `id` field).
 /// Any unwind-protected operation lives inside [`RTerm::Invoke::op`] rather than in `plain_ops`,
 /// so appending to or retaining `plain_ops` can never displace or delete a protected op.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RBlock {
     /// The values bound on entry from the incoming edge's arguments.
     pub params: Vec<ValueId>,
@@ -340,7 +338,7 @@ impl RBlock {
 }
 
 /// A CFG branch edge target: destination block and arguments passed to its block parameters.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockTarget {
     pub block: RBlockId,
     pub args: Vec<ValueId>,
@@ -364,7 +362,7 @@ impl BlockTarget {
 }
 
 /// One discriminant arm of an [`RTerm::Switch`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SwitchCase {
     pub value: u128,
     pub target: BlockTarget,
@@ -388,9 +386,8 @@ impl SwitchCase {
 }
 
 /// A block terminator.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RTerm {
-    /// Append-only: postcard serializes this enum by index.
     Goto(BlockTarget),
     /// A multi-way branch on the raw unsigned bits of `scrut` (of type `scrut_ty`: an integer,
     /// `bool`, or `char`), as MIR's `SwitchInt` carries them.

@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Edition, EntryRole, Modules, Profile, RuntimeMode, Sha256Hex};
+use crate::{Edition, EntryKind, Modules, Profile, RuntimeMode, Sha256Hex};
 
 /// Canonical schema version emitted and expected by `cargo-mires --message-format=json`.
-pub const IPC_JSON_SCHEMA: u32 = 1;
+pub const IPC_JSON_SCHEMA: u32 = 2;
 
 fn default_none<T>() -> Option<T> {
     None
@@ -30,8 +30,8 @@ const fn default_runtime() -> RuntimeMode {
 pub struct JsonChunkInfo {
     /// Chunk name (e.g., `"counter"`, `"shared"`).
     pub name: String,
-    /// Deployment role (`"main"`, `"worker"`, `"island"`, `"procedure"`, or `"shared"`).
-    pub role: EntryRole,
+    /// Chunk kind (`"entry"` or `"shared"`).
+    pub kind: EntryKind,
     /// Published JavaScript file path inside `out_dir`.
     pub path: PathBuf,
     /// Source map emitted beside this chunk, if present.

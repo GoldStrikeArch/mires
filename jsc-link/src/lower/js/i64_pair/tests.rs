@@ -555,11 +555,11 @@ fn with_speed_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
     b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
     let func = b.finish();
     let interns = Interns::new();
-    let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+    let opts = rcgjs_object::opts::Opts {
         optimizer: rcgjs_object::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..rcgjs_object::opts::LinkOpts::default()
-    });
+        ..rcgjs_object::opts::Opts::default()
+    };
     let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
     let summary = ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("test"), None);
     let mut cx = JsCx::new(
@@ -776,7 +776,7 @@ mod workstream_b_tests {
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm,
         TypeDescriptor, TypeKind,
     };
-    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+    use rcgjs_object::opts::{OptimizerConfig, Opts, Profile};
 
     use mires_jir_ssa::repr::{RBlockId, RCallee};
     use rcgjs_object::jir::semantic::CastKind;
@@ -928,11 +928,11 @@ mod workstream_b_tests {
     }
 
     fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(profile),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
         let structured = structure::structure(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
@@ -955,7 +955,7 @@ mod workstream_b_tests {
             items: crate::lower::js::host::EMPTY_ITEMS,
             drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
             vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            phase: crate::lower::LoweringPhase::BuildOnly,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
@@ -3330,11 +3330,11 @@ for (const seed of [0n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{
         interns.intern_type(int_desc(U32, false, 32, IntRepr::Number));
 
         let analyze = |func: &Func| {
-            let opts = Opts::from_link(LinkOpts {
+            let opts = Opts {
                 optimizer: OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..LinkOpts::default()
-            });
+                ..Opts::default()
+            };
             let plan = fuse::plan(func, None, &interns.types, &interns, &opts);
             let mut defs: IndexVec<ValueId, Option<(u32, u32)>> =
                 IndexVec::from_elem(None, func.values.len());
@@ -4206,11 +4206,11 @@ if (from_be32([0x80, 0x00, 0x00, 0x01]) !== 0x80000001) throw new Error("from_be
         interns: &Interns,
         flat_plan: &crate::plan::flat_i64_array::FlatI64ArrayPlan,
     ) -> String {
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
         let structured = structure::structure(func, &plan, &interns.types).expect("structure");
         let summary = ItemSummary::synthetic_available(JsName::from(name), None);
@@ -4834,11 +4834,11 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
         let r = b.op(FuncBuilder::ENTRY, OpKind::Deref(r_ptr), U64, NO_ORIGIN);
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
         let func = b.finish();
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
         let mut defs = IndexVec::from_elem(None, func.values.len());
         for (bi, blk) in func.blocks.iter_enumerated() {
@@ -4883,11 +4883,11 @@ for (let k = 0; k < 16; k++) if (dst[k] !== 0) throw new Error("zero_state misma
         let mixed = u64_const(&mut b, FuncBuilder::ENTRY, 0x1234_5678_9abc_def0);
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func = b.finish();
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
         let summary = ItemSummary::synthetic_available(JsName::from("flat_agg"), None);
         let mut cx = JsCx::new(
@@ -5001,11 +5001,11 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
         use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::jir::semantic::{Body, BodySemantic, FnBody};
 
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let verified = func
             .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
             .expect("valid SSA IR");
@@ -5306,11 +5306,11 @@ if (rl.length !== 40 || rl[0] !== p0_lo || rl[1] !== p0_hi || rl[38] !== p0_lo |
                 ConstTree::Scalar { bits: 0, bytes: 8 },
             ]),
         });
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let items = crate::lower::js::host::ItemIndex::default();
         let drop_glue = crate::lower::js::host::DropGlueIndex::default();
         let vtables = crate::lower::js::unsize::VtableIndex::default();
@@ -5644,11 +5644,11 @@ if (su[0] !== 0xfeedfacecafebaben || su[1] !== 0n) throw new Error("FLAT_STATIC 
         let pidx = b_p.param(USIZE, NO_ORIGIN);
         b_p.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func_p = b_p.finish();
-        let opts = Opts::from_link(LinkOpts {
+        let opts = Opts {
             optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..LinkOpts::default()
-        });
+            ..Opts::default()
+        };
         let plan_p = fuse::plan(&func_p, None, &interns.types, &interns, &opts);
         let summary_p = ItemSummary::synthetic_available(JsName::from("place_fallback"), None);
         let mut cx = JsCx::with_plans(

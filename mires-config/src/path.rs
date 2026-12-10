@@ -1,13 +1,17 @@
 //! Validated relative path newtype rejecting directory traversal, absolute paths, and prefixes.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 
 /// Reason a candidate relative path was rejected by [`SafeRelPath`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SafeRelPathError {
     /// Input path was empty.
     Empty,
+    /// File name was not valid UTF-8.
+    NonUtf8,
     /// Input path contained a NUL (`'\0'`) byte.
     NulByte,
     /// Input path started with `/` or `\`.
@@ -28,6 +32,7 @@ impl fmt::Display for SafeRelPathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("empty relative path is forbidden"),
+            Self::NonUtf8 => f.write_str("path must be valid UTF-8"),
             Self::NulByte => f.write_str("path contains a NUL byte"),
             Self::Absolute => f.write_str("absolute paths are forbidden"),
             Self::Backslash => f.write_str("backslashes are forbidden"),
@@ -46,6 +51,12 @@ impl std::error::Error for SafeRelPathError {}
 /// Validated non-empty POSIX-style relative path guaranteed to stay strictly within a base
 /// directory (no `..` traversal, no absolute prefix, no drive specifier, no backslashes, no NUL
 /// bytes, and no empty or `.` segments).
+///
+/// ```compile_fail
+/// use mires_config::SafeRelPath;
+/// // Inner field is private so escaping paths cannot be forged directly.
+/// let _forged = SafeRelPath("../escape.js".to_owned());
+/// ```
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
@@ -113,6 +124,23 @@ impl SafeRelPath {
     pub fn parse_dot_slash(specifier: &str) -> Option<Self> {
         let rel = specifier.strip_prefix("./")?;
         Self::parse(rel).ok()
+    }
+
+    /// Extracts the UTF-8 file name of `path` and validates it as a [`SafeRelPath`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeRelPathError::Empty`] if `path` has no file name,
+    /// [`SafeRelPathError::NonUtf8`] if it is not valid UTF-8, or another
+    /// [`SafeRelPathError`] if the file name is not a safe relative path.
+    pub fn from_file_name(path: &Path) -> Result<Self, SafeRelPathError> {
+        let Some(file_name) = path.file_name() else {
+            return Err(SafeRelPathError::Empty);
+        };
+        let Some(name) = file_name.to_str() else {
+            return Err(SafeRelPathError::NonUtf8);
+        };
+        Self::parse(name)
     }
 
     /// Borrow the validated POSIX relative path string.
@@ -187,9 +215,23 @@ impl AsRef<str> for SafeRelPath {
     }
 }
 
+impl Borrow<str> for SafeRelPath {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl fmt::Display for SafeRelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SafeRelPath {
+    type Err = SafeRelPathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
@@ -210,6 +252,24 @@ impl From<SafeRelPath> for String {
 impl From<SafeRelPath> for PathBuf {
     fn from(path: SafeRelPath) -> Self {
         path.into_path_buf()
+    }
+}
+
+impl PartialEq<str> for SafeRelPath {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SafeRelPath {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for SafeRelPath {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
     }
 }
 

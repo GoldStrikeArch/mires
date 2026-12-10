@@ -1,11 +1,11 @@
 //! Cast, transmute, unsized coercion, and fat-pointer construction lowering.
 
+use crate::jir::decline::OpClass;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::ValueId;
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_jsast::ptr;
-use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::CastKind;
 use rcgjs_object::jir::types::{
     AdtKind, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind, TypeTable,

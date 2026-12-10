@@ -156,7 +156,7 @@ pub(super) fn find_matching_delim<T: HasToken>(
 
 /// Minifies generated JavaScript runtime shim source by stripping comments and unnecessary
 /// whitespace while preserving strings, template literals, regex literals, and ASI boundaries.
-pub fn minify_shim_js(source: &str) -> String {
+pub(super) fn minify_shim_js(source: &str) -> String {
     let mut minifier = JsMinifier::new(source);
     minifier.run();
     minifier.finish()

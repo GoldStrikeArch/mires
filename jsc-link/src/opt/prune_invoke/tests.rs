@@ -2788,14 +2788,6 @@ fn audited_sysroot_bstr_and_ptr_helpers_prune_while_throwing_bstr_helpers_stay_p
         "unwindow",
         "unwindow_slice",
         "array_ref",
-        "map_new",
-        "map_has",
-        "map_set",
-        "map_del",
-        "map_len",
-        "map_clear",
-        "map_keys",
-        "map_values",
     ];
     let unsafe_helpers = [
         "bstr_utf8_bytes",
@@ -3959,7 +3951,7 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
         cb.terminate(b_unw, RTerm::Throw(None));
         let mut caller = cb.finish();
         if committed {
-            caller.values[args_val].carrier = Carrier::HostString;
+            caller.values[args_val].carrier = Carrier::FmtKernel;
         }
 
         let caller_item = test_item("caller", interns);

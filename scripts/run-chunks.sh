@@ -51,11 +51,12 @@ rm -rf "$dir"
 mkdir -p "$dir"
 printf '{ "type": "module" }\n' >"$dir/package.json"
 
-# Derived once per change of the source, not once per test. Shared with
+# Derived once per change of the source or linker, not once per test. Shared with
 # run-esm.sh, which derives it the same way.
 mkdir -p "$root/build/esm"
-if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ]; then
-	if ! node "$script_dir/make-esm-shim.mjs" "$esm_shim"; then
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+if [ ! -f "$esm_shim" ] || [ "$shim" -nt "$esm_shim" ] || [ "$jsc_link" -nt "$esm_shim" ]; then
+	if ! "$jsc_link" --emit-runtime --module --full --source "$shim" "$esm_shim"; then
 		echo "run-chunks.sh: could not derive the ES module shim from $shim" >&2
 		exit 1
 	fi

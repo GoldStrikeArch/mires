@@ -1,6 +1,6 @@
 //! A gap that is a **type** error rather than a zombie: an aggregate cannot be a map key.
 //!
-//! A `mires_js::collections::HashMap` is a host `Map`, which compares keys with SameValueZero.
+//! A `mires::collections::HashMap` is a host `Map`, which compares keys with SameValueZero.
 //! That is by value for a number, a BigInt, a boolean and a string, and object IDENTITY for
 //! everything else. A struct key would therefore be stored under the object that carried it and
 //! never be found again by an equal one built later: the map would answer `None` to a question it
@@ -24,7 +24,7 @@ extern crate alloc;
 mod prelude;
 use prelude::*;
 
-use mires_js::collections::HashMap;
+use mires::collections::HashMap;
 
 #[derive(PartialEq, Eq)]
 struct Point {

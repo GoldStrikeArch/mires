@@ -1,7 +1,7 @@
 //! Shared domain types and business logic compiled for both native Rust (`server`)
 //! and JavaScript (`client` via `cargo mires`).
 //!
-//! Notice that this crate has ZERO dependency on `mires` or `mires-js`, uses ordinary
+//! Notice that this crate has ZERO dependency on `mires`, uses ordinary
 //! `std` collections (`HashMap`, `Vec`, `String`), and needs no serialization derives.
 
 use std::collections::HashMap;

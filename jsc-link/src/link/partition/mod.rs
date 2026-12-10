@@ -11,8 +11,8 @@ mod probe;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, RTerm, VerifiedFunc};
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::hash::{Hash128, Hasher128};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
@@ -30,9 +30,9 @@ use crate::analysis::str_provenance::{self, StrProvenanceMode};
 use crate::diag::Sink;
 use crate::item::{JsName, LinkItem, LinkJir, Linkage};
 use crate::lower::bigint::BigIntNames;
-use crate::lower::js::PassGroup;
+use crate::opt::pass_config::PassConfig;
 use crate::opts::{EcmaTarget, Opts};
-use crate::rt_helper::RtHelper;
+use crate::rt_helper::ShimHelper;
 
 pub(crate) use self::cache::PartitionCache;
 
@@ -230,7 +230,6 @@ pub(crate) struct MissBatchInput<'a> {
     pub(crate) opts: &'a Opts,
     pub(crate) plan: &'a BaselinePlan,
     pub(crate) bigint_names: Option<&'a BigIntNames>,
-    pub(crate) bstr_const_items: Vec<LinkItem>,
     pub(crate) pre_built_funcs: Option<BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>>,
     pub(crate) all_bigints: &'a mut BTreeSet<String>,
     pub(crate) need_type_id_fold: bool,
@@ -248,7 +247,7 @@ pub(crate) struct MissBatchOutput {
     pub(crate) added_items: bool,
 }
 
-/// Callback boundary implemented by `link/lane/driver.rs` so the partition runner reuses the
+/// Callback boundary implemented by `link/compile/driver.rs` so the partition runner reuses the
 /// driver's exact Phase A / Phase C / Stage 6 / Stage 7 lowering without duplicating code.
 pub(crate) trait BaselineLowerer {
     fn analyze_stage1_full(
@@ -290,10 +289,7 @@ pub(crate) fn env_cache_dir() -> Option<PathBuf> {
 }
 
 fn disk_cache_bypassed(opts: &Opts) -> bool {
-    let wants_detailed_lane_telemetry = opts.link.lane_sidecar
-        || opts.link.optimization_report.is_some()
-        || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1");
-    if wants_detailed_lane_telemetry {
+    if opts.needs_lane_telemetry() {
         return true;
     }
     std::env::var_os("JSC_JIR_ABI_FAULT").is_some_and(|v| !v.is_empty())
@@ -308,8 +304,7 @@ fn configured_cache_dir(opts: &Opts) -> Option<PathBuf> {
     if cache_disabled_by_env() {
         return None;
     }
-    opts.link
-        .cache_dir
+    opts.cache_dir
         .clone()
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(env_cache_dir)
@@ -341,69 +336,41 @@ pub(crate) fn active_cache_dir_for_thin_lto(opts: &Opts) -> Option<PathBuf> {
     configured_cache_dir(opts)
 }
 
-/// Policy controlling which objects must decode and retain S5 origin tables (`OriginTable`).
+/// Policy controlling which objects must decode and retain S4 origin tables (`OriginTable`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OriginPolicy<'a> {
-    /// No S5 origin tables are needed for any object.
+pub(crate) enum OriginPolicy {
+    /// No S4 origin tables are needed for any object.
     None,
-    /// Only objects whose S1 `source_facts` may lie inside `workspace_root` need S5 origins
-    /// (minified release builds where only workspace `optimization_warnings` request origins).
-    WorkspaceOnly(&'a str),
-    /// Every reachable object needs S5 origins (unminified output, source maps, lane sidecars,
-    /// or optimization reports).
+    /// Every reachable object needs S4 origins (unminified output, source maps, or optimization
+    /// reports).
     All,
 }
 
-impl OriginPolicy<'_> {
-    /// Whether `object` needs its S5 `OriginTable` decoded or retained under this policy.
-    pub(crate) fn needs_for_object(self, object: &Object) -> bool {
-        match self {
-            Self::None => false,
-            Self::WorkspaceOnly(root) => object.may_have_workspace_sources(root),
-            Self::All => true,
-        }
+impl OriginPolicy {
+    /// Whether `object` needs its S4 `OriginTable` decoded or retained under this policy.
+    pub(crate) fn needs_for_object(self, _object: &Object) -> bool {
+        matches!(self, Self::All)
     }
 
-    /// Whether `jir` needs its S5 `OriginTable` decoded under this policy.
-    ///
-    /// Fails closed (`true`) under [`Self::WorkspaceOnly`] when no backing [`Object`] is attached.
-    pub(crate) fn needs_for_jir(self, jir: &LinkJir) -> bool {
-        match self {
-            Self::None => false,
-            Self::WorkspaceOnly(root) => jir
-                .object()
-                .is_none_or(|obj| obj.may_have_workspace_sources(root)),
-            Self::All => true,
-        }
+    /// Whether `jir` needs its S4 `OriginTable` decoded under this policy.
+    pub(crate) fn needs_for_jir(self, _jir: &LinkJir) -> bool {
+        matches!(self, Self::All)
     }
 }
 
-/// Computes the S5 origin-table decoding policy for `opts`.
+/// Computes the S4 origin-table decoding policy for `opts`.
 ///
 /// Unminified output uses `OriginTable::locals` for readable local names; minified builds only
-/// need origins across all objects for source maps, lane sidecars, or optimization reports, and
-/// only for workspace-bearing objects when `optimization_warnings` alone requests origins.
-pub(crate) fn origin_policy(opts: &Opts) -> OriginPolicy<'_> {
-    if !opts.link.minify.is_enabled()
-        || opts.link.source_map
-        || opts.link.lane_sidecar
-        || opts.link.optimization_report.is_some()
-        || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
-    {
-        return OriginPolicy::All;
+/// need origins when emitting source maps or optimization reports.
+pub(crate) fn origin_policy(opts: &Opts) -> OriginPolicy {
+    if !opts.minify.is_enabled() || opts.source_map || opts.needs_lane_telemetry() {
+        OriginPolicy::All
+    } else {
+        OriginPolicy::None
     }
-    if opts.is_optimized() && opts.optimization_warnings() {
-        if let Some(root) = opts.link.workspace_root.as_deref() {
-            return match root.to_str() {
-                Some(ws) => OriginPolicy::WorkspaceOnly(ws),
-                None => OriginPolicy::All,
-            };
-        }
-    }
-    OriginPolicy::None
 }
 
-/// Whether JIR decoding for `opts` requires S5 origin tables (`OriginTable`) for any object.
+/// Whether JIR decoding for `opts` requires S4 origin tables (`OriginTable`) for any object.
 pub(crate) fn needs_origins(opts: &Opts) -> bool {
     !matches!(origin_policy(opts), OriginPolicy::None)
 }
@@ -647,38 +614,28 @@ fn hash_opt_hash(hasher: &mut Hasher128, digest: Option<Hash128>) {
     }
 }
 
-/// Deterministic digest of every [`Opts`], `PassGroup`, and `RCGJS_JIR_PASSES` setting that can
+/// Deterministic digest of every [`Opts`] and [`PassConfig`] setting that can
 /// affect partitioned lowering, optimization, AST rewriting, local shortening, source maps, or JS
 /// printing.
 pub(crate) fn opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.partition.opts.v5\0");
+    hasher.write(b"mires.partition.opts.v7\0");
     let link_tuple = (
-        opts.link.comments,
-        opts.link.source_map,
-        opts.link.minify,
-        opts.link.ecma_target,
-        opts.link.profile,
-        opts.link.boundary_checks,
-        opts.link.optimizer,
+        opts.comments,
+        opts.source_map,
+        opts.minify,
+        opts.ecma_target,
+        opts.profile,
+        opts.boundary_checks,
+        opts.optimizer,
         crate::link::thin_lto_enabled(opts),
         opts.use_fast_dev(),
-        opts.is_esm(),
         opts.runtime_mode(),
     );
     let link_bytes = postcard::to_allocvec(&link_tuple)
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
-    for &group in PassGroup::ALL {
-        hasher.write(&[u8::from(group.is_disabled())]);
-    }
-    match std::env::var("RCGJS_JIR_PASSES") {
-        Ok(passes) => {
-            hasher.write(&[1]);
-            hash_str(&mut hasher, &passes);
-        }
-        Err(_) => hasher.write(&[0]),
-    }
+    PassConfig::from_opts(opts).hash_env_into(&mut hasher);
     hasher.finish()
 }
 
@@ -928,7 +885,7 @@ fn compute_program_strprov_key(partition_keys: &[(PartitionId, Hash128)], opts: 
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.partition.strprov.v3\0");
     hasher.write(&exe_fingerprint().to_bytes());
-    let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let mut roots: Vec<&str> = opts.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
     hasher.write(&(roots.len() as u64).to_le_bytes());
     for root in roots {
@@ -953,7 +910,7 @@ fn compute_strprov_witness_context_key(
     hasher.write(b"mires.partition.strprov.witness_ctx.v1\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&opts_digest.to_bytes());
-    let mut roots: Vec<&str> = opts.link.roots.iter().map(String::as_str).collect();
+    let mut roots: Vec<&str> = opts.roots.iter().map(String::as_str).collect();
     roots.sort_unstable();
     hasher.write(&(roots.len() as u64).to_le_bytes());
     for root in roots {
@@ -1071,10 +1028,10 @@ pub(crate) fn func_uses_js_panic_error(func: &Func, interns: &Interns) -> bool {
             };
             match callee {
                 RCallee::Runtime { member, .. } => {
-                    interns.str(*member) == Some(RtHelper::JsPanicError.js_name())
+                    interns.str(*member) == Some(ShimHelper::JsPanicError.js_name())
                 }
                 RCallee::Foreign { symbol, .. } => {
-                    interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name())
+                    interns.str(*symbol) == Some(ShimHelper::JsPanicError.js_name())
                 }
                 _ => false,
             }
@@ -1409,12 +1366,12 @@ pub(crate) fn compute_fn_body_meta_facts(
                         }
                     }
                     Callee::Runtime { member, .. } => {
-                        if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
+                        if interns.str(*member) == Some(ShimHelper::JsPanicError.js_name()) {
                             uses_js_panic_error = true;
                         }
                     }
                     Callee::Foreign { symbol, .. } => {
-                        if interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name()) {
+                        if interns.str(*symbol) == Some(ShimHelper::JsPanicError.js_name()) {
                             uses_js_panic_error = true;
                         }
                     }
@@ -1572,7 +1529,6 @@ struct Stage2Executed<'a> {
     opts: &'a Opts,
     plan: BaselinePlan,
     bigint_names: Option<BigIntNames>,
-    bstr_const_items_pending: Vec<LinkItem>,
     all_bigints: BTreeSet<String>,
     outcomes: BTreeMap<JsName, BaselineItemOutcome>,
     added_items: bool,
@@ -1604,7 +1560,7 @@ impl<'a> PartitionedSession<'a> {
     fn plan_stage1(mut self, runner: &dyn BaselineLowerer) -> Stage1Planned<'a> {
         let _scope = crate::profile::scope("partition.stage1");
         let opts_digest = compute_opts_hash(self.opts);
-        let bigint_names = if !self.opts.link.ecma_target.supports_bigint_literals() {
+        let bigint_names = if !self.opts.ecma_target.supports_bigint_literals() {
             BigIntNames::allocate(self.table, &[])
         } else {
             None
@@ -1640,7 +1596,7 @@ impl<'a> PartitionedSession<'a> {
         let baseline_plan = BaselinePlan {
             fat_str: resolved.fat_str,
             track_panic_unwind: resolved.track_panic_unwind,
-            ecma_target: self.opts.link.ecma_target,
+            ecma_target: self.opts.ecma_target,
             bigint_prefix,
             bstr_bytes_enabled,
         };
@@ -2655,16 +2611,6 @@ impl<'a> Stage1Planned<'a> {
         let mut defined: BTreeSet<JsName> = self.table.keys().cloned().collect();
         let mut live: BTreeSet<JsName> = self.reachable.iter().cloned().collect();
 
-        // Rewrite `loc$h*` and prepare `bs$h*` items identically to `prepare_synthetic_names`
-        // before installing HIT items or lowering MISS partitions.
-        let bstr_const_items = prepare_bstr_const_items(
-            self.table,
-            &mut defined,
-            &mut live,
-            self.opts,
-            self.plan.fat_str,
-        );
-
         let mut spliced = splice_hit_partitions(
             self.table,
             &mut defined,
@@ -2690,7 +2636,6 @@ impl<'a> Stage1Planned<'a> {
                 opts: self.opts,
                 plan: self.plan,
                 bigint_names: self.bigint_names,
-                bstr_const_items_pending: bstr_const_items,
                 all_bigints: spliced.all_bigints,
                 outcomes: spliced.outcomes,
                 added_items: spliced.added_items,
@@ -2730,7 +2675,6 @@ impl<'a> Stage1Planned<'a> {
                 opts: self.opts,
                 plan: &self.plan,
                 bigint_names: self.bigint_names.as_ref(),
-                bstr_const_items,
                 pre_built_funcs: self.pre_built_funcs,
                 all_bigints: &mut spliced.all_bigints,
                 need_type_id_fold: self.need_type_id_fold,
@@ -2759,7 +2703,6 @@ impl<'a> Stage1Planned<'a> {
             opts: self.opts,
             plan: self.plan,
             bigint_names: self.bigint_names,
-            bstr_const_items_pending: Vec::new(),
             all_bigints: spliced.all_bigints,
             outcomes: spliced.outcomes,
             added_items: spliced.added_items,
@@ -3090,14 +3033,6 @@ impl Stage2Executed<'_> {
                     }
                 }
             }
-            for bs_item in self.bstr_const_items_pending {
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    self.table.entry(bs_item.name.clone())
-                {
-                    slot.insert(bs_item);
-                    self.added_items = true;
-                }
-            }
         }
 
         // Install `i64_pair` scalar-pair helpers referenced across both HIT and MISS items.
@@ -3132,53 +3067,8 @@ impl Stage2Executed<'_> {
 }
 
 // -------------------------------------------------------------------------------------------
-// Targeted decoding and byte-string const helpers
+// Targeted decoding
 // -------------------------------------------------------------------------------------------
-
-pub(crate) fn prepare_bstr_const_items(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    defined: &mut BTreeSet<JsName>,
-    live: &mut BTreeSet<JsName>,
-    opts: &Opts,
-    fat_str: bool,
-) -> Vec<LinkItem> {
-    let mut bstr_const_items = Vec::new();
-    if !fat_str && !PassGroup::BstrOpt.is_disabled() {
-        for (name, item) in table.iter_mut() {
-            if item.kind == ItemKind::Const
-                && name.as_str().starts_with("loc$h")
-                && live.contains(name)
-            {
-                if let Some(rewritten) =
-                    crate::link::hoist_consts::rewrite_bstr_location_const_item(&item.js)
-                {
-                    item.js = rewritten;
-                }
-            }
-        }
-        for (name, item) in table.iter() {
-            if item.kind == ItemKind::Const
-                && name.as_str().starts_with("s$h")
-                && live.contains(name)
-            {
-                if let Some(bs_item) = crate::link::hoist_consts::synthesize_bstr_const_item(
-                    name.as_str(),
-                    &item.js,
-                    opts,
-                ) {
-                    if !table.contains_key(&bs_item.name) && !defined.contains(&bs_item.name) {
-                        bstr_const_items.push(bs_item);
-                    }
-                }
-            }
-        }
-        for bs_item in &bstr_const_items {
-            defined.insert(bs_item.name.clone());
-            live.insert(bs_item.name.clone());
-        }
-    }
-    bstr_const_items
-}
 
 pub(crate) fn decode_name_set(
     dcx: &Sink,
@@ -3228,7 +3118,7 @@ pub(crate) fn decode_name_set(
             if let Err(err) = res {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
+                     (`cargo mires sysroot --clean`)"
                 ));
             }
         }
@@ -3241,7 +3131,7 @@ pub(crate) fn decode_name_set(
             if let Err(err) = item.jir.decode_with_origins(load_origins) {
                 dcx.err(format!(
                     "rustc_codegen_js: {err}; rebuild the sysroot and dependencies \
-                     (`scripts/build_sysroot.sh --clean`)"
+                     (`cargo mires sysroot --clean`)"
                 ));
             }
         }
@@ -3592,7 +3482,7 @@ mod tests {
 
         // 2. Lowering-affecting option change invalidates `content_key` across all ECMA targets.
         let mut opts_es2018 = opts.clone();
-        opts_es2018.link.ecma_target = EcmaTarget::Es2018;
+        opts_es2018.ecma_target = EcmaTarget::Es2018;
         let key_es2018 = compute_content_key(
             &pid,
             &names,
@@ -3602,7 +3492,7 @@ mod tests {
             &no_std,
         );
         let mut opts_es2020 = opts;
-        opts_es2020.link.ecma_target = EcmaTarget::Es2020;
+        opts_es2020.ecma_target = EcmaTarget::Es2020;
         let key_es2020 = compute_content_key(
             &pid,
             &names,
@@ -4346,49 +4236,35 @@ mod tests {
     }
 
     #[test]
-    fn needs_origins_skips_minified_release_fast_without_workspace_or_source_map() {
+    fn needs_origins_skips_minified_release_fast_without_source_map_or_report() {
         use crate::opts::{MinifyMode, Profile};
 
         let mut rf = Opts::for_profile(Profile::ReleaseFast);
-        rf.link.source_map = false;
-        rf.link.workspace_root = None;
-        rf.link.lane_sidecar = false;
-        rf.link.optimization_report = None;
-        assert!(rf.link.minify.is_enabled());
+        rf.source_map = false;
+        rf.optimization_report = None;
+        assert!(rf.minify.is_enabled());
         assert!(rf.is_optimized());
-        assert!(rf.optimization_warnings());
         assert!(!needs_origins(&rf));
         assert_eq!(origin_policy(&rf), OriginPolicy::None);
 
-        let mut rf_ws = rf.clone();
-        rf_ws.link.workspace_root = Some(PathBuf::from("/workspace"));
-        assert!(needs_origins(&rf_ws));
-        assert_eq!(
-            origin_policy(&rf_ws),
-            OriginPolicy::WorkspaceOnly("/workspace")
-        );
-
         let mut rf_sm = rf.clone();
-        rf_sm.link.source_map = true;
+        rf_sm.source_map = true;
         assert!(needs_origins(&rf_sm));
         assert_eq!(origin_policy(&rf_sm), OriginPolicy::All);
 
         let mut rf_unmin = rf.clone();
-        rf_unmin.link.minify = MinifyMode::Off;
+        rf_unmin.minify = MinifyMode::Off;
         assert!(needs_origins(&rf_unmin));
         assert_eq!(origin_policy(&rf_unmin), OriginPolicy::All);
 
-        let mut rf_sidecar = rf;
-        rf_sidecar.link.lane_sidecar = true;
-        assert!(needs_origins(&rf_sidecar));
-        assert_eq!(origin_policy(&rf_sidecar), OriginPolicy::All);
+        let mut rf_report = rf;
+        rf_report.optimization_report = Some("/out/report.json".to_owned());
+        assert!(needs_origins(&rf_report));
+        assert_eq!(origin_policy(&rf_report), OriginPolicy::All);
 
-        // Unoptimized (`dev`) with minification enabled and `workspace_root` set never runs
-        // `report::warn_misses`, so origins are not required.
         let mut dev_min = Opts::for_profile(Profile::Dev);
-        dev_min.link.minify = MinifyMode::Locals;
-        dev_min.link.source_map = false;
-        dev_min.link.workspace_root = Some(PathBuf::from("/workspace"));
+        dev_min.minify = MinifyMode::Locals;
+        dev_min.source_map = false;
         assert!(!needs_origins(&dev_min));
         assert_eq!(origin_policy(&dev_min), OriginPolicy::None);
     }

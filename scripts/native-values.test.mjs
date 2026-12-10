@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 import "../runtime/shim.js";
-import { minimalShim } from "./minimal-shim.mjs";
+import { minimalShim } from "./test-runtime-shim.mjs";
 
 const rt = globalThis.__rt;
 
@@ -782,7 +782,7 @@ test("ordinary Vec/Box allocs stay Proxy-free and minimal-shim excludes byte-vie
     const withBv = minimalShim([], shimSource, { module: true, direct: ["alloc", trigger] });
     assert.equal(withBv.names.includes("_bv_enable"), true, `${trigger} must pull _bv_enable`);
     assert.equal(withBv.names.includes("_byte_view"), true, `${trigger} must pull _byte_view`);
-    assert.match(withBv.source, /let \$rt__bv = null;/);
+    assert.match(withBv.source, /(?:let|var) \$rt__bv = null;/);
   }
   for (const reader of ["read_byte", "write_byte", "read_byte_at", "write_byte_at"]) {
     const noBv = minimalShim([], shimSource, { module: true, direct: ["alloc", reader] });
@@ -1647,10 +1647,10 @@ test("Track 1E: Symbol-backed _blocks/_blk_get, _put fast path, bstr_bytes short
     assert.equal(r._blocks.delete(manual), false);
     assert.equal(r._blk_get(manual), undefined);
 
-    // minimalShim elides _blocks/_blk_get when _register is absent
+    // jsc-runtime elides _blocks/_blk_get when _register is absent
     const noReg = minimalShim([], shimSrc, { module: true, direct: ["_put", "addr"] });
     assert.match(noReg.source, /const \$rt__blocks = null;/);
-    assert.match(noReg.source, /let \$rt__blk_get = \(\) => undefined;/);
+    assert.match(noReg.source, /function \$rt__blk_get\(\) \{ return undefined; \}/);
   }
 
   // 2. _put and _put_tracked primitive fast path, _pod_view_of, object overwrite, _boxes tracking, and __proto__

@@ -10,11 +10,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::jir::decline::Decline;
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use rcgjs_object::item::JsName;
-use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::StandardOperation;
 use rcgjs_object::jir::types::{AdtKind, FieldKey, FloatWidth, TypeId, TypeKind, TypeTable};

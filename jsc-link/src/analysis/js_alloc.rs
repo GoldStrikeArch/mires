@@ -110,6 +110,7 @@ pub struct JsAllocSites {
 
 impl JsAllocSites {
     /// Counts fresh-value expressions in a final lowered declaration.
+    #[cfg(test)]
     pub fn of(stmt: &Stmt) -> JsAllocSites {
         let mut sites = JsAllocSites::default();
         Walker {
@@ -181,6 +182,7 @@ impl JsAllocSites {
 
     /// The allocation penalty in minified-byte equivalents. Straight-line sites pay `weight`
     /// once; sites inside structured loops pay `weight * 4^min(depth, 3)`.
+    #[cfg(test)]
     pub fn weighted_term(&self, weight: u64) -> u64 {
         let total = u64::from(self.object)
             + u64::from(self.array)
@@ -195,26 +197,15 @@ impl JsAllocSites {
         weight.saturating_mul(straight_line.saturating_add(looped))
     }
 
-    /// Total statically present fresh-value sites in this declaration.
-    pub fn total(&self) -> u64 {
-        u64::from(self.object)
-            + u64::from(self.array)
-            + u64::from(self.closure)
-            + u64::from(self.new)
-    }
-
-    /// Fresh-value sites nested in structured JavaScript loops.
-    pub fn in_loop(&self) -> u64 {
-        u64::from(self.in_loop)
-    }
-
     /// Direct item calls in this declaration. Runtime member calls are present too, but cannot
     /// match an item in the link table and are ignored by the physical-cost call graph.
+    #[cfg(test)]
     pub fn direct_calls(&self) -> &BTreeSet<String> {
         &self.direct_calls
     }
 
     /// Direct item calls lexically nested in a structured JavaScript loop.
+    #[cfg(test)]
     pub fn loop_calls(&self) -> &BTreeSet<String> {
         &self.loop_calls
     }

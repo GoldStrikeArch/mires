@@ -28,7 +28,7 @@ use rustc_middle::ty::{self, ExistentialTraitRef, Ty, VtblEntry};
 use rustc_span::DUMMY_SP;
 
 use crate::cgu::CguCx;
-use crate::item::{Decline, ItemKind, JsItem, JsItemPayload, JsName, Linkage, Zombie, ZombieKind};
+use crate::item::{ItemKind, JsItem, JsItemPayload, JsName, Linkage, Zombie};
 
 /// Interns the JIR vtable item for `ty as dyn Trait` into `cgu` on first use.
 pub(crate) fn intern_vtable<'tcx>(
@@ -98,11 +98,9 @@ fn build<'tcx>(
             let zombies = vec![Zombie {
                 loc,
                 message: format!("JIR encoding declined: {decline}"),
-                span: None,
-                kind: ZombieKind::Unsupported,
             }];
             (
-                JsItemPayload::declined(None, Decline::Encode(decline)),
+                JsItemPayload::declined(None, decline),
                 BTreeSet::new(),
                 zombies,
             )

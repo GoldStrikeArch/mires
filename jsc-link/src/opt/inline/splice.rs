@@ -418,7 +418,7 @@ mod tests {
 
         // Argument carrier mismatch.
         let wrong_arg_carrier =
-            callee_returning(&[(t1, Carrier::HostString)], Some((t1, Carrier::Baseline)));
+            callee_returning(&[(t1, Carrier::FmtKernel)], Some((t1, Carrier::Baseline)));
         assert!(!splice_boundary_compatible(
             &caller,
             FuncBuilder::ENTRY,
@@ -447,7 +447,7 @@ mod tests {
 
         // Return carrier mismatch.
         let wrong_ret_carrier =
-            callee_returning(&[(t1, Carrier::Baseline)], Some((t1, Carrier::HostString)));
+            callee_returning(&[(t1, Carrier::Baseline)], Some((t1, Carrier::FmtKernel)));
         assert!(!splice_boundary_compatible(
             &caller,
             FuncBuilder::ENTRY,

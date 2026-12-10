@@ -12,7 +12,7 @@ use core::future::Future;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use mires_js::{
+use mires::{
     await_promise, callback, construct, future_to_promise, invoke, js_bindings, js_export,
     throw_value, try_host, yield_task, JsValue,
 };

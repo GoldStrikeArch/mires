@@ -255,7 +255,6 @@ fn collect_const_val_taints_and_scalars(
                 | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
                 | OpKind::SpillRead(_)
-                | OpKind::Zombie(_)
                 | OpKind::Drop { .. }
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. } => {}

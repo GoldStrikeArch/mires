@@ -36,9 +36,14 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)
-# shellcheck source=sysroot-cache.sh
-source "$script_dir/sysroot-cache.sh"
-panic=$(jsc_panic) || exit 2
+panic=${JSC_PANIC:-unwind}
+case "$panic" in
+unwind | abort) ;;
+*)
+	echo "unwind-mode-test.sh: invalid JSC_PANIC: $panic (expected unwind or abort)" >&2
+	exit 2
+	;;
+esac
 if [ "${SKIP_BUILD:-0}" != 1 ]; then "$script_dir/build.sh" >/dev/null; fi
 
 # The fragments the unwind-mode refusal of fixture $1 must contain in setting $2, one per line;
@@ -88,17 +93,16 @@ refusal() {
 	esac
 }
 
-# Runs the compiled fixture $1 in node; uses scripts/unwind-mode-check.mjs for 290..299 and
-# handles 310..313 locally so this script stays self-contained for the qualification fixtures.
+# Runs the compiled ESM fixture $1 in node; uses scripts/unwind-mode-check.mjs for 290..299 and
+# handles 310..317 locally so this script stays self-contained for the qualification fixtures.
 run_fixture_check() {
-	local program=$1 shim=$2 name=$3 panic_mode=${4:-unwind}
+	local program=$1 name=$2 panic_mode=${3:-unwind}
 	case "$name" in
 	310_* | 311_* | 312_* | 313_*)
-		node --input-type=module - "$program" "$shim" "$name" "$panic_mode" <<'EOF'
-import { readFileSync } from 'node:fs'
-import vm from 'node:vm'
+		node --input-type=module - "$program" "$name" "$panic_mode" <<'EOF'
+import { pathToFileURL } from 'node:url'
 
-const [program, shim, name, panicMode = 'unwind'] = process.argv.slice(2)
+const [program, name, panicMode = 'unwind'] = process.argv.slice(2)
 const fixtures = {
   '310_transitive_extern_c_import_rejected': { exports: ['audit_entry'], throwNote: -1 },
   '311_transitive_c_rust_c_rejected': { exports: ['guarded_c_rust_c'], throwNote: -1 },
@@ -107,23 +111,21 @@ const fixtures = {
 }
 const spec = fixtures[name]
 if (!spec) throw new Error(`unknown fixture ${name}`)
-const context = vm.createContext({ TextDecoder, TextEncoder })
-vm.runInContext(readFileSync(shim, 'utf8'), context)
 const marker = new Error('unwind-mode host marker')
-let notes
-context.__rt.host_note = (value) => {
+let notes = []
+globalThis.__test_host_note = (value) => {
   const n = Number(value)
   notes.push(n)
   if (n === -1 || (spec.throwNote === 9 && n === 9)) throw marker
 }
-context.__rt.host_throw = (throwing) => {
+globalThis.__test_host_throw = (throwing) => {
   if (throwing) {
     notes.push(-1)
     throw marker
   }
   notes.push(2)
 }
-vm.runInContext(readFileSync(program, 'utf8'), context)
+const mod = await import(pathToFileURL(program).href)
 const rows = []
 for (const fn of spec.exports) {
   for (const throwing of [false, true]) {
@@ -131,7 +133,7 @@ for (const fn of spec.exports) {
     let returned
     let caught
     try {
-      returned = context[fn](throwing)
+      returned = mod[fn](throwing)
     } catch (error) {
       caught = error
     }
@@ -158,13 +160,10 @@ if (!report.passed) process.exitCode = 1
 EOF
 		;;
 	314_* | 315_* | 316_* | 317_*)
-		node - "$program" "$shim" "$name" "$panic_mode" <<'EOF'
-const { readFileSync } = require('node:fs')
-const vm = require('node:vm')
+		node --input-type=module - "$program" "$name" "$panic_mode" <<'EOF'
+import { pathToFileURL } from 'node:url'
 
-const [program, shim, name, panicMode = 'unwind'] = process.argv.slice(2)
-const context = vm.createContext({ TextDecoder, TextEncoder })
-vm.runInContext(readFileSync(shim, 'utf8'), context)
+const [program, name, panicMode = 'unwind'] = process.argv.slice(2)
 const notes = []
 const marker = name.startsWith('316_') ? 'boom-indirect' : 'boom'
 const hostNote = (value) => {
@@ -172,21 +171,21 @@ const hostNote = (value) => {
   notes.push(n)
   if (n === -1) throw marker
 }
-context.host_note = hostNote
-context.__rt.host_note = hostNote
-vm.runInContext(readFileSync(program, 'utf8'), context)
+globalThis.host_note = hostNote
+globalThis.__test_host_note = hostNote
+const mod = await import(pathToFileURL(program).href)
 
 let passed = false
 let detail = {}
 if (name.startsWith('314_')) {
-  const got = context.bench_enum_state(4096)
+  const got = mod.bench_enum_state(4096)
   passed = got === 71197732
   detail = { got, expected: 71197732 }
 } else if (name.startsWith('315_') || name.startsWith('316_')) {
   const fn = name.startsWith('315_') ? 'run_unwind_observer' : 'run_indirect_observer'
   let caught = null
   try {
-    context[fn](true)
+    mod[fn](true)
   } catch (error) {
     caught = error
   }
@@ -194,8 +193,8 @@ if (name.startsWith('314_')) {
   passed = caught === marker && JSON.stringify(notes) === JSON.stringify(expected)
   detail = { caught, expectedMarker: marker, notes, expected }
 } else if (name.startsWith('317_')) {
-  const idRes = context.test_ptr_identity()
-  const aliasRes = context.test_shared_alias()
+  const idRes = mod.test_ptr_identity()
+  const aliasRes = mod.test_shared_alias()
   passed = idRes === 7 && aliasRes === 42
   detail = { idRes, aliasRes }
 }
@@ -204,7 +203,7 @@ if (!passed) process.exitCode = 1
 EOF
 		;;
 	*)
-		node "$script_dir/unwind-mode-check.mjs" "$program" "$shim" "$name" "$panic_mode"
+		node "$script_dir/unwind-mode-check.mjs" "$program" "$name" "$panic_mode"
 		;;
 	esac
 }
@@ -219,6 +218,13 @@ dependency() {
 
 mkdir -p "$root/build"
 work=$(mktemp -d "$root/build/unwind-mode.XXXXXX")
+jsc_link="${JSC_LINK_BIN:-$root/target/release/jsc-link}"
+"$jsc_link" --emit-runtime --module --full --source "$root/runtime/shim.js" "$work/shim.mjs"
+cat >"$work/test-shim.mjs" <<'EOF'
+export * from './shim.mjs'
+export function host_note(v) { return globalThis.__test_host_note(v) }
+export function host_throw(v) { return globalThis.__test_host_throw(v) }
+EOF
 echo "unwind mode tests ($panic): retained output at $work"
 failures=0
 for setting in defaults inline-z; do
@@ -227,14 +233,18 @@ for setting in defaults inline-z; do
 	else
 		unset JSC_RUST_MIR_INLINE JSC_RUST_OPT_LEVEL
 	fi
+	"$root/target/release/cargo-mires" sysroot \
+		--profile dev \
+		--panic "$panic" \
+		--panic-fmt "${JSC_PANIC_FMT:-full}" \
+		--mires-root "$root" >"$work/sysroot-$setting.log" 2>&1
 	for mode in off on; do
 		# `UNWIND_MODE_LINK_ARGS` adds link-only options (e.g. `js-ecma-target=2018`) to every build.
-		export JS_EXTRA_ARGS="js-profile=release-speed js-opt=$mode${UNWIND_MODE_LINK_ARGS:+ $UNWIND_MODE_LINK_ARGS}"
-		SKIP_BUILD=1 "$script_dir/build_sysroot.sh" >"$work/sysroot-$setting-$mode.log" 2>&1
+		export JS_EXTRA_ARGS="js-profile=release-speed js-opt=$mode js-shim-module=./test-shim.mjs${UNWIND_MODE_LINK_ARGS:+ $UNWIND_MODE_LINK_ARGS}"
 		for source in "$root"/examples/unwind-tests/*.rs; do
 			name=$(basename -- "$source" .rs)
 			tag="$panic/$setting/$mode $name"
-			program="$work/$name-$setting-$mode.js"
+			program="$work/$name-$setting-$mode.mjs"
 			externs=()
 			compiled=1
 			read -r dep_source dep_crate dep_name <<<"$(dependency "$name")" || true
@@ -271,7 +281,7 @@ for setting in defaults inline-z; do
 				failures=$((failures + 1))
 				continue
 			fi
-			if run_fixture_check "$program" "$root/runtime/shim.js" "$name" "$panic" \
+			if run_fixture_check "$program" "$name" "$panic" \
 				>"$program.result.json" 2>"$program.result.log"; then
 				echo "$tag: normal and host-throw rows passed"
 			else

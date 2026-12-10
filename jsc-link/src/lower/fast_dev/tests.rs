@@ -28,7 +28,7 @@ use rcgjs_object::jir::types::{
     JsFacts, LayoutFacts, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor,
     TypeId, TypeKind, VariantDescriptor, WireEnumRepr,
 };
-use rcgjs_object::opts::{EcmaTarget, LinkOpts, MinifyMode, OptimizerConfig, Opts};
+use rcgjs_object::opts::{EcmaTarget, MinifyMode, OptimizerConfig, Opts};
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
@@ -612,7 +612,7 @@ fn build_world() -> Interns {
 }
 
 fn dev_opts() -> Opts {
-    Opts::from_link(LinkOpts::default())
+    Opts::default()
 }
 
 fn pl(local: u32, ty: TypeId) -> Place {
@@ -847,7 +847,7 @@ fn run_both_ex(
         &format!("crate::{name}"),
         lowered.loc,
         &lowered.names,
-        opts.link.comments,
+        opts.comments,
         opts,
     );
     if !ref_prefix.is_empty() {
@@ -2279,17 +2279,7 @@ fn diff_strings_bytes_and_utf16_and_hoisting() {
     let long_ascii_id = interns.intern_str(long_ascii_str);
     let long_utf8_id = interns.intern_str(long_utf8_str);
 
-    let s_ascii_hoist = JsName::new(crate::lower::js::constant::hoisted_name(
-        "s",
-        long_ascii_str,
-    ));
-    let s_utf8_hoist = JsName::new(crate::lower::js::constant::hoisted_name("s", long_utf8_str));
-    let bs_utf8_hoist = JsName::new(crate::lower::js::constant::hoisted_name(
-        "bs",
-        long_utf8_str,
-    ));
-
-    // Test ByteStr literal + PtrMetadata(len) + hoisted strings.
+    // Test ByteStr literal + PtrMetadata(len) + long strings.
     let opts = Opts::default();
     let str_len_fn = make_fn(
         vec![],
@@ -2332,7 +2322,7 @@ fn diff_strings_bytes_and_utf16_and_hoisting() {
     assert!(!fast.js.contains("__rt.str_len"));
     run_node_diff("str_len_lit", &fast.js, &ref_js, "", "check();");
 
-    // Hoisted >= 32 byte ASCII and non-ASCII strings
+    // Long >= 32 byte ASCII and non-ASCII strings emit inline (hoisting runs later at link time)
     let hoisted_fn = make_fn(
         vec![BOOL],
         REF_STR,
@@ -2371,7 +2361,6 @@ fn diff_strings_bytes_and_utf16_and_hoisting() {
             },
         ],
     );
-    let deps = vec![s_ascii_hoist.clone(), s_utf8_hoist.clone()];
     let (fast, ref_js) = run_both(
         "hoisted_str",
         &hoisted_fn,
@@ -2379,21 +2368,15 @@ fn diff_strings_bytes_and_utf16_and_hoisting() {
         None,
         &opts,
         false,
-        deps,
+        vec![],
     );
-    assert!(fast.refs.contains(&s_ascii_hoist));
-    assert!(fast.refs.contains(&bs_utf8_hoist));
-    let prelude = format!(
-        "const {sa} = 'A'; const {su} = 'U'; const {bsu} = 'B';",
-        sa = s_ascii_hoist.as_str(),
-        su = s_utf8_hoist.as_str(),
-        bsu = bs_utf8_hoist.as_str(),
-    );
+    assert!(fast.js.contains(long_ascii_str));
+    assert!(!fast.js.contains("s$h") && !fast.js.contains("bs$h"));
     run_node_diff(
         "hoisted_str",
         &fast.js,
         &ref_js,
-        &prelude,
+        "",
         "check(true); check(false);",
     );
 }
@@ -2651,11 +2634,11 @@ fn source_map_and_readable_local_names_and_collisions() {
         }],
     );
 
-    let opts = Opts::from_link(LinkOpts {
+    let opts = Opts {
         source_map: true,
         comments: true,
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let (fast, ref_js) = run_both(
         "collide",
         &body,
@@ -2682,10 +2665,10 @@ fn source_map_and_readable_local_names_and_collisions() {
     );
 
     // Minify enabled omits readable local names and falls back to `_0`, `_1`, ...
-    let min_opts = Opts::from_link(LinkOpts {
+    let min_opts = Opts {
         minify: MinifyMode::Locals,
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let (fast_min, _) = run_both(
         "collide",
         &body,
@@ -2741,7 +2724,7 @@ fn fail_closed_fallbacks() {
 
     // 1. Optimized mode and js-fast-dev=off
     let mut opt_opts = dev_opts();
-    opt_opts.link.optimizer = OptimizerConfig::on();
+    opt_opts.optimizer = OptimizerConfig::on();
     assert_fallback(
         &interns,
         &simple_i32,
@@ -2750,13 +2733,13 @@ fn fail_closed_fallbacks() {
         "opts.is_optimized()",
     );
     let mut off_opts = dev_opts();
-    off_opts.link.fast_dev = false;
+    off_opts.fast_dev = false;
     assert_fallback(
         &interns,
         &simple_i32,
         &off_opts,
         false,
-        "opts.link.fast_dev == false",
+        "opts.fast_dev == false",
     );
 
     // 2. Es2018 with i64
@@ -2770,10 +2753,10 @@ fn fail_closed_fallbacks() {
             terminator: Terminator::Return,
         }],
     );
-    let es2018_opts = Opts::from_link(LinkOpts {
+    let es2018_opts = Opts {
         ecma_target: EcmaTarget::Es2018,
-        ..LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     assert_fallback(&interns, &i64_fn, &es2018_opts, false, "Es2018 + i64");
 
     // 3. i128
@@ -4397,10 +4380,6 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
     );
 
     // 2. Non-track_caller caller passing inline Site and hoisted loc$h* Site
-    let loc_hoisted = crate::lower::js::constant::hoisted_name(
-        "loc",
-        &format!("loc\u{1}{long_path}\u{1}99\u{1}14"),
-    );
     let site_caller = make_fn(
         vec![I32],
         I32,
@@ -4453,21 +4432,16 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
         &opts,
         false,
         false,
-        vec![JsName::new(loc_hoisted.clone())],
+        vec![],
         &items,
         &drop_glue,
     );
-    assert!(fast.refs.contains(loc_hoisted.as_str()));
+    assert!(fast.js.contains(long_path));
     run_node_diff(
         "tc_site_caller",
         &fast.js,
         &ref_js,
-        &format!(
-            r#"
-const {loc_hoisted} = {{ file: "{long_path}", line: 99, col: 14 }};
-function tc_callee(x, loc) {{ return x + loc.line * 10 + loc.col + loc.file.length; }}
-"#
-        ),
+        "function tc_callee(x, loc) { return x + loc.line * 10 + loc.col + loc.file.length; }",
         "check(1); check(-7);",
     );
 
@@ -7004,7 +6978,7 @@ if (!(okLoc.file.$b instanceof Uint8Array) || okLoc.line !== 7 || okLoc.col !== 
     );
 
     // 6b. Location { filename: *const str, line, col } (`file_is_mut_str = true`, real core shape):
-    //     uses hoisted loc$h* when in summary.deps, and inline __rt.bstr_bytes when not.
+    //     always emits inline __rt.bstr_bytes (hoisting runs later at link time).
     let mut loc_mut_interns = Interns::default();
     let mut str_d2 = desc(STR, TypeKind::Str, 0);
     str_d2.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).unwrap());
@@ -7058,10 +7032,6 @@ if (!(okLoc.file.$b instanceof Uint8Array) || okLoc.line !== 7 || okLoc.col !== 
         col: 4,
     });
     let intr_cl2 = loc_mut_interns.intern_str("caller_location");
-    let loc2_hoisted = JsName::new(crate::lower::js::constant::hoisted_name(
-        "loc",
-        "loc\u{1}src/core_loc.rs\u{1}99\u{1}5",
-    ));
     let loc2_fn = make_fn(
         vec![],
         LOCATION,
@@ -7090,30 +7060,6 @@ if (!(okLoc.file.$b instanceof Uint8Array) || okLoc.line !== 7 || okLoc.col !== 
                 terminator: Terminator::Return,
             },
         ],
-    );
-    let (fast_hoist, ref_hoist) = run_both(
-        "fat_loc_mut_hoisted",
-        &loc2_fn,
-        &loc_mut_interns,
-        None,
-        &opts,
-        true,
-        vec![loc2_hoisted.clone()],
-    );
-    assert!(
-        fast_hoist.refs.contains(loc2_hoisted.as_str()),
-        "file_is_mut_str Location should reuse hoisted loc$h*:\n{}",
-        fast_hoist.js
-    );
-    run_node_diff(
-        "fat_loc_mut_hoisted",
-        &fast_hoist.js,
-        &ref_hoist,
-        &format!(
-            "const {} = {{ filename: __rt.bstr_bytes(\"src/core_loc.rs\"), line: 99, col: 5 }};",
-            loc2_hoisted.as_str()
-        ),
-        "check();",
     );
     let (fast_inline, ref_inline) = run_both(
         "fat_loc_mut_inline",

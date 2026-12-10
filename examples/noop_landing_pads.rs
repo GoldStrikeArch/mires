@@ -2,7 +2,7 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-use mires_js::{js_bindings, js_export};
+use mires::{js_bindings, js_export};
 
 js_bindings! {
     #[js(call = "noopPadNote")]

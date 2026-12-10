@@ -74,13 +74,14 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
     for<'tcx> fn(TyCtxt<'tcx>, DefId) -> CodegenFnAttrs,
 > = OnceLock::new();
 
-/// Whether `def_id` is a standard library `HashMap` / `HashSet` method whose rustc MIR inlining is
-/// suppressed via `codegen_fn_attrs` (`InlineAttr::Never`) so `jsc-link`'s native collection
-/// planner sees intact method call boundaries.
+/// Whether `def_id` is a standard library `HashMap` / `HashSet` / `BTreeMap` (or `btree_map`
+/// iterator) method whose rustc MIR inlining is suppressed via `codegen_fn_attrs`
+/// (`InlineAttr::Never`) so `jsc-link`'s native collection planner sees intact method call
+/// boundaries.
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);
     let crate_name = crate_sym.as_str();
-    if !matches!(crate_name, "mires_std" | "std") {
+    if !matches!(crate_name, "alloc" | "mires_std" | "std") {
         return false;
     }
     if tcx.def_kind(def_id) != DefKind::AssocFn {
@@ -108,47 +109,82 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
     if adt_did.krate != def_id.krate {
         return false;
     }
-    let Some(known) = jir::classify::classify_known_path(tcx, adt_did) else {
-        return false;
-    };
-
-    match known {
-        jir::classify::KnownType::StdHashMap => matches!(
-            method,
-            "new"
-                | "with_capacity"
-                | "default"
-                | "len"
-                | "is_empty"
-                | "clear"
-                | "contains_key"
-                | "get"
-                | "get_mut"
-                | "insert"
-                | "remove"
-                | "reserve"
-                | "shrink_to_fit"
-                | "shrink_to"
-                | "drop"
-        ),
-        jir::classify::KnownType::StdHashSet => matches!(
-            method,
-            "new"
-                | "with_capacity"
-                | "default"
-                | "len"
-                | "is_empty"
-                | "clear"
-                | "contains"
-                | "insert"
-                | "remove"
-                | "reserve"
-                | "shrink_to_fit"
-                | "shrink_to"
-                | "drop"
-        ),
-        _ => false,
+    if let Some(known) = jir::classify::classify_known_path(tcx, adt_did) {
+        return match known {
+            jir::classify::KnownType::StdHashMap => matches!(
+                method,
+                "new"
+                    | "with_capacity"
+                    | "default"
+                    | "len"
+                    | "is_empty"
+                    | "clear"
+                    | "contains_key"
+                    | "get"
+                    | "get_mut"
+                    | "insert"
+                    | "remove"
+                    | "reserve"
+                    | "shrink_to_fit"
+                    | "shrink_to"
+                    | "drop"
+            ),
+            jir::classify::KnownType::StdHashSet => matches!(
+                method,
+                "new"
+                    | "with_capacity"
+                    | "default"
+                    | "len"
+                    | "is_empty"
+                    | "clear"
+                    | "contains"
+                    | "insert"
+                    | "remove"
+                    | "reserve"
+                    | "shrink_to_fit"
+                    | "shrink_to"
+                    | "drop"
+            ),
+            jir::classify::KnownType::BTreeMap => matches!(
+                method,
+                "new"
+                    | "default"
+                    | "clone"
+                    | "clear"
+                    | "get"
+                    | "contains_key"
+                    | "get_mut"
+                    | "insert"
+                    | "remove"
+                    | "into_iter"
+                    | "iter"
+                    | "keys"
+                    | "values"
+                    | "len"
+                    | "is_empty"
+            ),
+            _ => false,
+        };
     }
+
+    if crate_name == "alloc" {
+        let item_sym = tcx.item_name(adt_did);
+        if matches!(item_sym.as_str(), "Iter" | "Keys" | "Values" | "IntoIter")
+            && tcx
+                .opt_parent(adt_did)
+                .filter(|&m| tcx.opt_item_name(m).is_some_and(|s| s.as_str() == "map"))
+                .and_then(|m| tcx.opt_parent(m))
+                .and_then(|gp| tcx.opt_item_name(gp))
+                .is_some_and(|s| s.as_str() == "btree")
+        {
+            return matches!(
+                method,
+                "default" | "next" | "size_hint" | "next_back" | "len" | "clone"
+            );
+        }
+    }
+
+    false
 }
 
 fn provide_local_codegen_fn_attrs(tcx: TyCtxt<'_>, def_id: LocalDefId) -> CodegenFnAttrs {

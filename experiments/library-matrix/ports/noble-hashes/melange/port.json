@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "library": "noble-hashes",
-  "language": "melange",
-  "entry": "src/index.ml",
-  "boundary": "The input is a Js.t object read with ## and its arrays of numbers are OCaml int arrays, so nothing is converted; a create/update/digest state per call returns the hexadecimal digest as a JS string."
-}

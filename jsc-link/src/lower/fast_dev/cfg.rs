@@ -9,7 +9,6 @@ use rcgjs_object::jir::semantic::{
 };
 use rcgjs_object::jir::types::{AdtKind, IntRepr, TypeId, TypeKind};
 
-use crate::lower::js::constant::hoisted_name;
 use crate::lower::js::value;
 
 use super::{
@@ -683,13 +682,6 @@ fn emit_caller_location(em: &mut Emitter<'_>, fact: &SourceFact) -> Option<Strin
     let file = em.input.interns.str(fact.file).unwrap_or("");
     let line = fact.line;
     let column = fact.col + 1;
-    let hoisted = hoisted_name("loc", &format!("loc\u{1}{file}\u{1}{line}\u{1}{column}"));
-    if (keys.file_is_mut_str || (!em.input.fat_str && file.is_ascii()))
-        && em.summary_deps().iter().any(|d| d.as_str() == hoisted)
-    {
-        em.record_ref(&hoisted);
-        return Some(hoisted);
-    }
 
     let mut file_lit = String::new();
     let encoded = crate::lower::bstr::byte_string(file);

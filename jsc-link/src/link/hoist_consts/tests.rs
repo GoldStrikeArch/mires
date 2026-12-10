@@ -33,7 +33,7 @@ fn test_run(opts: Opts, items: Vec<(&str, Stmt)>) -> TestRunOutput {
     let mut lowered = Vec::new();
     for (name, decl) in items {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         defined.insert(js_name.clone());
         live.insert(js_name.clone());
         lowered.push((
@@ -79,10 +79,10 @@ fn hoists_nested_loop_lookup_table_to_module_const() {
             ))),
         ])],
     );
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, defined, live, added) = test_run(opts, vec![("crc", fn_stmt)]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -141,11 +141,11 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
             ),
         ])],
     );
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, _, _, added) = test_run(opts, vec![("demo", fn_stmt.clone())]);
     assert!(added);
     // Expect 1 constant (loc) and 1 unreachable helper function ($ur_0); BigInt constants are
@@ -178,10 +178,10 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
     );
 
     // Optimizer off must NOT hoist anything.
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("demo", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -204,10 +204,10 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
             vec![Expr::Ident("p".to_owned()), Expr::Num(4.0), zero_factory],
         )))],
     );
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, _, _, added) = test_run(opts, vec![("push", fn_stmt.clone())]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -224,10 +224,10 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     assert!(rendered.contains(hc_name.as_str()));
     assert!(!rendered.contains("=>"));
 
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("push", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -333,7 +333,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         ("escape_other", escape_fn),
     ] {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         defined.insert(js_name.clone());
         live.insert(js_name.clone());
         lowered.push((
@@ -376,11 +376,11 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         },
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let _ = run(
         &mut table,
         &mut lowered,
@@ -452,7 +452,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     let mut defined = BTreeSet::new();
     let mut live = BTreeSet::new();
     let js_name = JsName::new("use_internal".to_owned());
-    let refs = super::super::lane::refs_of(&fn_a, &js_name);
+    let refs = super::super::compile::refs_of(&fn_a, &js_name);
     defined.insert(js_name.clone());
     live.insert(js_name.clone());
     let mut lowered = vec![(
@@ -494,10 +494,10 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         },
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let _ = run(
         &mut table,
         &mut lowered,
@@ -515,10 +515,10 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     assert!(rendered.contains("case \"Leaked\":"), "{rendered}");
     assert!(rendered.contains("case \"FromRaw\":"), "{rendered}");
 
-    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+    let off_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::default(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (_, off_lowered, _, _, _) = test_run(off_opts, vec![("use_internal", fn_a)]);
     let off_js = jsast::stmt_to_string(&off_lowered[0].1.as_ref().unwrap().decl);
     assert!(off_js.contains("\"Alpha\""), "{off_js}");
@@ -885,11 +885,11 @@ fn collect_js_text_tokens_and_strings_handles_comments_templates_escapes_and_lo_
         ])))],
     );
     let (_, lowered, _, _, _) = test_run(
-        Opts::from_link(crate::opts::LinkOpts {
+        crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: EcmaTarget::Es2018,
-            ..crate::opts::LinkOpts::default()
-        }),
+            ..crate::opts::Opts::default()
+        },
         vec![
             ("mk", make_fn),
             (
@@ -990,11 +990,11 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
     );
 
     let (_, lowered, _, _, _) = test_run(
-        Opts::from_link(crate::opts::LinkOpts {
+        crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: EcmaTarget::Es2018,
-            ..crate::opts::LinkOpts::default()
-        }),
+            ..crate::opts::Opts::default()
+        },
         vec![("mk", fn_maker), ("capture_temp", fn_capture)],
     );
     let mk_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1101,10 +1101,10 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
     );
 
     let (consts, lowered, _, _, _) = test_run(
-        Opts::from_link(crate::opts::LinkOpts {
+        crate::opts::Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
-            ..crate::opts::LinkOpts::default()
-        }),
+            ..crate::opts::Opts::default()
+        },
         vec![("read_iota", fn_ro), ("write_iota", fn_mut)],
     );
     let ro_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1161,11 +1161,11 @@ fn speed_profile_wraps_readonly_hoisted_and_static_int_tables_in_typed_arrays() 
         ],
     );
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, _, _, _) = test_run(
         speed_opts,
         vec![
@@ -1296,11 +1296,11 @@ fn speed_profile_hoists_small_loop_const_arrays_and_skips_mutable_or_escaping() 
         ],
     );
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, _, _, added) = test_run(speed_opts, vec![("tokenize", fn_tokenize)]);
     assert!(added, "expected hoisted const items");
     let fn_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1391,11 +1391,11 @@ fn hoists_and_deduplicates_inline_u8_luts_to_module_scope() {
         ))],
     );
 
-    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+    let speed_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, _, _, added) = test_run(
         speed_opts,
         vec![
@@ -1466,7 +1466,7 @@ fn make_link_item(name: &str, kind: ItemKind, js: &str) -> LinkItem {
 
 fn make_lowered_row(name: &str, decl: Stmt) -> LoweredRow {
     let js_name = JsName::new(name.to_owned());
-    let refs = super::super::lane::refs_of(&decl, &js_name);
+    let refs = super::super::compile::refs_of(&decl, &js_name);
     (
         js_name,
         Ok(LoweredItem {
@@ -1663,11 +1663,11 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -1864,10 +1864,10 @@ fn nested_const_table_rejects_mutable_static_local_and_shadowed_const_refs() {
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -2060,10 +2060,10 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
         lowered.push(make_lowered_row(name, jsast::function(name, params, body)));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -2142,10 +2142,10 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
     live.insert(fn_name);
     lowered.push(make_lowered_row("check_tag", fn_tagged));
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -2173,10 +2173,10 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
 
 #[test]
 fn collect_ascii_const_names_and_location_bstr_bytes_const() {
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let mut table = BTreeMap::new();
     let add = |table: &mut BTreeMap<JsName, LinkItem>, name: &str, kind: ItemKind, js: &str| {
         let jname = JsName::new(name.to_owned());
@@ -2238,20 +2238,7 @@ fn collect_ascii_const_names_and_location_bstr_bytes_const() {
     assert!(!ascii.contains("mut_static"));
     assert!(!ascii.contains("$ms$two"));
 
-    let loc_rewritten = super::rewrite_bstr_location_const_item(
-        "const loc$h1 = { filename: __rt.str_bytes(\"src/lib.rs\"), line: 10, col: 2 };",
-    )
-    .expect("location rewrite");
-    assert!(
-        loc_rewritten.contains("__rt.bstr_bytes_const(\"src/lib.rs\")"),
-        "expected bstr_bytes_const in {loc_rewritten}"
-    );
-    assert!(
-        !loc_rewritten.contains("__rt.bstr_bytes("),
-        "{loc_rewritten}"
-    );
-
-    // Hoisted inline Location also uses `bstr_bytes_const` under `js-str=bytes`.
+    // Hoisted inline Location uses `bstr_bytes_const` under `js-str=bytes`.
     let loc_expr = Expr::Object(vec![
         (
             "filename".to_owned(),
@@ -2380,10 +2367,10 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
         ],
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -2554,11 +2541,11 @@ fn bigint_props_block_arrow_unpack_temp_does_not_poison_property() {
         ],
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         ecma_target: EcmaTarget::Es2018,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -2631,7 +2618,7 @@ fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mu
                           lowered: &mut Vec<LoweredRow>| {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         if exported {
             item.linkage = Linkage::exported(js_name.clone());
         }
@@ -2763,10 +2750,10 @@ fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mu
     live.insert(user_name);
     lowered.push(make_lowered_row("use_all", user_fn));
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -2834,10 +2821,10 @@ fn deduplicates_shared_location_filenames_into_single_fn_const() {
             mk_loc("crates/regex/src/unique.rs", 7.0, 1.0),
         ])))],
     );
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (table, lowered, defined, live, added) = test_run(opts, vec![("panic_sites", fn_sites)]);
     assert!(added);
 
@@ -3244,19 +3231,19 @@ fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_t
     ] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
         ecma_target: EcmaTarget::Latest,
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -3418,7 +3405,7 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
     let mut add_item = |name: &str, kind: ItemKind, decl: Stmt, exported: bool, jir: LinkJir| {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         if exported {
             item.linkage = Linkage::exported(js_name.clone());
         }
@@ -3542,11 +3529,11 @@ fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_pl
         LinkJir::default(),
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let _ = run(
         &mut table,
         &mut lowered,
@@ -3697,18 +3684,18 @@ fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_ded
     ] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, kind, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -3991,7 +3978,7 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
         let user_fn = jsast::function("use_slices", vec![], stmts);
         let u_name = JsName::new("use_slices".to_owned());
         let mut u_item = make_link_item("use_slices", ItemKind::Fn, "");
-        u_item.refs = super::super::lane::refs_of(&user_fn, &u_name);
+        u_item.refs = super::super::compile::refs_of(&user_fn, &u_name);
         table.insert(u_name.clone(), u_item);
         defined.insert(u_name.clone());
         live.insert(u_name);
@@ -4002,11 +3989,11 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
 
     // Case 1: 16 good + 8 bad -> only the 16 good pool into `$sp_b`, ALL 8 bad stay intact!
     let (mut table, mut lowered, mut defined, mut live, good_names) = build_fixture(16, true);
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     assert!(run(
         &mut table,
         &mut lowered,
@@ -4049,15 +4036,15 @@ fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported
     // Case 3: Chunked build -> pooling must be disabled.
     let (mut table_chunk, mut lowered_chunk, mut defined_chunk, mut live_chunk, _) =
         build_fixture(16, false);
-    let chunked_opts = Opts::from_link(crate::opts::LinkOpts {
+    let chunked_opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSize),
-        module: rcgjs_object::opts::ModuleConfig::Esm(rcgjs_object::opts::EsmConfig {
+        module: rcgjs_object::opts::EsmConfig {
             chunks: vec![("lazy".to_owned(), "use_slices".to_owned())],
             ..rcgjs_object::opts::EsmConfig::default()
-        }),
-        ..crate::opts::LinkOpts::default()
-    });
+        },
+        ..crate::opts::Opts::default()
+    };
     let _ = run(
         &mut table_chunk,
         &mut lowered_chunk,
@@ -4163,18 +4150,18 @@ fn hoists_and_deduplicates_pod_dag_literals_across_helpers_and_functions() {
     for (name, decl) in [("f1", fn1), ("f2", fn2)] {
         let js_name = JsName::new(name.to_owned());
         let mut item = make_link_item(name, ItemKind::Fn, "");
-        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        item.refs = super::super::compile::refs_of(&decl, &js_name);
         table.insert(js_name.clone(), item);
         defined.insert(js_name.clone());
         live.insert(js_name);
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let added = run(
         &mut table,
         &mut lowered,
@@ -4365,10 +4352,10 @@ fn fold_readonly_bigint_tables_handles_outlined_arrows_es2018_and_coalesced_loca
         ),
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -4579,10 +4566,10 @@ fn fold_readonly_bigint_tables_invalidates_loops_branches_try_catch_and_arrow_es
         ],
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = crate::opts::Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..crate::opts::Opts::default()
+    };
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -4685,10 +4672,10 @@ fn hoists_const_bstr_bytes_data_slot_out_of_loop() {
         ],
     );
 
-    let opts = Opts::from_link(crate::opts::LinkOpts {
+    let opts = Opts {
         optimizer: crate::opts::OptimizerConfig::on(),
-        ..crate::opts::LinkOpts::default()
-    });
+        ..Opts::default()
+    };
     let (table, lowered, defined, live, added) = test_run(opts, vec![("scan", loop_fn)]);
     assert!(added);
 
@@ -4842,7 +4829,7 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
     };
     let mk_row = |name: &str, decl: Stmt| -> LoweredRow {
         let js_name = JsName::new(name.to_owned());
-        let refs = super::super::lane::refs_of(&decl, &js_name);
+        let refs = super::super::compile::refs_of(&decl, &js_name);
         (
             js_name,
             Ok(LoweredItem {
@@ -4901,11 +4888,11 @@ fn sparse_hoist_consts_matches_full_batch_bit_for_bit() {
         (EcmaTarget::Es2018, false),
         (EcmaTarget::Latest, true),
     ] {
-        let opts = Opts::from_link(crate::opts::LinkOpts {
+        let opts = Opts {
             optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target,
-            ..crate::opts::LinkOpts::default()
-        });
+            ..Opts::default()
+        };
 
         let clone_helper_name = format!("{}demo", crate::lower::js::value::LARGE_ENUM_CLONE_PREFIX);
 

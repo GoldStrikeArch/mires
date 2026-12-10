@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "library": "uplot",
-  "language": "elm",
-  "main": "src/Main.elm",
-  "host": "js/index.js",
-  "boundary": "The JS host sends the input and devicePixelRatio through a port and Json.Decode reads them; Elm returns the geometry, probes and canvas settings, which the host applies to a real canvas."
-}

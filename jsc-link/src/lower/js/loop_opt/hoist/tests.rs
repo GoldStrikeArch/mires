@@ -255,7 +255,13 @@ fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
     .map(str::to_owned)
     .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
 
     let js = jsast::stmt_to_string(&jsast::function(
         "ser",
@@ -310,7 +316,13 @@ fn sink_does_not_move_non_local_i64_hi_read_across_call() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
 
     let js = jsast::stmt_to_string(&jsast::function("f", vec!["a".into(), "b".into()], body));
     let pos_hi = js.find("hi = $__mires_i64_hi").expect("hi read preserved");
@@ -352,7 +364,13 @@ fn bracket_index_prop_write_blocks_field_hoisting() {
     ];
     let mut locals: HashSet<String> = ["init", "a", "b"].into_iter().map(str::to_owned).collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function("swap_loop", vec!["f".into()], body));
     assert!(
         !js.contains("$hp_"),
@@ -408,7 +426,13 @@ fn hoisted_field_alias_does_not_hoist_mutated_len_across_other_alias() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function("shrink_like", vec!["a".into()], body));
     assert!(
         !js.contains("$hl_"),
@@ -440,7 +464,13 @@ fn non_fresh_local_alias_does_not_hoist_len_across_call_or_len_write() {
     ];
     let mut locals: HashSet<String> = ["a", "v"].into_iter().map(str::to_owned).collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function("call_mut", vec!["a".into()], body));
     assert!(
         !js.contains("$hl_"),
@@ -477,7 +507,13 @@ fn sink_does_not_move_write_past_intermediate_write_to_same_local() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function(
         "decode_like",
         vec!["bad".into(), "done".into()],
@@ -551,7 +587,13 @@ fn bracket_string_two_level_slice_prop_licm() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function(
         "prefix_cmp",
         vec!["i".into(), "b".into()],
@@ -604,7 +646,13 @@ fn bracket_string_prop_write_blocks_two_level_licm() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function(
         "mut_label",
         vec!["i".into(), "other".into()],
@@ -653,7 +701,13 @@ fn non_exiting_else_blocks_iter0_guarded_licm() {
     ];
     let mut locals: HashSet<String> = ["g", "d", "k"].into_iter().map(str::to_owned).collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function(
         "exit_in_then",
         vec!["a".into(), "b".into()],
@@ -797,7 +851,13 @@ fn hoists_nested_loop_unwindow_and_raw_array_to_ref_across_diverging_tails() {
         .map(str::to_owned)
         .collect();
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+    hoist_loop_invariant_props(
+        &mut body,
+        &mut locals,
+        &mut extra_decls,
+        &HashSet::new(),
+        None,
+    );
     let js = jsast::stmt_to_string(&jsast::function(
         "find_match_like",
         vec!["a".into(), "i".into()],
@@ -849,6 +909,7 @@ fn hoists_nested_loop_unwindow_and_raw_array_to_ref_across_diverging_tails() {
         &mut neg_locals,
         &mut neg_extra,
         &HashSet::new(),
+        None,
     );
     let neg_js = jsast::stmt_to_string(&jsast::function(
         "caught_try_blocks_hoist",

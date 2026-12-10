@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
-import { minimalShim } from './minimal-shim.mjs'
+import { minimalShim } from './test-runtime-shim.mjs'
 
 const source = await readFile(new URL('../runtime/shim.js', import.meta.url), 'utf8')
 function runtime(code = source) {

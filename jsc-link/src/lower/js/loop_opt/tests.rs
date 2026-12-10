@@ -12,12 +12,26 @@ use super::super::ast_util::{call_rt, collect_fn_locals};
 use super::hoist_loop_invariant_props;
 
 fn run_licm(decl: &mut Stmt, immutable_slices: &HashSet<String>) {
+    run_licm_with_readonly(decl, immutable_slices, None);
+}
+
+fn run_licm_with_readonly(
+    decl: &mut Stmt,
+    immutable_slices: &HashSet<String>,
+    readonly_callees: Option<&std::collections::BTreeSet<rcgjs_object::item::JsName>>,
+) {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
         panic!("expected FunctionDecl");
     };
     let (mut local_names, _) = collect_fn_locals(params, body);
     let mut extra_decls = Vec::new();
-    hoist_loop_invariant_props(body, &mut local_names, &mut extra_decls, immutable_slices);
+    hoist_loop_invariant_props(
+        body,
+        &mut local_names,
+        &mut extra_decls,
+        immutable_slices,
+        readonly_callees,
+    );
     if !extra_decls.is_empty() {
         if let Some(Stmt::Lets(existing)) = body.first_mut() {
             existing.extend(extra_decls);
@@ -1239,10 +1253,8 @@ fn hoists_nested_window_slot_fields_and_aliases_across_cold_call_before_outer_lo
 #[test]
 fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_shadowed() {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
 
     use crate::item::JsName;
-    use crate::lower::js::ReadonlyCalleesGuard;
 
     let mk_unw = |tmp: &str, ptr_expr: Expr, idx: Expr| {
         jsast::index(
@@ -1348,16 +1360,12 @@ fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_sh
         }
     };
 
-    let readonly = Arc::new(BTreeSet::from([JsName::new("flate2$read_dict".to_owned())]));
+    let readonly = BTreeSet::from([JsName::new("flate2$read_dict".to_owned())]);
 
-    // 1. Positive (via `ReadonlyCalleesGuard` + `hoist_loop_invariant_props`): read-only call in
-    //    outer loop unlocks hoisting `a.b`, `dict`, `next`, and `$hw_`/`$hb_`/`$ho_` BEFORE the
-    //    outer `while (g < n)`!
+    // 1. Positive: read-only call in outer loop unlocks hoisting `a.b`, `dict`, `next`, and
+    //    `$hw_`/`$hb_`/`$ho_` BEFORE the outer `while (g < n)`.
     let mut ro_decl = build_outer_loop_decl("flate2$read_dict", jsast::id("g"), false);
-    {
-        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
-        run_licm(&mut ro_decl, &HashSet::new());
-    }
+    run_licm_with_readonly(&mut ro_decl, &HashSet::new(), Some(&readonly));
     let ro_js = jsast::stmt_to_string(&ro_decl);
     let outer_while_pos = ro_js
         .find("while (g < n)")
@@ -1372,10 +1380,7 @@ fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_sh
 
     // 2. Adversarial: mutating / unknown callee MUST NOT hoist out of the outer loop.
     let mut mut_decl = build_outer_loop_decl("flate2$write_dict", jsast::id("g"), false);
-    {
-        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
-        run_licm(&mut mut_decl, &HashSet::new());
-    }
+    run_licm_with_readonly(&mut mut_decl, &HashSet::new(), Some(&readonly));
     let mut_js = jsast::stmt_to_string(&mut_decl);
     let mut_outer_pos = mut_js
         .find("while (g < n)")
@@ -1393,10 +1398,7 @@ fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_sh
         jsast::call(jsast::id("side_effect"), vec![jsast::id("g")]),
         false,
     );
-    {
-        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
-        run_licm(&mut mut_arg_decl, &HashSet::new());
-    }
+    run_licm_with_readonly(&mut mut_arg_decl, &HashSet::new(), Some(&readonly));
     let mut_arg_js = jsast::stmt_to_string(&mut_arg_decl);
     let mut_arg_outer_pos = mut_arg_js
         .find("while (g < n)")
@@ -1409,10 +1411,7 @@ fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_sh
 
     // 4. Adversarial: local parameter shadowing the read-only global callee name MUST NOT hoist.
     let mut shadow_decl = build_outer_loop_decl("flate2$read_dict", jsast::id("g"), true);
-    {
-        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
-        run_licm(&mut shadow_decl, &HashSet::new());
-    }
+    run_licm_with_readonly(&mut shadow_decl, &HashSet::new(), Some(&readonly));
     let shadow_js = jsast::stmt_to_string(&shadow_decl);
     let shadow_outer_pos = shadow_js
         .find("while (g < n)")
@@ -1457,10 +1456,7 @@ fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_sh
             Stmt::Return(Some(jsast::id("s"))),
         ],
     };
-    {
-        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
-        run_licm(&mut iter0_decl, &HashSet::new());
-    }
+    run_licm_with_readonly(&mut iter0_decl, &HashSet::new(), Some(&readonly));
     let iter0_js = jsast::stmt_to_string(&iter0_decl);
     assert!(
         !iter0_js.contains("$hp_0 = y.f"),

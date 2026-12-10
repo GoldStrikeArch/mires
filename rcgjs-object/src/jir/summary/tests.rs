@@ -329,7 +329,7 @@ mod identity_tests {
             None => ItemSummary::synthetic_unavailable(
                 crate::ident::JsName::new(name.to_owned()),
                 item,
-                crate::jir::Decline::Encode(crate::jir::decline::EncodeDecline::Synthesized),
+                crate::jir::decline::EncodeDecline::ThreadLocal,
             ),
         }
     }
@@ -504,9 +504,9 @@ mod identity_tests {
                 deps: Vec::new(),
                 kind: ItemKind::Fn,
                 linkage: ObjectLinkage::internal(),
-                dts: false,
+                meta: object::ItemMeta::default(),
             });
-            writer.finish(&[], &std::collections::BTreeMap::new())
+            writer.finish(&std::collections::BTreeMap::new())
         };
 
         let left = write(&plain(), "left");
@@ -515,17 +515,17 @@ mod identity_tests {
         let right = object::read(&right).expect("read").expect("an object");
         assert_eq!(merge_headers(&left.header, &right.header), Ok(()));
         assert_ne!(
-            left.summaries[0].body_hash(),
-            right.summaries[0].body_hash(),
+            left.records[0].summary.body_hash(),
+            right.records[0].summary.body_hash(),
             "the blobs differ"
         );
         assert_eq!(
-            left.summaries[0].physical(),
-            right.summaries[0].physical(),
+            left.records[0].summary.physical(),
+            right.records[0].summary.physical(),
             "normalization noise cannot change producer facts"
         );
         assert_eq!(
-            merge_duplicates(&left.summaries[0], &right.summaries[0]),
+            merge_duplicates(&left.records[0].summary, &right.records[0].summary),
             MergeDecision::Merge,
             "and the items are the same item"
         );
@@ -539,7 +539,6 @@ mod identity_tests {
             (|header: &mut crate::object::Header| header.jir_schema += 1) as fn(&mut _),
             |header: &mut crate::object::Header| header.rustc_version_hash ^= 1,
             |header: &mut crate::object::Header| header.data_layout.push('x'),
-            |header: &mut crate::object::Header| header.emit_args.push_str("js-minify=on"),
         ] {
             let mut other = base.clone();
             change(&mut other);
@@ -574,7 +573,7 @@ mod alias_tests {
             None => ItemSummary::synthetic_unavailable(
                 crate::ident::JsName::new(name.to_owned()),
                 item,
-                crate::jir::Decline::Encode(crate::jir::decline::EncodeDecline::Synthesized),
+                crate::jir::decline::EncodeDecline::ThreadLocal,
             ),
         }
     }

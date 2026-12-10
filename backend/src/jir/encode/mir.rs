@@ -876,7 +876,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             return None;
         };
         let trait_def = tcx.parent(trait_item);
-        if tcx.crate_name(trait_def.krate).as_str() != "mires_js" {
+        if tcx.crate_name(trait_def.krate).as_str() != "mires" {
             return None;
         }
         let (semantic, dir) = match (

@@ -401,8 +401,6 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
-                    let raw_ident = strip_raw_prefix(&rust_ident).to_owned();
-                    used_field_idents.insert(format!("{raw_ident}_getter"));
                     let mut mapped_ty = self
                         .program
                         .map_type(
@@ -439,8 +437,6 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
-                    let raw_ident = strip_raw_prefix(&rust_ident).to_owned();
-                    used_field_idents.insert(format!("{raw_ident}_getter"));
                     let fn_ty = TsType::Function {
                         type_params: type_params.clone(),
                         params: params.clone(),

@@ -1,12 +1,12 @@
-//! `#[panic_handler]` (`LangItem::PanicImpl`) calling `mires_js::throw_value(JsValue::erase("boom"))`
+//! `#[panic_handler]` (`LangItem::PanicImpl`) calling `mires::throw_value(JsValue::erase("boom"))`
 //! must abort WITHOUT running live Rust `Drop` guards (`CONTRACT.md`), wrap primitive throws as a
 //! registered `AbortError`, and allow `prune_invoke` to prune caller `Invoke` edges under
-//! `RCGJS_WITNESS_CHECK=1`. Also exercises `mires_js::abort`.
+//! `RCGJS_WITNESS_CHECK=1`. Also exercises `mires::abort`.
 
 #![no_std]
 #![no_main]
 
-use mires_js::{abort, js_bindings, throw_value, try_host, JsValue};
+use mires::{abort, js_bindings, throw_value, try_host, JsValue};
 
 unsafe extern "C-unwind" {
     fn js_log_str(s: &str);

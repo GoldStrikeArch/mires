@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mires_config::{
-    BuildJsonOutput, EntryRole, JsonChunkInfo, SafeRelPath, Sha256Hex, IPC_JSON_SCHEMA,
+    BuildJsonOutput, EntryKind, JsonChunkInfo, SafeRelPath, Sha256Hex, IPC_JSON_SCHEMA,
 };
 use serde::Deserialize;
 
@@ -75,6 +75,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
         profile: ctx.config.profile,
         panic: ctx.config.panic,
         panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -165,6 +166,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
         profile: ctx.config.profile,
         panic: ctx.config.panic,
         panic_fmt: ctx.config.panic_fmt,
+        rust_opt_level: None,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -257,7 +259,6 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
                 "on"
             }
         ),
-        format!("js-workspace-root={}", ctx.workspace_root.display()),
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
         format!("js-chunk-ext={}", config.format.extension()),
     ];
@@ -266,7 +267,7 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         args.push("js-minify=locals".to_owned());
     }
 
-    if config.dev_esm && config.profile == Profile::Dev && config.format == OutputFormat::Esm {
+    if config.dev_esm && config.profile == Profile::Dev {
         args.push("js-dev-modules=on".to_owned());
     }
 
@@ -278,9 +279,6 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
 
     for chunk in &config.chunks {
         args.push(format!("js-chunk={}:{}", chunk.name, chunk.entry));
-        if let Some(role) = chunk.role {
-            args.push(format!("js-chunk-role={}:{}", chunk.name, role.as_str()));
-        }
     }
     if let Some(shared) = &config.shared_chunk {
         if !config.chunks.is_empty() || config.discover_chunks != DiscoverChunks::Off {
@@ -824,10 +822,7 @@ fn publish_artifacts(
         })?;
     let out_js_name = format!("{stem}.{}", ctx.config.format.extension());
     let out_map_name = format!("{out_js_name}.map");
-    let out_dts_name = match ctx.config.format {
-        OutputFormat::Esm => format!("{stem}.d.mts"),
-        OutputFormat::Script => format!("{stem}.d.ts"),
-    };
+    let out_dts_name = format!("{stem}.d.mts");
 
     let js_bytes = fs::read(artifact_path)
         .map_err(|err| io_err(format!("failed to read `{}`", artifact_path.display()), err))?;
@@ -1023,7 +1018,7 @@ fn publish_npm_package_json(
     let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
     let owned_chunks: Vec<(String, String, Option<String>)> = chunks
         .iter()
-        .filter(|chunk| chunk.role != EntryRole::Shared)
+        .filter(|chunk| !chunk.kind.is_shared())
         .filter_map(|chunk| {
             let entry_file = chunk
                 .path
@@ -1118,11 +1113,9 @@ pub(crate) fn emit_external_runtime(
     manifest_path: &Path,
     out_shim_path: &Path,
 ) -> Result<()> {
+    let _ = format;
     let mut cmd = Command::new(jsc_link);
-    cmd.arg("--emit-runtime");
-    if format == OutputFormat::Esm {
-        cmd.arg("--module");
-    }
+    cmd.arg("--emit-runtime").arg("--module");
     if minify {
         cmd.arg("--minify");
     }
@@ -1191,7 +1184,6 @@ fn locate_raw_artifact(
     if append_ext(uplifted, ".map").is_file()
         || uplifted.with_extension("d.ts").is_file()
         || append_ext(uplifted, ".artifacts.json").is_file()
-        || append_ext(uplifted, ".manifest.json").is_file()
         || parts_dir_for(uplifted).is_some_and(|dir| dir.is_dir())
     {
         return uplifted.to_path_buf();
@@ -1266,7 +1258,6 @@ fn has_any_sidecar(path: &Path) -> bool {
     append_ext(path, ".map").is_file()
         || path.with_extension("d.ts").is_file()
         || append_ext(path, ".artifacts.json").is_file()
-        || append_ext(path, ".manifest.json").is_file()
         || parts_dir_for(path).is_some_and(|dir| dir.is_dir())
 }
 
@@ -1450,7 +1441,7 @@ pub struct ArtifactManifestDoc {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ArtifactEntryDoc {
     #[serde(default)]
-    pub role: Option<EntryRole>,
+    pub kind: Option<EntryKind>,
     #[serde(default)]
     pub program: Option<String>,
 }
@@ -1728,7 +1719,7 @@ fn extract_published_chunks(
         if !path.is_file() {
             continue;
         }
-        let role = entry_doc.role.unwrap_or(EntryRole::Main);
+        let kind = entry_doc.kind.unwrap_or(EntryKind::Entry);
         let art = doc.artifacts.get(prog_rel);
 
         let source_map = art
@@ -1768,7 +1759,7 @@ fn extract_published_chunks(
 
         chunks.push(JsonChunkInfo {
             name: name.clone(),
-            role,
+            kind,
             path,
             source_map,
             dts,
@@ -2023,7 +2014,7 @@ export function add(a, b) { return a + b; }
     fn build_link_args_emits_discover_chunks_roles_shared_and_shim_module() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
         ctx.config.runtime = ResolvedRuntime::External {
-            shim_module: "topcoat-dom".to_owned(),
+            shim_module: "custom-runtime".to_owned(),
         };
         ctx.config.discover_chunks = DiscoverChunks::On;
         ctx.config.shared_chunk = Some("common".to_owned());
@@ -2031,22 +2022,18 @@ export function add(a, b) { return a + b; }
             metadata::ChunkRequest {
                 name: "app".to_owned(),
                 entry: "boot".to_owned(),
-                role: Some(EntryRole::Main),
             },
             metadata::ChunkRequest {
                 name: "counter".to_owned(),
-                entry: "__island_counter".to_owned(),
-                role: Some(EntryRole::Island),
+                entry: "mount_counter".to_owned(),
             },
         ];
 
         let args = build_link_args(&ctx);
         assert!(args.contains(&"js-discover-chunks=on".to_owned()));
-        assert!(args.contains(&"js-shim-module=topcoat-dom".to_owned()));
+        assert!(args.contains(&"js-shim-module=custom-runtime".to_owned()));
         assert!(args.contains(&"js-chunk=app:boot".to_owned()));
-        assert!(args.contains(&"js-chunk-role=app:main".to_owned()));
-        assert!(args.contains(&"js-chunk=counter:__island_counter".to_owned()));
-        assert!(args.contains(&"js-chunk-role=counter:island".to_owned()));
+        assert!(args.contains(&"js-chunk=counter:mount_counter".to_owned()));
         assert!(args.contains(&"js-chunk-shared=common".to_owned()));
     }
 
@@ -2179,7 +2166,6 @@ export function add(a, b) { return a + b; }
         };
         assert_eq!(external_shim_relative_path(&ctx.config), None);
 
-        ctx.config.format = OutputFormat::Script;
         ctx.config.runtime = ResolvedRuntime::External {
             shim_module: "solid-js/web".to_owned(),
         };
@@ -2258,11 +2244,11 @@ export function add(a, b) { return a + b; }
         let island_sha = mires_config::sha256_bytes(island_bytes);
         let shared_sha = mires_config::sha256_bytes(shared_bytes);
         let manifest_json = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "entries": {
-                "demo": { "role": "main", "program": "demo-1234", "roots": {} },
-                "counter": { "role": "island", "program": "counter.js", "roots": {} },
-                "shared": { "role": "shared", "program": "shared.js", "roots": {} }
+                "demo": { "kind": "entry", "program": "demo-1234", "roots": {} },
+                "counter": { "kind": "entry", "program": "counter.js", "roots": {} },
+                "shared": { "kind": "shared", "program": "shared.js", "roots": {} }
             },
             "artifacts": {
                 "demo-1234": { "kind": "program", "bytes": primary_js.len(), "sha256": "0".repeat(64) },
@@ -2329,7 +2315,7 @@ export function add(a, b) { return a + b; }
             vec![
                 JsonChunkInfo {
                     name: "counter".to_owned(),
-                    role: EntryRole::Island,
+                    kind: EntryKind::Entry,
                     path: out_dir.join("counter.js"),
                     source_map: Some(out_dir.join("counter.js.map")),
                     dts: Some(out_dir.join("counter.d.ts")),
@@ -2338,7 +2324,7 @@ export function add(a, b) { return a + b; }
                 },
                 JsonChunkInfo {
                     name: "shared".to_owned(),
-                    role: EntryRole::Shared,
+                    kind: EntryKind::Shared,
                     path: out_dir.join("shared.js"),
                     source_map: None,
                     dts: None,
@@ -2712,9 +2698,9 @@ export function add(a, b) { return a + b; }
         fs::write(&uplifted, primary_js).unwrap();
 
         let manifest_json = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "entries": {
-                "demo": { "role": "main", "program": "demo-5678", "roots": {} }
+                "demo": { "kind": "entry", "program": "demo-5678", "roots": {} }
             },
             "artifacts": {
                 "demo-5678": {
@@ -2780,7 +2766,7 @@ export function add(a, b) { return a + b; }
         );
 
         let json_output = BuildJsonOutput {
-            schema: 1,
+            schema: IPC_JSON_SCHEMA,
             package: ctx.package.name,
             profile: ctx.config.profile,
             format: ctx.config.format,
@@ -2846,10 +2832,10 @@ export function add(a, b) { return a + b; }
         fs::write(crate_dir.join("btn.mjs"), "export const WRONG = 1;\n").unwrap();
 
         let manifest_json = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "entries": {
-                "demo": { "role": "main", "program": "demo-9999", "roots": {} },
-                "btn": { "role": "island", "program": "btn.mjs", "roots": {} }
+                "demo": { "kind": "entry", "program": "demo-9999", "roots": {} },
+                "btn": { "kind": "entry", "program": "btn.mjs", "roots": {} }
             },
             "artifacts": {
                 "demo-9999": {
@@ -2976,11 +2962,7 @@ export function add(a, b) { return a + b; }
         let on_fp = compute_link_fp(&toolchain, &on_args, &[]);
         assert_ne!(off_fp, on_fp);
 
-        // Ignored for non-ESM or non-Dev profiles.
-        ctx.config.format = OutputFormat::Script;
-        assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
-
-        ctx.config.format = OutputFormat::Esm;
+        // Ignored for non-Dev profiles.
         ctx.config.profile = Profile::ReleaseFast;
         assert!(!build_link_args(&ctx).contains(&"js-dev-modules=on".to_owned()));
 
