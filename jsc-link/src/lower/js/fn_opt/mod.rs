@@ -5,7 +5,7 @@
 //!   folding (`fold_offset_slot_derefs`), and deref-only `__rt.sfp` elimination
 //!   (`fold_sfp_deref_only`).
 //! - [`misc`]: dead local write elimination, ephemeral `__rt.box` collapse, single-slot array
-//!   unboxing, and `bytes_str` / `bstr_in` round-trip folding.
+//!   unboxing, and `bstr_in` round-trip folding.
 
 mod misc;
 mod slot_fold;
@@ -20,8 +20,6 @@ use mires_jsast::ptr;
 
 use super::ast_util;
 
-#[cfg(test)]
-pub(super) use misc::fuse_local_bytes_str;
 pub(crate) use misc::{fold_bstr_in_bytes_decl, fold_bstr_in_bytes_stmts};
 
 /// Zero-allocation bitflag summary of AST constructs relevant to `fn_opt` passes.
@@ -32,8 +30,6 @@ struct FnOptPresence(u16);
 
 impl FnOptPresence {
     const RT_BOX: u16 = 1 << 0;
-    const RT_BYTES_STR: u16 = 1 << 1;
-    const RT_STR_VIEW: u16 = 1 << 2;
     const RT_SFP: u16 = 1 << 3;
     const RT_BSTR_IN: u16 = 1 << 4;
     const ZERO_ADD: u16 = 1 << 5;
@@ -242,10 +238,6 @@ impl Visit for FusedPresenceDeadScan<'_> {
                 if let Some(helper) = ast_util::rt_shim_member(callee) {
                     match helper {
                         ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
-                        ShimHelper::BstrOf => self.flags.set(FnOptPresence::RT_BYTES_STR),
-                        ShimHelper::BstrBytes | ShimHelper::BstrBytesConst => {
-                            self.flags.set(FnOptPresence::RT_STR_VIEW);
-                        }
                         ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
                         ShimHelper::BstrIn => self.flags.set(FnOptPresence::RT_BSTR_IN),
                         _ => {}
@@ -263,8 +255,6 @@ impl Visit for FusedPresenceDeadScan<'_> {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if prop == ptr::BUF || prop == ptr::OFF {
                         self.flags.set(FnOptPresence::SLOT_PROP_READ);
-                    } else if prop == "length" {
-                        self.flags.set(FnOptPresence::RT_STR_VIEW);
                     }
                     if let Some(counts) = self.counts.as_mut() {
                         if let Some(c) = counts.get_mut(name.as_str()) {
@@ -350,7 +340,6 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
 /// [`super::function::lower_with_ascii`].
 pub(super) struct LocalOptConfig {
     pub ast_dce: bool,
-    pub needs_byte_slice_ref: bool,
     pub bstr_enabled: bool,
 }
 
@@ -385,17 +374,13 @@ pub(super) fn run_local_passes(
     if cfg.ast_dce {
         let has_uninit = declarations.iter().any(|(_, init)| init.is_none());
         let need_box = has_uninit && presence.has(FnOptPresence::RT_BOX);
-        let need_bytes_str = has_uninit
-            && presence.has(FnOptPresence::RT_BYTES_STR)
-            && presence.has(FnOptPresence::RT_STR_VIEW);
         let need_zero_add = presence.has(FnOptPresence::ZERO_ADD);
         let need_slot_derefs = has_uninit
             && (presence.has(FnOptPresence::SLOT_OBJ) || need_box)
             && presence.has(FnOptPresence::SLOT_PROP_READ);
         let need_sfp = has_uninit && presence.has(FnOptPresence::RT_SFP);
-        let ran_pre_dead =
-            need_box || need_bytes_str || need_zero_add || need_slot_derefs || need_sfp;
-        if need_box || need_bytes_str || need_slot_derefs || need_sfp {
+        let ran_pre_dead = need_box || need_zero_add || need_slot_derefs || need_sfp;
+        if need_box || need_slot_derefs || need_sfp {
             let uninit_locals: HashSet<String> = declarations
                 .iter()
                 .filter(|(_, init)| init.is_none())
@@ -404,11 +389,6 @@ pub(super) fn run_local_passes(
             if need_box {
                 crate::profile::time("fn_opt.ephemeral_box", || {
                     misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals);
-                });
-            }
-            if need_bytes_str {
-                crate::profile::time("fn_opt.fuse_bytes_str", || {
-                    misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref);
                 });
             }
             if need_zero_add {
@@ -432,7 +412,7 @@ pub(super) fn run_local_passes(
             });
         }
         let need_dead_writes = presence.has(FnOptPresence::DEAD_WRITE_CANDIDATE)
-            || ((need_bytes_str || need_slot_derefs) && presence.has(FnOptPresence::EXPR_STMT));
+            || (need_slot_derefs && presence.has(FnOptPresence::EXPR_STMT));
         if need_dead_writes {
             if !ran_pre_dead {
                 // Reuse the exact dead-write scan already computed in `scanner` (zero second walk

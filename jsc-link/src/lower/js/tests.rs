@@ -5724,7 +5724,11 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
         NO_ORIGIN,
     );
     b.terminate(e, RTerm::Return(Some(sum)));
-    let func = b.finish();
+    let mut func = b.finish();
+    assert!(
+        crate::opt::dce::run(&mut func, &interns.types),
+        "expected SSA DCE to fold immutable &[u8] -> &str round-trip"
+    );
 
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
     let body = body_of(fn_body_kind(), func.sig.clone());
@@ -6069,153 +6073,6 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
         js_big.contains("__rt.addr(") && !js_big.contains("__rt.ptr_align_mask("),
         "mask > 15 must NOT use ptr_align_mask: {js_big}"
     );
-}
-
-#[test]
-fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
-    use mires_jsast::jsast::{ArrowBody, AssignTarget, BinOp, Expr, Stmt};
-    use std::collections::HashSet;
-
-    let bstr_of_call = |buf: &str| {
-        jsast::call(
-            jsast::member(jsast::id("__rt"), "bstr_of"),
-            vec![Expr::Ident(buf.to_owned()), Expr::Num(0.0), Expr::Num(4.0)],
-        )
-    };
-    let str_call = |method: &str, var: &str| {
-        jsast::call(
-            jsast::member(jsast::id("__rt"), method),
-            vec![Expr::Ident(var.to_owned())],
-        )
-    };
-    let str_len_expr = |var: &str| jsast::member(Expr::Ident(var.to_owned()), "length");
-
-    // 1. Buffer mutation between `bstr_of` and `bstr_bytes` must prevent lazy slice reuse.
-    let mut mut_body = vec![
-        Stmt::ExprStmt(Expr::Assign(
-            AssignTarget::ident("x"),
-            Box::new(bstr_of_call("b")),
-        )),
-        Stmt::ExprStmt(Expr::Assign(
-            AssignTarget::index(Expr::Ident("b".to_owned()), Expr::Num(0.0)),
-            Box::new(Expr::Num(90.0)),
-        )),
-        Stmt::Return(Some(str_call("bstr_bytes", "x"))),
-    ];
-    let locals: HashSet<String> = ["x".to_owned()].into_iter().collect();
-    function::fuse_local_bytes_str(&mut mut_body, &locals);
-    let mut_js = mut_body
-        .iter()
-        .map(jsast::stmt_to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        mut_js.contains("__rt.bstr_of(") && mut_js.contains("__rt.bstr_bytes(x)"),
-        "mutation before bstr_bytes must prevent fusion:\n{mut_js}"
-    );
-
-    // 2. Call between `bstr_of` and `bstr_bytes` must prevent lazy slice reuse,
-    //    whereas a call between `bstr_of` and pure `.length` is safe.
-    let mut call_before_bytes = vec![
-        Stmt::ExprStmt(Expr::Assign(
-            AssignTarget::ident("x"),
-            Box::new(bstr_of_call("b")),
-        )),
-        Stmt::ExprStmt(Expr::Call(
-            Box::new(Expr::Ident("mutate_b".to_owned())),
-            Vec::new(),
-        )),
-        Stmt::Return(Some(str_call("bstr_bytes", "x"))),
-    ];
-    function::fuse_local_bytes_str(&mut call_before_bytes, &locals);
-    let call_bytes_js = call_before_bytes
-        .iter()
-        .map(jsast::stmt_to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        call_bytes_js.contains("__rt.bstr_of(") && call_bytes_js.contains("__rt.bstr_bytes(x)"),
-        "call before bstr_bytes must prevent fusion:\n{call_bytes_js}"
-    );
-
-    let mut call_before_len = vec![
-        Stmt::ExprStmt(Expr::Assign(
-            AssignTarget::ident("x"),
-            Box::new(bstr_of_call("b")),
-        )),
-        Stmt::ExprStmt(Expr::Call(
-            Box::new(Expr::Ident("mutate_b".to_owned())),
-            Vec::new(),
-        )),
-        Stmt::Return(Some(str_len_expr("x"))),
-    ];
-    function::fuse_local_bytes_str(&mut call_before_len, &locals);
-    let call_len_js = call_before_len
-        .iter()
-        .map(jsast::stmt_to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !call_len_js.contains("__rt.bstr_of") && call_len_js.contains("x.$l"),
-        "call before .length should still fuse scalar len:\n{call_len_js}"
-    );
-
-    // 3. Non-dominating conditional write must prevent fusion.
-    let mut cond_body = vec![
-        Stmt::If(
-            Expr::Ident("c".to_owned()),
-            vec![Stmt::ExprStmt(Expr::Assign(
-                AssignTarget::ident("x"),
-                Box::new(bstr_of_call("b")),
-            ))],
-            None,
-        ),
-        Stmt::Return(Some(str_len_expr("x"))),
-    ];
-    function::fuse_local_bytes_str(&mut cond_body, &locals);
-    let cond_js = cond_body
-        .iter()
-        .map(jsast::stmt_to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        cond_js.contains("__rt.bstr_of(") && cond_js.contains("x.length"),
-        "non-dominating write must prevent fusion:\n{cond_js}"
-    );
-
-    // 4. Nested FunctionDecl or Arrow capturing `x` must disqualify `x`.
-    let mut fn_decl_body = vec![
-        Stmt::FunctionDecl {
-            name: "inner".to_owned(),
-            params: Vec::new(),
-            body: vec![Stmt::Return(Some(str_len_expr("x")))],
-        },
-        Stmt::ExprStmt(Expr::Assign(
-            AssignTarget::ident("x"),
-            Box::new(bstr_of_call("b")),
-        )),
-        Stmt::Return(Some(Expr::Binary(
-            BinOp::Add,
-            Box::new(str_len_expr("x")),
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("inner".to_owned())),
-                Vec::new(),
-            )),
-        ))),
-    ];
-    function::fuse_local_bytes_str(&mut fn_decl_body, &locals);
-    let fn_decl_js = fn_decl_body
-        .iter()
-        .map(jsast::stmt_to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        fn_decl_js.contains("__rt.bstr_of(") && fn_decl_js.contains("x.length"),
-        "nested FunctionDecl reading outer local must prevent fusion:\n{fn_decl_js}"
-    );
-
-    // Unused closure referencing ArrowBody::Expr to silence unused import when no Arrow test above.
-    let _ = ArrowBody::Expr(Box::new(Expr::Undefined));
 }
 
 #[test]

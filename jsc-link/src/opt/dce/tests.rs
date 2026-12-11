@@ -5688,3 +5688,242 @@ fn fold_const_ref_derefs_folds_promoted_const_raw_ptr_offset_volatile_load_and_r
         );
     }
 }
+
+#[test]
+fn fold_imm_byte_slice_str_roundtrips_rewrites_shared_and_rejects_mutable_or_raw() {
+    use rcgjs_object::jir::types::IntWidth;
+    let mut tbl = table();
+    let mk_item = |n: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: n,
+        },
+        instantiation: 0,
+    };
+    let u8_ty = TypeId(40);
+    let slice_u8 = TypeId(41);
+    let ref_slice_u8 = TypeId(42);
+    let mut_ref_slice_u8 = TypeId(43);
+    let raw_slice_u8 = TypeId(44);
+    let str_ty = TypeId(45);
+    let ref_str = TypeId(46);
+    let mut_ref_str = TypeId(47);
+    let raw_str = TypeId(48);
+
+    let mk = |id: TypeId, kind: TypeKind, size: u64| {
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    };
+    tbl.insert(mk(
+        u8_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+    ));
+    tbl.insert(mk(slice_u8, TypeKind::Slice(u8_ty), 0));
+    tbl.insert(mk(str_ty, TypeKind::Str, 0));
+    tbl.insert(mk(
+        ref_slice_u8,
+        TypeKind::Reference {
+            pointee: slice_u8,
+            mutable: false,
+        },
+        8,
+    ));
+    tbl.insert(mk(
+        mut_ref_slice_u8,
+        TypeKind::Reference {
+            pointee: slice_u8,
+            mutable: true,
+        },
+        8,
+    ));
+    tbl.insert(mk(
+        raw_slice_u8,
+        TypeKind::RawPointer {
+            pointee: slice_u8,
+            mutable: false,
+        },
+        8,
+    ));
+    tbl.insert(mk(
+        ref_str,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+    ));
+    tbl.insert(mk(
+        mut_ref_str,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: true,
+        },
+        8,
+    ));
+    tbl.insert(mk(
+        raw_str,
+        TypeKind::RawPointer {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+    ));
+
+    // Positive: immutable `&[u8] -> &str -> {PtrMetadata, &[u8]}` eliminates the `&str` cast.
+    let mut b = FuncBuilder::new(
+        mk_item(1),
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ref_slice_u8],
+            result: I32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let raw = b.param(ref_slice_u8, NO_ORIGIN);
+    let s = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: raw,
+            from: ref_slice_u8,
+            to: ref_str,
+        },
+        ref_str,
+        NO_ORIGIN,
+    );
+    let len1 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: s,
+            ty: ref_str,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let back = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: s,
+            from: ref_str,
+            to: ref_slice_u8,
+        },
+        ref_slice_u8,
+        NO_ORIGIN,
+    );
+    let len2 = b.op(
+        e,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: back,
+            ty: ref_slice_u8,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let sum = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: len1,
+            r: len2,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.verify(&tbl).expect("positive fixture verifies");
+    assert!(
+        run(&mut func, &tbl),
+        "expected DCE to fold &[u8] -> &str round-trip"
+    );
+    func.verify(&tbl).expect("folded positive fixture verifies");
+    assert!(
+        !func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| matches!(op.kind, OpKind::Cast { .. })),
+        "intermediate &str casts must be eliminated completely"
+    );
+
+    // Negative: mutable `&mut [u8] -> &mut str` and raw `*const [u8] -> *const str` must NOT fold.
+    for (src_ty, dst_ty) in [(mut_ref_slice_u8, mut_ref_str), (raw_slice_u8, raw_str)] {
+        let mut bn = FuncBuilder::new(
+            mk_item(2),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![src_ty],
+                result: I32,
+            },
+        );
+        let en = FuncBuilder::ENTRY;
+        let p = bn.param(src_ty, NO_ORIGIN);
+        let cast = bn.op(
+            en,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p,
+                from: src_ty,
+                to: dst_ty,
+            },
+            dst_ty,
+            NO_ORIGIN,
+        );
+        let meta = bn.op(
+            en,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: cast,
+                ty: dst_ty,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        bn.terminate(en, RTerm::Return(Some(meta)));
+        let mut neg = bn.finish();
+        neg.verify(&tbl).expect("negative fixture verifies");
+        assert!(
+            !const_fold::fold_imm_byte_slice_str_roundtrips(&mut neg, &tbl),
+            "mutable/raw slice->str cast must never fold"
+        );
+    }
+}

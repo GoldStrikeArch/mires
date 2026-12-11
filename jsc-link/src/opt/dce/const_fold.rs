@@ -8,7 +8,7 @@ use rcgjs_object::index_vec::IndexVec;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueDef, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, TypeKind};
+use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits};
@@ -1735,6 +1735,118 @@ pub(super) fn fold_array_unsize_ptr_metadata(func: &mut Func, table: &TypeTable)
         func.blocks[bi].plain_ops[oi].kind = OpKind::Const(ConstTree::Scalar { bits, bytes });
     }
     true
+}
+
+fn is_imm_byte_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Slice(elem))
+                if matches!(
+                    peeled_desc(table, *elem).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    })
+                )
+        )
+    )
+}
+
+fn is_imm_str_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if matches!(
+            peeled_desc(table, *pointee).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        )
+    )
+}
+
+#[inline]
+pub(super) fn is_imm_byte_slice_to_str_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    is_imm_str_ref(table, to) && is_imm_byte_slice_ref(table, from)
+}
+
+/// Simplifies immutable `&[u8] -> &str` round-trips in JIR-R SSA:
+/// 1. `PtrMetadata(Cast(&[u8] -> &str, src))` -> `PtrMetadata(src)` (identical byte-length metadata).
+/// 2. `Cast(&str -> &[u8], Cast(&[u8] -> &str, src))` -> `Copy(src)` when types and carriers match
+///    (safe because `u8: Freeze` and both references are shared `&`).
+///
+/// Rewriting in SSA preserves dominance, liveness, byte-view planning, and lets DCE eliminate the
+/// intermediate `&str` cast when no other uses remain.
+pub(super) fn fold_imm_byte_slice_str_roundtrips(func: &mut Func, table: &TypeTable) -> bool {
+    let mut str_src: BTreeMap<ValueId, (ValueId, TypeId)> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else { continue };
+            let OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Transmute,
+                v: src,
+                from,
+                to,
+            } = op.kind
+            else {
+                continue;
+            };
+            if is_imm_byte_slice_to_str_cast(table, from, to)
+                && func.values[res].carrier == Carrier::Baseline
+                && func.values[src].carrier == Carrier::Baseline
+                && func.values[src].ty == from
+            {
+                str_src.insert(res, (src, from));
+            }
+        }
+    }
+    if str_src.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            match &mut op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ty,
+                } => {
+                    if let Some(&(src, from)) = str_src.get(v) {
+                        *v = src;
+                        *ty = from;
+                        changed = true;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Transmute,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let Some(res) = op.result else { continue };
+                    if is_imm_str_ref(table, *from) && is_imm_byte_slice_ref(table, *to) {
+                        if let Some(&(src, _)) = str_src.get(v) {
+                            let res_def = func.values[res];
+                            let src_def = func.values[src];
+                            if res_def.ty == src_def.ty && res_def.carrier == src_def.carrier {
+                                op.kind = OpKind::Copy(src);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
 }
 
 fn eval_int_to_int_const(

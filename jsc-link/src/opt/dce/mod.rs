@@ -320,6 +320,7 @@ impl OpPresence {
     const PTR_METADATA: u32 = 1 << 23;
     const PTR_COERCION: u32 = 1 << 24;
     const INTRINSIC: u32 = 1 << 25;
+    const BYTE_SLICE_STR_CAST: u32 = 1 << 26;
 
     #[inline]
     pub(super) const fn has(self, flag: u32) -> bool {
@@ -430,6 +431,10 @@ impl OpPresence {
                     } if op.result.is_some() => {
                         if matches!(kind, CastKind::PointerCoercion) {
                             bits |= Self::PTR_COERCION;
+                        } else if (bits & Self::BYTE_SLICE_STR_CAST) == 0
+                            && const_fold::is_imm_byte_slice_to_str_cast(table, *from, *to)
+                        {
+                            bits |= Self::BYTE_SLICE_STR_CAST;
                         }
                         let need_seed = (bits & Self::PTR_ROUNDTRIP_SEED) == 0;
                         let need_cons = (bits & Self::PTR_ROUNDTRIP_CONSUMER) == 0;
@@ -986,6 +991,13 @@ fn run_pre_comparison_folds(
         round |= cache.record_ops(
             copy_elide::elide_ref_raw_roundtrips_seeded(func, table, cfg),
             OpPresence::DEREF | OpPresence::PTR_ROUNDTRIP_CONSUMER,
+        );
+    }
+    let p = cache.presence(func, table);
+    if p.has(OpPresence::BYTE_SLICE_STR_CAST) {
+        round |= cache.record_ops(
+            const_fold::fold_imm_byte_slice_str_roundtrips(func, table),
+            OpPresence::PTR_METADATA | OpPresence::COPY,
         );
     }
     let p = cache.presence(func, table);

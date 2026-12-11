@@ -1,6 +1,6 @@
 //! Shared JavaScript AST traversal and query utilities built on [`jsast::Visit`] / [`jsast::VisitMut`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use jsc_runtime::rt_helper::ShimHelper;
@@ -1468,152 +1468,6 @@ pub fn tally_ident_mentions(stmts: &[Stmt]) -> HashMap<String, usize> {
 }
 
 // =================================================================================================
-// Closure-capture scanners
-// =================================================================================================
-
-struct ClosureCaptureVisitor<F> {
-    scope: ClosureScope,
-    has_raw: bool,
-    on_ident: F,
-}
-
-impl<F: FnMut(&str) -> ControlFlow<()>> ClosureCaptureVisitor<F> {
-    fn new(shadow: ClosureShadowMode, on_ident: F) -> Self {
-        Self {
-            scope: ClosureScope::new(shadow),
-            has_raw: false,
-            on_ident,
-        }
-    }
-
-    fn enter_closure(
-        &mut self,
-        params: &[String],
-        body: impl FnOnce(&mut Self) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        let saved = self.scope.enter_closure(params);
-        let res = body(self);
-        self.scope.leave_closure(saved);
-        res
-    }
-}
-
-impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
-    type Break = ();
-
-    fn visit_stmts(&mut self, stmts: &[Stmt]) -> ControlFlow<()> {
-        let mark = self.scope.push_block(stmts);
-        for stmt in stmts {
-            self.visit_stmt(stmt)?;
-        }
-        self.scope.pop(mark);
-        ControlFlow::Continue(())
-    }
-
-    fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
-        match stmt {
-            Stmt::Switch(disc, cases) if self.scope.in_closure && self.scope.respect_shadowing => {
-                self.visit_expr(disc)?;
-                let mark = self.scope.push_switch(cases);
-                for case in cases {
-                    for test in case.tests() {
-                        self.visit_expr(test)?;
-                    }
-                    for s in case.body() {
-                        self.visit_stmt(s)?;
-                    }
-                }
-                self.scope.pop(mark);
-                ControlFlow::Continue(())
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } if self.scope.in_closure && self.scope.respect_shadowing => {
-                self.visit_stmts(body)?;
-                let mark = self.scope.push_catch(binding);
-                let res = self.visit_stmts(handler);
-                self.scope.pop(mark);
-                res
-            }
-            Stmt::FunctionDecl { params, body, .. } => {
-                self.enter_closure(params, |s| s.visit_stmts(body))
-            }
-            _ => try_walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
-        if let AssignTarget::Ident(n) = target {
-            if self.scope.in_closure && !self.scope.is_shadowed(n) {
-                return (self.on_ident)(n);
-            }
-        }
-        try_walk_assign_target(self, target)
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        match expr {
-            Expr::Raw(_) => {
-                self.has_raw = true;
-                ControlFlow::Break(())
-            }
-            Expr::Ident(n) if self.scope.in_closure && !self.scope.is_shadowed(n) => {
-                (self.on_ident)(n)
-            }
-            Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
-                ArrowBody::Expr(e) => s.visit_expr(e),
-                ArrowBody::Block(stmts) => s.visit_stmts(stmts),
-            }),
-            _ => try_walk_expr(self, expr),
-        }
-    }
-}
-
-/// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
-/// `Stmt::FunctionDecl` within `stmts`, parameterized by [`ClosureShadowMode`].
-/// Conservatively returns all of `locals` if verbatim JS (`Expr::Raw`) is present.
-#[cfg(test)]
-pub fn collect_closure_captured(
-    stmts: &[Stmt],
-    locals: &HashSet<String>,
-    shadow: ClosureShadowMode,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut v = ClosureCaptureVisitor::new(shadow, |name| {
-        if locals.contains(name) {
-            out.insert(name.to_owned());
-        }
-        ControlFlow::Continue(())
-    });
-    let _ = v.visit_stmts(stmts);
-    if v.has_raw {
-        return locals.clone();
-    }
-    out
-}
-
-/// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
-/// `Stmt::FunctionDecl` within `stmts` (conservatively marking all `locals` on `Raw`).
-pub fn collect_closure_captured_btree(
-    stmts: &[Stmt],
-    locals: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    let mut v = ClosureCaptureVisitor::new(ClosureShadowMode::Conservative, |name| {
-        if locals.contains(name) {
-            out.insert(name.to_owned());
-        }
-        ControlFlow::Continue(())
-    });
-    let _ = v.visit_stmts(stmts);
-    if v.has_raw {
-        out.extend(locals.iter().cloned());
-    }
-}
-
-// =================================================================================================
 // Policy-driven closure-aware local pattern scanner (shared by fn_opt passes)
 // =================================================================================================
 
@@ -1996,10 +1850,6 @@ mod tests {
         names.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn btree(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|s| (*s).to_owned()).collect()
-    }
-
     fn assign(name: &str, val: Expr) -> Stmt {
         jsast::assign_stmt(jsast::AssignTarget::ident(name), val)
     }
@@ -2175,7 +2025,6 @@ mod tests {
         let raw_expr = Expr::Raw("/* opaque */".to_owned());
         let raw_expr_stmts = vec![Stmt::ExprStmt(raw_expr.clone())];
         let locals = set(&["a", "b"]);
-        let btree_locals = btree(&["a", "b"]);
 
         let mut out = HashSet::new();
         assert!(collect_written_idents_stmts(&raw_expr_stmts, &mut out).has_raw);
@@ -2185,22 +2034,6 @@ mod tests {
         assert!(expr_mentions_any_local_ident(&raw_expr, &locals));
 
         assert!(scan_local_rw_usage(&raw_expr_stmts, None).has_raw);
-
-        assert_eq!(
-            collect_closure_captured(
-                &raw_expr_stmts,
-                &locals,
-                ClosureShadowMode::RespectShadowing
-            ),
-            locals
-        );
-        assert_eq!(
-            collect_closure_captured(&raw_expr_stmts, &locals, ClosureShadowMode::Conservative),
-            locals
-        );
-        let mut btree_out = BTreeSet::new();
-        collect_closure_captured_btree(&raw_expr_stmts, &btree_locals, &mut btree_out);
-        assert_eq!(btree_out, btree_locals);
 
         struct RawProbe(usize);
         impl LocalUsePolicy for RawProbe {
@@ -2272,83 +2105,6 @@ mod tests {
         assert_eq!(filtered.usage.len(), 2);
         assert!(filtered.usage.contains_key("uninit"));
         assert!(filtered.usage.contains_key("cap"));
-    }
-
-    #[test]
-    fn closure_capture_distinguishes_conservative_and_shadowing_modes() {
-        let stmts = vec![
-            Stmt::ExprStmt(Expr::Arrow(
-                vec!["param".to_owned()],
-                ArrowBody::Block(vec![
-                    Stmt::Let("inner".to_owned(), Some(jsast::num(1.0))),
-                    Stmt::Switch(
-                        jsast::num(0.0),
-                        vec![
-                            jsast::case(
-                                jsast::num(0.0),
-                                vec![Stmt::Let("sw".to_owned(), Some(jsast::num(2.0)))],
-                            ),
-                            jsast::case(jsast::num(1.0), vec![Stmt::ExprStmt(jsast::id("sw"))]),
-                        ],
-                    ),
-                    Stmt::TryCatch {
-                        body: vec![Stmt::ExprStmt(jsast::id("in_try"))],
-                        binding: "c_bind".to_owned(),
-                        handler: vec![Stmt::ExprStmt(jsast::id("c_bind"))],
-                    },
-                    Stmt::Return(Some(Expr::Binary(
-                        BinOp::Add,
-                        Box::new(Expr::Binary(
-                            BinOp::Add,
-                            Box::new(jsast::id("param")),
-                            Box::new(jsast::id("inner")),
-                        )),
-                        Box::new(jsast::id("free")),
-                    ))),
-                ]),
-            )),
-            // Outer reference outside any closure must never count as captured.
-            Stmt::ExprStmt(jsast::id("outer_only")),
-        ];
-        let locals = set(&[
-            "param",
-            "inner",
-            "sw",
-            "in_try",
-            "c_bind",
-            "free",
-            "outer_only",
-        ]);
-
-        let respect =
-            collect_closure_captured(&stmts, &locals, ClosureShadowMode::RespectShadowing);
-        assert_eq!(respect, set(&["in_try", "free"]));
-
-        let conservative =
-            collect_closure_captured(&stmts, &locals, ClosureShadowMode::Conservative);
-        assert_eq!(
-            conservative,
-            set(&["param", "inner", "sw", "in_try", "c_bind", "free"])
-        );
-
-        let mut btree_out = BTreeSet::new();
-        collect_closure_captured_btree(
-            &stmts,
-            &btree(&[
-                "param",
-                "inner",
-                "sw",
-                "in_try",
-                "c_bind",
-                "free",
-                "outer_only",
-            ]),
-            &mut btree_out,
-        );
-        assert_eq!(
-            btree_out,
-            btree(&["param", "inner", "sw", "in_try", "c_bind", "free"])
-        );
     }
 
     #[test]

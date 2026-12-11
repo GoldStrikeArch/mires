@@ -23,8 +23,6 @@ pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
     reason = "re-exported for crate-internal and test callers"
 )]
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_stmts;
-#[cfg(test)]
-pub(super) use super::fn_opt::fuse_local_bytes_str;
 
 /// Output of function/static/vtable lowering pairing [`LoweredItem`] with whether
 /// [`super::verify_ast::verify_decl`] already passed on the final emitted AST without subsequent
@@ -827,7 +825,6 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             &mut lowered_body.local_names,
             fn_opt::LocalOptConfig {
                 ast_dce: passes.ast_dce(),
-                needs_byte_slice_ref: cx.needs_byte_slice_ref(),
                 bstr_enabled: cx.bstr_enabled() && passes.bstr_opt(),
             },
         );

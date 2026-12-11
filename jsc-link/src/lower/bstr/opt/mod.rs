@@ -1,8 +1,5 @@
 //! Post-lowering AST rewrite and optimization passes for `js-str=bytes`.
 
-mod elide_ascii;
-mod elide_bytes;
-mod elide_sub;
 pub mod fat_str;
 mod fold_slice;
 
@@ -13,19 +10,9 @@ use jsc_runtime::rt_helper::ShimHelper;
 use crate::jsast::{self, walk_expr_mut, walk_stmt_mut, BinOp, Expr, Stmt, VisitMut};
 
 use super::super::js::ast_util::{
-    collect_closure_captured_btree, is_zero_num, rt_call, rt_member, visit_local_writes_stmts_with,
-    LocalWrite, WriteScanMode,
+    is_zero_num, rt_call, rt_member, visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
 };
 use super::rt_member_expr;
-
-#[cfg(test)]
-pub(super) use elide_ascii::{
-    elide_ascii_only_bstr_in, elide_ascii_only_bstr_in_with_statics, elide_known_ascii_bstr_out,
-};
-#[cfg(test)]
-pub(super) use elide_bytes::elide_readonly_bstr_bytes;
-#[cfg(test)]
-pub(super) use elide_sub::elide_proven_bstr_sub;
 
 /// Applies post-lowering ByteStr AST optimizations to one declaration.
 pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) {
@@ -63,17 +50,10 @@ struct Rewriter<'a> {
 impl VisitMut for Rewriter<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         if let Stmt::FunctionDecl { params, body, .. } = stmt {
-            let mut scope = FnScope::scan(params, body);
+            let scope = FnScope::scan(params, body);
             let prev_shadowed = std::mem::replace(&mut self.shadowed, scope.shadowed);
             self.visit_stmts_mut(body);
-            scope.shadowed = std::mem::replace(&mut self.shadowed, prev_shadowed);
-            if self.is_optimized {
-                self.changed |= elide_bytes::elide_readonly_bstr_bytes_in(body, &scope.locals);
-                let (known_ascii, ascii_changed) =
-                    elide_ascii::elide_ascii_passes(body, &scope, self.ascii_statics);
-                self.changed |= ascii_changed;
-                self.changed |= elide_sub::elide_proven_bstr_sub_in(body, &scope, &known_ascii);
-            }
+            self.shadowed = prev_shadowed;
             return;
         }
         walk_stmt_mut(self, stmt);
@@ -171,39 +151,28 @@ fn unwrap_inline_bstr_in(
 
 /// Lexical scope summary for one function body, computed once and shared across `bstr/opt/*`.
 pub(super) struct FnScope {
-    /// Local `let` / `const` bindings declared in the function body (outside nested closures).
-    pub locals: BTreeSet<String>,
-    /// Subset of `locals` referenced inside any nested `Arrow` or `FunctionDecl` (or all on `Raw`).
-    pub captured: BTreeSet<String>,
-    /// All names shadowing module-level statics (params + `locals` + catch/inner fn bindings).
+    /// All names shadowing module-level statics (params + locals + catch/inner fn bindings).
     pub shadowed: BTreeSet<String>,
 }
 
 impl FnScope {
     pub fn scan(params: &[String], body: &[Stmt]) -> Self {
-        let mut locals = BTreeSet::new();
         let mut shadowed: BTreeSet<String> = params.iter().cloned().collect();
         visit_local_writes_stmts_with(
             body,
             WriteScanMode::LOCAL_ONLY,
             |name, kind, _| match kind {
-                LocalWrite::LetInit(_) | LocalWrite::LetUninit | LocalWrite::ConstInit(_) => {
-                    locals.insert(name.to_owned());
-                    shadowed.insert(name.to_owned());
-                }
-                LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                LocalWrite::LetInit(_)
+                | LocalWrite::LetUninit
+                | LocalWrite::ConstInit(_)
+                | LocalWrite::CatchBinding
+                | LocalWrite::FunctionDecl => {
                     shadowed.insert(name.to_owned());
                 }
                 LocalWrite::Assign(_) | LocalWrite::CompoundAssign => {}
             },
         );
-        let mut captured = BTreeSet::new();
-        collect_closure_captured_btree(body, &locals, &mut captured);
-        Self {
-            locals,
-            captured,
-            shadowed,
-        }
+        Self { shadowed }
     }
 }
 
@@ -214,16 +183,6 @@ pub(super) fn collect_fn_locals(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             kind,
             LocalWrite::LetInit(_) | LocalWrite::LetUninit | LocalWrite::ConstInit(_)
         ) {
-            out.insert(name.to_owned());
-        }
-    });
-}
-
-/// Collects all local variables initialized, assigned, compound-assigned, or catch-bound in `stmts`
-/// (outside nested closures).
-pub(super) fn collect_written_locals(stmts: &[Stmt], out: &mut BTreeSet<String>) {
-    visit_local_writes_stmts_with(stmts, WriteScanMode::LOCAL_ONLY, |name, kind, _| {
-        if !matches!(kind, LocalWrite::LetUninit | LocalWrite::FunctionDecl) {
             out.insert(name.to_owned());
         }
     });
@@ -366,21 +325,6 @@ fn ascii_charcode0_or_emptiness_side(op: BinOp, l: &Expr, r: &Expr) -> Option<bo
         }
     }
     None
-}
-
-/// If `l <op> r` is an ASCII-invariant `recv.charCodeAt(0) <op> K` or `recv.length <op> 0`
-/// comparison, returns `Some(recv)`.
-pub(super) fn match_ascii_charcode0_or_emptiness_recv<'a>(
-    op: BinOp,
-    l: &'a Expr,
-    r: &'a Expr,
-) -> Option<&'a Expr> {
-    let side = if ascii_charcode0_or_emptiness_side(op, l, r)? {
-        l
-    } else {
-        r
-    };
-    match_charcode0_recv(side).or_else(|| match_length_recv(side))
 }
 
 /// Matches a simple single-variable binding statement: `const n = rhs;`, `let n = rhs;`, or
