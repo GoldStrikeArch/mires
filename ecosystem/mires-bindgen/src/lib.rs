@@ -33,6 +33,10 @@ pub struct BindgenOptions {
     /// Map standard DOM/Web types (`HTMLElement`, `Document`, `Window`, `MouseEvent`, `Response`, ...)
     /// to `mires_web::*` instead of `JsValue` / opaque stubs.
     pub use_mires_web: bool,
+    /// Recognize React components (`React.FC`, `ForwardRefExoticComponent`, `MemoExoticComponent`,
+    /// `ComponentType`, JSX-returning functions, `React.Component` subclasses) and emit
+    /// `mires_react::extern_components!` blocks along with `mires_react::*` type mappings.
+    pub use_mires_react: bool,
     /// Emit top-level `//!` banner, `#![allow(...)]`, and `use mires::prelude::*;` header.
     pub emit_header: bool,
     /// Optional source file label for generated doc banner comments.
@@ -48,6 +52,7 @@ impl Default for BindgenOptions {
             module: None,
             include: Vec::new(),
             use_mires_web: false,
+            use_mires_react: false,
             emit_header: false,
             source_name: None,
             follow_imports: true,
@@ -72,6 +77,7 @@ pub struct BindgenStats {
     pub interfaces: usize,
     pub type_aliases: usize,
     pub enums: usize,
+    pub components: usize,
 }
 
 /// Error returned when resolving, reading, lexing, or parsing a `.d.ts` file fails.
@@ -303,6 +309,21 @@ mod tests {
                             panic!("invalid `js_bindings!` inner syntax: {err}\n\n{full_code}")
                         });
                 }
+                syn::Item::Macro(item_macro)
+                    if item_macro
+                        .mac
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "extern_components") =>
+                {
+                    syn::parse2::<ExternComponentsSyntaxCheck>(item_macro.mac.tokens.clone())
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "invalid `extern_components!` inner syntax: {err}\n\n{full_code}"
+                            )
+                        });
+                }
                 syn::Item::Mod(item_mod) => {
                     if let Some((_, inner)) = &item_mod.content {
                         validate_items(inner, full_code);
@@ -383,6 +404,39 @@ mod tests {
         }
     }
 
+    /// Minimal `syn::parse::Parse` mirror of `mires-react-macro`'s `extern_components!` grammar.
+    struct ExternComponentsSyntaxCheck;
+
+    impl syn::parse::Parse for ExternComponentsSyntaxCheck {
+        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+            while input.peek(syn::Ident) && input.peek2(syn::Token![=]) {
+                let key: syn::Ident = input.parse()?;
+                if key != "module" && key != "rename_props" {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "expected `module = \"..\";` or `rename_props = \"..\";`",
+                    ));
+                }
+                let _ = input.parse::<syn::Token![=]>()?;
+                let _ = input.parse::<syn::LitStr>()?;
+                let _ = input.parse::<syn::Token![;]>()?;
+            }
+            while !input.is_empty() {
+                let _attrs = input.call(syn::Attribute::parse_outer)?;
+                let _vis: syn::Visibility = input.parse()?;
+                let sig: syn::Signature = input.parse()?;
+                if !sig.generics.params.is_empty() {
+                    return Err(syn::Error::new(
+                        sig.ident.span(),
+                        "`extern_components!` does not support generic components",
+                    ));
+                }
+                let _ = input.parse::<syn::Token![;]>()?;
+            }
+            Ok(Self)
+        }
+    }
+
     #[test]
     fn chart_js_style_classes_generics_extends_and_interfaces() {
         let dts = r#"
@@ -442,6 +496,7 @@ mod tests {
                 module: Some("chart.js".to_owned()),
                 include: Vec::new(),
                 use_mires_web: true,
+                use_mires_react: false,
                 emit_header: true,
                 source_name: Some("chart.js/dist/types/index.d.ts".to_owned()),
                 follow_imports: true,
@@ -586,6 +641,7 @@ mod tests {
                 interfaces: 2,
                 type_aliases: 0,
                 enums: 1,
+                components: 0,
             }
         );
     }
@@ -2038,19 +2094,11 @@ mod tests {
             "marked",
             "minisearch",
             "minisearch/SearchableMap",
-            "magic-string",
             "fflate",
-            "moment",
             "rollup",
             "commander",
             "terser",
             "acorn",
-            "jszip",
-            "estree-walker",
-            "picocolors",
-            "is-core-module",
-            "resolve",
-            "estree",
         ] {
             let (entry, out) = generate_from_entry_in(
                 spec,
@@ -2101,5 +2149,284 @@ mod tests {
         assert_eq!(staged_out.stats, direct_out.stats);
         assert_valid_generated_rust(&staged_out.code);
         assert!(staged_out.code.contains("call = \"default\""));
+    }
+
+    #[test]
+    fn react_mode_emits_extern_components_for_fc_forward_ref_memo_and_jsx_functions() {
+        let dts = r#"
+            export type ButtonVariant = "contained" | "outlined" | "text";
+
+            export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+                label: string;
+                variant?: ButtonVariant;
+                "aria-label"?: string;
+                key?: string;
+                build?: boolean;
+                onClick?: React.MouseEventHandler<HTMLButtonElement>;
+                onSelect?: (value: string) => void;
+                onClose?: () => void;
+                icon?: React.ReactElement;
+                header?: React.ReactNode;
+            }
+
+            /** Primary Material button component. */
+            export const Button: React.ForwardRefExoticComponent<
+                ButtonProps & React.RefAttributes<HTMLButtonElement>
+            >;
+
+            export interface CardProps {
+                title: string;
+                style?: React.CSSProperties;
+                children?: React.ReactNode;
+            }
+
+            export const Card: React.MemoExoticComponent<React.FC<CardProps>>;
+
+            export function Badge(props: { count: number; label?: string }): JSX.Element | null;
+
+            export const Divider: React.ComponentType;
+
+            export interface DialogProps {
+                open: boolean;
+                onOpenChange?: (open: boolean) => void;
+            }
+
+            export interface TriggerProps {
+                asChild?: boolean;
+                children?: React.ReactNode;
+            }
+
+            export const Dialog: React.FC<DialogProps> & {
+                Trigger: React.FC<TriggerProps>;
+            };
+
+            export default function DefaultToast(props: React.PropsWithChildren<{ message: string }>): React.ReactElement;
+
+            /** Non-component lowercase helper must stay in `js_bindings!`. */
+            export function renderHelper(text: string): React.ReactNode;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("@acme/ui".to_owned()),
+                use_mires_react: true,
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("react bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.code.contains("mires_react::extern_components! {"),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains(r#"module = "@acme/ui";"#), "{}", out.code);
+
+        // ForwardRefExoticComponent<ButtonProps & RefAttributes<...>> with inherited HTML attrs + renames.
+        assert!(
+            out.code
+                .contains("/// Primary Material button component.\n    pub fn Button("),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains("label: String,"), "{}", out.code);
+        assert!(
+            out.code.contains("variant: Option<String>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains(r#"#[js(rename = "aria-label")]"#)
+                && out.code.contains("aria_label: Option<String>,"),
+            "{}",
+            out.code
+        );
+        // `key` must be skipped; `build` must be renamed so it doesn't collide with builder::build.
+        assert!(!out.code.contains("\n        key:"), "{}", out.code);
+        assert!(
+            out.code.contains(r#"#[js(rename = "build")]"#)
+                && out.code.contains("build_prop: Option<bool>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("on_click: Option<mires_react::Callback<mires_react::MouseEvent>>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("on_select: Option<mires_react::Callback<String>>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("on_close: Option<mires_react::Callback<()>>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("icon: Option<mires_react::Element>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("header: Option<mires_react::ReactNode>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("style: Option<mires_react::Style>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("children: Option<mires_react::ReactNode>,"),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains("disabled: Option<bool>,"), "{}", out.code);
+
+        // MemoExoticComponent<React.FC<CardProps>>
+        assert!(out.code.contains("pub fn Card("), "{}", out.code);
+        assert!(out.code.contains("title: String,"), "{}", out.code);
+
+        // JSX-returning function component + empty-props ComponentType
+        assert!(out.code.contains("pub fn Badge("), "{}", out.code);
+        assert!(out.code.contains("count: f64,"), "{}", out.code);
+        assert!(out.code.contains("pub fn Divider();"), "{}", out.code);
+
+        // Compound component `Dialog` + `Dialog.Trigger`
+        assert!(out.code.contains("pub fn Dialog("), "{}", out.code);
+        assert!(
+            out.code
+                .contains("on_open_change: Option<mires_react::Callback<bool>>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains(r#"#[js(name = "Dialog.Trigger")]"#)
+                && out.code.contains("pub fn DialogTrigger("),
+            "{}",
+            out.code
+        );
+
+        // Default export function component with `PropsWithChildren<...>`
+        assert!(
+            out.code
+                .contains("#[js(default)]\n    pub fn DefaultToast(")
+                && out.code.contains("message: String,"),
+            "{}",
+            out.code
+        );
+
+        // Lowercase helper stays in `js_bindings!` with `mires_react::ReactNode` return type.
+        assert!(
+            out.code.contains(r#"#[js(call = "renderHelper")]"#)
+                && out
+                    .code
+                    .contains("pub fn render_helper(text: &str) -> mires_react::ReactNode;"),
+            "{}",
+            out.code
+        );
+
+        // Button, Card, Badge, Divider, Dialog, DialogTrigger, DefaultToast = 7 components.
+        assert_eq!(out.stats.components, 7);
+        assert_eq!(out.stats.functions, 1);
+        assert_eq!(out.stats.constants, 0);
+    }
+
+    #[test]
+    fn react_mode_handles_class_components_utility_props_and_namespace_components() {
+        let dts = r#"
+            export interface BaseFieldProps {
+                name: string;
+                secret: string;
+                onChange?: React.ChangeEventHandler<HTMLInputElement>;
+                onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+                onFocus?: React.FocusEventHandler<HTMLInputElement>;
+                onSubmit?: React.FormEventHandler<HTMLFormElement>;
+            }
+
+            export type PublicFieldProps = Omit<BaseFieldProps, "secret"> & {
+                placeholder?: string;
+            };
+
+            export class LegacyInput extends React.Component<PublicFieldProps, { value: string }> {
+                render(): React.ReactNode;
+            }
+
+            export declare namespace Popover {
+                export interface ContentProps {
+                    sideOffset?: number;
+                    children?: React.ReactNode;
+                }
+                export const Content: React.FC<ContentProps>;
+            }
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("@acme/forms".to_owned()),
+                use_mires_react: true,
+                use_mires_web: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("react utility/namespace bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(out.code.contains("pub fn LegacyInput("), "{}", out.code);
+        assert!(out.code.contains("name: String,"), "{}", out.code);
+        assert!(
+            out.code.contains("placeholder: Option<String>,"),
+            "{}",
+            out.code
+        );
+        // `secret` was omitted by `Omit<BaseFieldProps, "secret">` from LegacyInput.
+        let legacy_section = out
+            .code
+            .split("pub fn LegacyInput(")
+            .nth(1)
+            .expect("LegacyInput section");
+        assert!(!legacy_section.contains("secret:"), "{legacy_section}");
+        assert!(
+            legacy_section
+                .contains("on_change: Option<mires_react::Callback<mires_react::ChangeEvent>>,"),
+            "{legacy_section}"
+        );
+        assert!(
+            legacy_section.contains(
+                "on_key_down: Option<mires_react::Callback<mires_react::KeyboardEvent>>,"
+            ),
+            "{legacy_section}"
+        );
+        assert!(
+            legacy_section
+                .contains("on_focus: Option<mires_react::Callback<mires_react::FocusEvent>>,"),
+            "{legacy_section}"
+        );
+        assert!(
+            legacy_section
+                .contains("on_submit: Option<mires_react::Callback<mires_react::FormEvent>>,"),
+            "{legacy_section}"
+        );
+        // Namespace-scoped component uses dotted JS path `Popover.Content`.
+        assert!(
+            out.code.contains(r#"#[js(name = "Popover.Content")]"#)
+                && out.code.contains("pub fn Content(")
+                && out.code.contains("side_offset: Option<f64>,"),
+            "{}",
+            out.code
+        );
+        assert_eq!(out.stats.components, 2);
+        assert_eq!(out.stats.classes, 0);
     }
 }

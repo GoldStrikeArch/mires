@@ -1,8 +1,187 @@
 # mires
 
-`mires` is a Rust-to-JavaScript compiler implemented as a `rustc` codegen backend (`rustc_codegen_mires`) paired with a whole-program linker and optimizer (`jsc-link`). It compiles monomorphized Rust MIR, including the real `core` and `alloc` libraries, directly into JavaScript ES modules with no WebAssembly runtime and no linear memory heap.
+`mires` compiles ordinary Rust crates — including `std` (`HashMap`, `Vec`, `String`, `Result`) and React 19 components — directly to native JavaScript ES modules, TypeScript `.d.mts` declarations, source maps, and npm packages with **no WebAssembly runtime and no linear memory heap**.
 
-## Installation & Distribution
+Your project stays on **stable Rust** (`cargo check` and `cargo test` work natively), while `cargo mires` isolates the pinned nightly toolchain used to drive the `rustc_codegen_mires` backend and `jsc-link` whole-program optimizer.
+
+## 60-Second Quickstart
+
+Scaffold a ready-to-run project with `cargo mires new` (or `cargo mires init` in an existing directory):
+
+```sh
+# 1. Rust library -> typed ES module + npm package
+cargo mires new my-lib
+cd my-lib && cargo test && cargo mires test && cargo mires build --release --npm
+
+# 2. Rust + React 19 + TypeScript + Vite app (with Fast Refresh HMR)
+cargo mires new my-app --template vite-react
+cd my-app && npm install && npm run dev
+
+# 3. Fullstack Rust workspace (shared domain crate + JS client + native server)
+cargo mires new my-fullstack --template fullstack
+cd my-fullstack && cargo test && cargo run -p server
+```
+
+*(Working from a local checkout before installing releases? Pass `--mires-path /path/to/mires` to wire local path dependencies automatically.)*
+
+### 1. Rust Library → Typed ES Module & npm Package
+
+No `#![no_std]`, no `#[panic_handler]`, and no `serde` derives — structs, enums, `Vec`, `String`, `Option`, `Result`, and callbacks marshal automatically into idiomatic JavaScript with strict `.d.mts` typings:
+
+```rust
+use mires::prelude::*;
+
+#[js_export]
+pub struct Greeting {
+    pub message: String,
+    pub length: usize,
+}
+
+#[js_export]
+pub fn greet(name: &str) -> Result<Greeting, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("name must not be empty".to_owned());
+    }
+    let message = format!("Hello, {trimmed}!");
+    Ok(Greeting { length: message.chars().count(), message })
+}
+
+#[js_export(name = "mapNames")]
+pub fn map_names(names: Vec<String>, format_name: JsCallback<(String,), String>) -> Vec<String> {
+    names.into_iter().map(|n| format_name.call((n,))).collect()
+}
+```
+
+```sh
+cargo mires build --release --npm
+```
+
+Emits `target/mires/my_lib.mjs`, `my_lib.d.mts` (with `@throws {Error}` for `Result`), `my_lib.mjs.map`, and `package.json` with `peerDependencies` automatically inferred from any external npm imports (overrideable in `[package.metadata.mires.npm]`).
+
+### 2. Rust React 19 Components inside a TypeScript / Vite App
+
+Export React components directly from Rust with flat props, hooks, `Style`, `Callback<T>`, and `children`, then import them in TSX with full prop type-checking:
+
+```rust
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+#[component(export)]
+pub fn GreetingCard(
+    title: String,
+    subtitle: Option<String>,
+    on_select: Callback<String>,
+    children: ReactNode,
+) -> Element {
+    let (count, set_count) = use_state(|| 0_i32);
+    let heading = title.clone();
+
+    rsx! {
+        <section class="card" style={Style::new().set("padding", "1.25rem")}>
+            <h2>{&title}</h2>
+            if let Some(sub) = subtitle {
+                <p>{sub}</p>
+            }
+            <div>{children}</div>
+            <button on_click={move |_| set_count.update(|n| *n + 1)}>
+                {format!("Clicked {} times", count.get())}
+            </button>
+            <button on_click={move |_| on_select.emit(heading.clone())}>"Select"</button>
+        </section>
+    }
+}
+```
+
+With [`vite-plugin-mires`](packages/vite-plugin-mires/README.md) in `vite.config.ts`, `src/mires-env.d.ts` is auto-generated for `"virtual:mires"` and React Fast Refresh HMR works out of the box:
+
+```tsx
+import { GreetingCard } from "virtual:mires";
+
+export function App() {
+  return (
+    <GreetingCard
+      title="Hello from Rust + React 19"
+      onSelect={(selected) => console.log("Selected:", selected)}
+    >
+      <p>Type-checked end-to-end from Rust to TSX.</p>
+    </GreetingCard>
+  );
+}
+```
+
+### 3. Using Existing npm React Libraries inside Rust `rsx!`
+
+Generate typed `mires_react::extern_components!` bindings from any npm package's `.d.ts` files with `cargo mires bindgen --react`, or declare them inline:
+
+```sh
+cargo mires bindgen @mui/material --react --include Button -o src/mui.rs
+```
+
+```rust
+use mires_react::prelude::*;
+
+mires_react::extern_components! {
+    module = "@mui/material";
+
+    #[js(name = "Button")]
+    pub fn MuiButton(
+        variant: Option<&str>,
+        disabled: Option<bool>,
+        on_click: Option<Callback<MouseEvent>>,
+        children: ReactNode,
+    );
+}
+
+#[component]
+pub fn Toolbar(on_save: Callback<()>) -> Element {
+    rsx! {
+        <MuiButton variant="contained" on_click={move |_| on_save.emit(())}>
+            "Save"
+        </MuiButton>
+    }
+}
+```
+
+### 4. Embedding in an Existing Rust Project (`mires-build` + `cfg(mires)`)
+
+Add `mires-build` to `[build-dependencies]` to compile a companion client crate (or `Crate::current()` for single-crate fullstack apps) from a normal stable `build.rs`. Use `.build_if_available()` (or `.if_toolchain_available()`) so `cargo check`, `cargo test`, and `rust-analyzer` keep working on machines without the Mires toolchain installed:
+
+```rust
+// build.rs (runs on stable Rust)
+fn main() {
+    // Prevent recursion when cargo-mires compiles the current crate for JS (`cfg(mires)`).
+    if mires_build::is_target_build() {
+        return;
+    }
+
+    mires_build::Crate::new("../client")
+        .if_toolchain_available()
+        .cfg("my_client")
+        .emit_rust_module("client_assets.rs")
+        .build()
+        .expect("compile client crate to JS");
+}
+```
+
+Include the generated zero-dependency assets module (`ENTRY_NAME`, `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `CHUNKS`, `FILES`, `MANIFEST_JSON`) in your server crate:
+
+```rust
+#[cfg(not(mires))]
+mod client_assets {
+    include!(concat!(env!("OUT_DIR"), "/client_assets.rs"));
+}
+```
+
+`mires-build` automatically emits `cargo::rustc-check-cfg=cfg(mires)` (plus any custom `.cfg(...)`), watches every transitive workspace/path dependency via `cargo:rerun-if-changed`, and supports `MIRES_SKIP_BUILD=1` for fast native-only host checks.
+
+Runnable examples:
+- [`examples/vite-react-app/`](examples/vite-react-app/) — React 19 + Vite application with Rust `#[component]`/`rsx!`, SSR, and Fast Refresh HMR.
+- [`examples/fullstack-workspace/`](examples/fullstack-workspace/) — 3-crate Cargo workspace (`shared`, `client`, `server`) sharing plain Rust domain types and `std::collections::HashMap` logic across native Rust and compiled ES modules.
+- [`examples/npm-markdown/`](examples/npm-markdown/) — standalone Rust-to-npm Markdown library with zero-macro `#[js_export]` marshaling, TypeScript `.d.mts` declarations, and generated `package.json`.
+- [`examples/standalone-consumer/`](examples/standalone-consumer/) — single-file `.rs` compilation driven by `mires_build::SingleFile`.
+
+## Installation & Toolchain Setup
 
 Install `cargo-mires` using prebuilt binaries (macOS arm64/x64, Linux x64/arm64, Windows x64) or from a local checkout:
 
@@ -25,7 +204,7 @@ cargo install --path cargo-mires --locked
 irm https://github.com/GoldStrikeArch/mires/releases/latest/download/install.ps1 | iex
 ```
 
-Download and manage the prebuilt compiler toolchain (`rustc_codegen_mires`, `jsc-link`, and prebuilt sysroots). **Your own project stays on `stable` Rust** — `cargo mires` isolates the pinned nightly compiler used internally to load the codegen backend:
+Download and manage the prebuilt compiler toolchain (`rustc_codegen_mires`, `jsc-link`, and prebuilt sysroots):
 
 ```sh
 cargo mires setup              # download prebuilt toolchain bundle + configure pinned nightly
@@ -33,97 +212,30 @@ cargo mires toolchain list     # inspect installed toolchains and active locatio
 cargo mires toolchain clean    # remove unused cached toolchains
 ```
 
-For `build.rs` integration, `mires-build` stays slim and delegates directly to `cargo-mires` via `mires_build::Crate::new("../client")` (full Cargo packages) or `mires_build::SingleFile::new("client/app.rs")` (standalone `.rs` files).
+## JavaScript & Ecosystem Crates
 
-## Ergonomic Workflow (`cargo mires`, `mires-std`, Zero-Macro `#[js_export]`)
+- **`mires`** — typed host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, boundary-marshaled `JsCallback` and zero-copy `JsFn`, `Future` ↔ `Promise` interop, `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `js_bindings!`, and inline `js!{}`.
+- **`mires-react`** — React 19 `#[component]`, `rsx!`, `extern_components!`, hooks (`use_state`, `use_memo`, `use_ref`, `use_effect`, `use_layout_effect`, `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`, `use_sync_external_store`, `use_context`, `use_promise`), `Suspense`, `ErrorBoundary`, `create_portal`, typed `Style`, and compiled SSR (`render_to_string`).
+- **`mires-web`** — typed Web & DOM API bindings (`Document`, `Window`, `HtmlElement`, `fetch`, timers, events).
+- **`mires-bindgen`** (`cargo mires bindgen`) — generates `js_bindings!`, `#[js_interface]`, and (`--react`) `mires_react::extern_components!` directly from TypeScript `.d.ts` files or npm packages.
+- **`vite-plugin-mires`** ([`packages/vite-plugin-mires/`](packages/vite-plugin-mires/)) — zero-dependency Vite plugin with virtual modules (`virtual:mires`, `virtual:mires/<chunk>`), auto-generated `mires-env.d.ts`, Rust source map composition, live rebuilds, and React Fast Refresh HMR.
 
-Compile ordinary Rust crates — using `std` (`std::collections::HashMap`, `Vec`, `String`, `Result`) with no `#![no_std]`, no `extern crate alloc`, no `#[panic_handler]`, and no serialization derives — directly into self-contained ES modules, code-split islands, TypeScript `.d.ts` declarations, source maps, and npm packages:
+See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, and byte-buffer copy contracts.
 
-```rust
-use mires::prelude::*;
+## Profiles
 
-#[js_opaque(ts = "HTMLElement")]
-#[derive(Clone, Copy)]
-pub struct DomElement(mires::HostHandle);
+Pass `--profile <name>` to `cargo-mires` (or `-Cllvm-args=js-profile=<name>` to `rustc`). Profiles expand before explicit flags, so any flag you pass overrides the profile default.
 
-#[js_export(rename_all = "camelCase")]
-pub struct CounterProps {
-    pub initial_count: i32,
-    #[js_export(rename = "type")]
-    pub kind: String,
-    pub on_click: Option<JsFn<(DomElement,), ()>>,
-}
+| Profile | Minification | Syntax ceiling | Intended use |
+| --- | --- | --- | --- |
+| `dev` | `off` | `latest` | Fast builds (`fast_dev` lowering) and readable JS output |
+| `release-size` | `on` | `2018` | Smallest transfer size (item/local renaming, compact print, conservative inlining, `link-dedup`) |
+| `release-speed` (alias `release`) | `on` | `2020` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices, partitioned ThinLTO) |
+| `release-fast` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
 
-pub struct RenderOptions { pub heading_ids: Option<bool>, pub strict: Option<bool> }
-pub struct RenderOutput { pub html: String, pub headings: Vec<String>, pub word_count: u32 }
+`cargo mires build --release`, `mires_build::profile_from_cargo()`, and `vite-plugin-mires` (`vite build`) all default to `release-speed`; pass `--profile release-size` (or `profile: "release-size"` in Vite) when optimizing for minimum bundle size.
 
-#[js_export(name = "renderMarkdown")]
-pub fn render_markdown(input: &str, options: Option<RenderOptions>) -> Result<RenderOutput, String> {
-    if options.as_ref().and_then(|o| o.strict).unwrap_or(false) && input.trim().is_empty() {
-        return Err("empty markdown input".to_owned());
-    }
-    // Ordinary `std` code; structs, enums, Vec, String, Option, and Result marshal automatically.
-    Ok(RenderOutput { html: format!("<p>{}</p>\n", input.trim()), headings: vec![], word_count: 1 })
-}
-
-#[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
-pub fn mount_counter(root: DomElement, props: CounterProps) {
-    // Auto-discovered by `jsc-link` into `counter.mjs` + `counter.d.mts` + `.artifacts.json`
-    // (and `"./counter"` subpath in `package.json` under `--npm`).
-    if let Some(cb) = props.on_click {
-        cb.call1(root);
-    }
-}
-```
-
-Build and publish with `cargo-mires` (defaults: ESM, self-contained inline runtime, `.d.ts`, and `.mjs.map`):
-
-```sh
-# Standalone Rust -> npm/TypeScript package (emits .mjs, .d.mts, .mjs.map, package.json)
-cargo mires build --manifest-path examples/npm-markdown/Cargo.toml --release --npm
-
-# Multi-crate workspace sharing domain types between native server & JS client
-cargo mires build --manifest-path examples/fullstack-workspace/Cargo.toml -p client --release
-
-# Machine-readable build output for frameworks & build scripts (includes chunks, manifest, dep_files)
-cargo mires build -p client --cfg my_client --message-format=json
-```
-
-### Embedding & Fullstack Frameworks (`mires-build` + `cfg(mires)`)
-
-Compile a workspace client crate automatically from a native server's `build.rs` — or compile the **current** crate to JavaScript in single-crate fullstack apps by gating `build.rs` with `mires_build::is_target_build()` and gating client-only Rust code with `#[cfg(mires)]`:
-
-```rust
-// build.rs (runs on stable Rust)
-fn main() {
-    // Prevent recursion when cargo-mires compiles the current crate for JS (`cfg(mires)`).
-    if mires_build::is_target_build() {
-        return;
-    }
-
-    mires_build::Crate::new("../client")
-        .release()
-        .cfg("my_client")
-        .emit_rust_module("client_assets.rs")
-        .build()
-        .expect("compile client crate to JS");
-}
-```
-
-In your server crate, include the generated zero-dependency assets module (`ENTRY_NAME`, `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `CHUNKS`, `FILES`, `MANIFEST_JSON`):
-
-```rust
-#[cfg(not(mires))]
-mod client_assets {
-    include!(concat!(env!("OUT_DIR"), "/client_assets.rs"));
-}
-```
-
-For single-crate apps where server and client live in the same package, replace `Crate::new("../client")` with `mires_build::Crate::current()`. `mires-build` invokes `cargo-mires build --message-format=json`, automatically emits `cargo::rustc-check-cfg=cfg(mires)` (plus any custom `.cfg(...)`), and watches every transitive workspace/path dependency via `cargo:rerun-if-changed`.
-
-See the complete runnable examples:
-- [`examples/fullstack-workspace/`](examples/fullstack-workspace/) — 3-crate Cargo workspace (`shared`, `client`, `server`) sharing plain Rust domain types and `std::collections::HashMap` logic across native Rust and compiled ES modules.
-- [`examples/npm-markdown/`](examples/npm-markdown/) — standalone Rust-to-npm Markdown library with zero-macro `#[js_export]` marshaling, TypeScript `.d.ts` declarations, and generated `package.json`.
+`js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
 
 ## How it works
 
@@ -141,7 +253,7 @@ Compilation splits cleanly across two executables so `rustc` handles front-end a
   +-------------------------------------------------------------------+
                          |
                          |  .o / .rlib files  (RCGJS\0 binary format)
-                         |  + version-13 link manifest
+                         |  + link manifest
                          v
   +-------------------------------------------------------------------+
   | jsc-link  (whole-program linker, optimizer, and JS emitter)       |
@@ -155,16 +267,17 @@ Compilation splits cleanly across two executables so `rustc` handles front-end a
   |                                                                   |
   |   Phase C: Control-flow structurizer -> JS AST lowering ->        |
   |            item/local minification, ES module chunking,           |
-  |            printing (ES2018 / latest), and source maps            |
+  |            printing (ES2018 / ES2020 / latest), and source maps   |
   +-------------------------------------------------------------------+
                          |
                          v
   +-------------------------------------------------------------------+
   | Output artifacts                                                  |
   |   app.mjs          ES module with exported Rust functions/statics |
-  |   app.runtime.mjs  Trimmed __rt shim (only helpers actually used) |
+  |   app.d.mts        TypeScript declarations                        |
   |   app.mjs.map      VLQ source map back to original .rs lines      |
-  |   *.js (optional)  Code-split chunks + shared module (js-chunk=)  |
+  |   app.runtime.mjs  Optional external trimmed __rt shim            |
+  |   *.mjs (optional) Code-split chunks + shared module (js-chunk=)  |
   +-------------------------------------------------------------------+
 ```
 
@@ -201,13 +314,13 @@ Because `jsc-link` has no dependency on `rustc` internals (it reads self-contain
                                        v
   +--------------------+     +-----------------------+     +---------------------+
   | Structurizer       | --> | JS AST & Peepholes    | --> | Print & Package     |
-  | * CFG -> if/while/ |     | * SROA & expression   |     | * ES2018 or latest  |
+  | * CFG -> if/while/ |     | * SROA & expression   |     | * ES2018/2020/latest|
   |   switch/try-catch |     |   inlining            |     | * minify + chunks   |
-  | * dispatch fallback|     | * link_dedup aliases  |     | * .map + .d.ts      |
+  | * dispatch fallback|     | * link_dedup aliases  |     | * .map + .d.mts     |
   +--------------------+     +-----------------------+     +---------------------+
 ```
 
-## How Rust maps to JavaScript
+### How Rust maps to JavaScript
 
 `mires` represents Rust values directly as JavaScript values so compiled code interops cleanly with JS objects and avoids shipping a Wasm memory allocator or UTF-8/UTF-16 trampoline layer at every call boundary.
 
@@ -236,91 +349,27 @@ Key design choices:
 - **Whole-program specialization.** When `js-opt=on` is active, `jsc-link` replaces baseline representations wherever escape and alias analyses prove it safe: `Vec<T>` becomes a plain JS array (`NativeVec`) or parallel arrays (`SoA`), `&str`/`String` operates directly on UTF-8 byte strings (`ByteStr`, or selective `{ $b, $o, $l }` fat slices when non-stdlib `&str` pointer/offset provenance is demanded), `Option<&T>` uses a null niche, and private functions flatten struct arguments and return values across direct calls.
 - **Dual panic modes (`Abort` & `Unwind`).** `cargo mires build`/`compile` and `mires-build` default to `-Cpanic=abort` (`wasm32-unknown-unknown`) for minimal bundle size with zero landing pads, while `cargo mires test` and the compiler test suites default to `-Cpanic=unwind` (`targets/mires32-unwind.json`) so Rust panics (`__rt.js_panic_error`) and host throws run live Rust destructors (`Drop`) and support `std::panic::catch_unwind`. Compiler safety aborts (`__rt.js_abort`) always bypass cleanup and rethrow uncaught.
 
-## Quick start
+## Building from Source
 
-Prerequisites: macOS or Linux, Rustup, and Node.js 24+. [`rust-toolchain.toml`](rust-toolchain.toml) pins the nightly toolchain and `rustc-dev` components used to build the compiler; downstream Cargo crates using `mires-build` can build on stable Rust.
+Prerequisites: macOS or Linux, Rustup, and Node.js 24+. [`rust-toolchain.toml`](rust-toolchain.toml) pins the nightly toolchain and `rustc-dev` components used to build the compiler; downstream Cargo crates using `mires-build` build on stable Rust.
 
 ```sh
 npm ci --ignore-scripts
 bash scripts/build.sh --locked
+
+# Compile a standalone file directly
 target/release/cargo-mires compile examples/standalone/hello.rs --out build/hello.mjs --mires-root .
 node --input-type=module -e 'import {sum_squares, greeting} from "./build/hello.mjs"; console.log(greeting(), sum_squares(5))'
-```
 
-[`examples/standalone/hello.rs`](examples/standalone/hello.rs) is a `#![no_std]` crate using `alloc::vec::Vec` and iterator adapters:
-
-```rust
-#![no_std]
-#![no_main]
-extern crate alloc;
-use alloc::vec::Vec;
-
-#[unsafe(no_mangle)]
-pub fn sum_squares(n: u32) -> u32 {
-    let values: Vec<u32> = (0..n).map(|n| n * n).collect();
-    values.iter().copied().sum()
-}
-
-#[unsafe(no_mangle)]
-pub fn greeting() -> &'static str { "Hello from Rust" }
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
-```
-
-Running the Node command prints `Hello from Rust 30`.
-
-`cargo-mires compile` emits:
-- `build/hello.mjs` — the compiled ES module (with inline or external trimmed `__rt` runtime)
-- `build/hello.d.mts` — TypeScript declarations
-- `build/hello.mjs.map` — a source map
-
-Run `target/release/cargo-mires compile --help` for profile, runtime, and dependency flags (`--profile`, `--runtime`, `--extern`, `--search`).
-
-### Using `mires-build` from a stable Cargo crate
-
-For Cargo packages with their own `Cargo.toml`, use `mires_build::Crate` (shown above). For standalone single-file `.rs` compilation via `mires_build::SingleFile`, run:
-
-```sh
-cargo +stable run --manifest-path examples/standalone-consumer/Cargo.toml
-```
-
-That example's `build.rs` calls `mires_build::SingleFile` to drive `cargo-mires compile` from a normal stable Cargo build and emits Cargo rerun directives automatically. Set `MIRES_ROOT` to point at another checkout.
-
-### Driving `cargo-mires sysroot` and `compile_core.sh` directly
-
-```sh
+# Pre-warm a cached sysroot directly
 target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full --mires-root .
-JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/compile_core.sh source.rs build/program.js
 ```
 
 Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
 
-## JavaScript and browser interop
-
-Two crates cover calling into JavaScript and browser APIs:
-
-- **`mires`** — typed wrappers for host values (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, callback registration, `Future` <-> `Promise` interop, and re-exports of the FFI proc macros.
-- **`mires-macro`** — proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `#[derive(ToJs, FromJs)]`, zero-marshalling `js_bindings!`, and lexically analyzed inline `js!{}` expressions.
-
-See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, and byte-buffer copy contracts.
-
-## Profiles
-
-Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). Profiles expand before explicit flags, so any flag you pass after or before a profile overrides it.
-
-| Profile | Minification | Syntax ceiling | Intended use |
-| --- | --- | --- | --- |
-| `dev` | `off` | `latest` | Fast builds (`fast_dev` lowering) and readable JS output |
-| `release-size` | `on` | `2018` | Smallest transfer size (item/local renaming, compact print, conservative inlining, `link-dedup`) |
-| `release-speed` (alias `release`) | `on` | `2020` | Highest throughput (aggressive inlining, SoA `Vec`, bounds-check elimination, zero-offset slices, partitioned ThinLTO) |
-| `release-fast` | `locals` | `2020` | Fast release builds via partitioned ThinLTO (`js-minify=locals`) |
-
-`js-ecma-target=2018` constrains emitted JS syntax (for example, printing `BigInt("...")` calls instead of `1n` literals); runtime globals such as `BigInt`, `globalThis`, `queueMicrotask`, and `TextEncoder` still depend on the host engine. Set `RCGJS_WITNESS_CHECK=1` to run independent proof-witness checks on optimizer transforms during linking.
-
 ## Supported Rust and known boundaries
 
-- **Supported:** full `std` via `mires-std` (`HashMap`/`HashSet`/`BTreeMap`/`BTreeSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind` across Rust and `core` panics) as well as `#![no_std]` crates with real `core` and `alloc`; generics, traits, `&dyn Trait` vtables and supertrait upcasting, closures (`Fn`/`FnMut`/`FnOnce`), `Drop` and unwind cleanup on Rust panics and host throws, `Box`, `Vec`, `String`, `Rc<T>`/`Arc<T>`/`Rc<str>`/`Arc<str>`/`Rc<[T]>`/`Arc<[T]>`, `&mut str`, POD byte views and zero-copy `slice::as_chunks`/`align_to` (`hashbrown`, `encoding_rs`, `yaml-rust2`, `generic-array`, `tinystr`), lazy live-address recovery for integer bit-tagged pointers (`bytes`), selective fat-slice `&str` pointer/offset provenance (`toml`, `pest`, `nom`, `tinytemplate`), `#[js_export]` zero-macro FFI with unified `BoundaryKind` and recursive `MarshalPool` (`Box<T>` cyclic ADTs, `HashSet`/`BTreeSet` ↔ JS `Set<T>`, `HashMap`/`BTreeMap`, `JsFn`, ES6 classes + `Symbol.dispose`, `async`/`Promise`), cyclic statics, source maps, and ES module code splitting (`js-chunk=`).
+- **Supported:** full `std` via `mires-std` (`HashMap`/`HashSet`/`BTreeMap`/`BTreeSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind` across Rust and `core` panics) as well as `#![no_std]` crates with real `core` and `alloc`; generics, traits, `&dyn Trait` vtables and supertrait upcasting, closures (`Fn`/`FnMut`/`FnOnce`), `Drop` and unwind cleanup on Rust panics and host throws, `Box`, `Vec`, `String`, `Rc<T>`/`Arc<T>`/`Rc<str>`/`Arc<str>`/`Rc<[T]>`/`Arc<[T]>`, `&mut str`, POD byte views and zero-copy `slice::as_chunks`/`align_to` (`hashbrown`, `encoding_rs`, `yaml-rust2`, `generic-array`, `tinystr`), lazy live-address recovery for integer bit-tagged pointers (`bytes`), selective fat-slice `&str` pointer/offset provenance (`toml`, `pest`, `nom`, `tinytemplate`), `#[js_export]` zero-macro FFI with unified `BoundaryKind` and recursive `MarshalPool` (`Box<T>` cyclic ADTs, `HashSet`/`BTreeSet` ↔ JS `Set<T>`, `HashMap`/`BTreeMap`, `JsFn`, `JsCallback`, ES6 classes + `Symbol.dispose`, `async`/`Promise`), cyclic statics, source maps, and ES module code splitting (`js-chunk=`).
 - **Out of scope by design / documented boundaries:** mixed-width heap-block retype packing (`ThinBox` header+payload in one allocation), `Rc::<str>::from_raw` and custom non-slice/`str`/`dyn` unsized heap tails, misaligned raw pointer offsets (`__rt.thin`), `> 16B` alignment guarantees, linear struct-field address offsets, `ptr_mask`, `f16`/`f128`, `simd_*`, and OS/filesystem/network/multi-threaded host APIs (atomics lower to single-threaded operations).
 - **Fail-closed diagnostics:** any unsupported construct that stays reachable after dead-code elimination fails the link with an error naming the construct and its reachability chain from the entry point.
 
@@ -328,22 +377,22 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). P
 
 | Directory | Purpose |
 | --- | --- |
-| [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
+| [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `bindgen`, `sysroot`, `setup`, `toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
 | [`rcgjs-object/`](rcgjs-object/) | Slim `rustc`-independent wire object format, JIR-S schemas, and shared options |
-| `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.ts`, and bundled `runtime/shim.js` emitter |
+| `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.mts`, and bundled `runtime/shim.js` emitter |
 | [`jsc-link/`](jsc-link/) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
-| [`mires/`](mires/) | Ergonomic host-interop crate (`#[js_export]`, `#[js_opaque]`, `JsValue`, `JsString`, `JsArray`, `JsUint8Array`, `JsFn`, `Promise`, collections, `prelude`) |
+| [`mires/`](mires/) | Ergonomic host-interop crate (`#[js_export]`, `#[js_opaque]`, `JsValue`, `JsString`, `JsArray`, `JsUint8Array`, `JsFn`, `JsCallback`, `Promise`, collections, `prelude`) |
 | [`mires-macro/`](mires-macro/) | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `#[derive(ToJs, FromJs)]`, `js_bindings!`, and inline `js!{}` blocks |
 | [`mires-std/`](mires-std/) | Pure-Rust `std` sysroot crate (`HashMap`/`HashSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind`) |
-| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (`Crate` and `SingleFile` builders) |
+| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (`Crate` and `SingleFile` builders with optional toolchain fallback) |
 | [`ecosystem/`](ecosystem/Cargo.toml) | Dedicated sub-workspace decoupled from the core compiler workspace (`mires-web`, `mires-bindgen`, `mires-react`, `mires-react-macro`) |
+| [`packages/vite-plugin-mires/`](packages/vite-plugin-mires/) | Zero-dependency Vite plugin with virtual modules, auto-generated `mires-env.d.ts`, source maps, and React Fast Refresh HMR |
 | `runtime/` | Modular runtime shim sources (`runtime/shim/*.js`) assembled into `runtime/shim.js` via `scripts/build-shim.mjs`, trimmed per build |
 | `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
 | [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `alloc-internal`, `std-tests`, `rustc-ui`, 1,069 pinned upstream `rustc-ui`/`miri-pass` tests, 95 `crates.io` suites, 101 unmodified upstream crate suites, 58 multi-engine adversarial safe-Rust stress tests, and multi-engine JS↔Rust FFI) |
 | `scripts/`, `examples/` | Build drivers, test suites, differential AST/CFG fuzzers + structural shrinker (`scripts/fuzz/`), pass bisector (`scripts/bisect-pass.mjs`), standalone examples, and 4 multi-crate composed stress apps (`examples/apps/`) |
-| `experiments-pro/` | Local-only private benchmarks (ignored by Git) |
 
 ## Verification
 
@@ -351,6 +400,7 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `cargo-mires`). P
 bash scripts/check.sh
 SKIP_BUILD=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core
 SKIP_BUILD=1 npm run test:cleanup
+bash scripts/react-vite-e2e.sh
 
 # Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
 node oracle/run-oracle.mjs --tier fast

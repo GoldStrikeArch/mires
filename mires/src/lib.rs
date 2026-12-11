@@ -105,6 +105,7 @@ impl HostHandle {
     }
 }
 
+mod callback;
 mod codec;
 pub mod collections;
 mod error;
@@ -120,6 +121,7 @@ mod promise;
 pub mod random;
 pub mod typed_array;
 
+pub use callback::*;
 pub use codec::*;
 pub use error::{JsDecodeError, JsError};
 pub use executor::*;
@@ -175,6 +177,7 @@ macro_rules! js {
 pub mod __export {
     pub use alloc::string::String;
 
+    pub use crate::callback::JsCallback;
     pub use crate::codec::{FromJs, IsNoneCheck, JsObject, ToJs};
     pub use crate::error::JsDecodeError;
     pub use crate::host::sealed::Sealed as HostSealed;

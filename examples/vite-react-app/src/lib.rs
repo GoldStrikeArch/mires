@@ -137,10 +137,9 @@ fn CounterPanel(initial: i32) -> Element {
         *n
     });
     let effect_runs = use_ref(|| 0_u32);
-    let effect_runs_for_effect = effect_runs.clone();
     use_effect(
         move || {
-            effect_runs_for_effect.with_mut(|n| *n += 1);
+            effect_runs.with_mut(|n| *n += 1);
         },
         current,
     );
@@ -256,8 +255,8 @@ pub fn App() -> Element {
                         id={todo.id}
                         title={todo.title.clone()}
                         done={todo.done}
-                        on_toggle={on_toggle.clone()}
-                        on_remove={on_remove.clone()}
+                        on_toggle={on_toggle}
+                        on_remove={on_remove}
                     />
                 }
             })

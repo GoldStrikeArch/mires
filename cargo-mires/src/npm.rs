@@ -29,6 +29,7 @@ pub struct NpmPackageInput<'a> {
     pub dts_file: Option<&'a str>,
     pub chunks: &'a [NpmChunkExport<'a>],
     pub files: &'a [String],
+    pub external_imports: &'a [String],
     pub npm_config: Option<&'a ResolvedNpmConfig>,
 }
 
@@ -134,7 +135,9 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         .map_or(&[][..], |cfg| cfg.keywords.as_slice());
     let side_effects = input.npm_config.and_then(|cfg| cfg.side_effects);
     let dependencies = input.npm_config.map(|cfg| &cfg.dependencies);
-    let peer_dependencies = input.npm_config.map(|cfg| &cfg.peer_dependencies);
+    let merged_peers =
+        resolve_peer_dependencies(name, input.external_imports, dependencies, input.npm_config);
+    let peer_dependencies = (!merged_peers.is_empty()).then_some(&merged_peers);
 
     let manifest = PackageJson {
         name,
@@ -176,6 +179,128 @@ fn dot_slash(path: &str) -> String {
     format!("./{stripped}")
 }
 
+fn resolve_peer_dependencies(
+    package_name: &str,
+    external_imports: &[String],
+    explicit_deps: Option<&BTreeMap<String, String>>,
+    npm_config: Option<&ResolvedNpmConfig>,
+) -> BTreeMap<String, String> {
+    let mut peers = npm_config
+        .map(|cfg| cfg.peer_dependencies.clone())
+        .unwrap_or_default();
+    let infer = npm_config.is_none_or(|cfg| cfg.infer_peer_dependencies);
+    if !infer {
+        return peers;
+    }
+
+    for spec in external_imports {
+        let Some(pkg) = npm_package_from_specifier(spec) else {
+            continue;
+        };
+        if pkg == package_name {
+            continue;
+        }
+        if explicit_deps.is_some_and(|deps| deps.contains_key(&pkg)) {
+            continue;
+        }
+        peers
+            .entry(pkg.clone())
+            .or_insert_with(|| default_inferred_peer_version(&pkg).to_owned());
+    }
+
+    peers
+}
+
+/// Extracts the bare npm package name from an ES module import specifier.
+///
+/// Maps subpath imports like `"react/jsx-runtime"` -> `"react"`, `"react-dom/client"` ->
+/// `"react-dom"`, and `"@mui/material/Button"` -> `"@mui/material"`. Returns `None` for relative
+/// paths, URLs, virtual modules, and Node/Bun/Deno built-in modules.
+#[must_use]
+pub fn npm_package_from_specifier(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    if trimmed.contains(':') {
+        // Excludes `node:*`, `bun:*`, `deno:*`, `cloudflare:*`, `virtual:*`, `http(s):*`, `file:*`, `data:*`.
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        let scope = parts.next().filter(|s| !s.is_empty())?;
+        let pkg = parts.next().filter(|s| !s.is_empty())?;
+        return Some(format!("@{scope}/{pkg}"));
+    }
+
+    let pkg = trimmed.split('/').next().filter(|s| !s.is_empty())?;
+    if is_node_builtin(pkg) {
+        return None;
+    }
+    Some(pkg.to_owned())
+}
+
+fn default_inferred_peer_version(pkg: &str) -> &'static str {
+    match pkg {
+        "react" | "react-dom" => ">=18",
+        _ => "*",
+    }
+}
+
+fn is_node_builtin(pkg: &str) -> bool {
+    matches!(
+        pkg,
+        "assert"
+            | "async_hooks"
+            | "buffer"
+            | "child_process"
+            | "cluster"
+            | "console"
+            | "constants"
+            | "crypto"
+            | "dgram"
+            | "diagnostics_channel"
+            | "dns"
+            | "domain"
+            | "events"
+            | "fs"
+            | "http"
+            | "http2"
+            | "https"
+            | "inspector"
+            | "module"
+            | "net"
+            | "os"
+            | "path"
+            | "perf_hooks"
+            | "process"
+            | "punycode"
+            | "querystring"
+            | "readline"
+            | "repl"
+            | "stream"
+            | "string_decoder"
+            | "sys"
+            | "test"
+            | "timers"
+            | "tls"
+            | "trace_events"
+            | "tty"
+            | "url"
+            | "util"
+            | "v8"
+            | "vm"
+            | "wasi"
+            | "worker_threads"
+            | "zlib"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +328,7 @@ mod tests {
             dts_file: Some("my_lib.d.ts"),
             chunks: &chunks,
             files: &files,
+            external_imports: &[],
             npm_config: None,
         })
         .unwrap();
@@ -249,6 +375,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            external_imports: &[],
             npm_config: None,
         })
         .unwrap();
@@ -277,6 +404,7 @@ mod tests {
                 ("react".to_owned(), ">=18".to_owned()),
                 ("react-dom".to_owned(), ">=18".to_owned()),
             ]),
+            infer_peer_dependencies: true,
             side_effects: Some(false),
             keywords: vec!["rust".to_owned(), "mires".to_owned()],
             repository: Some("https://github.com/org/pkg".to_owned()),
@@ -292,6 +420,7 @@ mod tests {
             dts_file: Some("my_lib.d.mts"),
             chunks: &[],
             files: &files,
+            external_imports: &[],
             npm_config: Some(&npm_config),
         })
         .unwrap();
@@ -332,6 +461,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            external_imports: &[],
             npm_config: None,
         })
         .unwrap();
@@ -346,6 +476,7 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            external_imports: &[],
             npm_config: Some(&empty),
         })
         .unwrap();
@@ -372,10 +503,83 @@ mod tests {
             dts_file: None,
             chunks: &[],
             files: &files,
+            external_imports: &[],
             npm_config: Some(&with_side_effects_true),
         })
         .unwrap();
         let parsed_true: serde_json::Value = serde_json::from_str(&rendered_true).unwrap();
         assert_eq!(parsed_true["sideEffects"], true);
+    }
+
+    #[test]
+    fn infers_peer_dependencies_from_external_imports_with_overrides_and_opt_out() {
+        let files = vec!["widget.mjs".to_owned(), "widget.d.mts".to_owned()];
+        let external_imports = vec![
+            "./shim.mjs".to_owned(),
+            "node:fs".to_owned(),
+            "path".to_owned(),
+            "virtual:mires".to_owned(),
+            "react".to_owned(),
+            "react/jsx-runtime".to_owned(),
+            "react/compiler-runtime".to_owned(),
+            "react-dom/client".to_owned(),
+            "react-dom/server".to_owned(),
+            "@mui/material/Button".to_owned(),
+            "lodash-es/debounce".to_owned(),
+            "@org/widget".to_owned(),
+        ];
+        let npm_config = ResolvedNpmConfig {
+            name: Some("@org/widget".to_owned()),
+            dependencies: BTreeMap::from([("lodash-es".to_owned(), "^4.17.21".to_owned())]),
+            peer_dependencies: BTreeMap::from([("react".to_owned(), "^19.0.0".to_owned())]),
+            ..Default::default()
+        };
+
+        let rendered = render_package_json(&NpmPackageInput {
+            name: "widget",
+            version: "0.1.0",
+            description: None,
+            license: None,
+            format: OutputFormat::Esm,
+            entry_file: "widget.mjs",
+            dts_file: Some("widget.d.mts"),
+            chunks: &[],
+            files: &files,
+            external_imports: &external_imports,
+            npm_config: Some(&npm_config),
+        })
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        // Explicit peer version wins (`react: ^19.0.0`); `react-dom` gets `>=18`; `@mui/material`
+        // gets `*`; `lodash-es` stays only in `dependencies`; self/builtins/relative/virtual skipped.
+        assert_eq!(
+            parsed["peerDependencies"],
+            serde_json::json!({
+                "@mui/material": "*",
+                "react": "^19.0.0",
+                "react-dom": ">=18"
+            })
+        );
+
+        let opt_out = ResolvedNpmConfig {
+            infer_peer_dependencies: false,
+            ..Default::default()
+        };
+        let rendered_opt_out = render_package_json(&NpmPackageInput {
+            name: "widget",
+            version: "0.1.0",
+            description: None,
+            license: None,
+            format: OutputFormat::Esm,
+            entry_file: "widget.mjs",
+            dts_file: Some("widget.d.mts"),
+            chunks: &[],
+            files: &files,
+            external_imports: &external_imports,
+            npm_config: Some(&opt_out),
+        })
+        .unwrap();
+        let parsed_opt_out: serde_json::Value = serde_json::from_str(&rendered_opt_out).unwrap();
+        assert!(parsed_opt_out.get("peerDependencies").is_none());
     }
 }

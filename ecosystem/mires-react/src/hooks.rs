@@ -1,4 +1,6 @@
-//! Typed React 19 hooks (`use_state`, `use_effect`, `use_memo`, `use_ref`, `use_dom_ref`,
+//! Typed React 19 hooks (`use_state`, `use_effect`, `use_layout_effect`, `use_memo`,
+//! `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`,
+//! `use_sync_external_store`, `use_promise`, `use_context_value`, `use_ref`, `use_dom_ref`,
 //! `use_id`, and `Context` / `create_context` / `use_context`).
 
 use alloc::boxed::Box;
@@ -8,25 +10,47 @@ use core::marker::PhantomData;
 
 use mires::{
     js_bindings, js_opaque, HostBox, HostHandle, HostValue, JsArray, JsFn, JsString, JsValue,
+    TypedPromise,
 };
 
 use crate::element::{Element, IntoPropValue, IntoReactNode};
+use crate::events::Callback;
+use crate::style::Style;
 
-/// Read handle for a value stored in React state via [`use_state`] or read via [`use_context`].
+/// Copyable read handle for a value stored in React state via [`use_state`], [`use_reducer`],
+/// [`use_sync_external_store`], or read via [`use_context`].
 ///
-/// Cloning a `State<T>` clones only the lightweight [`HostBox`] handle, without cloning `T`.
-pub struct State<T>(HostBox<T>);
+/// Implements [`Copy`] unconditionally regardless of `T`, so it can be captured freely by multiple
+/// closures and event handlers without `.clone()`.
+#[cfg(mires)]
+pub struct State<T>(HostHandle, PhantomData<fn() -> T>);
+
+/// Copyable read handle for a value stored in React state via [`use_state`], [`use_reducer`],
+/// [`use_sync_external_store`], or read via [`use_context`].
+#[cfg(not(mires))]
+pub struct State<T>(crate::native_arena::ArenaKey, PhantomData<fn() -> T>);
 
 impl<T> Clone for State<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        *self
     }
 }
 
-impl<T> State<T> {
+impl<T> Copy for State<T> {}
+
+impl<T: 'static> State<T> {
     /// Borrows the state value immutably for the duration of `f`.
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        self.0.with_ref(f)
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).with_ref(f)
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.with_ref(f)
+        }
     }
 
     /// Clones and returns the current state value.
@@ -35,9 +59,48 @@ impl<T> State<T> {
     where
         T: Clone,
     {
-        self.0.get_cloned()
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).get_cloned()
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.get_cloned()
+        }
     }
 
+    #[inline(always)]
+    pub(crate) fn from_box_inner(boxed: HostBox<T>) -> Self {
+        #[cfg(mires)]
+        {
+            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+        }
+        #[cfg(not(mires))]
+        {
+            Self(crate::native_arena::insert(boxed), PhantomData)
+        }
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    pub(crate) fn from_raw_box(boxed: HostBox<T>) -> Self {
+        Self::from_box_inner(boxed)
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    pub(crate) fn from_raw_value(raw: JsValue) -> Self {
+        Self(HostHandle::from_value(raw), PhantomData)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
+        Self::from_box_inner(boxed)
+    }
+}
+
+impl<T> State<T> {
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
         #[cfg(mires)]
@@ -48,17 +111,6 @@ impl<T> State<T> {
         {
             HostHandle::__host_stub(0).as_value()
         }
-    }
-
-    #[cfg(mires)]
-    #[inline(always)]
-    pub(crate) fn from_raw_box(boxed: HostBox<T>) -> Self {
-        Self(boxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
-        Self(boxed)
     }
 }
 
@@ -115,7 +167,7 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
     #[cfg(mires)]
     if crate::ssr::is_ssr_active() {
         return (
-            State(HostBox::new(init())),
+            State::from_box_inner(HostBox::new(init())),
             StateSetter(crate::ssr::noop_setter_fn(), PhantomData),
         );
     }
@@ -124,13 +176,301 @@ pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, State
     let raw_box = mires::js_slot_get(pair, 0);
     let raw_setter = mires::js_slot_get(pair, 1);
     (
-        State(HostBox::<T>::from_value_unchecked(raw_box)),
+        State::from_box_inner(HostBox::<T>::from_value_unchecked(raw_box)),
         StateSetter(raw_setter.read(), PhantomData),
     )
 }
 
-/// Marker passed to [`use_effect`] or [`use_memo`] to run after every render (equivalent to
-/// omitting the dependency array in JavaScript).
+/// Copyable React reducer dispatch handle returned by [`use_reducer`].
+pub struct Dispatch<A>(JsFn<(JsValue,), ()>, PhantomData<fn(A)>);
+
+impl<A> Clone for Dispatch<A> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A> Copy for Dispatch<A> {}
+
+impl<A: 'static> Dispatch<A> {
+    /// Dispatches `action` to the reducer registered via [`use_reducer`].
+    pub fn dispatch(&self, action: A) {
+        self.0.call1(HostBox::new(action).as_value());
+    }
+}
+
+impl<A> Dispatch<A> {
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+}
+
+/// Declares state managed by a pure reducer function (`React.useReducer`).
+///
+/// Both state `&S` and action `&A` are borrowed immutably so the reducer stays safe under React
+/// StrictMode double-invocation without requiring `Clone`.
+#[must_use]
+pub fn use_reducer<S: 'static, A: 'static>(
+    reducer: impl Fn(&S, &A) -> S + 'static,
+    init: impl Fn() -> S + 'static,
+) -> (State<S>, Dispatch<A>) {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return (
+            State::from_box_inner(HostBox::new(init())),
+            Dispatch(crate::ssr::noop_setter_fn(), PhantomData),
+        );
+    }
+    let reducer_js = JsFn::new(move |prev_box: JsValue, action_box: JsValue| {
+        let next = HostBox::<S>::from_value_unchecked(prev_box).with_ref(|s| {
+            HostBox::<A>::from_value_unchecked(action_box).with_ref(|a| reducer(s, a))
+        });
+        HostBox::new(next).as_value()
+    });
+    let init_js = JsFn::new(move |_: JsValue| HostBox::new(init()).as_value());
+    let pair = react_use_reducer(reducer_js, JsValue::null(), init_js);
+    let raw_state = mires::js_slot_get(pair, 0);
+    let raw_dispatch = mires::js_slot_get(pair, 1);
+    (
+        State::from_box_inner(HostBox::<S>::from_value_unchecked(raw_state)),
+        Dispatch(raw_dispatch.read(), PhantomData),
+    )
+}
+
+/// Copyable handle returned by [`use_transition`] that schedules non-blocking state updates.
+#[derive(Clone, Copy)]
+pub struct TransitionStarter(JsFn<(JsValue,), ()>);
+
+impl TransitionStarter {
+    /// Marks state updates performed inside `f` as a non-urgent React transition.
+    pub fn start(&self, f: impl FnOnce() + 'static) {
+        let slot = RefCell::new(Some(f));
+        let cb: JsFn<(), ()> = JsFn::new(move || {
+            if let Some(run) = slot.borrow_mut().take() {
+                run();
+            }
+        });
+        self.0.call1(cb.into());
+    }
+
+    #[inline(always)]
+    pub(crate) fn dep_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.0.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+}
+
+/// Returns `(is_pending, start_transition)` for non-blocking React 19 UI updates
+/// (`React.useTransition`).
+#[must_use]
+pub fn use_transition() -> (bool, TransitionStarter) {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return (false, TransitionStarter(crate::ssr::noop_setter_fn()));
+    }
+    let pair = react_use_transition();
+    let is_pending = mires::js_slot_get(pair, 0).is_truthy();
+    let raw_start = mires::js_slot_get(pair, 1);
+    (is_pending, TransitionStarter(raw_start.read()))
+}
+
+/// Values whose React identity can be deferred across renders via [`use_deferred_value`].
+pub trait Deferrable: Sized {
+    #[doc(hidden)]
+    fn defer(self) -> Self;
+}
+
+impl<T: 'static> Deferrable for State<T> {
+    fn defer(self) -> Self {
+        #[cfg(mires)]
+        {
+            let raw = react_use_deferred_value(self.dep_value());
+            State::from_raw_value(raw)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = react_use_deferred_value(self.dep_value());
+            self
+        }
+    }
+}
+
+impl<T: 'static> Deferrable for Memo<T> {
+    fn defer(self) -> Self {
+        #[cfg(mires)]
+        {
+            let raw = react_use_deferred_value(self.dep_value());
+            Memo::from_raw_value(raw)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = react_use_deferred_value(self.dep_value());
+            self
+        }
+    }
+}
+
+impl Deferrable for String {
+    fn defer(self) -> Self {
+        let raw = react_use_deferred_value(JsValue::erase(self.as_str()));
+        raw.read::<JsString>().to_rust_string()
+    }
+}
+
+impl Deferrable for JsString {
+    fn defer(self) -> Self {
+        react_use_deferred_value(self.as_value()).read()
+    }
+}
+
+impl Deferrable for JsValue {
+    fn defer(self) -> Self {
+        react_use_deferred_value(self)
+    }
+}
+
+macro_rules! impl_deferrable_primitive {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl Deferrable for $ty {
+                fn defer(self) -> Self {
+                    react_use_deferred_value(JsValue::erase(self)).read()
+                }
+            }
+        )*
+    };
+}
+
+impl_deferrable_primitive!(bool, i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+/// Defers updating a part of the UI until higher-priority renders finish
+/// (`React.useDeferredValue`).
+#[must_use]
+pub fn use_deferred_value<T: Deferrable>(value: T) -> T {
+    if crate::ssr::is_ssr_active() {
+        return value;
+    }
+    value.defer()
+}
+
+/// Subscribes to an external mutable store (`React.useSyncExternalStore`).
+///
+/// Snapshots are compared by `PartialEq` and cached by handle identity so React's `Object.is`
+/// check never enters an infinite re-render loop when the store's value has not changed.
+#[must_use]
+pub fn use_sync_external_store<T: PartialEq + 'static>(
+    subscribe: impl Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
+    get_snapshot: impl Fn() -> T + 'static,
+    get_server_snapshot: Option<impl Fn() -> T + 'static>,
+) -> State<T> {
+    if crate::ssr::is_ssr_active() {
+        match get_server_snapshot {
+            Some(server_fn) => return State::from_box_inner(HostBox::new(server_fn())),
+            None => crate::ssr::bailout_to_react_ssr(),
+        }
+    }
+
+    let cached: Ref<Option<State<T>>> = use_ref(|| None);
+    let subscribe_js = JsFn::new(move |on_store_change: JsValue| -> JsValue {
+        let notify = Callback::new(move |()| {
+            let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
+        });
+        match subscribe(notify) {
+            Some(unsub) => {
+                let slot = RefCell::new(Some(unsub));
+                let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
+                    if let Some(run) = slot.borrow_mut().take() {
+                        run();
+                    }
+                });
+                unsub_fn.as_value()
+            }
+            None => JsValue::undefined(),
+        }
+    });
+
+    let get_snapshot_js = JsFn::new(move || -> JsValue {
+        let next = get_snapshot();
+        if let Some(prev) = cached.with_ref(|slot| *slot) {
+            if prev.with(|p| *p == next) {
+                return prev.dep_value();
+            }
+        }
+        let fresh = State::from_box_inner(HostBox::new(next));
+        cached.set(Some(fresh));
+        fresh.dep_value()
+    });
+
+    let raw = match get_server_snapshot {
+        Some(server_fn) => {
+            let server_cached: Ref<Option<State<T>>> = use_ref(|| None);
+            let get_server_js = JsFn::new(move || -> JsValue {
+                let next = server_fn();
+                if let Some(prev) = server_cached.with_ref(|slot| *slot) {
+                    if prev.with(|p| *p == next) {
+                        return prev.dep_value();
+                    }
+                }
+                let fresh = State::from_box_inner(HostBox::new(next));
+                server_cached.set(Some(fresh));
+                fresh.dep_value()
+            });
+            react_use_sync_external_store_with_server(subscribe_js, get_snapshot_js, get_server_js)
+        }
+        None => react_use_sync_external_store(subscribe_js, get_snapshot_js),
+    };
+    State::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
+}
+
+/// Reads the resolved value of a [`TypedPromise<T>`] using React 19's `React.use(promise)` API,
+/// suspending the enclosing `<Suspense>` boundary until the promise settles.
+#[must_use]
+pub fn use_promise<T: 'static>(promise: &TypedPromise<T>) -> T {
+    if crate::ssr::is_ssr_active() {
+        crate::ssr::bailout_to_react_ssr();
+    }
+    let raw = react_use(promise.as_value());
+    mires::marshal_from_js_unchecked(raw)
+}
+
+/// Reads a React [`Context<T>`] via React 19's `React.use(context)` API, which may be called
+/// conditionally inside branches or loops.
+#[must_use]
+pub fn use_context_value<T: 'static>(ctx: &Context<T>) -> State<T> {
+    #[cfg(mires)]
+    if crate::ssr::is_ssr_active() {
+        return crate::ssr::ssr_read_context(ctx);
+    }
+    let raw = react_use(ctx.as_value());
+    State::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
+}
+
+/// Unwraps any JavaScript React 19 usable (Promise or Context) via `React.use(usable)`.
+#[must_use]
+pub fn use_js(usable: JsValue) -> JsValue {
+    if crate::ssr::is_ssr_active() {
+        crate::ssr::bailout_to_react_ssr();
+    }
+    react_use(usable)
+}
+
+/// Marker passed to [`use_effect`], [`use_layout_effect`], [`use_memo`], or [`use_callback`] to
+/// run after every render (equivalent to omitting the dependency array in JavaScript).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EveryRender;
 
@@ -178,27 +518,81 @@ impl DepValue for JsValue {
     }
 }
 
+impl DepValue for Style {
+    fn into_dep_value(self) -> JsValue {
+        self.as_value()
+    }
+}
+
 impl<T> DepValue for State<T> {
     fn into_dep_value(self) -> JsValue {
-        self.0.as_value()
+        self.dep_value()
     }
 }
 
 impl<T> DepValue for &State<T> {
     fn into_dep_value(self) -> JsValue {
-        self.0.as_value()
+        self.dep_value()
     }
 }
 
 impl<T> DepValue for Memo<T> {
     fn into_dep_value(self) -> JsValue {
-        self.0.as_value()
+        self.dep_value()
     }
 }
 
 impl<T> DepValue for &Memo<T> {
     fn into_dep_value(self) -> JsValue {
-        self.0.as_value()
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for Ref<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for &Ref<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for Callback<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for &Callback<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for StateSetter<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<A> DepValue for Dispatch<A> {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl DepValue for TransitionStarter {
+    fn into_dep_value(self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl<T> DepValue for NodeRef<T> {
+    fn into_dep_value(self) -> JsValue {
+        self.as_value()
     }
 }
 
@@ -212,13 +606,12 @@ impl<T: DepValue> DepValue for Option<T> {
 }
 
 /// Converts a dependency specification into the `deps` argument passed to React hooks such as
-/// [`use_effect`] and [`use_memo`].
+/// [`use_effect`], [`use_layout_effect`], [`use_memo`], and [`use_callback`].
 ///
 /// - `()` produces an empty JS array `[]` (run once on mount).
 /// - [`EveryRender`] produces `undefined` (run on every render).
-/// - Single primitives / strings / [`JsValue`] / [`State`] / [`Memo`] produce a 1-element JS array.
-/// - Tuples `(A,)`, `(A, B)`, `(A, B, C)`, `(A, B, C, D)` and fixed arrays `[T; N]` produce a
-///   JS array containing each dependency.
+/// - Single primitives / strings / [`JsValue`] / handles produce a 1-element JS array.
+/// - Tuples of 1 to 12 [`DepValue`] elements and fixed arrays `[T; N]` produce a JS array.
 pub trait IntoDeps {
     /// Converts `self` into a JavaScript dependency array (or `undefined` for [`EveryRender`]).
     fn into_deps(self) -> JsValue;
@@ -255,8 +648,26 @@ macro_rules! impl_single_into_deps {
 }
 
 impl_single_into_deps!(
-    bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, &str, String, &String,
-    JsString, JsValue
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    &str,
+    String,
+    &String,
+    JsString,
+    JsValue,
+    Style,
+    TransitionStarter
 );
 
 impl<T> IntoDeps for State<T> {
@@ -283,6 +694,48 @@ impl<T> IntoDeps for &Memo<T> {
     }
 }
 
+impl<T> IntoDeps for Ref<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<T> IntoDeps for &Ref<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<T> IntoDeps for Callback<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<T> IntoDeps for &Callback<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<T> IntoDeps for StateSetter<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<A> IntoDeps for Dispatch<A> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
+impl<T> IntoDeps for NodeRef<T> {
+    fn into_deps(self) -> JsValue {
+        mires::js_arr1(self.into_dep_value())
+    }
+}
+
 impl<T: DepValue> IntoDeps for Option<T> {
     fn into_deps(self) -> JsValue {
         mires::js_arr1(self.into_dep_value())
@@ -299,38 +752,28 @@ impl<T: DepValue, const N: usize> IntoDeps for [T; N] {
     }
 }
 
-impl<A: DepValue> IntoDeps for (A,) {
-    fn into_deps(self) -> JsValue {
-        mires::js_arr1(self.0.into_dep_value())
-    }
+macro_rules! impl_tuple_into_deps {
+    ($arr_fn:ident; $($idx:tt: $ty:ident),+ $(,)?) => {
+        impl<$($ty: DepValue),+> IntoDeps for ($($ty,)+) {
+            fn into_deps(self) -> JsValue {
+                mires::$arr_fn($(self.$idx.into_dep_value()),+)
+            }
+        }
+    };
 }
 
-impl<A: DepValue, B: DepValue> IntoDeps for (A, B) {
-    fn into_deps(self) -> JsValue {
-        mires::js_arr2(self.0.into_dep_value(), self.1.into_dep_value())
-    }
-}
-
-impl<A: DepValue, B: DepValue, C: DepValue> IntoDeps for (A, B, C) {
-    fn into_deps(self) -> JsValue {
-        mires::js_arr3(
-            self.0.into_dep_value(),
-            self.1.into_dep_value(),
-            self.2.into_dep_value(),
-        )
-    }
-}
-
-impl<A: DepValue, B: DepValue, C: DepValue, D: DepValue> IntoDeps for (A, B, C, D) {
-    fn into_deps(self) -> JsValue {
-        mires::js_arr4(
-            self.0.into_dep_value(),
-            self.1.into_dep_value(),
-            self.2.into_dep_value(),
-            self.3.into_dep_value(),
-        )
-    }
-}
+impl_tuple_into_deps!(js_arr1; 0: A0);
+impl_tuple_into_deps!(js_arr2; 0: A0, 1: A1);
+impl_tuple_into_deps!(js_arr3; 0: A0, 1: A1, 2: A2);
+impl_tuple_into_deps!(js_arr4; 0: A0, 1: A1, 2: A2, 3: A3);
+impl_tuple_into_deps!(js_arr5; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4);
+impl_tuple_into_deps!(js_arr6; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5);
+impl_tuple_into_deps!(js_arr7; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6);
+impl_tuple_into_deps!(js_arr8; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7);
+impl_tuple_into_deps!(js_arr9; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7, 8: A8);
+impl_tuple_into_deps!(js_arr10; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7, 8: A8, 9: A9);
+impl_tuple_into_deps!(js_arr11; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7, 8: A8, 9: A9, 10: A10);
+impl_tuple_into_deps!(js_arr12; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7, 8: A8, 9: A9, 10: A10, 11: A11);
 
 /// Runs a side effect after React commits changes matching `deps` (`React.useEffect`).
 pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
@@ -370,21 +813,97 @@ pub fn use_effect_with_cleanup(
     react_use_effect(cb, deps.into_deps());
 }
 
-/// Memoized value handle returned by [`use_memo`].
-///
-/// Cloning a `Memo<T>` clones only the underlying [`HostBox`] handle, without cloning `T`.
-pub struct Memo<T>(HostBox<T>);
+/// Runs a synchronous DOM layout effect before browser paint (`React.useLayoutEffect`).
+pub fn use_layout_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
+    if crate::ssr::is_ssr_active() {
+        return;
+    }
+    let cb = JsFn::new(move || {
+        effect();
+        JsValue::undefined()
+    });
+    react_use_layout_effect(cb, deps.into_deps());
+}
 
-impl<T> Clone for Memo<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
+/// Runs a synchronous DOM layout effect that may return an optional cleanup closure
+/// (`React.useLayoutEffect`).
+pub fn use_layout_effect_with_cleanup(
+    effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
+    deps: impl IntoDeps,
+) {
+    if crate::ssr::is_ssr_active() {
+        return;
+    }
+    let cb = JsFn::new(move || match effect() {
+        Some(cleanup) => {
+            let slot = RefCell::new(Some(cleanup));
+            let cleanup_fn: JsFn<(), ()> = JsFn::new(move || {
+                if let Some(run) = slot.borrow_mut().take() {
+                    run();
+                }
+            });
+            cleanup_fn.as_value()
+        }
+        None => JsValue::undefined(),
+    });
+    react_use_layout_effect(cb, deps.into_deps());
+}
+
+/// Memoizes a [`Callback<T>`] handle across renders while `deps` remain unchanged
+/// (`React.useCallback` semantics preserving `Object.is` handle identity).
+#[must_use]
+pub fn use_callback<T: 'static>(
+    callback: impl Fn(T) + 'static,
+    deps: impl IntoDeps,
+) -> Callback<T> {
+    let cb = Callback::new(callback);
+    #[cfg(mires)]
+    {
+        if crate::ssr::is_ssr_active() {
+            return cb;
+        }
+        let val = cb.dep_value();
+        let cached = react_use_memo(JsFn::new(move || val), deps.into_deps());
+        Callback::from_raw_value(cached)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = deps;
+        cb
     }
 }
 
-impl<T> Memo<T> {
+/// Copyable memoized value handle returned by [`use_memo`].
+///
+/// Implements [`Copy`] unconditionally regardless of `T`.
+#[cfg(mires)]
+pub struct Memo<T>(HostHandle, PhantomData<fn() -> T>);
+
+/// Copyable memoized value handle returned by [`use_memo`].
+#[cfg(not(mires))]
+pub struct Memo<T>(crate::native_arena::ArenaKey, PhantomData<fn() -> T>);
+
+impl<T> Clone for Memo<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Memo<T> {}
+
+impl<T: 'static> Memo<T> {
     /// Borrows the memoized value immutably for the duration of `f`.
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        self.0.with_ref(f)
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).with_ref(f)
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.with_ref(f)
+        }
     }
 
     /// Clones and returns the memoized value.
@@ -393,9 +912,42 @@ impl<T> Memo<T> {
     where
         T: Clone,
     {
-        self.0.get_cloned()
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).get_cloned()
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.get_cloned()
+        }
     }
 
+    #[inline(always)]
+    fn from_box_inner(boxed: HostBox<T>) -> Self {
+        #[cfg(mires)]
+        {
+            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+        }
+        #[cfg(not(mires))]
+        {
+            Self(crate::native_arena::insert(boxed), PhantomData)
+        }
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    pub(crate) fn from_raw_value(raw: JsValue) -> Self {
+        Self(HostHandle::from_value(raw), PhantomData)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
+        Self::from_box_inner(boxed)
+    }
+}
+
+impl<T> Memo<T> {
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
         #[cfg(mires)]
@@ -407,44 +959,65 @@ impl<T> Memo<T> {
             HostHandle::__host_stub(0).as_value()
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
-        Self(boxed)
-    }
 }
 
 /// Caches the result of `compute` between re-renders until `deps` change (`React.useMemo`).
 #[must_use]
 pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDeps) -> Memo<T> {
     if crate::ssr::is_ssr_active() {
-        return Memo(HostBox::new(compute()));
+        return Memo::from_box_inner(HostBox::new(compute()));
     }
     let factory = JsFn::new(move || HostBox::new(compute()).as_value());
     let raw = react_use_memo(factory, deps.into_deps());
-    Memo(HostBox::<T>::from_value_unchecked(raw))
+    Memo::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
 }
 
-/// Mutable React ref handle holding a Rust value `T` across renders without triggering re-renders.
+/// Copyable mutable React ref handle holding a Rust value `T` across renders without triggering
+/// re-renders.
 ///
-/// Cloning a `Ref<T>` clones only the lightweight [`HostBox`] handle, without cloning `T`.
-pub struct Ref<T>(HostBox<T>);
+/// Implements [`Copy`] unconditionally regardless of `T`.
+#[cfg(mires)]
+pub struct Ref<T>(HostHandle, PhantomData<fn() -> T>);
+
+/// Copyable mutable React ref handle holding a Rust value `T` across renders without triggering
+/// re-renders.
+#[cfg(not(mires))]
+pub struct Ref<T>(crate::native_arena::ArenaKey, PhantomData<fn() -> T>);
 
 impl<T> Clone for Ref<T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        *self
     }
 }
 
-impl<T> Ref<T> {
+impl<T> Copy for Ref<T> {}
+
+impl<T: 'static> Ref<T> {
     /// Borrows the stored value immutably for the duration of `f`.
     pub fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        self.0.with_ref(f)
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).with_ref(f)
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.with_ref(f)
+        }
     }
 
     /// Borrows the stored value mutably for the duration of `f`.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        self.0.with_mut(f)
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).with_mut(f)
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.with_mut(f)
+        }
     }
 
     /// Clones and returns the stored value.
@@ -453,19 +1026,54 @@ impl<T> Ref<T> {
     where
         T: Clone,
     {
-        self.0.get_cloned()
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).get_cloned()
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.get_cloned()
+        }
     }
 
     /// Replaces the stored value with `next`.
     pub fn set(&self, next: T) {
-        let _ = self.0.set(next);
+        let _ = self.replace(next);
     }
 
     /// Replaces the stored value with `next` and returns the previous value.
     pub fn replace(&self, next: T) -> T {
-        self.0.set(next)
+        #[cfg(mires)]
+        {
+            HostBox::<T>::from_value_unchecked(self.0.as_value()).set(next)
+        }
+        #[cfg(not(mires))]
+        {
+            let boxed: HostBox<T> = crate::native_arena::get_cloned(self.0);
+            boxed.set(next)
+        }
     }
 
+    #[inline(always)]
+    fn from_box_inner(boxed: HostBox<T>) -> Self {
+        #[cfg(mires)]
+        {
+            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
+        }
+        #[cfg(not(mires))]
+        {
+            Self(crate::native_arena::insert(boxed), PhantomData)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
+        Self::from_box_inner(boxed)
+    }
+}
+
+impl<T> Ref<T> {
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
         #[cfg(mires)]
@@ -477,11 +1085,6 @@ impl<T> Ref<T> {
             HostHandle::__host_stub(0).as_value()
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn from_box(boxed: HostBox<T>) -> Self {
-        Self(boxed)
-    }
 }
 
 /// Creates a mutable ref initialized lazily once on mount (`React.useRef`), performing zero
@@ -489,7 +1092,7 @@ impl<T> Ref<T> {
 #[must_use]
 pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
     if crate::ssr::is_ssr_active() {
-        return Ref(HostBox::new(init()));
+        return Ref::from_box_inner(HostBox::new(init()));
     }
     let ref_obj = react_use_ref(JsValue::null());
     let current = mires::js_prop_get(ref_obj, "current");
@@ -501,7 +1104,7 @@ pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
     } else {
         HostBox::<T>::from_value_unchecked(current)
     };
-    Ref(boxed)
+    Ref::from_box_inner(boxed)
 }
 
 /// A typed React DOM ref object (`{ current: T | null }`) created by [`use_dom_ref`] or
@@ -509,7 +1112,7 @@ pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
 ///
 /// Defaults to `NodeRef<JsValue>` so untyped `NodeRef` code stays source-compatible while
 /// allowing typed DOM handles such as `NodeRef<mires_web::HtmlInputElement>`.
-#[js_opaque(ts = "React.RefObject<any>")]
+#[js_opaque(ts = "React.RefObject<any>", ts_import = "* as React from \"react\"")]
 pub struct NodeRef<T = JsValue>(HostHandle, PhantomData<fn() -> T>);
 
 impl<T> Clone for NodeRef<T> {
@@ -592,7 +1195,7 @@ pub fn use_id() -> String {
 ///     Context(el.0, PhantomData)
 /// }
 /// ```
-#[js_opaque(ts = "React.Context<any>")]
+#[js_opaque(ts = "React.Context<any>", ts_import = "* as React from \"react\"")]
 pub struct Context<T>(HostHandle, PhantomData<fn() -> T>);
 
 impl<T> Clone for Context<T> {
@@ -658,7 +1261,7 @@ pub fn use_context<T: 'static>(ctx: &Context<T>) -> State<T> {
         return crate::ssr::ssr_read_context(ctx);
     }
     let raw = react_use_context(ctx.as_value());
-    State(HostBox::<T>::from_value_unchecked(raw))
+    State::from_box_inner(HostBox::<T>::from_value_unchecked(raw))
 }
 
 js_bindings! {
@@ -667,14 +1270,46 @@ js_bindings! {
     #[js(call = "useState")]
     fn react_use_state(init: JsFn<(), JsValue>) -> JsValue;
 
+    #[js(call = "useReducer")]
+    fn react_use_reducer(
+        reducer: JsFn<(JsValue, JsValue), JsValue>,
+        initial_arg: JsValue,
+        init: JsFn<(JsValue,), JsValue>,
+    ) -> JsValue;
+
     #[js(call = "useEffect")]
     fn react_use_effect(effect: JsFn<(), JsValue>, deps: JsValue);
+
+    #[js(call = "useLayoutEffect")]
+    fn react_use_layout_effect(effect: JsFn<(), JsValue>, deps: JsValue);
 
     #[js(call = "useMemo")]
     fn react_use_memo(compute: JsFn<(), JsValue>, deps: JsValue) -> JsValue;
 
     #[js(call = "useRef")]
     fn react_use_ref(initial: JsValue) -> JsValue;
+
+    #[js(call = "useTransition")]
+    fn react_use_transition() -> JsValue;
+
+    #[js(call = "useDeferredValue")]
+    fn react_use_deferred_value(value: JsValue) -> JsValue;
+
+    #[js(call = "useSyncExternalStore")]
+    fn react_use_sync_external_store(
+        subscribe: JsFn<(JsValue,), JsValue>,
+        get_snapshot: JsFn<(), JsValue>,
+    ) -> JsValue;
+
+    #[js(call = "useSyncExternalStore")]
+    fn react_use_sync_external_store_with_server(
+        subscribe: JsFn<(JsValue,), JsValue>,
+        get_snapshot: JsFn<(), JsValue>,
+        get_server_snapshot: JsFn<(), JsValue>,
+    ) -> JsValue;
+
+    #[js(call = "use")]
+    fn react_use(usable: JsValue) -> JsValue;
 
     #[js(call = "useId")]
     fn react_use_id() -> JsString;

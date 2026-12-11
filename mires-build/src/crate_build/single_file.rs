@@ -12,8 +12,8 @@ use crate::{BuildError, ModuleFormat, PanicFmt, PanicMode, Profile, Result, Runt
 
 use super::crate_spec::ArtifactManifestFile;
 use super::publish::{load_artifact_manifest, parse_ipc_json};
-use super::toolchain::locate_cargo_mires;
-use super::CommonBuildSpec;
+use super::toolchain::{locate_cargo_mires, parse_env_bool, SkipEnv};
+use super::{CommonBuildSpec, SKIP_BUILD_ENV};
 
 /// Artifacts emitted by [`SingleFile::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct SingleFileArtifacts {
     pub manifest_path: Option<PathBuf>,
     /// Raw JSON contents of the linker `.artifacts.json` deployment manifest, if present.
     pub manifest_json: Option<String>,
+    /// `true` when `cargo-mires` was skipped (`MIRES_SKIP_BUILD`) or absent under
+    /// [`.optional(true)`](SingleFile::optional) / [`.if_toolchain_available()`](SingleFile::if_toolchain_available).
+    pub is_stub: bool,
 }
 
 impl SingleFileArtifacts {
@@ -181,6 +184,30 @@ impl SingleFile {
     /// `cargo-mires` cannot be located, if `cargo-mires compile` fails, or if its JSON output
     /// cannot be parsed.
     pub fn build(self) -> Result<SingleFileArtifacts> {
+        let skip_env = SkipEnv::from_process();
+        self.build_with_env_and_locator(&skip_env, locate_cargo_mires)
+    }
+
+    /// Compile the standalone `.rs` file when `cargo-mires` is available (and not skipped),
+    /// returning `Ok(None)` with a `cargo:warning` and a stub file when the toolchain is absent
+    /// or skipped via `MIRES_SKIP_BUILD`.
+    pub fn build_if_available(self) -> Result<Option<SingleFileArtifacts>> {
+        let artifacts = self.optional(true).build()?;
+        if artifacts.is_stub {
+            Ok(None)
+        } else {
+            Ok(Some(artifacts))
+        }
+    }
+
+    pub(super) fn build_with_env_and_locator<F>(
+        self,
+        skip_env: &SkipEnv,
+        locate: F,
+    ) -> Result<SingleFileArtifacts>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+    {
         let (validated_output_name, validated_edition) = self.validate()?;
         let out_dir = self.common.resolve_out_dir()?;
         let toolchain_root = self.common.resolve_toolchain_root();
@@ -188,6 +215,16 @@ impl SingleFile {
         for directive in self.common.check_cfg_directives() {
             println!("{directive}");
         }
+        println!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}");
+
+        if parse_env_bool(skip_env.skip_build.as_deref()) == Some(true) {
+            return self.write_stub_artifacts(
+                &out_dir,
+                validated_output_name.as_ref(),
+                "MIRES_SKIP_BUILD",
+            );
+        }
+
         for directive in self.rerun_directives(toolchain_root.as_deref()) {
             println!("{directive}");
         }
@@ -211,7 +248,24 @@ impl SingleFile {
             }
         }
 
-        let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
+        let cargo_mires = match locate(toolchain_root.as_deref()) {
+            Ok(bin) => bin,
+            Err(BuildError::CargoMiresMissing { .. }) if self.common.optional => {
+                println!("cargo:rerun-if-env-changed=PATH");
+                println!("cargo:rerun-if-env-changed=CARGO_HOME");
+                println!(
+                    "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
+                     {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    self.input.display()
+                );
+                return self.write_stub_artifacts(
+                    &out_dir,
+                    validated_output_name.as_ref(),
+                    "cargo-mires not found",
+                );
+            }
+            Err(err) => return Err(err),
+        };
         let profile = self.common.resolve_profile();
         let out_path =
             self.resolved_output_path_validated(&out_dir, validated_output_name.as_ref());
@@ -228,6 +282,36 @@ impl SingleFile {
         )?;
         let parsed = parse_ipc_json(&stdout, |parsed: &CompileJsonOutput| parsed.schema)?;
         build_single_file_artifacts_from_json(parsed)
+    }
+
+    fn write_stub_artifacts(
+        &self,
+        out_dir: &Path,
+        output_name: Option<&SafeRelPath>,
+        reason: &str,
+    ) -> Result<SingleFileArtifacts> {
+        let out_path = self.resolved_output_path_validated(out_dir, output_name);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| BuildError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let stub_js = format!("// @generated stub by mires-build ({reason})\n");
+        fs::write(&out_path, stub_js.as_bytes()).map_err(|source| BuildError::Io {
+            path: out_path.clone(),
+            source,
+        })?;
+        Ok(SingleFileArtifacts {
+            program: out_path,
+            source_map: None,
+            dts: None,
+            runtime: None,
+            out_dir: out_dir.to_path_buf(),
+            manifest_path: None,
+            manifest_json: None,
+            is_stub: true,
+        })
     }
 
     pub(super) fn resolved_runtime(&self) -> RuntimeMode {
@@ -368,5 +452,6 @@ pub(super) fn build_single_file_artifacts_from_json(
         out_dir: parsed.out_dir,
         manifest_path,
         manifest_json,
+        is_stub: false,
     })
 }

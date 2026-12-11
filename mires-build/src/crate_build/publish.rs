@@ -112,6 +112,7 @@ pub(super) fn build_artifacts_from_json(
         manifest_path,
         manifest_json,
         rust_module: None,
+        is_stub: false,
     })
 }
 

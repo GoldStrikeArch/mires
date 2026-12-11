@@ -981,6 +981,9 @@ fn publish_artifacts(
         let chunks = published_manifest
             .as_ref()
             .map_or(&[][..], |m| m.chunks.as_slice());
+        let external_imports = published_manifest
+            .as_ref()
+            .map_or(&[][..], |m| m.external_imports.as_slice());
         Some(publish_npm_package_json(
             ctx,
             npm_config,
@@ -988,6 +991,7 @@ fn publish_artifacts(
             &out_js_name,
             emitted_dts_name.as_deref(),
             chunks,
+            external_imports,
             &mut emitted,
         )?)
     } else {
@@ -1006,6 +1010,10 @@ fn publish_artifacts(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "npm package.json emission collects package context, chunks, external imports, and emitted files"
+)]
 fn publish_npm_package_json(
     ctx: &PackageContext,
     npm_config: &ResolvedNpmConfig,
@@ -1013,6 +1021,7 @@ fn publish_npm_package_json(
     out_js_name: &str,
     emitted_dts_name: Option<&str>,
     chunks: &[JsonChunkInfo],
+    external_imports: &[String],
     emitted: &mut Vec<EmittedFile>,
 ) -> Result<PathBuf> {
     let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
@@ -1055,6 +1064,7 @@ fn publish_npm_package_json(
             dts_file: emitted_dts_name,
             chunks: &npm_chunks,
             files: &rel_files,
+            external_imports,
             npm_config: Some(npm_config),
         },
     )?;
@@ -2734,6 +2744,7 @@ export function add(a, b) { return a + b; }
                 "@org/runtime".to_owned(),
                 "^1.0.0".to_owned(),
             )]),
+            infer_peer_dependencies: true,
             side_effects: Some(false),
             keywords: vec!["mires".to_owned()],
             repository: Some("https://github.com/org/demo".to_owned()),

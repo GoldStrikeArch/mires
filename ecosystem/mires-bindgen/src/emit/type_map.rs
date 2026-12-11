@@ -10,7 +10,10 @@ use crate::ast::{
 use super::ident::{sanitize_snake_ident, sanitize_type_ident};
 use super::index::IndexedProgram;
 use super::render::EmitSink;
-use super::rust_type::{map_mires_web_type, RustPrimitive, RustType, TypePos};
+use super::rust_type::{
+    map_mires_react_event_handler, map_mires_react_type, map_mires_web_type, RustPrimitive,
+    RustType, TypePos,
+};
 use super::scope::{ScopeId, SymbolShape};
 use super::ts_ops::{
     build_type_param_subst, extract_object_interface_parts, flatten_union,
@@ -46,6 +49,7 @@ impl IndexedProgram {
         match prim {
             TsPrimitive::String => match pos {
                 TypePos::Param => RustType::StrRef,
+                TypePos::ReactProp => RustType::OwnedString,
                 TypePos::Return
                 | TypePos::Field
                 | TypePos::GenericArg
@@ -57,9 +61,11 @@ impl IndexedProgram {
             TsPrimitive::BigInt => RustType::Primitive(RustPrimitive::I64),
             TsPrimitive::Void | TsPrimitive::Undefined | TsPrimitive::Never => match pos {
                 TypePos::Return | TypePos::FnReturn => RustType::Unit,
-                TypePos::Param | TypePos::Field | TypePos::GenericArg | TypePos::FnArg => {
-                    RustType::js_value()
-                }
+                TypePos::Param
+                | TypePos::Field
+                | TypePos::GenericArg
+                | TypePos::FnArg
+                | TypePos::ReactProp => RustType::js_value(),
             },
             TsPrimitive::Any
             | TsPrimitive::Unknown
@@ -76,7 +82,7 @@ impl IndexedProgram {
         scope_id: ScopeId<'_>,
         type_params: &BTreeSet<String>,
         self_name: Option<&str>,
-        sink: Option<&mut EmitSink>,
+        mut sink: Option<&mut EmitSink>,
     ) -> RustType {
         match ty {
             TsType::Parenthesized(inner) => {
@@ -119,6 +125,18 @@ impl IndexedProgram {
                 return_type,
                 ..
             } => {
+                if pos == TypePos::ReactProp {
+                    if let Some(cb_ty) = self.try_map_react_callback(
+                        params,
+                        return_type,
+                        scope_id,
+                        type_params,
+                        self_name,
+                        sink.as_deref_mut(),
+                    ) {
+                        return cb_ty;
+                    }
+                }
                 self.map_function_type(params, return_type, scope_id, type_params, self_name, sink)
             }
             TsType::Constructor { .. } => RustType::js_value(),
@@ -215,7 +233,11 @@ impl IndexedProgram {
 
         let allow_option = matches!(
             pos,
-            TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+            TypePos::Param
+                | TypePos::Return
+                | TypePos::Field
+                | TypePos::GenericArg
+                | TypePos::ReactProp
         );
 
         let base = if non_null.len() == 1 {
@@ -415,7 +437,14 @@ impl IndexedProgram {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
-                if pos == TypePos::Field {
+                if pos == TypePos::ReactProp {
+                    if let Some(cb_ty) =
+                        self.try_inline_react_callback_alias(name, scope_id, &type_ref.type_args)
+                    {
+                        return cb_ty;
+                    }
+                }
+                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
                     if let Some(inlined) = sym.shape.inline_for_field() {
                         return inlined.clone();
                     }
@@ -439,6 +468,13 @@ impl IndexedProgram {
                 );
             }
 
+            // React / JSX built-in types & event handlers mapped to `mires_react::*` when `--react` is enabled.
+            if self.options.use_mires_react {
+                if let Some(react_ty) = self.map_react_type_ref(&type_ref.path, pos) {
+                    return react_ty;
+                }
+            }
+
             // Standard DOM / Web API type mapped to `mires_web::*` when enabled.
             if self.options.use_mires_web {
                 if let Some(web_ty) = map_mires_web_type(name) {
@@ -460,7 +496,7 @@ impl IndexedProgram {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
-                if pos == TypePos::Field {
+                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
                     if let Some(inlined) = sym.shape.inline_for_field() {
                         return inlined.clone();
                     }
@@ -483,7 +519,119 @@ impl IndexedProgram {
             }
         }
 
+        // Qualified React / JSX type references (`React.ReactNode`, `React.MouseEvent`, `JSX.Element`, ...).
+        if self.options.use_mires_react {
+            if let Some(react_ty) = self.map_react_type_ref(&type_ref.path, pos) {
+                return react_ty;
+            }
+        }
+
         RustType::js_value()
+    }
+
+    pub(super) fn map_react_type_ref(&self, path: &[String], pos: TypePos) -> Option<RustType> {
+        if let Some(event_ty) = map_mires_react_event_handler(path) {
+            let ev = RustType::Named {
+                path: event_ty.to_owned(),
+                args: Vec::new(),
+            };
+            return Some(if pos == TypePos::ReactProp {
+                RustType::Named {
+                    path: "mires_react::Callback".to_owned(),
+                    args: vec![ev],
+                }
+            } else {
+                RustType::JsFn {
+                    args: vec![ev],
+                    ret: Box::new(RustType::Unit),
+                }
+            });
+        }
+        let allow_unqualified_dom_events = pos == TypePos::ReactProp || !self.options.use_mires_web;
+        map_mires_react_type(path, allow_unqualified_dom_events).map(|react_path| RustType::Named {
+            path: react_path.to_owned(),
+            args: Vec::new(),
+        })
+    }
+
+    pub(super) fn try_map_react_callback(
+        &self,
+        params: &[TsParam],
+        return_type: &TsType,
+        scope_id: ScopeId<'_>,
+        type_params: &BTreeSet<String>,
+        self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> Option<RustType> {
+        // Only void/any/unknown-returning 0-or-1-arg functions map to `mires_react::Callback<T>`.
+        // Render props (`(item: T) => ReactNode`) and multi-arg functions remain `JsFn<...>`.
+        let is_void_like = matches!(
+            unwrap_parens(return_type),
+            TsType::Primitive(
+                TsPrimitive::Void
+                    | TsPrimitive::Undefined
+                    | TsPrimitive::Any
+                    | TsPrimitive::Unknown
+            )
+        );
+        if !is_void_like || params.len() > 1 || params.iter().any(|p| p.kind.is_rest()) {
+            return None;
+        }
+        let payload = match params {
+            [] => RustType::Unit,
+            [p] => {
+                let mapped = self
+                    .map_type(
+                        &p.ty,
+                        TypePos::ReactProp,
+                        scope_id,
+                        type_params,
+                        self_name,
+                        sink,
+                    )
+                    .non_unit_or_js_value();
+                if p.kind.is_optional() {
+                    mapped.option_wrap()
+                } else {
+                    mapped
+                }
+            }
+            _ => unreachable!("checked params.len() <= 1"),
+        };
+        Some(RustType::Named {
+            path: "mires_react::Callback".to_owned(),
+            args: vec![payload],
+        })
+    }
+
+    fn try_inline_react_callback_alias(
+        &self,
+        name: &str,
+        scope_id: ScopeId<'_>,
+        type_args: &[TsType],
+    ) -> Option<RustType> {
+        let (_, _, alias_opt) = self.lookup_interface_or_alias(scope_id, &[name.to_owned()]);
+        let alias = alias_opt?;
+        if self
+            .cyclic_aliases
+            .contains(&(scope_id.to_owned_key(), alias.name.clone()))
+        {
+            return None;
+        }
+        let instantiated = instantiate_type_alias(&alias, type_args)?;
+        let unwrapped = unwrap_parens(&instantiated);
+        let empty = BTreeSet::new();
+        match unwrapped {
+            TsType::Function {
+                params,
+                return_type,
+                ..
+            } => self.try_map_react_callback(params, return_type, scope_id, &empty, None, None),
+            TsType::Reference(r) if map_mires_react_event_handler(&r.path).is_some() => {
+                self.map_react_type_ref(&r.path, TypePos::ReactProp)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn map_string_union_enum_ref(is_nullable: bool, pos: TypePos) -> RustType {
@@ -493,7 +641,11 @@ impl IndexedProgram {
         if is_nullable {
             if matches!(
                 pos,
-                TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+                TypePos::Param
+                    | TypePos::Return
+                    | TypePos::Field
+                    | TypePos::GenericArg
+                    | TypePos::ReactProp
             ) {
                 base.option_wrap()
             } else {

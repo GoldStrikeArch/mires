@@ -10,6 +10,7 @@ mod link;
 mod metadata;
 mod npm;
 mod patch;
+mod scaffold;
 mod sysroot;
 mod sysroot_build;
 mod test_cmd;
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
         Command::Setup(opts) => toolchain::run_setup_cmd(&opts),
         Command::Toolchain(cmd) => toolchain::run_toolchain_cmd(&cmd),
         Command::Bindgen(opts) => bindgen::run_bindgen(&opts),
+        Command::Scaffold(opts) => scaffold::run(&opts),
     };
 
     match result {

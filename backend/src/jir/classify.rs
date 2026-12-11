@@ -1317,6 +1317,7 @@ fn classify_mires_item(item_name: &str) -> Option<BoundaryKind> {
         "Promise" => BoundaryKind::Promise,
         "TypedPromise" => BoundaryKind::TypedPromise,
         "JsFn" => BoundaryKind::JsFn,
+        "JsCallback" => BoundaryKind::JsCallback,
         "JsMapEntries" => BoundaryKind::JsMapEntries,
         "JsBTreeMapEntries" => BoundaryKind::JsBTreeMapEntries,
         "JsSetEntries" => BoundaryKind::JsSetEntries,
@@ -1492,6 +1493,8 @@ fn classify_mires_path(path: &str) -> Option<BoundaryKind> {
         ("mires::promise::Promise", BoundaryKind::Promise),
         ("mires::promise::TypedPromise", BoundaryKind::TypedPromise),
         ("mires::host::JsFn", BoundaryKind::JsFn),
+        ("mires::callback::JsCallback", BoundaryKind::JsCallback),
+        ("mires::JsCallback", BoundaryKind::JsCallback),
         (
             "mires::map_entries::JsMapEntries",
             BoundaryKind::JsMapEntries,

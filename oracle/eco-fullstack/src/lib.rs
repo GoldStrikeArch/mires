@@ -222,8 +222,8 @@ pub fn Dashboard(initial_rows: u32) -> Element {
                         title={task.title.clone()}
                         weight={task.weight}
                         done={task.done}
-                        on_toggle={on_toggle.clone()}
-                        on_remove={on_remove.clone()}
+                        on_toggle={on_toggle}
+                        on_remove={on_remove}
                     />
                 }
             })

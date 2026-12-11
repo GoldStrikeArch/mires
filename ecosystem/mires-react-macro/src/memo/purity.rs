@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use syn::{BinOp, Block, Expr, Stmt};
 
 use crate::rsx::{
-    self, AttrValue, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue, RsxChild, RsxNode,
+    self, AttrValue, ComponentAttr, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue,
+    RsxChild, RsxElse, RsxIf, RsxNode,
 };
 
 use super::bindings::is_callback_new_call;
@@ -445,10 +446,11 @@ pub(super) fn rsx_node_is_impure(node: &RsxNode, env: &BindingEnv) -> bool {
                 } => expr_is_impure(e, env, false),
                 HtmlAttr::Prop { .. } => false,
                 HtmlAttr::Event { handler, .. } => expr_is_impure(handler, env, true),
+                HtmlAttr::Spread(e) => expr_is_impure(e, env, false),
             }) || children.iter().any(|c| rsx_child_is_impure(c, env))
         }
         RsxNode::Component(ComponentElement {
-            props,
+            attrs,
             key,
             children,
             ..
@@ -456,9 +458,12 @@ pub(super) fn rsx_node_is_impure(node: &RsxNode, env: &BindingEnv) -> bool {
             key.as_ref().is_some_and(|k| match k {
                 KeyValue::Expr(e) => expr_is_impure(e, env, false),
                 KeyValue::Lit(_) => false,
-            }) || props.iter().any(|p| match &p.value {
-                AttrValue::Expr(e) => expr_is_impure(e, env, false),
-                _ => false,
+            }) || attrs.iter().any(|a| match a {
+                ComponentAttr::Prop(p) => match &p.value {
+                    AttrValue::Expr(e) => expr_is_impure(e, env, false),
+                    _ => false,
+                },
+                ComponentAttr::Spread(e) => expr_is_impure(e, env, false),
             }) || children.iter().any(|c| rsx_child_is_impure(c, env))
         }
         RsxNode::Fragment(Fragment { children }) => {
@@ -467,11 +472,28 @@ pub(super) fn rsx_node_is_impure(node: &RsxNode, env: &BindingEnv) -> bool {
     }
 }
 
+fn rsx_if_is_impure(rsx_if: &RsxIf, env: &BindingEnv) -> bool {
+    expr_is_impure(&rsx_if.cond, env, false)
+        || rsx_if
+            .then_children
+            .iter()
+            .any(|c| rsx_child_is_impure(c, env))
+        || rsx_if.else_branch.as_ref().is_some_and(|e| match e {
+            RsxElse::ElseIf(nested) => rsx_if_is_impure(nested, env),
+            RsxElse::Else(children) => children.iter().any(|c| rsx_child_is_impure(c, env)),
+        })
+}
+
 pub(super) fn rsx_child_is_impure(child: &RsxChild, env: &BindingEnv) -> bool {
     match child {
         RsxChild::Node(n) => rsx_node_is_impure(n, env),
         RsxChild::Expr(e) => expr_is_impure(e, env, false),
         RsxChild::Text(_) => false,
+        RsxChild::If(rsx_if) => rsx_if_is_impure(rsx_if, env),
+        RsxChild::For(rsx_for) => {
+            expr_is_impure(&rsx_for.iter, env, false)
+                || rsx_for.body.iter().any(|c| rsx_child_is_impure(c, env))
+        }
     }
 }
 

@@ -10,7 +10,10 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
 
-use crate::rsx::{self, AttrValue, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxNode};
+use crate::rsx::{
+    self, AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxElse,
+    RsxFor, RsxIf, RsxNode,
+};
 
 /// Returns `true` when `item_fn` can compile to a direct-to-HTML SSR companion function.
 pub(crate) fn is_ssr_eligible(item_fn: &ItemFn) -> bool {
@@ -68,6 +71,7 @@ pub(crate) fn generate_ssr_companion(
             unused_variables,
             unused_mut,
             dead_code,
+            unreachable_code,
             clippy::all,
             reason = "generated direct-to-HTML SSR companion function"
         )]
@@ -118,7 +122,12 @@ fn expr_calls_use_id(expr: &Expr) -> bool {
     match expr {
         Expr::Call(ec) => {
             if let Expr::Path(p) = &*ec.func {
-                if p.path.segments.last().is_some_and(|s| s.ident == "use_id") {
+                if p.path.segments.last().is_some_and(|s| {
+                    matches!(
+                        s.ident.to_string().as_str(),
+                        "use_id" | "use_promise" | "use_js"
+                    )
+                }) {
                     return true;
                 }
             }
@@ -442,7 +451,9 @@ fn emit_node_into_parts(node: &RsxNode, parts: &mut SsrParts) {
 fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
     // `<textarea>` / `<select>` map `value`/`defaultValue` to inner content or `<option selected>`
     // in React SSR; bail out to `react-dom/server` for exact fidelity.
-    if matches!(el.tag.as_str(), "textarea" | "select") {
+    if matches!(el.tag.as_str(), "textarea" | "select")
+        || el.attrs.iter().any(|a| matches!(a, HtmlAttr::Spread(_)))
+    {
         parts.push_dyn(quote! { ::mires_react::__private::ssr_bailout() });
         return;
     }
@@ -452,8 +463,8 @@ fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
 
     for attr in &el.attrs {
         match attr {
-            HtmlAttr::Event { .. } => {
-                // Event handlers are omitted during SSR and their closures are never evaluated.
+            HtmlAttr::Event { .. } | HtmlAttr::Spread(_) => {
+                // Event handlers are omitted during SSR; spreads already bailed out above.
             }
             HtmlAttr::Prop { js_name, value } => {
                 if matches!(js_name.as_str(), "ref" | "key" | "children") {
@@ -462,6 +473,28 @@ fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
                 if js_name == "dangerouslySetInnerHTML" {
                     parts.push_dyn(quote! { ::mires_react::__private::ssr_bailout() });
                     return;
+                }
+                if js_name == "style" {
+                    match value {
+                        AttrValue::Expr(expr) => {
+                            let mut rewritten = expr.clone();
+                            rewrite_expr_for_ssr(&mut rewritten);
+                            parts.push_dyn(quote! {
+                                ::mires_react::__private::ssr_attr_style(#rewritten)
+                            });
+                        }
+                        AttrValue::Lit(lit) => {
+                            parts.push_dyn(quote! {
+                                ::mires_react::__private::ssr_attr_style(#lit)
+                            });
+                        }
+                        AttrValue::BoolTrue(span) => {
+                            parts.push_dyn(quote_spanned! { *span =>
+                                ::mires_react::__private::ssr_attr_style(true)
+                            });
+                        }
+                    }
+                    continue;
                 }
                 let html_name = react_prop_to_html_attr(js_name);
                 let is_bool_attr = is_html_boolean_attr(html_name);
@@ -525,6 +558,62 @@ fn emit_html_into_parts(el: &HtmlElement, parts: &mut SsrParts) {
     parts.push_static(">");
 }
 
+fn expand_ssr_children(children: &[RsxChild]) -> TokenStream {
+    let mut parts = SsrParts::default();
+    for child in children {
+        emit_child_into_parts(child, &mut parts);
+    }
+    parts.into_ssr_html_tokens()
+}
+
+fn expand_rsx_if_ssr(rsx_if: &RsxIf) -> TokenStream {
+    let mut cond = rsx_if.cond.clone();
+    rewrite_expr_for_ssr(&mut cond);
+    let then_html = expand_ssr_children(&rsx_if.then_children);
+    match &rsx_if.else_branch {
+        None => quote! {
+            if #cond {
+                #then_html
+            } else {
+                ::mires_react::__private::SsrHtml::empty()
+            }
+        },
+        Some(RsxElse::ElseIf(nested)) => {
+            let nested_if = expand_rsx_if_ssr(nested);
+            quote! {
+                if #cond {
+                    #then_html
+                } else #nested_if
+            }
+        }
+        Some(RsxElse::Else(children)) => {
+            let else_html = expand_ssr_children(children);
+            quote! {
+                if #cond {
+                    #then_html
+                } else {
+                    #else_html
+                }
+            }
+        }
+    }
+}
+
+fn expand_rsx_for_ssr(rsx_for: &RsxFor) -> TokenStream {
+    let pat = &rsx_for.pat;
+    let mut iter = rsx_for.iter.clone();
+    rewrite_expr_for_ssr(&mut iter);
+    let body_html = expand_ssr_children(&rsx_for.body);
+    let acc_ident = format_ident!("__mires_ssr_for");
+    quote! {{
+        let mut #acc_ident = ::mires_react::__private::SsrHtml::empty();
+        for #pat in #iter {
+            #acc_ident = ::mires_react::__private::ssr_add(#acc_ident, #body_html);
+        }
+        #acc_ident
+    }}
+}
+
 fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
     match child {
         RsxChild::Node(node) => emit_node_into_parts(node, parts),
@@ -534,29 +623,41 @@ fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
             rewrite_expr_for_ssr(&mut rewritten);
             parts.push_dyn(quote! { ::mires_react::__private::ssr_child(#rewritten) });
         }
+        RsxChild::If(rsx_if) => parts.push_dyn(expand_rsx_if_ssr(rsx_if)),
+        RsxChild::For(rsx_for) => parts.push_dyn(expand_rsx_for_ssr(rsx_for)),
     }
 }
 
 fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
+    if comp
+        .attrs
+        .iter()
+        .any(|a| matches!(a, ComponentAttr::Spread(_)))
+    {
+        return quote! { ::mires_react::__private::ssr_bailout() };
+    }
     let path = &comp.path;
     let prop_calls: Vec<TokenStream> = comp
-        .props
+        .attrs
         .iter()
-        .map(|prop| {
-            let ident = &prop.ident;
-            match &prop.value {
-                AttrValue::Lit(lit) => {
-                    let raw = rsx::strip_raw_ident(ident);
-                    let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
-                    quote_spanned! { lit.span() => .#lit_setter(#lit) }
+        .map(|attr| match attr {
+            ComponentAttr::Prop(prop) => {
+                let ident = &prop.ident;
+                match &prop.value {
+                    AttrValue::Lit(lit) => {
+                        let raw = rsx::strip_raw_ident(ident);
+                        let lit_setter = format_ident!("__mires_lit_{raw}", span = ident.span());
+                        quote_spanned! { lit.span() => .#lit_setter(#lit) }
+                    }
+                    AttrValue::Expr(expr) => {
+                        let mut rewritten = expr.clone();
+                        rewrite_expr_for_ssr(&mut rewritten);
+                        quote! { .#ident(#rewritten) }
+                    }
+                    AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
                 }
-                AttrValue::Expr(expr) => {
-                    let mut rewritten = expr.clone();
-                    rewrite_expr_for_ssr(&mut rewritten);
-                    quote! { .#ident(#rewritten) }
-                }
-                AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
             }
+            ComponentAttr::Spread(_) => unreachable!("component spread bails out above"),
         })
         .collect();
 

@@ -922,9 +922,9 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                 MarshalPlan::Identity
             };
         }
-        // `DisposableCallback<Args, Ret>` is `#[repr(transparent)]` over `JsFn<Args, Ret>`,
-        // so it crosses the boundary identically to a callable JS function.
-        BoundaryKind::JsFn | BoundaryKind::DisposableCallback => {
+        // `DisposableCallback<Args, Ret>` and `JsCallback<Args, Ret>` are `#[repr(transparent)]`
+        // host function handles, crossing the boundary identically to a callable JS function.
+        BoundaryKind::JsFn | BoundaryKind::DisposableCallback | BoundaryKind::JsCallback => {
             return if mode.is_export_checked_in() {
                 MarshalPlan::CodecHostCheck(CodecHostKind::Fn)
             } else {

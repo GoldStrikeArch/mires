@@ -31,6 +31,7 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
             module: module.clone(),
             include: opts.include.clone(),
             use_mires_web: opts.use_mires_web,
+            use_mires_react: opts.use_mires_react,
             emit_header: !opts.no_header,
             source_name,
             follow_imports: !opts.no_follow,
@@ -57,16 +58,30 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
             .map_err(|e| io_err(format!("failed to write `{}`", out_path.display()), e))?;
         let target_desc = module.as_deref().unwrap_or("global");
         let s = &output.stats;
-        eprintln!(
-            "Generated `{}` (module={target_desc}: {} class(es), {} interface(s), {} fn(s), {} const(s), {} type(s), {} enum(s))",
-            out_path.display(),
-            s.classes,
-            s.interfaces,
-            s.functions,
-            s.constants,
-            s.type_aliases,
-            s.enums,
-        );
+        if opts.use_mires_react || s.components > 0 {
+            eprintln!(
+                "Generated `{}` (module={target_desc}: {} component(s), {} class(es), {} interface(s), {} fn(s), {} const(s), {} type(s), {} enum(s))",
+                out_path.display(),
+                s.components,
+                s.classes,
+                s.interfaces,
+                s.functions,
+                s.constants,
+                s.type_aliases,
+                s.enums,
+            );
+        } else {
+            eprintln!(
+                "Generated `{}` (module={target_desc}: {} class(es), {} interface(s), {} fn(s), {} const(s), {} type(s), {} enum(s))",
+                out_path.display(),
+                s.classes,
+                s.interfaces,
+                s.functions,
+                s.constants,
+                s.type_aliases,
+                s.enums,
+            );
+        }
     } else {
         print!("{}", output.code);
     }

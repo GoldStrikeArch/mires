@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use mires::{js_bindings, js_opaque, HostHandle, JsArray, JsFn, JsObject, JsString, JsValue};
 
 /// An opaque React 19 element handle (`React.ReactElement`).
-#[js_opaque(ts = "React.ReactElement")]
+#[js_opaque(ts = "React.ReactElement", ts_import = "* as React from \"react\"")]
 #[derive(Clone, Copy)]
 pub struct Element(HostHandle);
 
@@ -35,7 +35,7 @@ impl From<Element> for ReactNode {
 ///
 /// Represents any value React can render: an [`Element`], text, numbers, booleans, `null`, or a
 /// JS array of nodes.
-#[js_opaque(ts = "React.ReactNode")]
+#[js_opaque(ts = "React.ReactNode", ts_import = "* as React from \"react\"")]
 #[derive(Clone, Copy)]
 pub struct ReactNode(HostHandle);
 
@@ -90,7 +90,10 @@ impl<T: IntoReactNode> core::iter::FromIterator<T> for ReactNode {
 ///
 /// Copying a `Component<P>` copies the underlying JS function reference regardless of whether `P`
 /// implements `Copy`.
-#[js_opaque(ts = "React.ComponentType<any>")]
+#[js_opaque(
+    ts = "React.ComponentType<any>",
+    ts_import = "* as React from \"react\""
+)]
 pub struct Component<P = ()>(HostHandle, PhantomData<fn(P) -> Element>);
 
 impl<P> Clone for Component<P> {
@@ -107,6 +110,80 @@ impl<P> Component<P> {
     pub fn from_value(value: JsValue) -> Self {
         Self::from_value_unchecked(value)
     }
+
+    /// Renders this component with an explicit JavaScript props object (`jsx(comp, props)`).
+    #[inline(always)]
+    #[must_use]
+    pub fn render(self, props: JsObject) -> Element {
+        create_element(self, props)
+    }
+
+    /// Renders this component with an explicit JavaScript props object and React reconciliation
+    /// `key`.
+    #[inline(always)]
+    #[must_use]
+    pub fn render_keyed(self, props: JsObject, key: impl IntoKey) -> Element {
+        create_element_keyed(self, props, key)
+    }
+
+    /// Renders this component with `props` and `children` attached (`props.children = children`).
+    #[inline(always)]
+    #[must_use]
+    pub fn render_with_children(self, props: JsObject, children: impl IntoReactNode) -> Element {
+        mires::js_prop_set(
+            props.as_value(),
+            "children",
+            children.into_react_node().as_value(),
+        );
+        create_element(self, props)
+    }
+
+    /// Renders this component with an empty props object (`{}`).
+    #[inline(always)]
+    #[must_use]
+    pub fn render_empty(self) -> Element {
+        create_element(self, mires::js_obj0())
+    }
+}
+
+/// Creates a React [`Element`] for a typed [`Component`] with raw JavaScript `props`.
+///
+/// Escape hatch for rendering external npm React components dynamically without declaring an
+/// `extern_components!` wrapper.
+#[inline(always)]
+#[must_use]
+pub fn create_element<P>(component: Component<P>, props: JsObject) -> Element {
+    crate::__private::jsx_component_unkeyed(component, props)
+}
+
+/// Creates a keyed React [`Element`] for a typed [`Component`] with raw JavaScript `props`.
+#[inline(always)]
+#[must_use]
+pub fn create_element_keyed<P>(
+    component: Component<P>,
+    props: JsObject,
+    key: impl IntoKey,
+) -> Element {
+    crate::__private::jsx_component_keyed(component, props, key.into_key())
+}
+
+/// Creates a React [`Element`] from an arbitrary dynamic element type (`string` tag, JS function
+/// component, class component, `Symbol`, or exotic React component) and raw `props`.
+#[inline(always)]
+#[must_use]
+pub fn create_element_raw(element_type: impl Into<JsValue>, props: JsObject) -> Element {
+    crate::__private::jsx_type_unkeyed(element_type.into(), props)
+}
+
+/// Creates a keyed React [`Element`] from an arbitrary dynamic element type and raw `props`.
+#[inline(always)]
+#[must_use]
+pub fn create_element_raw_keyed(
+    element_type: impl Into<JsValue>,
+    props: JsObject,
+    key: impl IntoKey,
+) -> Element {
+    crate::__private::jsx_type_keyed(element_type.into(), props, key.into_key())
 }
 
 /// Converts a Rust value into a renderable [`ReactNode`].

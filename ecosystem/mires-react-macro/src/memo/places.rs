@@ -9,7 +9,8 @@ use syn::{
 };
 
 use crate::rsx::{
-    self, AttrValue, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue, RsxChild, RsxNode,
+    self, AttrValue, ComponentAttr, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue,
+    RsxChild, RsxElse, RsxIf, RsxNode,
 };
 
 use super::bindings::is_pure_constant_expr;
@@ -302,6 +303,7 @@ impl<'a> PlaceCollector<'a> {
                         } => self.visit_expr(e),
                         HtmlAttr::Prop { .. } => {}
                         HtmlAttr::Event { handler, .. } => self.visit_expr(handler),
+                        HtmlAttr::Spread(e) => self.visit_expr(e),
                     }
                 }
                 for child in children {
@@ -309,7 +311,7 @@ impl<'a> PlaceCollector<'a> {
                 }
             }
             RsxNode::Component(ComponentElement {
-                props,
+                attrs,
                 key,
                 children,
                 ..
@@ -317,9 +319,14 @@ impl<'a> PlaceCollector<'a> {
                 if let Some(KeyValue::Expr(e)) = key {
                     self.visit_expr(e);
                 }
-                for prop in props {
-                    if let AttrValue::Expr(e) = &prop.value {
-                        self.visit_expr(e);
+                for attr in attrs {
+                    match attr {
+                        ComponentAttr::Prop(prop) => {
+                            if let AttrValue::Expr(e) = &prop.value {
+                                self.visit_expr(e);
+                            }
+                        }
+                        ComponentAttr::Spread(e) => self.visit_expr(e),
                     }
                 }
                 for child in children {
@@ -334,11 +341,46 @@ impl<'a> PlaceCollector<'a> {
         }
     }
 
+    fn visit_rsx_if(&mut self, rsx_if: &RsxIf) {
+        let mut then_frame = BTreeSet::new();
+        self.visit_cond_expr(&rsx_if.cond, &mut then_frame);
+        self.shadowed.push(then_frame);
+        for child in &rsx_if.then_children {
+            self.visit_rsx_child(child);
+        }
+        self.shadowed.pop();
+        if let Some(else_branch) = &rsx_if.else_branch {
+            match else_branch {
+                RsxElse::ElseIf(nested) => self.visit_rsx_if(nested),
+                RsxElse::Else(children) => {
+                    for child in children {
+                        self.visit_rsx_child(child);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn visit_rsx_child(&mut self, child: &RsxChild) {
         match child {
             RsxChild::Node(n) => self.visit_rsx_node(n),
             RsxChild::Expr(e) => self.visit_expr(e),
             RsxChild::Text(_) => {}
+            RsxChild::If(rsx_if) => self.visit_rsx_if(rsx_if),
+            RsxChild::For(rsx_for) => {
+                self.visit_expr(&rsx_for.iter);
+                let mut body_frame = BTreeSet::new();
+                let mut pat_ids = Vec::new();
+                collect_pat_idents(&rsx_for.pat, &mut pat_ids);
+                for (id, _) in pat_ids {
+                    body_frame.insert(id.to_string());
+                }
+                self.shadowed.push(body_frame);
+                for c in &rsx_for.body {
+                    self.visit_rsx_child(c);
+                }
+                self.shadowed.pop();
+            }
         }
     }
 
@@ -522,7 +564,9 @@ pub(super) fn rsx_node_has_component_or_event(node: &RsxNode) -> bool {
     match node {
         RsxNode::Component(_) => true,
         RsxNode::Html(el) => {
-            el.attrs.iter().any(|a| matches!(a, HtmlAttr::Event { .. }))
+            el.attrs
+                .iter()
+                .any(|a| matches!(a, HtmlAttr::Event { .. } | HtmlAttr::Spread(_)))
                 || el.children.iter().any(rsx_child_prevents_module_hoist)
         }
         RsxNode::Fragment(frag) => frag.children.iter().any(rsx_child_prevents_module_hoist),
@@ -534,6 +578,7 @@ pub(super) fn rsx_child_prevents_module_hoist(child: &RsxChild) -> bool {
         RsxChild::Node(n) => rsx_node_has_component_or_event(n),
         RsxChild::Text(_) => false,
         RsxChild::Expr(e) => !is_pure_constant_expr(e),
+        RsxChild::If(_) | RsxChild::For(_) => true,
     }
 }
 

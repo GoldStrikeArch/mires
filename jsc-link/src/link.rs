@@ -1157,7 +1157,11 @@ fn render_synthesized_item(
             if opts.comments && !item.debug_path.is_empty() {
                 push_item_comment(&mut out, &item.debug_path);
             }
-            if exported_name == local {
+            if exported_name == "default" {
+                out.push_str("import ");
+                out.push_str(local);
+                out.push_str(" from ");
+            } else if exported_name == local {
                 out.push_str("import { ");
                 out.push_str(exported_name);
                 out.push_str(" } from ");
@@ -4400,6 +4404,7 @@ assert.strictEqual(get_drops(), 2);
             params: Vec::new(),
             ret: "number".to_owned(),
             types: BTreeMap::new(),
+            type_imports: BTreeSet::new(),
             rust: format!("pub fn {name}() -> i32"),
             throws: None,
             docs: Vec::new(),

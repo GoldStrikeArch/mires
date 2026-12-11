@@ -411,6 +411,7 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
         }],
         ret: "number".to_owned(),
         types: BTreeMap::new(),
+        type_imports: std::collections::BTreeSet::new(),
         rust: "fn one(a: u32) -> u32".to_owned(),
         throws: None,
         docs: Vec::new(),

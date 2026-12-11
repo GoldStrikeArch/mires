@@ -9,6 +9,6 @@ pub use crate::{
     js_bindings, js_export, js_init, js_interface, js_once, js_opaque, marshal_from_js,
     marshal_from_json, marshal_to_js, marshal_to_json, spawn_local, spawn_local_catch,
     to_json_string, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once, DisposableCallback,
-    FromJs, HostBox, JsArray, JsDecodeError, JsError, JsFn, JsObject, JsString, JsValue, Promise,
-    ToJs, TypedPromise,
+    FromJs, HostBox, JsArray, JsCallback, JsDecodeError, JsError, JsFn, JsObject, JsString,
+    JsValue, Promise, ToJs, TypedPromise,
 };

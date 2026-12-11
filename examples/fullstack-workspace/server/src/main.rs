@@ -3,7 +3,7 @@
 //!
 //! `build.rs` compiles `../client` automatically via `mires_build::Crate::new("../client")`
 //! when `cargo-mires` is available and exposes the emitted path in `MIRES_CLIENT_BUNDLE`
-//! (set `MIRES_SKIP_CLIENT_BUILD=1` to skip). You can also build the bundle manually:
+//! (set `MIRES_SKIP_BUILD=1` to skip). You can also build the bundle manually:
 //! ```sh
 //! cargo mires build -p client --release --out-dir dist
 //! ```

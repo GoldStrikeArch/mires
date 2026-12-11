@@ -17,6 +17,8 @@ pub(super) enum TypePos {
     FnArg,
     /// Return type inside `JsFn<(Args...), Ret>` (`()` for void; nullable degrades to `JsValue`).
     FnReturn,
+    /// Prop parameter inside `mires_react::extern_components!` (`String` for strings, `Callback<T>` for callbacks).
+    ReactProp,
 }
 
 /// Built-in non-generic host types imported from `mires::prelude` (or `mires::JsUint8Array`).
@@ -71,6 +73,8 @@ pub(super) enum RustType {
     SelfTy,
     /// `&str`
     StrRef,
+    /// Owned `String` (used for ergonomic `extern_components!` props and `Callback<String>`).
+    OwnedString,
     /// `&[T]` (variadic rest parameter)
     SliceRef(Box<RustType>),
     /// Rust primitive scalar (`f64`, `bool`, `i64`).
@@ -139,7 +143,12 @@ impl RustType {
     /// this type (never falsely matching type names or path segments).
     pub(super) fn mentions_param(&self, param: &str) -> bool {
         match self {
-            Self::Unit | Self::SelfTy | Self::StrRef | Self::Primitive(_) | Self::Mires(_) => false,
+            Self::Unit
+            | Self::SelfTy
+            | Self::StrRef
+            | Self::OwnedString
+            | Self::Primitive(_)
+            | Self::Mires(_) => false,
             Self::GenericParam(name) => name == param,
             Self::SliceRef(inner)
             | Self::Option(inner)
@@ -180,6 +189,13 @@ impl RustType {
             Self::Unit => out.push_str("()"),
             Self::SelfTy => out.push_str("Self"),
             Self::StrRef => out.push_str("&str"),
+            Self::OwnedString => {
+                if is_shadowed("String") {
+                    out.push_str("::std::string::String");
+                } else {
+                    out.push_str("String");
+                }
+            }
             Self::SliceRef(elem) => {
                 out.push_str("&[");
                 elem.write_rendered(out, is_shadowed);
@@ -300,6 +316,102 @@ pub(super) fn map_mires_web_type(ts_name: &str) -> Option<&'static str> {
         "Headers" => "mires_web::Headers",
         "Storage" => "mires_web::Storage",
         "History" => "mires_web::History",
+        _ => return None,
+    })
+}
+
+/// Maps React / JSX TypeScript type paths to `mires_react::*` opaque handles when `--react` is enabled.
+///
+/// When `allow_unqualified_dom_events` is `true`, bare `MouseEvent` / `KeyboardEvent` map to
+/// `mires_react::*` synthetic events; when `false` (e.g. `--use-mires-web` in non-React positions),
+/// only `React.MouseEvent` / `React.KeyboardEvent` map to `mires_react::*`.
+pub(super) fn map_mires_react_type(
+    path: &[String],
+    allow_unqualified_dom_events: bool,
+) -> Option<&'static str> {
+    let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+    match segs.as_slice() {
+        ["React", "ReactNode"] | ["ReactNode"] => Some("mires_react::ReactNode"),
+        ["React", "ReactElement"]
+        | ["ReactElement"]
+        | ["JSX", "Element"]
+        | ["React", "JSX", "Element"]
+        | ["React", "ReactPortal"]
+        | ["ReactPortal"] => Some("mires_react::Element"),
+        ["React", "CSSProperties"] | ["CSSProperties"] => Some("mires_react::Style"),
+        ["React", "MouseEvent"] | ["React", "PointerEvent"] => Some("mires_react::MouseEvent"),
+        ["React", "ChangeEvent"] | ["ChangeEvent"] => Some("mires_react::ChangeEvent"),
+        ["React", "FormEvent"] | ["FormEvent"] => Some("mires_react::FormEvent"),
+        ["React", "KeyboardEvent"] => Some("mires_react::KeyboardEvent"),
+        ["React", "FocusEvent"] | ["FocusEvent"] => Some("mires_react::FocusEvent"),
+        ["React", "SyntheticEvent"]
+        | ["SyntheticEvent"]
+        | ["React", "UIEvent"]
+        | ["React", "WheelEvent"]
+        | ["React", "TouchEvent"]
+        | ["React", "DragEvent"]
+        | ["React", "ClipboardEvent"]
+        | ["React", "AnimationEvent"]
+        | ["React", "TransitionEvent"] => Some("mires_react::SyntheticEvent"),
+        ["MouseEvent"] | ["PointerEvent"] if allow_unqualified_dom_events => {
+            Some("mires_react::MouseEvent")
+        }
+        ["KeyboardEvent"] if allow_unqualified_dom_events => Some("mires_react::KeyboardEvent"),
+        ["React", "RefObject"]
+        | ["RefObject"]
+        | ["React", "MutableRefObject"]
+        | ["MutableRefObject"]
+        | ["React", "Ref"]
+        | ["React", "LegacyRef"]
+        | ["React", "ForwardedRef"]
+        | ["ForwardedRef"] => Some("mires_react::NodeRef"),
+        ["React", "ComponentType"]
+        | ["ComponentType"]
+        | ["React", "FC"]
+        | ["FC"]
+        | ["React", "FunctionComponent"]
+        | ["FunctionComponent"]
+        | ["React", "VFC"]
+        | ["React", "VoidFunctionComponent"]
+        | ["React", "ElementType"]
+        | ["ElementType"]
+        | ["React", "ForwardRefExoticComponent"]
+        | ["ForwardRefExoticComponent"]
+        | ["React", "MemoExoticComponent"]
+        | ["MemoExoticComponent"]
+        | ["React", "NamedExoticComponent"]
+        | ["NamedExoticComponent"]
+        | ["React", "ExoticComponent"]
+        | ["ExoticComponent"]
+        | ["React", "JSXElementConstructor"]
+        | ["JSXElementConstructor"] => Some("mires_react::Component"),
+        _ => None,
+    }
+}
+
+/// Maps React `*EventHandler` aliases (`React.MouseEventHandler<...>`, etc.) to their corresponding
+/// `mires_react::*Event` payload type path.
+pub(super) fn map_mires_react_event_handler(path: &[String]) -> Option<&'static str> {
+    let name = match path {
+        [single] => single.as_str(),
+        [ns, name] if ns == "React" => name.as_str(),
+        _ => return None,
+    };
+    Some(match name {
+        "MouseEventHandler" | "PointerEventHandler" => "mires_react::MouseEvent",
+        "ChangeEventHandler" => "mires_react::ChangeEvent",
+        "FormEventHandler" => "mires_react::FormEvent",
+        "KeyboardEventHandler" => "mires_react::KeyboardEvent",
+        "FocusEventHandler" => "mires_react::FocusEvent",
+        "ReactEventHandler"
+        | "EventHandler"
+        | "UIEventHandler"
+        | "WheelEventHandler"
+        | "TouchEventHandler"
+        | "DragEventHandler"
+        | "ClipboardEventHandler"
+        | "AnimationEventHandler"
+        | "TransitionEventHandler" => "mires_react::SyntheticEvent",
         _ => return None,
     })
 }
