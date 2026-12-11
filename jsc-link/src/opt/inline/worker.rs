@@ -47,7 +47,7 @@ fn run_pre_clean_splice_verify() -> bool {
 use super::{
     debug_func_filter, is_repr_unlocking_sole_leaf, is_speed_tiny_exempt, InlineConfig,
     InlineDecline, InlineStats, Measurement, SameCalleeBatchCx, Site, SiteCapQuery,
-    SpeedBatchOutcome, MIN_SITE_CHARGE, SHARED_CALLEE_FOOTPRINT, SPEED_CALLER_CAP,
+    SpeedBatchOutcome, MIN_SITE_CHARGE, SHARED_CALLEE_FOOTPRINT, SIZE_CALLER_CAP, SPEED_CALLER_CAP,
     SPEED_COLD_DIVERGING_CALLER_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_INLINE_ALWAYS_FOOTPRINT,
     SPEED_INLINE_HINT_FOOTPRINT, SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLEE_FOOTPRINT,
     SPEED_REPR_SOLE_CALLER_CAP, SPEED_SHARED_CALLEE_FOOTPRINT, SPEED_SMALL_SOLE_CALLER_CAP,
@@ -964,7 +964,8 @@ impl CallerWorker<'_, '_, '_> {
             .into_iter()
             .filter_map(|(callee, count)| (count > 1).then_some(callee))
             .collect();
-        let sole_batch_limit = state.limit.max(16_384).saturating_add(512);
+        let sole_batch_limit =
+            CostModel::shrink_caller_limit(state.limit, state.bytes(), true).saturating_add(512);
         if batch_callees.is_empty()
             || state.bytes() > sole_batch_limit
             || state.probe_budget_exhausted()
@@ -1624,11 +1625,17 @@ impl CallerWorker<'_, '_, '_> {
             if cap_saturated {
                 let idx = cold_capped[cursor];
                 let cb = self.size_of(lookup, &sites[idx].callee).unwrap_or(u64::MAX);
-                let is_small_sole = state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP
-                    && cb <= 512
-                    && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                let is_sole = (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                let is_small_sole =
+                    state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP && cb <= 512 && is_sole;
+                let is_shrink_candidate = state.bytes() <= SIZE_CALLER_CAP
+                    && (is_sole || cb <= SPEED_SHARED_CALLEE_FOOTPRINT);
                 let is_repr_sole = self.site_is_repr_sole_exempt(state, &sites[idx], lookup);
-                if !is_small_sole && !is_repr_sole && cb > headroom.saturating_add(128) {
+                if !is_small_sole
+                    && !is_shrink_candidate
+                    && !is_repr_sole
+                    && cb > headroom.saturating_add(128)
+                {
                     processed[idx] = true;
                     self.stats.declined_budget += 1;
                     self.stats.decline(InlineDecline::CostRejected);
@@ -1650,12 +1657,15 @@ impl CallerWorker<'_, '_, '_> {
                 while end < cold_capped.len() && end - cursor < 32 {
                     let s = &sites[cold_capped[end]];
                     let cb = self.size_of(lookup, &s.callee).unwrap_or(u64::MAX);
-                    let is_small_sole = state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP
-                        && cb <= 512
-                        && (self.config.sole_referrer)(&s.callee, state.caller);
+                    let is_sole = (self.config.sole_referrer)(&s.callee, state.caller);
+                    let is_small_sole =
+                        state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP && cb <= 512 && is_sole;
+                    let is_shrink_candidate = state.bytes() <= SIZE_CALLER_CAP
+                        && (is_sole || cb <= SPEED_SHARED_CALLEE_FOOTPRINT);
                     let is_repr_sole = self.site_is_repr_sole_exempt(state, s, lookup);
                     if deferred_blocks[s.block.0 as usize]
                         || is_small_sole
+                        || is_shrink_candidate
                         || is_repr_sole
                         || cb <= headroom.saturating_add(128)
                     {
@@ -2044,7 +2054,7 @@ impl CallerWorker<'_, '_, '_> {
         }
 
         let max_growth_bound = current_bytes.saturating_add(sum_effective);
-        let size_limit = if all_exempt {
+        let base_size_limit = if all_exempt {
             state
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)
@@ -2109,6 +2119,15 @@ impl CallerWorker<'_, '_, '_> {
             .sum();
         let delta = after as i64 - current_bytes as i64;
         let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
+        let size_limit = if !all_exempt && net <= 0 && (all_sole || after <= current_bytes) {
+            base_size_limit.max(CostModel::shrink_caller_limit(
+                state.limit,
+                current_bytes,
+                all_sole,
+            ))
+        } else {
+            base_size_limit
+        };
         let charge = net.max(0);
         let tiny_batch_delta = if all_non_loop_tiny {
             (non_loop_count as i64).saturating_mul(SPEED_NON_LOOP_TINY_DELTA)
@@ -2490,14 +2509,21 @@ impl CallerWorker<'_, '_, '_> {
                         || ((callee_func.sig.abi.inline.wants_inline() || all_track_caller)
                             && callee_bytes <= 384)));
             let speed_budget_free = speed_hot_loop || speed_tiny_leaf;
+            let shrink_cap = if net <= 0 && (is_sole || after <= current_bytes) {
+                CostModel::shrink_caller_limit(state.limit, current_bytes, is_sole)
+            } else {
+                0
+            };
             let size_limit = if speed_tiny_exempt {
                 state
                     .limit
                     .max(SPEED_HOT_LOOP_CALLER_CAP)
                     .max(max_growth_bound)
             } else if speed_budget_free {
-                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
-            } else if is_sole && (net <= 0 || callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT) {
+                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP).max(shrink_cap)
+            } else if net <= 0 && (is_sole || after <= current_bytes) {
+                shrink_cap
+            } else if is_sole && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT {
                 state.limit.max(SPEED_CALLER_CAP)
             } else {
                 state.limit
@@ -2593,7 +2619,7 @@ impl CallerWorker<'_, '_, '_> {
         // end of `process_caller`.
         if is_sole
             && (net > 0
-                || after > state.limit.max(16_384)
+                || after > CostModel::shrink_caller_limit(state.limit, current_bytes, true)
                 || after > current_bytes.saturating_add(callee_bytes)
                 || (self.cost.is_speed()
                     && !first_in_loop
@@ -2723,8 +2749,21 @@ impl CallerWorker<'_, '_, '_> {
             return None;
         }
         Some(if speed {
+            let can_shrink_past_speed_cap = current_bytes <= SIZE_CALLER_CAP
+                && (q.is_sole || q.trivial_leaf || q.callee_bytes <= SPEED_SHARED_CALLEE_FOOTPRINT);
             if facts.speed_budget_free {
-                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
+                let hot_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
+                if can_shrink_past_speed_cap {
+                    hot_limit.max(CostModel::shrink_caller_limit(
+                        state.limit,
+                        current_bytes,
+                        q.is_sole,
+                    ))
+                } else {
+                    hot_limit
+                }
+            } else if can_shrink_past_speed_cap {
+                CostModel::shrink_caller_limit(state.limit, current_bytes, q.is_sole)
             } else if q.is_sole {
                 state.limit.max(SPEED_CALLER_CAP)
             } else {
@@ -3260,7 +3299,7 @@ impl CallerWorker<'_, '_, '_> {
             0
         };
         let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
-        let size_limit = state.limit.max(16_384);
+        let size_limit = CostModel::shrink_caller_limit(state.limit, current_bytes, true);
         if debug_func_filter().is_some_and(|filter| state.caller.as_str().contains(filter)) {
             eprintln!(
                 "inline-batch {:?} <- {callee:?} ({} sites): before={current_bytes}, after={after}, callee={callee_bytes}, delta={delta}, removed={removed}, net={net}, limit={size_limit}",

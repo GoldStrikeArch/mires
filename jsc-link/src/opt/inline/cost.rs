@@ -163,6 +163,20 @@ impl CostModel {
         }
     }
 
+    /// Caller size ceiling for net-non-growing (`net <= 0`) shrinking inlines.
+    ///
+    /// Matches `SizeFirst`'s `SIZE_CALLER_CAP` so single-pass `SpeedFirst` (ThinLTO) can shrink
+    /// large callers in `(SPEED_CALLER_CAP..=SIZE_CALLER_CAP]` via sole-caller and
+    /// `after <= before` helpers without relaxing `SPEED_CALLER_CAP` for growing inlines.
+    pub(super) fn shrink_caller_limit(base_limit: u64, current_bytes: u64, is_sole: bool) -> u64 {
+        let size_mode_limit = current_bytes.saturating_mul(2).min(SIZE_CALLER_CAP);
+        if is_sole {
+            base_limit.max(SPEED_CALLER_CAP).max(size_mode_limit)
+        } else {
+            base_limit.max(size_mode_limit)
+        }
+    }
+
     pub(super) fn evaluate_site(
         &self,
         input: &SiteCostInput<'_>,
@@ -286,18 +300,25 @@ impl CostModel {
             && !repr_sole_exempt
             && delta > SPEED_NON_LOOP_TINY_DELTA
             && input.after > SPEED_NON_LOOP_GROWTH_CAP;
+        let shrink_cap = if speed && net <= 0 && (input.is_sole || input.after <= input.bytes) {
+            Self::shrink_caller_limit(input.limit, input.bytes, input.is_sole)
+        } else {
+            0
+        };
         let size_limit = if speed_tiny_exempt || small_sole_exempt || repr_sole_exempt {
             input
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)
                 .max(input.bytes.saturating_add(effective_callee_bytes))
         } else if speed_budget_free {
-            input.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
-        } else if input.is_sole && net <= 0 {
+            input.limit.max(SPEED_HOT_LOOP_CALLER_CAP).max(shrink_cap)
+        } else if net <= 0 && (input.is_sole || input.after <= input.bytes) {
             if speed {
-                input.limit.max(SPEED_CALLER_CAP)
-            } else {
+                shrink_cap
+            } else if input.is_sole {
                 input.limit.max(16_384)
+            } else {
+                input.limit
             }
         } else if speed && input.is_sole && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT {
             input.limit.max(SPEED_CALLER_CAP)

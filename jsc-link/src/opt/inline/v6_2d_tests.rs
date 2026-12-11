@@ -611,3 +611,131 @@ fn cold_diverging_callees_and_blocks_are_rejected_above_4kb_in_speed_first() {
         .evaluate_site(&mk_input(SPEED_COLD_DIVERGING_CALLER_CAP + 1_000, true))
         .is_ok());
 }
+
+#[test]
+fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
+    use crate::jir::semantic::CallSemantic;
+    use crate::jir::StrId;
+    let ty = TypeId(1);
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 0,
+            local_hash: 204,
+        },
+        instantiation: 0,
+    };
+    // Non-leaf wrapper (like `Vec::with_capacity` / `Vec::push` calling a slow path): not
+    // `speed_tiny_exempt` or `speed_budget_free`, so capped by `SPEED_CALLER_CAP` unless shrinking.
+    let mut wb = FuncBuilder::new(item, make_sig(1, ty));
+    let wp = wb.param(ty, OriginId(0));
+    let wcall = wb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 205,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(1),
+            },
+            args: vec![wp],
+            semantic: CallSemantic::Ordinary,
+            track_caller: CallerLocation::None,
+        },
+        ty,
+        OriginId(0),
+    );
+    wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wcall)));
+    let wrapper = wb.finish();
+
+    // Leaf helper with >180 B footprint (not `speed_tiny_exempt`, becomes `speed_hot_loop` in loop).
+    let mut lb = FuncBuilder::new(item, make_sig(1, ty));
+    let lp = lb.param(ty, OriginId(0));
+    lb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(lp)));
+    let leaf_helper = lb.finish();
+
+    let site = Site {
+        block: FuncBuilder::ENTRY,
+        op: 0,
+        callee: JsName::new("small_wrapper".to_owned()),
+        host_boundary: false,
+        has_track_caller: false,
+    };
+    let caller_name = JsName::new("large_thinlto_caller".to_owned());
+    let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 100_000);
+    assert_eq!(speed_cost.caller_limit(18_000), SPEED_CALLER_CAP);
+
+    // 1. 18 KB caller in SpeedFirst accepts a non-sole shrinking wrapper (`after <= bytes`).
+    let mut input = SiteCostInput {
+        caller: &caller_name,
+        site: &site,
+        criterion: Criterion::SmallCallee,
+        is_sole: false,
+        caller_recursive: false,
+        in_loop: false,
+        limit: speed_cost.caller_limit(18_000),
+        bytes: 18_000,
+        after: 17_950,
+        callee_bytes: 200,
+        removed: 0,
+        trivial_leaf: false,
+        iterator_step: false,
+        repr_sole_exempt: false,
+        cold_diverging: false,
+        callee_func: &wrapper,
+    };
+    assert!(
+        speed_cost.evaluate_site(&input).is_ok(),
+        "18 KB caller must accept net <= 0 shrinking inline in SpeedFirst"
+    );
+
+    // 2. 18 KB caller rejects a growing non-sole inline above `SPEED_CALLER_CAP`.
+    input.after = 18_080;
+    assert_eq!(
+        speed_cost.evaluate_site(&input).err(),
+        Some(InlineDecline::CostRejected),
+        "growing non-sole inline must remain blocked past SPEED_CALLER_CAP"
+    );
+
+    // 3. 18 KB caller accepts a sole-caller helper whose net program delta is <= 0 up to SIZE_CALLER_CAP.
+    input.criterion = Criterion::SoleCaller;
+    input.is_sole = true;
+    input.callee_bytes = 600;
+    input.removed = 600;
+    input.after = 18_080;
+    assert!(
+        speed_cost.evaluate_site(&input).is_ok(),
+        "18 KB caller must accept sole-caller net <= 0 inline up to SIZE_CALLER_CAP"
+    );
+
+    // 4. Monotonicity: a hot-loop leaf (`speed_budget_free`) in a 19.5 KB caller (past
+    // `SPEED_HOT_LOOP_CALLER_CAP`) must also accept a shrinking inline up to `SIZE_CALLER_CAP`.
+    input.criterion = Criterion::SmallCallee;
+    input.is_sole = false;
+    input.in_loop = true;
+    input.callee_bytes = 240;
+    input.removed = 0;
+    input.bytes = 19_500;
+    input.limit = speed_cost.caller_limit(19_500);
+    input.after = 19_450;
+    input.callee_func = &leaf_helper;
+    assert!(
+        speed_cost.evaluate_site(&input).is_ok(),
+        "shrinking hot-loop leaf in (SPEED_HOT_LOOP_CALLER_CAP..=SIZE_CALLER_CAP] must not get a tighter limit than cold sites"
+    );
+
+    // 5. Megafunctions beyond `SIZE_CALLER_CAP` remain blocked even for shrinking sites.
+    input.in_loop = false;
+    input.callee_func = &wrapper;
+    input.bytes = SIZE_CALLER_CAP + 4_000;
+    input.limit = speed_cost.caller_limit(input.bytes);
+    input.after = input.bytes - 50;
+    assert_eq!(
+        speed_cost.evaluate_site(&input).err(),
+        Some(InlineDecline::CostRejected),
+        "megafunctions above SIZE_CALLER_CAP must stay capped"
+    );
+}
