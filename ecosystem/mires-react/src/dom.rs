@@ -2,7 +2,7 @@
 
 use mires::{js_bindings, js_opaque, HostHandle, JsValue};
 
-use crate::element::Element;
+use crate::element::{Element, IntoKey, IntoReactNode, ReactNode};
 
 struct AffineRoot;
 
@@ -22,7 +22,10 @@ struct AffineRoot;
 ///     root.render(el);
 /// }
 /// ```
-#[js_opaque(ts = "ReactDOM.Root")]
+#[js_opaque(
+    ts = "ReactDOM.Root",
+    ts_import = "* as ReactDOM from \"react-dom/client\""
+)]
 pub struct Root(HostHandle, AffineRoot);
 
 impl Root {
@@ -54,6 +57,33 @@ js_bindings! {
 
     #[js(call = "hydrateRoot")]
     fn raw_hydrate_root(container: JsValue, element: Element) -> JsValue;
+}
+
+js_bindings! {
+    module = "react-dom";
+
+    #[js(call = "createPortal")]
+    fn raw_create_portal(children: ReactNode, container: JsValue) -> Element;
+
+    #[js(call = "createPortal")]
+    fn raw_create_portal_keyed(children: ReactNode, container: JsValue, key: JsValue) -> Element;
+}
+
+/// Renders `children` into a different DOM subtree `container` (`ReactDOM.createPortal`).
+#[must_use]
+pub fn create_portal(children: impl IntoReactNode, container: impl Into<JsValue>) -> Element {
+    raw_create_portal(children.into_react_node(), container.into())
+}
+
+/// Renders `children` into a different DOM subtree `container` with an explicit reconciliation
+/// `key` (`ReactDOM.createPortal(children, container, key)`).
+#[must_use]
+pub fn create_portal_keyed(
+    children: impl IntoReactNode,
+    container: impl Into<JsValue>,
+    key: impl IntoKey,
+) -> Element {
+    raw_create_portal_keyed(children.into_react_node(), container.into(), key.into_key())
 }
 
 /// Creates a React 19 client root attached to `container` (`createRoot(container)`).

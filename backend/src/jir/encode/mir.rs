@@ -1030,6 +1030,7 @@ fn is_codec_adt_eligible<'tcx>(
         | BoundaryKind::JsSetEntries
         | BoundaryKind::JsBTreeSetEntries
         | BoundaryKind::JsFn
+        | BoundaryKind::JsCallback
         | BoundaryKind::Promise
         | BoundaryKind::TypedPromise
         | BoundaryKind::HostBox

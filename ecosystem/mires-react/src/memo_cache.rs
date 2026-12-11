@@ -11,7 +11,8 @@ use mires::{js_bindings, HostBox, HostHandle, JsObject, JsString, JsValue};
 use crate::__private::{js_map_clear, js_map_get, js_map_new, js_map_set, js_map_size, symbol_for};
 use crate::element::{Component, Element, ReactNode};
 use crate::events::Callback;
-use crate::hooks::{Context, Memo, NodeRef, Ref, State, StateSetter};
+use crate::hooks::{Context, Dispatch, Memo, NodeRef, Ref, State, StateSetter, TransitionStarter};
+use crate::style::Style;
 
 js_bindings! {
     module = "react/compiler-runtime";
@@ -525,6 +526,34 @@ impl<T> MemoDep for StateSetter<T> {
     #[inline(always)]
     fn to_memo_dep(&self) -> JsValue {
         self.dep_value()
+    }
+}
+
+impl<A> MemoDep for Dispatch<A> {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl MemoDep for TransitionStarter {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        self.dep_value()
+    }
+}
+
+impl MemoDep for Style {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            host_stub_value()
+        }
     }
 }
 

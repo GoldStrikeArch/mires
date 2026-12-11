@@ -13,7 +13,7 @@ pub use mires::{
 };
 
 pub use crate::events::{
-    ChangeEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent, SyntheticEvent,
+    Callback, ChangeEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent, SyntheticEvent,
 };
 pub use crate::memo_cache::{
     memo_eval_probe, memo_sentinel, ActiveKeyedList, DepSlot, KeyedCache, KeyedSlot, MemoCache,
@@ -21,10 +21,11 @@ pub use crate::memo_cache::{
     MemoSlotProbe, ValueSlot,
 };
 pub use crate::ssr::{
-    escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_child,
-    ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_with_context, SsrAttrVal, SsrCarrier,
-    SsrChild, SsrHtml,
+    escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
+    ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_with_context, SsrAttrVal,
+    SsrCarrier, SsrChild, SsrHtml,
 };
+pub use crate::style::{IntoStyle, Style};
 
 /// Immediately aborts an active compiled SSR pass and falls back to `react-dom/server`.
 #[inline(always)]
@@ -59,6 +60,9 @@ mires::js_bindings! {
 
     #[js(method = "clear")]
     pub(crate) fn js_map_clear(map: mires::JsValue);
+
+    #[js(call = "Object.assign", global)]
+    fn js_object_assign(target: mires::JsValue, source: mires::JsValue) -> mires::JsValue;
 }
 
 #[cfg(mires)]
@@ -170,6 +174,78 @@ pub fn props_new() -> mires::JsObject {
 #[inline(always)]
 pub fn prop_set(props: &mires::JsObject, name: &str, value: mires::JsValue) {
     mires::js_prop_set(props.as_value(), name, value);
+}
+
+/// Converts any [`IntoStyle`] value into a raw [`mires::JsValue`] for HTML `style=...` props.
+#[inline(always)]
+#[must_use]
+pub fn style_val<S: IntoStyle>(value: S) -> mires::JsValue {
+    value.into_style()
+}
+
+/// Assigns a typed style value onto `props` under `"style"`.
+#[inline(always)]
+pub fn props_set_style<S: IntoStyle>(props: &mires::JsObject, value: S) {
+    mires::js_prop_set(props.as_value(), "style", value.into_style());
+}
+
+/// Merges all own enumerable properties of `source` onto `target` (`Object.assign(target, source)`).
+///
+/// Used by `{...spread}` attributes in `rsx!` and `extern_components!`. Ignores `null`/`undefined`.
+#[inline(always)]
+pub fn props_assign(target: &mires::JsObject, source: impl Into<mires::JsValue>) {
+    let src = source.into();
+    if !src.is_null() && !src.is_undefined() {
+        let _ = js_object_assign(target.as_value(), src);
+    }
+}
+
+/// Converts a [`Callback<T>`] into a JavaScript function value for `extern_components!` props.
+#[inline(always)]
+#[must_use]
+pub fn callback_to_js<T: 'static>(cb: Callback<T>) -> mires::JsValue {
+    cb.to_js_fn_value()
+}
+
+/// Bridges a boundary-marshaled 1-arg [`mires::JsCallback`] into a [`Callback<T>`].
+#[inline(always)]
+#[must_use]
+pub fn js_callback_to_callback<T: 'static>(cb: mires::JsCallback<(T,), ()>) -> Callback<T> {
+    Callback::from_js_callback(cb)
+}
+
+/// Bridges a boundary-marshaled 0-arg [`mires::JsCallback`] into a [`Callback<()>`].
+#[inline(always)]
+#[must_use]
+pub fn js_callback0_to_callback(cb: mires::JsCallback<(), ()>) -> Callback<()> {
+    Callback::from_js_callback0(cb)
+}
+
+/// Marshals any Rust prop value into a JavaScript [`mires::JsValue`] for `extern_components!`.
+#[inline(always)]
+#[must_use]
+pub fn marshal_prop_val<T: ?Sized>(value: &T) -> mires::JsValue {
+    mires::marshal_to_js(value)
+}
+
+/// Helper trait allowing `Option<T>` props in `extern_components!` to accept either `T` or
+/// `Option<T>` at `rsx!` call sites.
+pub trait IntoOptionalProp<T> {
+    fn into_optional_prop(self) -> Option<T>;
+}
+
+impl<T> IntoOptionalProp<T> for T {
+    #[inline(always)]
+    fn into_optional_prop(self) -> Option<T> {
+        Some(self)
+    }
+}
+
+impl<T> IntoOptionalProp<T> for Option<T> {
+    #[inline(always)]
+    fn into_optional_prop(self) -> Option<T> {
+        self
+    }
 }
 
 /// Converts any [`IntoPropValue`] into a raw [`mires::JsValue`] for direct `objN` literal args.
@@ -341,6 +417,17 @@ pub fn jsxs_tag_with_ref_keyed(tag: &str, props: mires::JsObject, key: mires::Js
 #[must_use]
 pub fn jsx_type_unkeyed(element_type: mires::JsValue, props: mires::JsObject) -> Element {
     jsx_impl::jsx_type(element_type, props)
+}
+
+/// Creates a keyed React element for an arbitrary dynamic element type.
+#[inline(always)]
+#[must_use]
+pub fn jsx_type_keyed(
+    element_type: mires::JsValue,
+    props: mires::JsObject,
+    key: mires::JsValue,
+) -> Element {
+    jsx_impl::jsx_type_keyed(element_type, props, key)
 }
 
 /// Creates an unkeyed React `Fragment` element.

@@ -138,6 +138,11 @@ pub struct CrateArtifacts {
     pub manifest_json: Option<String>,
     /// Path to the generated Rust assets module when [`Crate::emit_rust_module`] was configured.
     pub rust_module: Option<PathBuf>,
+    /// `true` when `cargo-mires` was skipped (`MIRES_SKIP_BUILD`, `skip_on_clippy`,
+    /// `skip_on_rust_analyzer`) or absent under [`.optional(true)`](Crate::optional) /
+    /// [`.if_toolchain_available()`](Crate::if_toolchain_available) and stub artifacts were
+    /// emitted instead of a compiled JS bundle.
+    pub is_stub: bool,
 }
 
 impl CrateArtifacts {
@@ -403,6 +408,21 @@ impl Crate {
         self.build_with_env(&skip_env)
     }
 
+    /// Build the crate when `cargo-mires` is available (and not skipped), returning `Ok(None)`
+    /// with a `cargo:warning` and stub artifacts (including a compilable Rust assets module if
+    /// [`emit_rust_module`](Self::emit_rust_module) was configured) when the toolchain is absent
+    /// or skipped via `MIRES_SKIP_BUILD`.
+    ///
+    /// Configuration errors and real Rust compilation errors still return `Err(...)`.
+    pub fn build_if_available(self) -> Result<Option<CrateArtifacts>> {
+        let artifacts = self.optional(true).build()?;
+        if artifacts.is_stub {
+            Ok(None)
+        } else {
+            Ok(Some(artifacts))
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<Option<SafeRelPath>> {
         self.common.validate_cfgs()?;
         self.common.validate_runtime_shim(self.resolved_runtime())?;
@@ -432,6 +452,17 @@ impl Crate {
     }
 
     pub(super) fn build_with_env(self, skip_env: &SkipEnv) -> Result<CrateArtifacts> {
+        self.build_with_env_and_locator(skip_env, locate_cargo_mires)
+    }
+
+    pub(super) fn build_with_env_and_locator<F>(
+        self,
+        skip_env: &SkipEnv,
+        locate: F,
+    ) -> Result<CrateArtifacts>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+    {
         let rust_module = self.validate()?;
         let out_dir = self.common.resolve_out_dir()?;
 
@@ -443,7 +474,7 @@ impl Crate {
             for directive in self.skip_env_rerun_directives() {
                 println!("{directive}");
             }
-            return self.write_stub_artifacts(&out_dir, rust_module.as_ref());
+            return self.write_stub_artifacts(&out_dir, rust_module.as_ref(), "MIRES_SKIP_BUILD");
         }
 
         let toolchain_root = self.common.resolve_toolchain_root();
@@ -463,7 +494,24 @@ impl Crate {
             });
         }
 
-        let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
+        let cargo_mires = match locate(toolchain_root.as_deref()) {
+            Ok(bin) => bin,
+            Err(BuildError::CargoMiresMissing { .. }) if self.common.optional => {
+                println!("cargo:rerun-if-env-changed=PATH");
+                println!("cargo:rerun-if-env-changed=CARGO_HOME");
+                println!(
+                    "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
+                     {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
+                    self.manifest_path.display()
+                );
+                return self.write_stub_artifacts(
+                    &out_dir,
+                    rust_module.as_ref(),
+                    "cargo-mires not found",
+                );
+            }
+            Err(err) => return Err(err),
+        };
         let target_dir = self.resolved_target_dir(&out_dir);
         let profile = self.common.resolve_profile();
         let args = self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref());
@@ -566,6 +614,7 @@ impl Crate {
         &self,
         out_dir: &Path,
         rust_module: Option<&SafeRelPath>,
+        reason: &str,
     ) -> Result<CrateArtifacts> {
         fs::create_dir_all(out_dir).map_err(|source| BuildError::Io {
             path: out_dir.to_path_buf(),
@@ -573,7 +622,7 @@ impl Crate {
         })?;
 
         let program_path = out_dir.join(self.stub_program_name());
-        let stub_js = "// @generated stub by mires-build (MIRES_SKIP_BUILD)\n";
+        let stub_js = format!("// @generated stub by mires-build ({reason})\n");
         fs::write(&program_path, stub_js.as_bytes()).map_err(|source| BuildError::Io {
             path: program_path.clone(),
             source,
@@ -591,6 +640,7 @@ impl Crate {
             manifest_path: None,
             manifest_json: None,
             rust_module: None,
+            is_stub: true,
         };
 
         if let Some(rel) = rust_module {

@@ -1,4 +1,4 @@
-//! The pure binary object file: format 37.
+//! The pure binary object file: format 38.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
@@ -49,7 +49,7 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 37;
+pub const FORMAT_VERSION: u16 = 38;
 
 /// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";

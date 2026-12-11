@@ -912,8 +912,10 @@ pub enum BoundaryKind {
     JsObject,
     /// `mires_js::HostBox<T>` (GC-owned Rust value handle, runtime identity).
     HostBox,
-    /// `mires_js::DisposableCallback<Args, Ret>` (disposable JS function handle, runtime identity).
+    /// `mires::DisposableCallback<Args, Ret>` (disposable JS function handle, runtime identity).
     DisposableCallback,
+    /// `mires::JsCallback<Args, Ret>` (boundary-marshaled JS function handle, runtime identity).
+    JsCallback,
 }
 
 /// Default-value fallback policy for an included wire field (`#[js(default)]`).
@@ -2842,7 +2844,8 @@ impl TypeTable {
                     | BoundaryKind::Opaque
                     | BoundaryKind::JsObject
                     | BoundaryKind::HostBox
-                    | BoundaryKind::DisposableCallback => {}
+                    | BoundaryKind::DisposableCallback
+                    | BoundaryKind::JsCallback => {}
                     BoundaryKind::Option | BoundaryKind::Result => {
                         if !matches!(kind, AdtKind::Enum { .. }) {
                             return Err(VerifyError::new(

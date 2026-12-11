@@ -102,7 +102,8 @@ export interface MiresPluginOptions {
   /** Virtual module specifier for the compiled entry module (defaults to `"virtual:mires"`). */
   virtualId?: string;
   /**
-   * Mires build profile (`"dev"` in Vite `serve`, `"release-size"` in Vite `build` when omitted).
+   * Mires build profile (`"dev"` in Vite `serve`, `"release-speed"` in Vite `build` when omitted,
+   * matching `cargo mires build --release`). Pass `"release-size"` for minimum bundle size.
    */
   profile?: MiresBuildProfile;
   /** Extra `--cfg <SPEC>` flags passed to `cargo mires build`. */
@@ -123,6 +124,14 @@ export interface MiresPluginOptions {
   ) => MiresBuildReport | string | Promise<MiresBuildReport | string>;
   /** Whether to emit TypeScript `.d.mts` declarations (defaults to `true`). */
   emitDts?: boolean;
+  /**
+   * Auto-generate a TypeScript declaration shim (`declare module "virtual:mires" { ... }`)
+   * referencing the emitted `.d.mts` file(s) so TypeScript resolves virtual imports with zero setup.
+   * - `true` (default): writes `src/mires-env.d.ts` (when `src/` exists) or `mires-env.d.ts` under the Vite root / `crateDir` without overwriting hand-written files.
+   * - `string`: writes the shim to the given file path (relative to the Vite root / `crateDir` when not absolute).
+   * - `false`: disables automatic shim generation.
+   */
+  dtsShim?: boolean | string;
   /** Whether to emit and load Rust-to-JS source maps (defaults to `true`). */
   sourceMap?: boolean;
   /** Optional runtime mode (`"inline"`, `"external"`, or `"none"`). */
@@ -237,6 +246,26 @@ export interface MiresVitePlugin {
   configureServer(server: MiresViteDevServer): void;
   closeBundle(): void;
 }
+
+/**
+ * Arguments accepted by {@link renderVirtualDtsShim}.
+ */
+export interface MiresVirtualDtsShimOptions {
+  /** Virtual module specifier prefix (defaults to `"virtual:mires"`). */
+  virtualId?: string;
+  /** Target path of the `.d.ts` shim file being generated. */
+  shimPath: string;
+  /** Path to the emitted entry `.d.mts` declaration file, if any. */
+  entryDts?: string | null;
+  /** Emitted chunk metadata from {@link MiresBuildReport.chunks}. */
+  chunks?: readonly MiresChunkArtifact[];
+}
+
+/**
+ * Renders an ambient TypeScript module shim (`declare module "virtual:mires" { ... }`)
+ * referencing the emitted `.d.mts` declaration files via POSIX-relative paths.
+ */
+export function renderVirtualDtsShim(options: MiresVirtualDtsShimOptions): string | null;
 
 /**
  * Extracts top-level exported PascalCase React component bindings from emitted ESM code.

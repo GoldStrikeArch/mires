@@ -50,14 +50,29 @@ pub struct ChunkRequest {
 }
 
 /// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedNpmConfig {
     pub name: Option<String>,
     pub dependencies: BTreeMap<String, String>,
     pub peer_dependencies: BTreeMap<String, String>,
+    pub infer_peer_dependencies: bool,
     pub side_effects: Option<bool>,
     pub keywords: Vec<String>,
     pub repository: Option<String>,
+}
+
+impl Default for ResolvedNpmConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            dependencies: BTreeMap::new(),
+            peer_dependencies: BTreeMap::new(),
+            infer_peer_dependencies: true,
+            side_effects: None,
+            keywords: Vec::new(),
+            repository: None,
+        }
+    }
 }
 
 /// Fully merged build configuration after applying `CLI > [package.metadata.mires] > defaults`.
@@ -164,6 +179,8 @@ pub struct NpmTableMetadata {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub peer_dependencies: BTreeMap<String, String>,
+    #[serde(alias = "infer_peer_dependencies")]
+    pub infer_peer_dependencies: Option<bool>,
     pub side_effects: Option<bool>,
     #[serde(default)]
     pub keywords: Vec<String>,
@@ -691,6 +708,7 @@ fn resolve_npm_config(
                     name: table.name.clone(),
                     dependencies: table.dependencies.clone(),
                     peer_dependencies: table.peer_dependencies.clone(),
+                    infer_peer_dependencies: table.infer_peer_dependencies.unwrap_or(true),
                     side_effects: table.side_effects,
                     keywords: table.keywords.clone(),
                     repository: table.repository.clone(),

@@ -15,7 +15,15 @@ use crate::{
     AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
-use toolchain::{resolve_toolchain_root, watched_toolchain_binaries};
+use toolchain::{locate_cargo_mires, resolve_toolchain_root, watched_toolchain_binaries};
+
+/// Returns `true` if a `cargo-mires` executable can currently be located via the local checkout,
+/// `MIRES_ROOT`, `CARGO_HOME/bin`, or `PATH`.
+#[must_use]
+pub fn is_toolchain_available() -> bool {
+    let root = resolve_toolchain_root(None);
+    locate_cargo_mires(root.as_deref()).is_ok()
+}
 
 /// Default nested Cargo target directory name placed at the enclosing Cargo
 /// target root (`<target_root>/mires-target`, or `<out_dir>/mires-target` when
@@ -89,6 +97,7 @@ pub(super) struct CommonBuildSpec {
     pub(super) out_dir: Option<PathBuf>,
     pub(super) toolchain_root: Option<PathBuf>,
     pub(super) auto_install: bool,
+    pub(super) optional: bool,
     pub(super) cfgs: Vec<String>,
     pub(super) shim_module: Option<String>,
 }
@@ -107,6 +116,7 @@ impl Default for CommonBuildSpec {
             out_dir: None,
             toolchain_root: None,
             auto_install: false,
+            optional: false,
             cfgs: Vec::new(),
             shim_module: None,
         }
@@ -393,6 +403,25 @@ macro_rules! delegate_common_setters {
         pub fn auto_install(mut self, on: bool) -> Self {
             self.common.auto_install = on;
             self
+        }
+
+        /// Degrade cleanly to stub artifacts with a `cargo:warning` instead of failing the build
+        /// script when `cargo-mires` is not installed on the host machine.
+        ///
+        /// Real compilation or configuration errors still fail loudly once `cargo-mires` is
+        /// present. Defaults to `false`.
+        #[must_use]
+        pub fn optional(mut self, on: bool) -> Self {
+            self.common.optional = on;
+            self
+        }
+
+        /// Convenience shorthand for [`.optional(true)`](Self::optional): compile the JavaScript
+        /// bundle when `cargo-mires` is available, or emit compilable stub artifacts with a
+        /// `cargo:warning` when running on a machine without the Mires toolchain.
+        #[must_use]
+        pub fn if_toolchain_available(self) -> Self {
+            self.optional(true)
         }
 
         /// Pass a target `--cfg <SPEC>` (e.g. `"client_mode"` or `"mode=\"csr\""`) to `cargo-mires`

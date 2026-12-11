@@ -6,38 +6,59 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::fmt;
+use core::marker::PhantomData;
 
 #[cfg(mires)]
 use mires::HostBox;
-use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsFn, JsValue};
+use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsCallback, JsFn, JsValue};
 
 /// Base React synthetic event handle (`React.SyntheticEvent`).
-#[js_opaque(ts = "React.SyntheticEvent")]
+#[js_opaque(ts = "React.SyntheticEvent", ts_import = "* as React from \"react\"")]
 #[derive(Clone, Copy)]
 pub struct SyntheticEvent(HostHandle);
 
 /// React mouse event handle (`React.MouseEvent`).
-#[js_opaque(ts = "React.MouseEvent", extends = SyntheticEvent)]
+#[js_opaque(
+    ts = "React.MouseEvent",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
 #[derive(Clone, Copy)]
 pub struct MouseEvent(HostHandle);
 
 /// React form input change event handle (`React.ChangeEvent<HTMLInputElement>`).
-#[js_opaque(ts = "React.ChangeEvent<HTMLInputElement>", extends = SyntheticEvent)]
+#[js_opaque(
+    ts = "React.ChangeEvent<HTMLInputElement>",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
 #[derive(Clone, Copy)]
 pub struct ChangeEvent(HostHandle);
 
 /// React form submission/reset event handle (`React.FormEvent`).
-#[js_opaque(ts = "React.FormEvent", extends = SyntheticEvent)]
+#[js_opaque(
+    ts = "React.FormEvent",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
 #[derive(Clone, Copy)]
 pub struct FormEvent(HostHandle);
 
 /// React keyboard event handle (`React.KeyboardEvent`).
-#[js_opaque(ts = "React.KeyboardEvent", extends = SyntheticEvent)]
+#[js_opaque(
+    ts = "React.KeyboardEvent",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
 #[derive(Clone, Copy)]
 pub struct KeyboardEvent(HostHandle);
 
 /// React focus/blur event handle (`React.FocusEvent`).
-#[js_opaque(ts = "React.FocusEvent", extends = SyntheticEvent)]
+#[js_opaque(
+    ts = "React.FocusEvent",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
 #[derive(Clone, Copy)]
 pub struct FocusEvent(HostHandle);
 
@@ -212,32 +233,29 @@ impl MouseEvent {
     }
 }
 
-/// A cheaply cloneable Rust callback handle suitable for passing across `#[component]` props.
+/// A copyable Rust callback handle suitable for passing across `#[component]` props and capturing
+/// inside multiple closures without `.clone()`.
 ///
-/// On the `mires` JS target (`cfg(mires)`), `Callback<T>` stores a single GC-managed JS
-/// [`HostBox`] handle so `Clone` is a 1-word reference copy with zero `Rc` refcounting overhead.
+/// On the `mires` JS target (`cfg(mires)`), `Callback<T>` is a single GC-managed 1-word handle so
+/// copying is free regardless of whether `T` implements `Copy`.
 #[cfg(mires)]
-pub struct Callback<T = ()>(HostBox<Box<dyn Fn(T)>>);
+pub struct Callback<T = ()>(HostHandle, PhantomData<fn(T)>);
 
-/// A cheaply cloneable Rust callback handle suitable for passing across `#[component]` props.
+/// A copyable Rust callback handle suitable for passing across `#[component]` props and capturing
+/// inside multiple closures without `.clone()`.
 #[cfg(not(mires))]
-pub struct Callback<T = ()>(Rc<dyn Fn(T)>);
+pub struct Callback<T = ()>(crate::native_arena::ArenaKey, PhantomData<fn(T)>);
 
 impl<T> Clone for Callback<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
-        #[cfg(mires)]
-        {
-            Self(self.0.clone())
-        }
-        #[cfg(not(mires))]
-        {
-            Self(Rc::clone(&self.0))
-        }
+        *self
     }
 }
 
-impl<T> Default for Callback<T> {
+impl<T> Copy for Callback<T> {}
+
+impl<T: 'static> Default for Callback<T> {
     fn default() -> Self {
         Self::noop()
     }
@@ -249,17 +267,19 @@ impl<T> fmt::Debug for Callback<T> {
     }
 }
 
-impl<T> Callback<T> {
+impl<T: 'static> Callback<T> {
     /// Creates a new [`Callback`] wrapping a `'static` closure.
     #[must_use]
     pub fn new(f: impl Fn(T) + 'static) -> Self {
         #[cfg(mires)]
         {
-            Self(HostBox::new(Box::new(f)))
+            let boxed: HostBox<Box<dyn Fn(T)>> = HostBox::new(Box::new(f));
+            Self(HostHandle::from_value(boxed.as_value()), PhantomData)
         }
         #[cfg(not(mires))]
         {
-            Self(Rc::new(f))
+            let rc: Rc<dyn Fn(T)> = Rc::new(f);
+            Self(crate::native_arena::insert(rc), PhantomData)
         }
     }
 
@@ -267,27 +287,82 @@ impl<T> Callback<T> {
     pub fn emit(&self, value: T) {
         #[cfg(mires)]
         {
-            self.0.with_ref(|f| f(value));
+            HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(self.0.as_value())
+                .with_ref(|f| f(value));
         }
         #[cfg(not(mires))]
         {
-            (self.0)(value);
+            let rc: Rc<dyn Fn(T)> = crate::native_arena::get_cloned(self.0);
+            rc(value);
         }
     }
 
     /// Returns a no-op callback that ignores its argument.
     #[must_use]
     pub fn noop() -> Self {
+        Self::new(|_| {})
+    }
+
+    /// Bridges a 1-argument boundary-marshaled [`JsCallback`] into a [`Callback<T>`].
+    #[must_use]
+    pub fn from_js_callback(cb: JsCallback<(T,), ()>) -> Self {
+        Self::new(move |value: T| cb.call1(value))
+    }
+
+    /// Converts this [`Callback<T>`] into a 1-argument boundary-marshaled [`JsCallback`].
+    #[must_use]
+    pub fn into_js_callback(self) -> JsCallback<(T,), ()> {
+        JsCallback::new(move |value: T| self.emit(value))
+    }
+
+    /// Converts this [`Callback<T>`] into a JavaScript function [`JsValue`] accepting 0 or 1
+    /// marshaled argument (`()` works cleanly with 0-arg JS calls).
+    #[must_use]
+    pub fn to_js_fn_value(self) -> JsValue {
         #[cfg(mires)]
         {
-            Self(HostBox::new(Box::new(|_| {})))
+            JsFn::new(move |arg: JsValue| {
+                let value: T = mires::marshal_from_js_unchecked(arg);
+                self.emit(value);
+            })
+            .as_value()
         }
         #[cfg(not(mires))]
         {
-            Self(Rc::new(|_| {}))
+            panic!("Callback::to_js_fn_value is only available on the mires JS target")
         }
     }
 
+    /// Restores a [`Callback<T>`] handle previously stored in a `MemoCache` slot.
+    #[inline(always)]
+    pub(crate) fn from_raw_value(raw: JsValue) -> Self {
+        #[cfg(mires)]
+        {
+            Self(HostHandle::from_value(raw), PhantomData)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = raw;
+            panic!("Callback::from_raw_value is only available on the mires JS target")
+        }
+    }
+}
+
+impl Callback<()> {
+    /// Bridges a 0-argument boundary-marshaled [`JsCallback<(), ()>`] into a [`Callback<()>`].
+    #[must_use]
+    pub fn from_js_callback0(cb: JsCallback<(), ()>) -> Self {
+        Self::new(move |()| cb.call0())
+    }
+
+    /// Converts this [`Callback<()>`] into a 0-argument boundary-marshaled [`JsCallback<(), ()>`].
+    #[must_use]
+    pub fn into_js_callback0(self) -> JsCallback<(), ()> {
+        JsCallback::new(move || self.emit(()))
+    }
+}
+
+impl<T> Callback<T> {
     /// Returns the underlying JS handle identity for O(1) memoization dependency comparison.
     #[inline(always)]
     pub(crate) fn dep_value(&self) -> JsValue {
@@ -300,25 +375,23 @@ impl<T> Callback<T> {
             HostHandle::__host_stub(0).as_value()
         }
     }
+}
 
-    /// Restores a [`Callback<T>`] handle previously stored in a `MemoCache` slot.
-    #[inline(always)]
-    pub(crate) fn from_raw_value(raw: JsValue) -> Self {
-        #[cfg(mires)]
-        {
-            Self(HostBox::<Box<dyn Fn(T)>>::from_value_unchecked(raw))
-        }
-        #[cfg(not(mires))]
-        {
-            let _ = raw;
-            panic!("Callback::from_raw_value is only available on the mires JS target")
-        }
+impl<T: 'static, F: Fn(T) + 'static> From<F> for Callback<T> {
+    fn from(f: F) -> Self {
+        Self::new(f)
     }
 }
 
-impl<T, F: Fn(T) + 'static> From<F> for Callback<T> {
-    fn from(f: F) -> Self {
-        Self::new(f)
+impl<T: 'static> From<JsCallback<(T,), ()>> for Callback<T> {
+    fn from(cb: JsCallback<(T,), ()>) -> Self {
+        Self::from_js_callback(cb)
+    }
+}
+
+impl From<JsCallback<(), ()>> for Callback<()> {
+    fn from(cb: JsCallback<(), ()>) -> Self {
+        Self::from_js_callback0(cb)
     }
 }
 
@@ -343,7 +416,7 @@ impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Callback<E> {
 
 impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for &Callback<E> {
     fn into_event_handler(self) -> JsValue {
-        self.clone().into_event_handler()
+        (*self).into_event_handler()
     }
 }
 

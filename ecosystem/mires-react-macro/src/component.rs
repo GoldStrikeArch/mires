@@ -21,7 +21,6 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     let is_flattened;
     {
         let params = extract_params(&item_fn)?;
-        validate_export_arity(&parsed_attr, &item_fn, &params)?;
 
         let fn_ident = &item_fn.sig.ident;
         let fn_raw_name = strip_raw_ident(fn_ident);
@@ -32,6 +31,11 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             .attrs
             .iter()
             .filter(|a| a.path().is_ident("cfg"))
+            .collect();
+        let doc_attrs: Vec<&Attribute> = item_fn
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("doc"))
             .collect();
 
         let param_tys: Vec<&Type> = params.iter().map(|p| p.ty).collect();
@@ -96,7 +100,31 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
         };
         is_flattened = flatten_plan.is_some();
 
-        js_export_attr = build_js_export_attr(&parsed_attr, &fn_raw_name);
+        let (direct_export_attr, export_wrapper) = if parsed_attr.is_exported() {
+            if params.is_empty() {
+                (
+                    build_js_export_attr(&parsed_attr, &fn_raw_name, false),
+                    quote! {},
+                )
+            } else {
+                (
+                    quote! {},
+                    emit_export_props_wrapper(
+                        vis,
+                        fn_ident,
+                        &fn_raw_name,
+                        &display_name,
+                        &parsed_attr,
+                        &params,
+                        &cfg_attrs,
+                        &doc_attrs,
+                    ),
+                )
+            }
+        } else {
+            (quote! {}, quote! {})
+        };
+        js_export_attr = direct_export_attr;
         let main_support = if params.is_empty() {
             emit_zero_param_support(
                 vis,
@@ -125,6 +153,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             #ssr_companion
             #cached_companion
             #main_support
+            #export_wrapper
         };
     }
 
@@ -151,9 +180,16 @@ struct ComponentAttr {
     no_memo: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameProps {
+    CamelCase,
+    None,
+}
+
 struct ComponentExport {
     spec: ExportSpec,
     chunk: Option<LitStr>,
+    rename_props: RenameProps,
 }
 
 enum ExportSpec {
@@ -178,6 +214,7 @@ enum AttrEntry {
     Export(Span, Option<LitStr>),
     ExportDefault(Span),
     Chunk(Span, LitStr),
+    RenameProps(Span, RenameProps),
     NoMemo(Span),
 }
 
@@ -227,6 +264,31 @@ impl Parse for AttrEntry {
                 }
                 Ok(Self::Chunk(key.span(), lit))
             }
+            "rename_props" => {
+                if !input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`rename_props` in `#[component(...)]` requires a string value \
+                         (`\"camelCase\"`, `\"snake_case\"`, or `\"none\"`)",
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                let lit: LitStr = input.parse()?;
+                let mode = match lit.value().as_str() {
+                    "camelCase" => RenameProps::CamelCase,
+                    "snake_case" | "none" => RenameProps::None,
+                    other => {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            format!(
+                                "unknown `rename_props` value `{other}`; expected `\"camelCase\"`, \
+                                 `\"snake_case\"`, or `\"none\"`"
+                            ),
+                        ));
+                    }
+                };
+                Ok(Self::RenameProps(key.span(), mode))
+            }
             "no_memo" => {
                 if input.peek(Token![=]) {
                     return Err(syn::Error::new(
@@ -240,7 +302,8 @@ impl Parse for AttrEntry {
                 key.span(),
                 format!(
                     "unknown `#[component]` argument `{other}`; expected `export`, \
-                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, or `no_memo`"
+                     `export = \"Name\"`, `export_default`, `chunk = \"..\"`, \
+                     `rename_props = \"..\"`, or `no_memo`"
                 ),
             )),
         }
@@ -255,6 +318,7 @@ impl Parse for ComponentAttr {
 
         let mut export_spec: Option<ExportSpec> = None;
         let mut chunk: Option<(Span, LitStr)> = None;
+        let mut rename_props: Option<(Span, RenameProps)> = None;
         let mut no_memo = false;
 
         for entry in Punctuated::<AttrEntry, Token![,]>::parse_terminated(input)? {
@@ -294,6 +358,15 @@ impl Parse for ComponentAttr {
                     }
                     chunk = Some((span, lit));
                 }
+                AttrEntry::RenameProps(span, mode) => {
+                    if rename_props.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `rename_props` in `#[component(...)]`",
+                        ));
+                    }
+                    rename_props = Some((span, mode));
+                }
                 AttrEntry::NoMemo(span) => {
                     if no_memo {
                         return Err(syn::Error::new(
@@ -314,11 +387,18 @@ impl Parse for ComponentAttr {
                         "`chunk` in `#[component(...)]` requires `export` or `export_default`",
                     ));
                 }
+                if let Some((rename_span, _)) = rename_props {
+                    return Err(syn::Error::new(
+                        rename_span,
+                        "`rename_props` in `#[component(...)]` requires `export` or `export_default`",
+                    ));
+                }
                 None
             }
             Some(spec) => Some(ComponentExport {
                 spec,
                 chunk: chunk.map(|(_, name)| name),
+                rename_props: rename_props.map_or(RenameProps::CamelCase, |(_, mode)| mode),
             }),
         };
 
@@ -433,27 +513,6 @@ fn extract_params(item_fn: &ItemFn) -> syn::Result<Vec<ComponentParam<'_>>> {
     Ok(params)
 }
 
-fn validate_export_arity(
-    attr: &ComponentAttr,
-    item_fn: &ItemFn,
-    params: &[ComponentParam<'_>],
-) -> syn::Result<()> {
-    if !attr.is_exported() || params.len() <= 1 {
-        return Ok(());
-    }
-    let span = item_fn
-        .sig
-        .inputs
-        .iter()
-        .nth(1)
-        .map_or_else(|| item_fn.sig.ident.span(), Spanned::span);
-    Err(syn::Error::new(
-        span,
-        "exported `#[component]` functions must take either 0 parameters or a single props struct \
-         (`fn Foo(props: FooProps) -> Element`) because React passes a single `props` JS object",
-    ))
-}
-
 fn unwrap_type_group(mut ty: &Type) -> &Type {
     while let Type::Group(group) = ty {
         ty = &group.elem;
@@ -493,7 +552,60 @@ fn option_inner_type(ty: &Type) -> Option<&Type> {
     }
 }
 
-fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream {
+/// Recognizes `Callback` / `Callback<()>` / `Callback<T>` (bare or qualified with `mires_react`).
+enum CallbackArg<'a> {
+    Unit,
+    Typed(&'a Type),
+}
+
+fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
+    let Type::Path(type_path) = unwrap_type_group(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    let matches_path = match segments.as_slice() {
+        [seg] => seg.ident == "Callback",
+        [a, b] => {
+            matches!(
+                a.ident.to_string().as_str(),
+                "mires_react" | "events" | "prelude"
+            ) && b.ident == "Callback"
+        }
+        [a, b, c] => {
+            a.ident == "mires_react"
+                && matches!(b.ident.to_string().as_str(), "events" | "prelude")
+                && c.ident == "Callback"
+        }
+        _ => false,
+    };
+    if !matches_path {
+        return None;
+    }
+    let last = segments.last()?;
+    match &last.arguments {
+        PathArguments::None => Some(CallbackArg::Unit),
+        PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
+            Some(GenericArgument::Type(inner)) => {
+                if matches!(unwrap_type_group(inner), Type::Tuple(t) if t.elems.is_empty()) {
+                    Some(CallbackArg::Unit)
+                } else {
+                    Some(CallbackArg::Typed(inner))
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn build_js_export_attr(
+    attr: &ComponentAttr,
+    fn_raw_name: &str,
+    explicit_default_name: bool,
+) -> TokenStream {
     let Some(export) = &attr.export else {
         return quote! {};
     };
@@ -507,6 +619,9 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
         }
         ExportSpec::Default => {
             parts.push(quote! { default });
+            if explicit_default_name {
+                parts.push(quote! { name = #fn_raw_name });
+            }
         }
     }
     if let Some(chunk_lit) = &export.chunk {
@@ -516,6 +631,161 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
 
     quote! {
         #[::mires_react::__private::mires::js_export(#(#parts),*)]
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exported props wrapper codegen takes component metadata and parsed params"
+)]
+fn emit_export_props_wrapper(
+    vis: &syn::Visibility,
+    fn_ident: &Ident,
+    fn_raw_name: &str,
+    display_name: &str,
+    attr: &ComponentAttr,
+    params: &[ComponentParam<'_>],
+    cfg_attrs: &[&Attribute],
+    doc_attrs: &[&Attribute],
+) -> TokenStream {
+    let props_struct_ident = format_ident!("{display_name}Props");
+    let wrapper_ident = format_ident!("__mires_export_{fn_raw_name}");
+    let js_export_fn_attr = build_js_export_attr(attr, fn_raw_name, true);
+    let rename_props = attr
+        .export
+        .as_ref()
+        .map_or(RenameProps::CamelCase, |e| e.rename_props);
+    let props_export_attr = match rename_props {
+        RenameProps::CamelCase => quote! {
+            #[::mires_react::__private::mires::js_export(
+                rename_all = "camelCase",
+                crate = ::mires_react::__private::mires
+            )]
+        },
+        RenameProps::None => quote! {
+            #[::mires_react::__private::mires::js_export(
+                crate = ::mires_react::__private::mires
+            )]
+        },
+    };
+
+    let mut struct_fields = Vec::with_capacity(params.len());
+    let mut forwarded_args = Vec::with_capacity(params.len());
+    let mut none_args = Vec::with_capacity(params.len());
+    let all_optional = params.iter().all(ComponentParam::is_optional);
+
+    for p in params {
+        let id = &p.ident;
+        if let Some(opt_inner) = p.option_inner {
+            match callback_arg_type(opt_inner) {
+                Some(CallbackArg::Unit) => {
+                    struct_fields.push(quote! {
+                        pub #id: ::core::option::Option<
+                            ::mires_react::__private::mires::JsCallback<(), ()>
+                        >
+                    });
+                    forwarded_args.push(quote! {
+                        __mires_props.#id.map(::mires_react::__private::js_callback0_to_callback)
+                    });
+                }
+                Some(CallbackArg::Typed(arg_ty)) => {
+                    struct_fields.push(quote! {
+                        pub #id: ::core::option::Option<
+                            ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                        >
+                    });
+                    forwarded_args.push(quote! {
+                        __mires_props.#id.map(::mires_react::__private::js_callback_to_callback)
+                    });
+                }
+                None => {
+                    let ty = p.ty;
+                    struct_fields.push(quote! { pub #id: #ty });
+                    forwarded_args.push(quote! { __mires_props.#id });
+                }
+            }
+            none_args.push(quote! { ::core::option::Option::None });
+        } else {
+            match callback_arg_type(p.ty) {
+                Some(CallbackArg::Unit) => {
+                    struct_fields.push(quote! {
+                        pub #id: ::mires_react::__private::mires::JsCallback<(), ()>
+                    });
+                    forwarded_args.push(quote! {
+                        ::mires_react::__private::js_callback0_to_callback(__mires_props.#id)
+                    });
+                }
+                Some(CallbackArg::Typed(arg_ty)) => {
+                    struct_fields.push(quote! {
+                        pub #id: ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()>
+                    });
+                    forwarded_args.push(quote! {
+                        ::mires_react::__private::js_callback_to_callback(__mires_props.#id)
+                    });
+                }
+                None => {
+                    let ty = p.ty;
+                    struct_fields.push(quote! { pub #id: #ty });
+                    forwarded_args.push(quote! { __mires_props.#id });
+                }
+            }
+        }
+    }
+
+    let wrapper_fn = if all_optional {
+        quote! {
+            #(#cfg_attrs)*
+            #(#doc_attrs)*
+            #js_export_fn_attr
+            #[doc(hidden)]
+            #[allow(
+                non_snake_case,
+                dead_code,
+                reason = "JS-exported React component props-object wrapper"
+            )]
+            #vis fn #wrapper_ident(
+                props: ::core::option::Option<#props_struct_ident>,
+            ) -> ::mires_react::__private::Element {
+                match props {
+                    ::core::option::Option::Some(__mires_props) => #fn_ident(#(#forwarded_args),*),
+                    ::core::option::Option::None => #fn_ident(#(#none_args),*),
+                }
+            }
+        }
+    } else {
+        quote! {
+            #(#cfg_attrs)*
+            #(#doc_attrs)*
+            #js_export_fn_attr
+            #[doc(hidden)]
+            #[allow(
+                non_snake_case,
+                dead_code,
+                reason = "JS-exported React component props-object wrapper"
+            )]
+            #vis fn #wrapper_ident(
+                props: #props_struct_ident,
+            ) -> ::mires_react::__private::Element {
+                let __mires_props = props;
+                #fn_ident(#(#forwarded_args),*)
+            }
+        }
+    };
+
+    quote! {
+        #(#cfg_attrs)*
+        #props_export_attr
+        #[allow(
+            non_camel_case_types,
+            non_snake_case,
+            dead_code,
+            reason = "generated JS-exported React component props struct"
+        )]
+        #vis struct #props_struct_ident {
+            #(#struct_fields,)*
+        }
+
+        #wrapper_fn
     }
 }
 
@@ -930,6 +1200,30 @@ fn emit_zero_param_support(
 
             #[doc(hidden)]
             #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_unkeyed(_props: ()) -> ::mires_react::__private::Element {
+                ::mires_react::__private::jsx_component_unkeyed(
+                    Self::__mires_component(),
+                    ::mires_react::__private::obj0(),
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_keyed(
+                _props: (),
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element {
+                ::mires_react::__private::jsx_component_keyed(
+                    Self::__mires_component(),
+                    ::mires_react::__private::obj0(),
+                    key,
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
             #[allow(dead_code, reason = "called by keyed-list macro expansion")]
             pub fn __mires_render_keyed_cached(
                 cache: &::mires_react::__private::ActiveKeyedList<'_>,
@@ -954,7 +1248,11 @@ fn emit_zero_param_support(
 
             #[doc(hidden)]
             #[inline]
-            #[allow(dead_code, reason = "called by compiled SSR expansion")]
+            #[allow(
+                dead_code,
+                unreachable_code,
+                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
+            )]
             pub fn __mires_ssr_render(_props: ()) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
@@ -1020,10 +1318,16 @@ fn emit_props_support(
         quote! {}
     };
 
-    let props_fields = params.iter().map(|p| {
+    let props_type_params: Vec<Ident> = (0..params.len())
+        .map(|i| format_ident!("__MiresPT{i}"))
+        .collect();
+    let props_generics_decl = params.iter().zip(&props_type_params).map(|(p, tp)| {
+        let ty = p.ty;
+        quote! { #tp = #ty }
+    });
+    let props_fields = params.iter().zip(&props_type_params).map(|(p, tp)| {
         let id = &p.ident;
-        let ty = &p.ty;
-        quote! { pub #id: #ty }
+        quote! { pub #id: #tp }
     });
 
     let builder_generics = if has_required {
@@ -1104,13 +1408,14 @@ fn emit_props_support(
 
         #(#cfg_attrs)*
         #[doc(hidden)]
+        #[derive(::core::clone::Clone)]
         #[allow(
             non_camel_case_types,
             non_snake_case,
             dead_code,
-            reason = "generated React component props struct"
+            reason = "generated React component props struct with deferred Clone bound"
         )]
-        #vis struct #props_ident {
+        #vis struct #props_ident<#(#props_generics_decl),*> {
             #(#props_fields,)*
         }
 
@@ -1168,14 +1473,16 @@ fn emit_props_marker_impl(
                 ::mires_react::__private::mires::JsValue,
             >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
                 ::mires_react::__private::unpack_rust_props::<
-                    #props_ident,
+                    __MiresP,
                     ::mires_react::__private::SsrHtml,
-                >(__mires_raw, |__mires_p: &#props_ident| {
-                    #ssr_fn_ident(#(::core::clone::Clone::clone(&__mires_p.#param_idents)),*)
+                >(__mires_raw, |__mires_p: &__MiresP| {
+                    let __mires_owned: #props_ident =
+                        ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
+                    #ssr_fn_ident(#(__mires_owned.#param_idents),*)
                 })
                 .as_value()
             });
-            ::mires_react::__private::register_component_with_ssr::<#props_ident>(
+            ::mires_react::__private::register_component_with_ssr::<__MiresP>(
                 __mires_func,
                 __mires_ssr_func,
                 #display_name,
@@ -1184,7 +1491,7 @@ fn emit_props_marker_impl(
         }
     } else {
         quote! {
-            ::mires_react::__private::register_component::<#props_ident>(
+            ::mires_react::__private::register_component::<__MiresP>(
                 __mires_func,
                 #display_name,
                 ::core::concat!(::core::module_path!(), #refresh_suffix),
@@ -1213,12 +1520,13 @@ fn emit_props_marker_impl(
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_unkeyed(
-                        Self::__mires_component(),
+                        Self::__mires_component::<__MiresP>(),
                         ::mires_react::__private::pack_rust_props(props),
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
+                    let props: #props_ident = ::core::convert::Into::into(props);
                     #fn_ident(#(props.#param_idents),*)
                 }
             },
@@ -1226,13 +1534,14 @@ fn emit_props_marker_impl(
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_keyed(
-                        Self::__mires_component(),
+                        Self::__mires_component::<__MiresP>(),
                         ::mires_react::__private::pack_rust_props(props),
                         key,
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
+                    let props: #props_ident = ::core::convert::Into::into(props);
                     #key_helper(#fn_ident(#(props.#param_idents),*), key)
                 }
             },
@@ -1241,13 +1550,13 @@ fn emit_props_marker_impl(
         (
             quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component(),
+                    Self::__mires_component::<__MiresP>(),
                     ::mires_react::__private::pack_rust_props(props),
                 )
             },
             quote! {
                 ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component(),
+                    Self::__mires_component::<__MiresP>(),
                     ::mires_react::__private::pack_rust_props(props),
                     key,
                 )
@@ -1256,6 +1565,32 @@ fn emit_props_marker_impl(
     };
 
     let render_keyed_cached_body = emit_keyed_cached_body(fn_ident, param_idents, flatten);
+    let keyed_cached_signature = if flatten.is_some() {
+        quote! {
+            pub fn __mires_render_keyed_cached(
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
+                key: ::mires_react::__private::mires::JsValue,
+                props: #props_ident,
+            ) -> ::mires_react::__private::Element
+            {
+                #render_keyed_cached_body
+            }
+        }
+    } else {
+        quote! {
+            pub fn __mires_render_keyed_cached<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
+                key: ::mires_react::__private::mires::JsValue,
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                let _ = cache;
+                Self::__mires_render_keyed(props, key)
+            }
+        }
+    };
 
     quote! {
         #(#cfg_attrs)*
@@ -1272,18 +1607,26 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[cfg_attr(debug_assertions, inline(never))]
             #[cfg_attr(not(debug_assertions), inline)]
-            #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_component() -> ::mires_react::__private::Component<#props_ident> {
+            #[allow(
+                dead_code,
+                reason = "called by rsx! macro expansion; Clone bound deferred so exported components with non-Clone props compile cleanly"
+            )]
+            pub fn __mires_component<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >() -> ::mires_react::__private::Component<__MiresP>
+            {
                 ::mires_react::__private::mires::js_once(|| {
                     let __mires_func = ::mires_react::__private::mires::JsFn::<
                         (::mires_react::__private::mires::JsValue,),
                         ::mires_react::__private::Element,
                     >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
                         ::mires_react::__private::unpack_rust_props::<
-                            #props_ident,
+                            __MiresP,
                             ::mires_react::__private::Element,
-                        >(__mires_raw, |__mires_p: &#props_ident| {
-                            #fn_ident(#(::core::clone::Clone::clone(&__mires_p.#param_idents)),*)
+                        >(__mires_raw, |__mires_p: &__MiresP| {
+                            let __mires_owned: #props_ident =
+                                ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
+                            #fn_ident(#(__mires_owned.#param_idents),*)
                         })
                     });
                     #register_call
@@ -1293,40 +1636,75 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_unkeyed(
-                props: #props_ident,
-            ) -> ::mires_react::__private::Element {
+            pub fn __mires_render_unkeyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
                 #render_unkeyed_body
             }
 
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_keyed(
-                props: #props_ident,
+            pub fn __mires_render_keyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
                 key: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
+            ) -> ::mires_react::__private::Element
+            {
                 #render_keyed_body
             }
 
             #[doc(hidden)]
             #[inline]
-            #[allow(dead_code, reason = "called by keyed-list macro expansion")]
-            pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::ActiveKeyedList<'_>,
-                key: ::mires_react::__private::mires::JsValue,
-                props: #props_ident,
-            ) -> ::mires_react::__private::Element {
-                #render_keyed_cached_body
+            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_unkeyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+            ) -> ::mires_react::__private::Element
+            {
+                ::mires_react::__private::jsx_component_unkeyed(
+                    Self::__mires_component::<__MiresP>(),
+                    ::mires_react::__private::pack_rust_props(props),
+                )
             }
 
             #[doc(hidden)]
             #[inline]
+            #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_keyed<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element
+            {
+                ::mires_react::__private::jsx_component_keyed(
+                    Self::__mires_component::<__MiresP>(),
+                    ::mires_react::__private::pack_rust_props(props),
+                    key,
+                )
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by keyed-list macro expansion")]
+            #keyed_cached_signature
+
+            #[doc(hidden)]
+            #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render(
-                props: #props_ident,
+            pub fn __mires_render<
+                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
+            >(
+                props: __MiresP,
                 key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
-            ) -> ::mires_react::__private::Element {
+            ) -> ::mires_react::__private::Element
+            {
                 match key {
                     ::core::option::Option::Some(k) => Self::__mires_render_keyed(props, k),
                     ::core::option::Option::None => Self::__mires_render_unkeyed(props),
@@ -1335,7 +1713,11 @@ fn emit_props_marker_impl(
 
             #[doc(hidden)]
             #[inline]
-            #[allow(dead_code, reason = "called by compiled SSR expansion")]
+            #[allow(
+                dead_code,
+                unreachable_code,
+                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
+            )]
             pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
@@ -1932,24 +2314,13 @@ mod tests {
             out.contains("impl __MiresBuilder_TodoRow < __MiresSet_TodoRow < String > , __MiresSet_TodoRow < bool > >"),
             "{out}"
         );
+        assert!(out.contains("unpack_rust_props :: < __MiresP"), "{out}");
         assert!(
-            out.contains("unpack_rust_props :: < __MiresProps_TodoRow"),
+            out.contains(":: core :: clone :: Clone :: clone (__mires_p)"),
             "{out}"
         );
         assert!(
-            out.contains(":: core :: clone :: Clone :: clone (& __mires_p . title)"),
-            "{out}"
-        );
-        assert!(
-            out.contains(":: core :: clone :: Clone :: clone (& __mires_p . step)"),
-            "{out}"
-        );
-        assert!(
-            out.contains(":: core :: clone :: Clone :: clone (& __mires_p . done)"),
-            "{out}"
-        );
-        assert!(
-            out.contains(":: core :: clone :: Clone :: clone (& __mires_p . children)"),
+            out.contains("TodoRow (__mires_owned . title , __mires_owned . step , __mires_owned . done , __mires_owned . children)"),
             "{out}"
         );
         assert!(out.contains("pack_rust_props (props)"), "{out}");
@@ -1983,7 +2354,7 @@ mod tests {
 
         let renamed = expand_ok(
             r#"export = "CustomApp", chunk = "app""#,
-            "pub fn App(props: AppProps) -> Element { todo!() }",
+            "pub fn App(title: String, on_click: Option<Callback<String>>) -> Element { todo!() }",
         );
         assert!(
             renamed.contains(
@@ -1991,10 +2362,53 @@ mod tests {
             ),
             "{renamed}"
         );
+        assert!(renamed.contains("pub struct CustomAppProps"), "{renamed}");
+        assert!(renamed.contains(r#"rename_all = "camelCase""#), "{renamed}");
+        assert!(
+            renamed.contains("JsCallback < (String ,) , () >"),
+            "{renamed}"
+        );
+        assert!(renamed.contains("pub fn __mires_export_App"), "{renamed}");
         assert!(renamed.contains(r#""CustomApp""#), "{renamed}");
         assert!(
             renamed.contains(r#"concat ! (:: core :: module_path ! () , "::CustomApp")"#),
             "{renamed}"
+        );
+
+        let flat_default = expand_ok(
+            r#"export_default, rename_props = "snake_case""#,
+            "pub fn Widget(initial_count: u32, on_close: Callback<()>) -> Element { todo!() }",
+        );
+        assert!(
+            flat_default.contains(
+                r#"js_export (default , name = "Widget" , crate = :: mires_react :: __private :: mires)"#
+            ),
+            "{flat_default}"
+        );
+        assert!(
+            flat_default.contains("pub struct WidgetProps"),
+            "{flat_default}"
+        );
+        assert!(
+            !flat_default.contains(r#"rename_all = "camelCase""#),
+            "{flat_default}"
+        );
+        assert!(
+            flat_default.contains("JsCallback < () , () >"),
+            "{flat_default}"
+        );
+        assert!(
+            flat_default.contains("js_callback0_to_callback"),
+            "{flat_default}"
+        );
+
+        let all_opt = expand_ok(
+            "export",
+            "pub fn Badge(label: Option<String>) -> Element { todo!() }",
+        );
+        assert!(
+            all_opt.contains("props : :: core :: option :: Option < BadgeProps >"),
+            "{all_opt}"
         );
 
         let def = expand_ok("export_default", "pub fn Root() -> Element { todo!() }");
@@ -2069,15 +2483,20 @@ mod tests {
         assert!(expand_err("", "fn A(build: String) -> Element { todo!() }")
             .contains("`build` is reserved"));
         assert!(expand_err(
-            "export",
-            "pub fn Bad(a: i32, b: i32) -> Element { todo!() }"
+            r#"rename_props = "camelCase""#,
+            "pub fn A() -> Element { todo!() }"
         )
-        .contains("0 parameters or a single props struct"));
+        .contains("requires `export` or `export_default`"));
         assert!(expand_err(
-            "export_default",
-            "pub fn Bad(a: i32, b: i32) -> Element { todo!() }"
+            r#"export, rename_props = "bogus""#,
+            "pub fn A() -> Element { todo!() }"
         )
-        .contains("0 parameters or a single props struct"));
+        .contains("unknown `rename_props` value"));
+        assert!(expand_err(
+            r#"export, rename_props = "camelCase", rename_props = "none""#,
+            "pub fn A() -> Element { todo!() }"
+        )
+        .contains("duplicate `rename_props`"));
         assert!(
             expand_err("export, export", "pub fn A() -> Element { todo!() }")
                 .contains("duplicate `export`")

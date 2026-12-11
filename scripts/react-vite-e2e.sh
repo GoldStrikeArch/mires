@@ -116,6 +116,7 @@ const VIRTUAL_MAP = {
   react: "react.mjs",
   "react/jsx-runtime": "react-jsx-runtime.mjs",
   "react/compiler-runtime": "react-compiler-runtime.mjs",
+  "react-dom": "react-dom.mjs",
   "react-dom/client": "react-dom-client.mjs",
   "react-dom/server": "react-dom-server.mjs",
   "/@react-refresh": "react-refresh.mjs",
@@ -284,8 +285,22 @@ import {
 
 export { Fragment };
 export const StrictMode = Symbol.for("react.strict_mode");
+export const Suspense = Symbol.for("react.suspense");
+export const PORTAL_TYPE = Symbol.for("react.portal");
 const CONTEXT_TYPE = Symbol.for("react.context");
 const MEMO_CACHE_SENTINEL = Symbol.for("react.memo_cache_sentinel");
+
+export class Component {
+  constructor(props) {
+    this.props = props;
+    this.state = null;
+  }
+  setState(partial) {
+    const patch = typeof partial === "function" ? partial(this.state, this.props) : partial;
+    this.state = Object.assign({}, this.state, patch);
+  }
+}
+Component.prototype.isReactComponent = {};
 
 let activeDispatcher = null;
 let batchDepth = 0;
@@ -352,6 +367,55 @@ export function useContext(ctx) {
     throw new Error("Invalid hook call: useContext called outside render");
   }
   return activeDispatcher.useContext(ctx);
+}
+
+export function useCallback(fn, deps) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useCallback called outside render");
+  }
+  return activeDispatcher.useCallback(fn, deps);
+}
+
+export function useLayoutEffect(effect, deps) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useLayoutEffect called outside render");
+  }
+  return activeDispatcher.useLayoutEffect(effect, deps);
+}
+
+export function useReducer(reducer, initialArg, init) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useReducer called outside render");
+  }
+  return activeDispatcher.useReducer(reducer, initialArg, init);
+}
+
+export function useTransition() {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useTransition called outside render");
+  }
+  return activeDispatcher.useTransition();
+}
+
+export function useDeferredValue(value, initialValue) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useDeferredValue called outside render");
+  }
+  return activeDispatcher.useDeferredValue(value, initialValue);
+}
+
+export function useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: useSyncExternalStore called outside render");
+  }
+  return activeDispatcher.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+}
+
+export function use(usable) {
+  if (!activeDispatcher) {
+    throw new Error("Invalid hook call: use called outside render");
+  }
+  return activeDispatcher.use(usable);
 }
 
 export function __useMemoCache(size) {
@@ -541,6 +605,136 @@ function renderComponentFiber(root, fiber, element, ctxMap, strict, pendingEffec
         return ctxMap.has(ctx) ? ctxMap.get(ctx) : ctx._defaultValue;
       },
 
+      useCallback(fn, deps) {
+        const idx = hookIdx++;
+        if (idx >= fiber.hooks.length) {
+          const hook = { kind: "callback", value: fn, deps };
+          fiber.hooks.push(hook);
+          return hook.value;
+        }
+        const hook = fiber.hooks[idx];
+        if (deps === undefined || !depsEqual(hook.deps, deps)) {
+          hook.value = fn;
+          hook.deps = deps;
+        }
+        return hook.value;
+      },
+
+      useLayoutEffect(effect, deps) {
+        const idx = hookIdx++;
+        if (idx >= fiber.hooks.length) {
+          const hook = { kind: "effect", deps: undefined, cleanup: null, mounted: false };
+          fiber.hooks.push(hook);
+        }
+        const hook = fiber.hooks[idx];
+        if (!isSecondStrictPass) {
+          const shouldRun = !hook.mounted || deps === undefined || !depsEqual(hook.deps, deps);
+          if (shouldRun) {
+            passEffects.push({ hook, effect, deps });
+          }
+        }
+      },
+
+      useReducer(reducer, initialArg, init) {
+        const idx = hookIdx++;
+        if (idx >= fiber.hooks.length) {
+          const initVal = typeof init === "function" ? init(initialArg) : initialArg;
+          const hook = {
+            kind: "reducer",
+            value: initVal,
+            reducer,
+            dispatch: null,
+          };
+          hook.dispatch = (action) => {
+            if (fiber.unmounted) {
+              return;
+            }
+            const next = hook.reducer(hook.value, action);
+            if (!Object.is(hook.value, next)) {
+              hook.value = next;
+              scheduleRootUpdate(root);
+            }
+          };
+          fiber.hooks.push(hook);
+          return [hook.value, hook.dispatch];
+        }
+        const hook = fiber.hooks[idx];
+        hook.reducer = reducer;
+        return [hook.value, hook.dispatch];
+      },
+
+      useTransition() {
+        const idx = hookIdx++;
+        if (idx >= fiber.hooks.length) {
+          const hook = {
+            kind: "transition",
+            isPending: false,
+            startTransition(cb) {
+              __batched(() => cb());
+            },
+          };
+          fiber.hooks.push(hook);
+        }
+        const hook = fiber.hooks[idx];
+        return [hook.isPending, hook.startTransition];
+      },
+
+      useDeferredValue(value) {
+        return value;
+      },
+
+      useSyncExternalStore(subscribe, getSnapshot) {
+        const idx = hookIdx++;
+        const snapshot = getSnapshot();
+        if (idx >= fiber.hooks.length) {
+          const hook = {
+            kind: "effect",
+            deps: [subscribe],
+            cleanup: null,
+            mounted: false,
+            snapshot,
+            getSnapshot,
+          };
+          fiber.hooks.push(hook);
+          if (!isSecondStrictPass) {
+            passEffects.push({
+              hook,
+              deps: [subscribe],
+              effect() {
+                return subscribe(() => {
+                  const next = hook.getSnapshot();
+                  if (!Object.is(hook.snapshot, next)) {
+                    hook.snapshot = next;
+                    scheduleRootUpdate(root);
+                  }
+                });
+              },
+            });
+          }
+          return snapshot;
+        }
+        const hook = fiber.hooks[idx];
+        hook.snapshot = snapshot;
+        hook.getSnapshot = getSnapshot;
+        return snapshot;
+      },
+
+      use(usable) {
+        if (usable && typeof usable === "object" && usable.$$typeof === CONTEXT_TYPE) {
+          return ctxMap.has(usable) ? ctxMap.get(usable) : usable._defaultValue;
+        }
+        if (usable && typeof usable.then === "function") {
+          if (usable.status === "fulfilled") {
+            return usable.value;
+          }
+          if (usable.status === "rejected") {
+            throw usable.reason;
+          }
+          throw usable;
+        }
+        return usable;
+      },
+
       useMemoCache(size) {
         const idx = memoCacheIdx++;
         if (
@@ -610,6 +804,25 @@ function reconcileChildList(root, parentFiber, rawChildren, ctxMap, strict, pend
       domNodes.push({ kind: "text", text });
       continue;
     }
+    if (item.$$typeof === PORTAL_TYPE) {
+      const slotKey = item.key !== null ? `pk:${item.key}` : `pi:${i}`;
+      const existing = oldBySlot.get(slotKey);
+      const fiber = existing ?? makeFiber(PORTAL_TYPE, item.key, `${parentFiber.path}/${slotKey}`);
+      if (existing) usedOld.add(existing);
+      const portalDom = reconcileChildList(
+        root,
+        fiber,
+        item.children,
+        ctxMap,
+        strict,
+        pendingEffects
+      );
+      if (item.containerInfo && typeof item.containerInfo === "object") {
+        item.containerInfo.children = portalDom;
+      }
+      nextChildren.push(fiber);
+      continue;
+    }
     const slotKey = item.key !== null ? `k:${item.key}` : `i:${i}`;
     const existing = oldBySlot.get(slotKey);
     const childPath = `${parentFiber.path}/${slotKey}`;
@@ -652,11 +865,57 @@ function reconcileElement(root, fiber, element, ctxMap, strict, pendingEffects) 
     return reconcileChildList(root, fiber, props.children, ctxMap, true, pendingEffects);
   }
 
+  if (type === Suspense) {
+    fiber.props = props;
+    try {
+      return reconcileChildList(root, fiber, props.children, ctxMap, strict, pendingEffects);
+    } catch (thrown) {
+      if (thrown && typeof thrown.then === "function") {
+        return reconcileChildList(root, fiber, props.fallback, ctxMap, strict, pendingEffects);
+      }
+      throw thrown;
+    }
+  }
+
   if (type && typeof type === "object" && type.$$typeof === CONTEXT_TYPE) {
     const nextCtx = new Map(ctxMap);
     nextCtx.set(type, props.value);
     fiber.props = props;
     return reconcileChildList(root, fiber, props.children, nextCtx, strict, pendingEffects);
+  }
+
+  if (typeof type === "function" && type.prototype && type.prototype.isReactComponent) {
+    let inst = fiber.instance;
+    if (!inst) {
+      inst = new type(props);
+      fiber.instance = inst;
+    } else {
+      inst.props = props;
+      if (typeof type.getDerivedStateFromProps === "function") {
+        const patch = type.getDerivedStateFromProps(props, inst.state);
+        if (patch !== null && patch !== undefined) {
+          inst.state = Object.assign({}, inst.state, patch);
+        }
+      }
+    }
+    fiber.props = props;
+    try {
+      const rendered = inst.render();
+      return reconcileChildList(root, fiber, rendered, ctxMap, strict, pendingEffects);
+    } catch (err) {
+      if (typeof type.getDerivedStateFromError === "function") {
+        const patch = type.getDerivedStateFromError(err);
+        if (patch !== null && patch !== undefined) {
+          inst.state = Object.assign({}, inst.state, patch);
+        }
+        if (typeof inst.componentDidCatch === "function") {
+          inst.componentDidCatch(err, { componentStack: "" });
+        }
+        const fallbackRendered = inst.render();
+        return reconcileChildList(root, fiber, fallbackRendered, ctxMap, strict, pendingEffects);
+      }
+      throw err;
+    }
   }
 
   if (typeof type === "function") {
@@ -744,8 +1003,15 @@ export function __renderSSR(element, renderNodeFn) {
     }
 
     const { type, props = {} } = node;
-    if (type === Fragment || type === StrictMode) {
+    if (type === Fragment || type === StrictMode || type === Suspense) {
       return renderSubtree(props.children);
+    }
+    if (node.$$typeof === PORTAL_TYPE) {
+      return "";
+    }
+    if (typeof type === "function" && type.prototype && type.prototype.isReactComponent) {
+      const inst = new type(props);
+      return renderSubtree(inst.render());
     }
     if (type && typeof type === "object" && type.$$typeof === CONTEXT_TYPE) {
       const had = ctxStack.has(type);
@@ -781,6 +1047,29 @@ export function __renderSSR(element, renderNodeFn) {
         useContext(ctx) {
           return ctxStack.has(ctx) ? ctxStack.get(ctx) : ctx._defaultValue;
         },
+        useCallback(fn) {
+          return fn;
+        },
+        useLayoutEffect() {},
+        useReducer(_reducer, initialArg, init) {
+          const val = typeof init === "function" ? init(initialArg) : initialArg;
+          return [val, () => {}];
+        },
+        useTransition() {
+          return [false, (cb) => cb()];
+        },
+        useDeferredValue(value) {
+          return value;
+        },
+        useSyncExternalStore(_sub, getSnapshot, getServerSnapshot) {
+          return typeof getServerSnapshot === "function" ? getServerSnapshot() : getSnapshot();
+        },
+        use(usable) {
+          if (usable && typeof usable === "object" && usable.$$typeof === CONTEXT_TYPE) {
+            return ctxStack.has(usable) ? ctxStack.get(usable) : usable._defaultValue;
+          }
+          return usable;
+        },
         useMemoCache(size) {
           const slots = new Array(size);
           for (let i = 0; i < size; i += 1) {
@@ -808,14 +1097,38 @@ export function __renderSSR(element, renderNodeFn) {
 export default {
   Fragment,
   StrictMode,
+  Suspense,
+  Component,
   createContext,
   useState,
   useEffect,
+  useLayoutEffect,
+  useCallback,
   useMemo,
   useRef,
+  useReducer,
+  useTransition,
+  useDeferredValue,
+  useSyncExternalStore,
+  use,
   useId,
   useContext,
 };
+EOF
+
+cat >"$harness_dir/react-dom.mjs" <<'EOF'
+import { PORTAL_TYPE } from "./react.mjs";
+
+export function createPortal(children, containerInfo, key = null) {
+  return {
+    $$typeof: PORTAL_TYPE,
+    key: key !== undefined && key !== null ? String(key) : null,
+    children,
+    containerInfo,
+  };
+}
+
+export default { createPortal };
 EOF
 
 cat >"$harness_dir/react-dom-client.mjs" <<'EOF'
@@ -963,6 +1276,18 @@ function renderHost(tag, props, renderSubtree) {
       }
       continue;
     }
+    if (key === "style" && typeof val === "object") {
+      const decls = [];
+      for (const [k, v] of Object.entries(val)) {
+        if (v === undefined || v === null || v === "") continue;
+        const cssKey = k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+        decls.push(`${cssKey}:${v}`);
+      }
+      if (decls.length > 0) {
+        attrs += ` style="${escapeHtml(decls.join(";"))}"`;
+      }
+      continue;
+    }
     attrs += ` ${htmlName}="${escapeHtml(val)}"`;
   }
 
@@ -1016,6 +1341,7 @@ if (typeof nodeModule.registerHooks === "function") {
     react: "react.mjs",
     "react/jsx-runtime": "react-jsx-runtime.mjs",
     "react/compiler-runtime": "react-compiler-runtime.mjs",
+    "react-dom": "react-dom.mjs",
     "react-dom/client": "react-dom-client.mjs",
     "react-dom/server": "react-dom-server.mjs",
     "/@react-refresh": "react-refresh.mjs",
@@ -1182,6 +1508,12 @@ for (const [label, report] of [
   );
 
   const dtsText = fs.readFileSync(report.dts, "utf8");
+  assert.ok(dtsText.startsWith("// Generated by mires -- "), `${label}: .d.mts header must start with // Generated by mires --`);
+  assert.ok(!dtsText.includes("rustc_codegen_js"), `${label}: .d.mts must not leak rustc_codegen_js`);
+  assert.ok(!dtsText.includes("declare module"), `${label}: .d.mts must not pollute external modules with declare module`);
+  assert.ok(!dtsText.includes("ext$"), `${label}: .d.mts must not leak ext$ symbols`);
+  assert.ok(dtsText.includes('import type * as React from "react";'), `${label}: .d.mts missing import type * as React`);
+  assert.ok(dtsText.includes('import type * as ReactDOM from "react-dom/client";'), `${label}: .d.mts missing import type * as ReactDOM`);
   assert.ok(dtsText.includes("export declare function App(): React.ReactElement;"), `${label}: App missing from .d.mts`);
   assert.ok(dtsText.includes("export declare function mountApp(container: HTMLElement): ReactDOM.Root;"), `${label}: mountApp missing from .d.mts`);
   assert.ok(dtsText.includes("export declare function renderAppHtml(): string;"), `${label}: renderAppHtml missing from .d.mts`);
@@ -1603,47 +1935,823 @@ httpServer.emit("close");
 console.log("STEP4_REACT_FAST_REFRESH_HMR_OK");
 EOF
 
-echo "==> Step 5: Strict TypeScript verification against generated vite_react_app.d.mts"
-cat >"$ts_dir/react-ambient.d.ts" <<'EOF'
-declare namespace React {
-  interface ReactElement {}
+echo "==> Step 5: Strict TypeScript verification against real module-scoped @types/react + @types/react-dom"
+mkdir -p "$ts_dir/node_modules/@types/react" "$ts_dir/node_modules/@types/react-dom"
+
+cat >"$ts_dir/package.json" <<'EOF'
+{
+  "name": "mires-ts-check",
+  "private": true,
+  "type": "module"
+}
+EOF
+
+cat >"$ts_dir/node_modules/@types/react/package.json" <<'EOF'
+{
+  "name": "@types/react",
+  "version": "19.0.0",
+  "types": "index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts" },
+    "./jsx-runtime": { "types": "./jsx-runtime.d.ts" }
+  }
+}
+EOF
+
+cat >"$ts_dir/node_modules/@types/react/index.d.ts" <<'EOF'
+export interface ReactElement<P = any> {
+  type: any;
+  props: P;
+  key: string | null;
 }
 
-declare namespace ReactDOM {
-  interface Root {
-    render(el: React.ReactElement): void;
-    unmount(): void;
+export type ReactNode =
+  | ReactElement
+  | string
+  | number
+  | bigint
+  | boolean
+  | null
+  | undefined
+  | Iterable<ReactNode>;
+
+export interface CSSProperties {
+  [key: string]: string | number | undefined;
+}
+
+export interface SyntheticEvent<T = Element> {
+  target: EventTarget & T;
+  currentTarget: EventTarget & T;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+export interface MouseEvent<T = Element> extends SyntheticEvent<T> {
+  button: number;
+  clientX: number;
+  clientY: number;
+}
+
+export interface ChangeEvent<T = Element> extends SyntheticEvent<T> {}
+export interface FormEvent<T = Element> extends SyntheticEvent<T> {}
+export interface KeyboardEvent<T = Element> extends SyntheticEvent<T> {
+  key: string;
+  code: string;
+}
+export interface FocusEvent<T = Element> extends SyntheticEvent<T> {}
+
+export interface RefObject<T> {
+  current: T | null;
+}
+
+export type ComponentType<P = {}> = (props: P) => ReactNode;
+
+export namespace JSX {
+  export interface Element extends ReactElement<any> {}
+  export interface ElementChildrenAttribute {
+    children: {};
   }
+  export interface IntrinsicAttributes {
+    key?: string | number | null;
+  }
+  export interface IntrinsicElements {
+    [elemName: string]: any;
+  }
+}
+EOF
+
+cat >"$ts_dir/node_modules/@types/react/jsx-runtime.d.ts" <<'EOF'
+import type { JSX, ReactElement } from "./index.js";
+export { JSX };
+export declare const Fragment: unique symbol;
+export declare function jsx(type: any, props: any, key?: any): ReactElement;
+export declare function jsxs(type: any, props: any, key?: any): ReactElement;
+EOF
+
+cat >"$ts_dir/node_modules/@types/react-dom/package.json" <<'EOF'
+{
+  "name": "@types/react-dom",
+  "version": "19.0.0",
+  "types": "client.d.ts",
+  "exports": {
+    ".": { "types": "./client.d.ts" },
+    "./client": { "types": "./client.d.ts" }
+  }
+}
+EOF
+
+cat >"$ts_dir/node_modules/@types/react-dom/client.d.ts" <<'EOF'
+import type { ReactNode } from "react";
+export interface Root {
+  render(children: ReactNode): void;
+  unmount(): void;
 }
 EOF
 
 cp "$out_dev/vite_react_app.d.mts" "$ts_dir/vite_react_app.d.mts"
 
-cat >"$ts_dir/consumer.mts" <<'EOF'
+cat >"$ts_dir/tsconfig.json" <<'EOF'
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "jsx": "react-jsx",
+    "lib": ["es2022", "dom"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2022"
+  },
+  "include": ["*.d.mts", "*.tsx"]
+}
+EOF
+
+cat >"$ts_dir/consumer.tsx" <<'EOF'
+import type * as React from "react";
+import type * as ReactDOM from "react-dom/client";
 import { App, mountApp, renderAppHtml } from "./vite_react_app.mjs";
 
-const el: React.ReactElement = App();
+const jsxEl: React.ReactElement = <App />;
+const callEl: React.ReactElement = App();
 const html: string = renderAppHtml();
-void el;
+void jsxEl;
+void callEl;
 void html;
 
 const container = document.getElementById("root");
 if (container) {
   const root: ReactDOM.Root = mountApp(container);
-  root.render(App());
+  root.render(<App />);
   root.unmount();
 }
 EOF
 
-"$tsc_bin" \
-	--noEmit \
-	--strict \
-	--lib es2022,dom \
-	--module nodenext \
-	--moduleResolution nodenext \
-	"$ts_dir/react-ambient.d.ts" \
-	"$ts_dir/vite_react_app.d.mts" \
-	"$ts_dir/consumer.mts"
-
+"$tsc_bin" -p "$ts_dir/tsconfig.json"
 echo "STEP5_STRICT_TSC_OK"
-echo "=== REACT + VITE WAVE 5B E2E PASSED ==="
+
+# ------------------------------------------------------------------------------
+# Step 6: Phase 2 Bidirectional React Interop + `cargo mires bindgen --react` +
+#         React 19 hooks/primitives + `JsCallback` + `.d.mts` `@throws` + TSX
+# ------------------------------------------------------------------------------
+echo "==> Step 6: Phase 2 bidirectional interop, bindgen --react, React 19 hooks, JsCallback & TSX"
+interop_dir="$tmp/interop"
+interop_dev="$tmp/interop-dev"
+interop_rel="$tmp/interop-rel"
+mkdir -p "$interop_dir/src"
+
+cat >"$interop_dir/Cargo.toml" <<EOF
+[package]
+name = "phase2_interop"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+mires-web = { path = "$root/ecosystem/mires-web" }
+EOF
+cp "$root/Cargo.lock" "$interop_dir/Cargo.lock"
+
+cat >"$interop_dir/mock-ui.d.ts" <<'EOF'
+export type ButtonVariant = "contained" | "outlined";
+
+export interface MuiButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant;
+  "aria-label"?: string;
+  onClick?: React.MouseEventHandler<HTMLButtonElement>;
+  onAction?: (payload: string) => void;
+}
+
+export const MuiButton: React.ForwardRefExoticComponent<
+  MuiButtonProps & React.RefAttributes<HTMLButtonElement>
+>;
+
+export default function DefaultChip(props: {
+  label: string;
+  color?: string;
+  onDelete?: () => void;
+}): React.ReactElement;
+
+export const Dialog: React.FC<{ open: boolean; children?: React.ReactNode }> & {
+  Trigger: React.FC<{ label: string; onClick?: () => void }>;
+};
+EOF
+
+"$cargo_mires" bindgen \
+	"$interop_dir/mock-ui.d.ts" \
+	--module mock-ui \
+	--react \
+	-o "$interop_dir/src/mock_ui.rs"
+
+cat >"$interop_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+mod mock_ui;
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+use mock_ui::{DefaultChip, Dialog, DialogTrigger, MuiButton};
+
+#[js_export(rename_all = "camelCase")]
+pub struct OneShotPayload {
+    pub label: String,
+    pub value: u32,
+}
+
+#[component(export)]
+pub fn OneShotBadge(payload: OneShotPayload) -> Element {
+    rsx! {
+        <span data-testid="oneshot-badge">{format!("{}:{}", payload.label, payload.value)}</span>
+    }
+}
+
+#[component(export)]
+pub fn ProfileCard(
+    title: String,
+    subtitle: Option<String>,
+    on_select: Callback<String>,
+    on_close: Option<Callback<()>>,
+    children: ReactNode,
+) -> Element {
+    let tags = vec![String::from("rust"), String::from("react")];
+    let card_style = Style::new().color("navy").padding("8px");
+    let extra = mires::js_obj2(
+        "data-spread",
+        JsValue::from("from-spread"),
+        "title",
+        JsValue::from("overridden-title"),
+    );
+    let title_for_cb = title.clone();
+
+    rsx! {
+        <article
+            class="profile-card"
+            data-testid="profile-card"
+            style={card_style}
+            title="base-title"
+            {...extra}
+        >
+            <h2 data-testid="profile-title">{title}</h2>
+            if let Some(sub) = subtitle {
+                <p data-testid="profile-subtitle">{sub}</p>
+            } else {
+                <p data-testid="profile-no-subtitle">"No subtitle"</p>
+            }
+            <div data-testid="profile-tags">
+                for tag in tags {
+                    <span key={tag.clone()} class="tag">{tag}</span>
+                }
+            </div>
+            <button
+                type="button"
+                data-testid="profile-select-btn"
+                on_click={move |_| on_select.emit(title_for_cb.clone())}
+            >
+                "Select"
+            </button>
+            if let Some(close_cb) = on_close {
+                <button
+                    type="button"
+                    data-testid="profile-close-btn"
+                    on_click={move |_| close_cb.emit(())}
+                >
+                    "Close"
+                </button>
+            }
+            <div data-testid="profile-children">{children}</div>
+        </article>
+    }
+}
+
+#[component(export_default)]
+pub fn DefaultPanel(heading: String) -> Element {
+    rsx! {
+        <aside data-testid="default-panel">{heading}</aside>
+    }
+}
+
+#[component]
+fn CrashTrigger(should_crash: bool) -> Element {
+    if should_crash {
+        let _: JsValue = mires::js!(r#"(() => { throw new Error("boom-from-child"); })()"#);
+    }
+    rsx! { <span data-testid="safe-child">"All good"</span> }
+}
+
+#[derive(Clone, Copy)]
+enum CounterAction {
+    Inc(i32),
+    Reset,
+}
+
+#[component(export)]
+pub fn InteropLab(
+    portal_target: JsValue,
+    store_subscribe: JsCallback<(JsCallback<(), ()>,), JsCallback<(), ()>>,
+    store_snapshot: JsCallback<(), i32>,
+) -> Element {
+    let (count, dispatch) = use_reducer(
+        |state: &i32, action: &CounterAction| match *action {
+            CounterAction::Inc(delta) => *state + delta,
+            CounterAction::Reset => 0,
+        },
+        || 10_i32,
+    );
+    let (is_pending, start_transition) = use_transition();
+    let deferred = use_deferred_value(count.get());
+    let layout_runs = use_ref(|| 0_u32);
+    use_layout_effect(
+        move || {
+            layout_runs.with_mut(|n| *n += 1);
+        },
+        count.get(),
+    );
+    let (log, set_log) = use_state(String::new);
+    let (should_crash, set_crash) = use_state(|| false);
+    let on_chip_delete = use_callback(
+        move |()| {
+            set_log.set(String::from("chip-deleted"));
+        },
+        (),
+    );
+    let on_mui_action = Callback::new(move |payload: String| {
+        set_log.set(format!("mui:{payload}"));
+    });
+    let on_mui_click = Callback::new(move |ev: MouseEvent| {
+        set_log.set(format!("clicked:{}", ev.button()));
+    });
+    let on_trigger_click = Callback::new(move |()| {
+        set_log.set(String::from("dialog-trigger"));
+    });
+
+    let external_val = use_sync_external_store(
+        move |notify: Callback<()>| {
+            let unsub = store_subscribe.call1(notify.into_js_callback0());
+            Some(Box::new(move || unsub.call0()) as Box<dyn FnOnce()>)
+        },
+        move || store_snapshot.call0(),
+        None::<fn() -> i32>,
+    );
+
+    let extra_mui = mires::js_obj1("data-extra", JsValue::from("spread-ok"));
+    let escaped_chip = DefaultChip::as_component().render(mires::js_obj1(
+        "label",
+        JsValue::from("EscapedChip"),
+    ));
+
+    rsx! {
+        <section data-testid="interop-lab">
+            <span data-testid="reducer-val">{count.get()}</span>
+            <span data-testid="deferred-val">{deferred}</span>
+            <span data-testid="pending-val">{if is_pending { "yes" } else { "no" }}</span>
+            <span data-testid="layout-runs">{layout_runs.get()}</span>
+            <span data-testid="store-val">{external_val.get()}</span>
+            <span data-testid="action-log">{log.get()}</span>
+
+            <button
+                type="button"
+                data-testid="reducer-inc"
+                on_click={move |_| start_transition.start(move || dispatch.dispatch(CounterAction::Inc(5)))}
+            >
+                "+5"
+            </button>
+            <button
+                type="button"
+                data-testid="reducer-reset"
+                on_click={move |_| dispatch.dispatch(CounterAction::Reset)}
+            >
+                "Reset"
+            </button>
+            <button
+                type="button"
+                data-testid="crash-btn"
+                on_click={move |_| set_crash.set(true)}
+            >
+                "Crash"
+            </button>
+
+            <MuiButton
+                variant="contained"
+                aria_label="Submit Form"
+                style={Style::new().gap("6px")}
+                on_click={on_mui_click}
+                on_action={on_mui_action}
+                {...extra_mui}
+            >
+                "Submit"
+            </MuiButton>
+
+            <DefaultChip label="RustTag" color="teal" on_delete={on_chip_delete} />
+            {escaped_chip}
+
+            <Dialog open={true}>
+                <DialogTrigger label="OpenModal" on_click={on_trigger_click} />
+            </Dialog>
+
+            <Suspense fallback={rsx! { <span data-testid="suspense-fb">"Loading"</span> }}>
+                <span data-testid="suspense-ready">"Ready"</span>
+            </Suspense>
+
+            <ErrorBoundary fallback={move |_err| rsx! { <span data-testid="eb-fallback">"Caught!"</span> }}>
+                <CrashTrigger should_crash={should_crash.get()} />
+            </ErrorBoundary>
+
+            {create_portal(rsx! { <div data-testid="portal-content">"InsidePortal"</div> }, portal_target)}
+        </section>
+    }
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn render_profile_ssr(title: String, subtitle: Option<String>) -> String {
+    let noop_select = Callback::new(|_: String| {});
+    render_to_string(rsx! {
+        <ProfileCard title={title} subtitle={subtitle} on_select={noop_select}>
+            <span>"SSR child"</span>
+        </ProfileCard>
+    })
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn render_extern_ssr() -> String {
+    render_to_string(rsx! {
+        <div data-testid="extern-ssr-wrap">
+            <DefaultChip label="FromSSR" />
+        </div>
+    })
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn mount_interop(
+    container: mires_web::Element,
+    portal_target: JsValue,
+    store_subscribe: JsCallback<(JsCallback<(), ()>,), JsCallback<(), ()>>,
+    store_snapshot: JsCallback<(), i32>,
+) -> Root {
+    let root = create_root(container);
+    root.render(rsx! {
+        <InteropLab
+            portal_target={portal_target}
+            store_subscribe={store_subscribe}
+            store_snapshot={store_snapshot}
+        />
+    });
+    root
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn transform_with_callback(
+    items: Vec<String>,
+    mapper: JsCallback<(String,), String>,
+) -> Vec<String> {
+    items.into_iter().map(|s| mapper.call1(s)).collect()
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn make_prefixer(prefix: String) -> JsCallback<(String,), String> {
+    JsCallback::new(move |value: String| format!("{prefix}:{value}"))
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn parse_positive(n: i32) -> Result<u32, String> {
+    if n > 0 {
+        Ok(n as u32)
+    } else {
+        Err(String::from("must be positive"))
+    }
+}
+
+#[js_export(rename_all = "camelCase")]
+pub struct ValidationErr {
+    pub field: String,
+    pub code: u32,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn validate_code(input: String) -> Result<u32, ValidationErr> {
+    if input.len() >= 3 {
+        Ok(input.len() as u32)
+    } else {
+        Err(ValidationErr {
+            field: String::from("input"),
+            code: 422,
+        })
+    }
+}
+EOF
+
+# Build Phase 2 interop crate in BOTH dev and release!
+interop_dev_json=$("$cargo_mires" build \
+	--manifest-path "$interop_dir/Cargo.toml" \
+	--message-format json \
+	--dts \
+	--out-dir "$interop_dev" \
+	--target-dir "$target_dir")
+
+interop_rel_json=$("$cargo_mires" build \
+	--manifest-path "$interop_dir/Cargo.toml" \
+	--release \
+	--message-format json \
+	--dts \
+	--out-dir "$interop_rel" \
+	--target-dir "$target_dir")
+
+printf '%s\n' "$interop_dev_json" >"$tmp/interop-dev-report.json"
+printf '%s\n' "$interop_rel_json" >"$tmp/interop-rel-report.json"
+
+cat >"$harness_dir/mock-ui.mjs" <<'EOF'
+import { jsx, jsxs } from "./react-jsx-runtime.mjs";
+
+export function MuiButton(props) {
+  return jsx("button", {
+    "data-testid": "mui-button",
+    "data-variant": props.variant ?? "default",
+    "data-extra": props["data-extra"],
+    "aria-label": props["aria-label"],
+    style: props.style,
+    onClick: props.onClick,
+    onAction: props.onAction,
+    children: props.children,
+  });
+}
+
+export default function DefaultChip(props) {
+  return jsxs("span", {
+    "data-testid": props.label === "EscapedChip" ? "escaped-chip" : "default-chip",
+    "data-color": props.color ?? "none",
+    onDelete: props.onDelete,
+    children: [props.label],
+  });
+}
+
+export function Dialog(props) {
+  return jsx("div", {
+    "data-testid": "mock-dialog",
+    "data-open": String(Boolean(props.open)),
+    children: props.children,
+  });
+}
+
+Dialog.Trigger = function DialogTrigger(props) {
+  return jsx("button", {
+    "data-testid": "mock-dialog-trigger",
+    onClick: props.onClick,
+    children: props.label,
+  });
+};
+EOF
+
+TMP_DIR="$tmp" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import * as nodeModule from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const tmpDir = process.env.TMP_DIR;
+const harnessDir = fs.realpathSync(process.env.HARNESS_DIR);
+
+const virtualMap = {
+  react: "react.mjs",
+  "react/jsx-runtime": "react-jsx-runtime.mjs",
+  "react/compiler-runtime": "react-compiler-runtime.mjs",
+  "react-dom": "react-dom.mjs",
+  "react-dom/client": "react-dom-client.mjs",
+  "react-dom/server": "react-dom-server.mjs",
+  "mock-ui": "mock-ui.mjs",
+  "/@react-refresh": "react-refresh.mjs",
+};
+nodeModule.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (Object.prototype.hasOwnProperty.call(virtualMap, specifier)) {
+      return {
+        url: pathToFileURL(path.join(harnessDir, virtualMap[specifier])).href,
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { jsx } = await import("react/jsx-runtime");
+const { createRoot } = await import("react-dom/client");
+const { __batched } = await import("react");
+
+function textContent(node) {
+  if (!node) return "";
+  if (node.kind === "text") return node.text;
+  if (Array.isArray(node.children)) return node.children.map(textContent).join("");
+  return "";
+}
+
+function findAll(node, pred, out = []) {
+  if (!node) return out;
+  if (node.kind === "element" && pred(node)) out.push(node);
+  if (Array.isArray(node.children)) {
+    for (const c of node.children) findAll(c, pred, out);
+  }
+  return out;
+}
+
+function byTestId(container, id) {
+  const m = findAll(container, (n) => n.props && n.props["data-testid"] === id);
+  assert.equal(m.length, 1, `expected 1 node with data-testid="${id}", found ${m.length}`);
+  return m[0];
+}
+
+const devRep = JSON.parse(fs.readFileSync(path.join(tmpDir, "interop-dev-report.json"), "utf8"));
+const relRep = JSON.parse(fs.readFileSync(path.join(tmpDir, "interop-rel-report.json"), "utf8"));
+
+for (const [label, report] of [["dev", devRep], ["release", relRep]]) {
+  const dts = fs.readFileSync(report.dts, "utf8");
+  assert.ok(dts.startsWith("// Generated by mires -- "), `${label}: bad header`);
+  assert.ok(!dts.includes("rustc_codegen_js"), `${label}: leaked rustc_codegen_js`);
+  assert.ok(!dts.includes("declare module"), `${label}: leaked declare module`);
+  assert.ok(!dts.includes("ext$"), `${label}: leaked ext$`);
+  assert.ok(dts.includes('import type * as React from "react";'), `${label}: missing React import type`);
+  assert.ok(dts.includes("export type ProfileCardProps ="), `${label}: missing ProfileCardProps`);
+  assert.ok(dts.includes("onSelect: (arg0: string) => void"), `${label}: missing camelCase onSelect Callback`);
+  assert.ok(dts.includes("onClose?: () => void"), `${label}: missing optional 0-arg onClose Callback`);
+  assert.ok(dts.includes("export declare function ProfileCard(props: ProfileCardProps): React.ReactElement;"), `${label}: missing ProfileCard fn`);
+  assert.ok(dts.includes("export default function DefaultPanel(props: DefaultPanelProps): React.ReactElement;"), `${label}: missing export default DefaultPanel`);
+  assert.ok(dts.includes("@throws {Error}"), `${label}: Result<_, String> must emit @throws {Error}`);
+  assert.ok(dts.includes("@throws {Error & { cause: ValidationErr }}"), `${label}: structured Result must emit @throws {Error & { cause: ValidationErr }}`);
+
+  const mod = await import(`${pathToFileURL(report.program).href}?p2=${label}`);
+
+  // 1. Direct JS React call to flat-param exported #[component(export)] ProfileCard!
+  const selected = [];
+  let closed = 0;
+  const host1 = { tag: "div", children: [] };
+  const root1 = createRoot(host1);
+  root1.render(
+    jsx(mod.ProfileCard, {
+      title: "Ada Lovelace",
+      subtitle: "Mathematician",
+      onSelect: (t) => selected.push(t),
+      onClose: () => { closed += 1; },
+      children: jsx("em", { "data-testid": "js-child", children: "Hello from TSX" }),
+    })
+  );
+  const card = byTestId(host1, "profile-card");
+  assert.equal(textContent(byTestId(host1, "profile-title")), "Ada Lovelace");
+  assert.equal(textContent(byTestId(host1, "profile-subtitle")), "Mathematician");
+  assert.equal(textContent(byTestId(host1, "profile-tags")), "rustreact");
+  assert.equal(textContent(byTestId(host1, "js-child")), "Hello from TSX");
+  assert.equal(card.props["data-spread"], "from-spread", `${label}: HTML spread attr`);
+  assert.equal(card.props.title, "overridden-title", `${label}: HTML spread must override earlier attr`);
+  assert.deepEqual(card.props.style, { color: "navy", padding: "8px" }, `${label}: Style prop`);
+  __batched(() => byTestId(host1, "profile-select-btn").props.onClick({}));
+  __batched(() => byTestId(host1, "profile-close-btn").props.onClick({}));
+  assert.deepEqual(selected, ["Ada Lovelace"]);
+  assert.equal(closed, 1);
+
+  // Non-Clone exported prop struct + export_default component!
+  root1.render(jsx(mod.OneShotBadge, { payload: { label: "Token", value: 7 } }));
+  assert.equal(textContent(byTestId(host1, "oneshot-badge")), "Token:7");
+  root1.render(jsx(mod.default, { heading: "DefaultExportWorks" }));
+  assert.equal(textContent(byTestId(host1, "default-panel")), "DefaultExportWorks");
+  root1.unmount();
+
+  // 2. Compiled SSR (inline if/for + Style CSS serialization) + extern_components! SSR bailout!
+  const ssrHtml = mod.renderProfileSsr("Grace", "Admiral");
+  assert.ok(ssrHtml.includes("Grace"), `${label}: SSR missing title:\n${ssrHtml}`);
+  assert.ok(ssrHtml.includes("Admiral"), `${label}: SSR missing inline if-let subtitle:\n${ssrHtml}`);
+  assert.ok(ssrHtml.includes("<span>rust</span>") || ssrHtml.includes('class="tag">rust</span>'), `${label}: SSR missing inline for:\n${ssrHtml}`);
+  assert.ok(ssrHtml.includes('style="color:navy;padding:8px"'), `${label}: SSR missing Style serialization:\n${ssrHtml}`);
+
+  const externSsrHtml = mod.renderExternSsr();
+  assert.ok(externSsrHtml.includes("FromSSR"), `${label}: extern_components! SSR bailout failed:\n${externSsrHtml}`);
+
+  // 3. Full InteropLab: bindgen --react extern_components!, default import, compound Dialog.Trigger,
+  //    Component::render escape hatch, use_reducer, use_callback, use_layout_effect, use_transition,
+  //    use_deferred_value, use_sync_external_store, Suspense, ErrorBoundary, create_portal!
+  let storeValue = 42;
+  const listeners = new Set();
+  const subscribe = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const getSnapshot = () => storeValue;
+
+  const host2 = { tag: "div", children: [] };
+  const portalTarget = { tag: "div", id: "portal-root", children: [] };
+  const root2 = mod.mountInterop(host2, portalTarget, subscribe, getSnapshot);
+
+  assert.equal(textContent(byTestId(host2, "reducer-val")), "10");
+  assert.equal(textContent(byTestId(host2, "deferred-val")), "10");
+  assert.equal(textContent(byTestId(host2, "pending-val")), "no");
+  assert.equal(textContent(byTestId(host2, "store-val")), "42");
+  assert.equal(textContent(byTestId(host2, "suspense-ready")), "Ready");
+  assert.equal(textContent(byTestId(host2, "safe-child")), "All good");
+  assert.equal(textContent(byTestId(portalTarget, "portal-content")), "InsidePortal");
+
+  // External MUI button + default Chip + escaped Chip + compound Dialog.Trigger
+  const muiBtn = byTestId(host2, "mui-button");
+  assert.equal(muiBtn.props["data-variant"], "contained");
+  assert.equal(muiBtn.props["aria-label"], "Submit Form");
+  assert.equal(muiBtn.props["data-extra"], "spread-ok");
+  assert.deepEqual(muiBtn.props.style, { gap: "6px" });
+  assert.equal(textContent(byTestId(host2, "default-chip")), "RustTag");
+  assert.equal(byTestId(host2, "default-chip").props["data-color"], "teal");
+  assert.equal(textContent(byTestId(host2, "escaped-chip")), "EscapedChip");
+  assert.equal(byTestId(host2, "mock-dialog").props["data-open"], "true");
+  assert.equal(textContent(byTestId(host2, "mock-dialog-trigger")), "OpenModal");
+
+  // Trigger external component callbacks (MouseEvent, String Callback, 0-arg Callback)!
+  __batched(() => muiBtn.props.onClick({ button: 2 }));
+  assert.equal(textContent(byTestId(host2, "action-log")), "clicked:2");
+  __batched(() => muiBtn.props.onAction("saved"));
+  assert.equal(textContent(byTestId(host2, "action-log")), "mui:saved");
+  __batched(() => byTestId(host2, "default-chip").props.onDelete());
+  assert.equal(textContent(byTestId(host2, "action-log")), "chip-deleted");
+  __batched(() => byTestId(host2, "mock-dialog-trigger").props.onClick());
+  assert.equal(textContent(byTestId(host2, "action-log")), "dialog-trigger");
+
+  // Trigger use_transition + use_reducer + use_layout_effect!
+  __batched(() => byTestId(host2, "reducer-inc").props.onClick({}));
+  assert.equal(textContent(byTestId(host2, "reducer-val")), "15");
+  assert.equal(textContent(byTestId(host2, "deferred-val")), "15");
+  assert.ok(Number(textContent(byTestId(host2, "layout-runs"))) >= 1);
+
+  // Trigger external store update -> use_sync_external_store re-renders!
+  storeValue = 99;
+  for (const l of listeners) l();
+  assert.equal(textContent(byTestId(host2, "store-val")), "99");
+
+  // Trigger ErrorBoundary catch!
+  __batched(() => byTestId(host2, "crash-btn").props.onClick({}));
+  assert.equal(textContent(byTestId(host2, "eb-fallback")), "Caught!");
+
+  root2.unmount();
+  assert.equal(listeners.size, 0, `${label}: use_sync_external_store must unsubscribe on unmount`);
+
+  // 4. Direct JsCallback<(String,), String> round-trip (both JS -> Rust and Rust -> JS)!
+  const mapped = mod.transformWithCallback(["rust", "mires"], (s) => s.toUpperCase());
+  assert.deepEqual(mapped, ["RUST", "MIRES"]);
+  const prefixer = mod.makePrefixer("v2");
+  assert.equal(prefixer("ready"), "v2:ready");
+
+  // 5. Result<_, String> and structured Result<_, ValidationErr> throw Error at runtime!
+  assert.equal(mod.parsePositive(5), 5);
+  assert.throws(() => mod.parsePositive(-1), (err) => err instanceof Error && err.message.includes("must be positive"));
+  assert.equal(mod.validateCode("abcd"), 4);
+  assert.throws(() => mod.validateCode("x"), (err) => err instanceof Error && err.cause && err.cause.field === "input" && err.cause.code === 422);
+
+  console.log(`STEP6_${label.toUpperCase()}_INTEROP_OK`);
+}
+EOF
+
+# Strict TSX typecheck of generated phase2_interop.d.mts (positive + @ts-expect-error negative!)
+cp "$interop_dev/phase2_interop.d.mts" "$ts_dir/phase2_interop.d.mts"
+cat >"$ts_dir/phase2-consumer.tsx" <<'EOF'
+import DefaultPanel, {
+  ProfileCard,
+  OneShotBadge,
+  transformWithCallback,
+  makePrefixer,
+  parsePositive,
+  validateCode,
+} from "./phase2_interop.mjs";
+
+const okCard = (
+  <ProfileCard
+    title="Ada"
+    subtitle="Engineer"
+    onSelect={(s: string) => { void s.toUpperCase(); }}
+    onClose={() => {}}
+  >
+    <span>child</span>
+  </ProfileCard>
+);
+const okBadge = <OneShotBadge payload={{ label: "id", value: 1 }} />;
+const okDefault = <DefaultPanel heading="Welcome" />;
+const mapped: string[] = transformWithCallback(["a"], (s: string) => s);
+const pref: (arg0: string) => string = makePrefixer("p");
+const num1: number = parsePositive(1);
+const num2: number = validateCode("abc");
+void okCard;
+void okBadge;
+void okDefault;
+void mapped;
+void pref;
+void num1;
+void num2;
+
+// Negative checks: missing required prop or wrong prop type MUST fail strict tsc!
+// @ts-expect-error missing required `title` and `onSelect` props
+const badMissing = <ProfileCard><span>child</span></ProfileCard>;
+// @ts-expect-error wrong type for `title`
+const badType = <ProfileCard title={123} onSelect={(_s: string) => {}}><span>child</span></ProfileCard>;
+// @ts-expect-error wrong callback arg type
+const badCb = <ProfileCard title="ok" onSelect={(_n: number) => {}}><span>child</span></ProfileCard>;
+void badMissing;
+void badType;
+void badCb;
+EOF
+
+"$tsc_bin" -p "$ts_dir/tsconfig.json"
+echo "STEP6_STRICT_TSX_OK"
+echo "=== REACT + VITE + PHASE 2 INTEROP E2E PASSED ==="

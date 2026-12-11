@@ -2520,6 +2520,7 @@ fn placeholder_dts() -> rcgjs_object::dts::Dts {
         params: Vec::new(),
         ret: String::new(),
         types: BTreeMap::new(),
+        type_imports: BTreeSet::new(),
         rust: String::new(),
         throws: None,
         docs: Vec::new(),

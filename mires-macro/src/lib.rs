@@ -78,7 +78,9 @@ pub fn js_export(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Supported attribute forms:
 ///
 /// - `#[js_opaque]` — emits a distinct branded opaque TypeScript type (`__MIRES_TS_TYPE = ""`).
-/// - `#[js_opaque(ts = "JSX.Element")]` — maps the handle to the given TypeScript type spelling.
+/// - `#[js_opaque(ts = "React.ReactElement", ts_import = "* as React from \"react\"")]` — maps the
+///   handle to the given TypeScript type spelling and emits `import type * as React from "react";`
+///   in `.d.mts`.
 /// - `#[js_opaque(ts = "Signal<T>", crate = my_mires)]` — overrides the support crate path
 ///   (defaults to `::mires`).
 #[proc_macro_attribute]

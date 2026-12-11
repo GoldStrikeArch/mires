@@ -507,6 +507,58 @@ pub struct LinkCliOptions {
     pub verbose: bool,
 }
 
+/// Project template supported by `cargo mires new` and `cargo mires init`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScaffoldTemplate {
+    #[default]
+    Lib,
+    ViteReact,
+    Fullstack,
+}
+
+impl ScaffoldTemplate {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::ViteReact => "vite-react",
+            Self::Fullstack => "fullstack",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "lib" => Some(Self::Lib),
+            "vite-react" | "react" => Some(Self::ViteReact),
+            "fullstack" => Some(Self::Fullstack),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ScaffoldTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Scaffolding mode distinguishing `cargo mires new` from `cargo mires init`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScaffoldMode {
+    New,
+    Init,
+}
+
+/// CLI options for `cargo mires new` and `cargo mires init`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScaffoldCliOptions {
+    pub mode: ScaffoldMode,
+    pub path: PathBuf,
+    pub name: Option<String>,
+    pub template: ScaffoldTemplate,
+    pub mires_path: Option<PathBuf>,
+    pub force: bool,
+}
+
 /// CLI options for `cargo mires bindgen` (TypeScript `.d.ts` → `js_bindings!` generator).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BindgenCliOptions {
@@ -515,6 +567,7 @@ pub struct BindgenCliOptions {
     pub target: BindgenTarget,
     pub include: Vec<String>,
     pub use_mires_web: bool,
+    pub use_mires_react: bool,
     pub no_follow: bool,
     pub no_header: bool,
 }
@@ -532,6 +585,7 @@ pub enum Command {
     Setup(SetupCliOptions),
     Toolchain(ToolchainCliCommand),
     Bindgen(BindgenCliOptions),
+    Scaffold(ScaffoldCliOptions),
     Help(Option<String>),
     Version,
 }
@@ -571,8 +625,18 @@ where
         "setup" => finish_subcommand("setup", parse_setup(rest), Command::Setup),
         "toolchain" => finish_subcommand("toolchain", parse_toolchain(rest), Command::Toolchain),
         "bindgen" => finish_subcommand("bindgen", parse_bindgen(rest), Command::Bindgen),
+        "new" => finish_subcommand(
+            "new",
+            parse_scaffold(ScaffoldMode::New, rest),
+            Command::Scaffold,
+        ),
+        "init" => finish_subcommand(
+            "init",
+            parse_scaffold(ScaffoldMode::Init, rest),
+            Command::Scaffold,
+        ),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, or `bindgen`)"
+            "unknown subcommand `{other}` (expected `new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, or `bindgen`)"
         ))),
     }
 }
@@ -1588,6 +1652,10 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 reject_value(flag, inline_value)?;
                 opts.use_mires_web = true;
             }
+            "--react" => {
+                reject_value(flag, inline_value)?;
+                opts.use_mires_react = true;
+            }
             "--no-follow" => {
                 reject_value(flag, inline_value)?;
                 opts.no_follow = true;
@@ -1633,6 +1701,81 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
     Ok(ParsedSubcommand::Opts(opts))
 }
 
+fn parse_scaffold(
+    mode: ScaffoldMode,
+    args: &[String],
+) -> Result<ParsedSubcommand<ScaffoldCliOptions>> {
+    let subcmd = match mode {
+        ScaffoldMode::New => "new",
+        ScaffoldMode::Init => "init",
+    };
+    let mut path: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut template = ScaffoldTemplate::default();
+    let mut mires_path: Option<PathBuf> = None;
+    let mut force = false;
+    let mut parser = ArgParser::new(args);
+
+    while let Some(arg) = parser.next_arg() {
+        if matches!(arg, "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "-t" | "--template" => {
+                template = parser.take_enum(
+                    flag,
+                    inline_value,
+                    ScaffoldTemplate::parse,
+                    "`lib`, `vite-react` (or `react`), or `fullstack`",
+                )?;
+            }
+            "--name" => {
+                name = Some(parser.take_non_empty(flag, inline_value, "package name")?);
+            }
+            "--mires-path" => {
+                mires_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--force" => {
+                reject_value(flag, inline_value)?;
+                force = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(MiresError::Cli(format!(
+                    "unknown option `{other}` for `{subcmd}`"
+                )));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err(MiresError::Cli(format!(
+                        "unexpected extra path `{positional}` for `{subcmd}` (expected at most one target directory)"
+                    )));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let resolved_path = match (mode, path) {
+        (ScaffoldMode::New, None) => {
+            return Err(MiresError::Cli(
+                "`new` requires a target `<PATH>` (e.g. `cargo mires new my-app`)".to_owned(),
+            ));
+        }
+        (ScaffoldMode::Init, None) => PathBuf::from("."),
+        (_, Some(dir)) => dir,
+    };
+
+    Ok(ParsedSubcommand::Opts(ScaffoldCliOptions {
+        mode,
+        path: resolved_path,
+        name,
+        template,
+        mires_path,
+        force,
+    }))
+}
+
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     if let Some((flag, value)) = arg.split_once('=') {
         if flag.starts_with('-') {
@@ -1654,6 +1797,40 @@ fn reject_value(flag: &str, inline_value: Option<&str>) -> Result<()> {
 /// Format top-level or subcommand usage help.
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
+        Some("new") => {
+            "\
+Create a new Mires project in a new directory
+
+Usage: cargo mires new <PATH> [OPTIONS]
+
+Arguments:
+  <PATH>                      Directory to create for the new project
+
+Options:
+  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), or fullstack
+      --name <NAME>           Set the Cargo package name (default: directory name)
+      --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
+      --force                 Allow scaffolding into a non-empty directory and overwrite existing files
+  -h, --help                  Print help
+"
+        }
+        Some("init") => {
+            "\
+Initialize a Mires project in an existing directory (skipping existing files unless --force)
+
+Usage: cargo mires init [PATH] [OPTIONS]
+
+Arguments:
+  [PATH]                      Directory to initialize (default: `.`)
+
+Options:
+  -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), or fullstack
+      --name <NAME>           Set the Cargo package name (default: directory name)
+      --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
+      --force                 Overwrite existing files
+  -h, --help                  Print help
+"
+        }
         Some("setup") => {
             "\
 Download and install a prebuilt Mires compiler toolchain bundle
@@ -1703,6 +1880,7 @@ Options:
       --global                Emit host global bindings instead of an ES module import
       --include <NAMES>       Comma-separated exported names to include (+ transitive deps; repeatable)
       --use-mires-web         Map standard DOM/Web types (`HTMLElement`, `Document`, ...) to `mires_web::*`
+      --react                 Emit `mires_react::extern_components!` and `mires_react::*` types for React `.d.ts`
       --no-follow             Do not follow relative `import` / `export ... from` across `.d.ts` files
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
   -h, --help                  Print help
@@ -1871,6 +2049,8 @@ Cargo subcommand for compiling Rust crates to JavaScript with Mires
 Usage: cargo mires <COMMAND> [OPTIONS]
 
 Commands:
+  new        Create a new Mires project (lib, vite-react, or fullstack)
+  init       Initialize a Mires project in an existing directory
   build      Compile a crate to JavaScript and publish artifacts
   check      Typecheck a crate against the Mires sysroot without codegen
   compile    Compile a standalone `.rs` file directly to JavaScript
@@ -2669,6 +2849,7 @@ mod tests {
             "Chart,ChartOptions",
             "--include=Plugin",
             "--use-mires-web",
+            "--react",
             "--no-follow",
             "--no-header",
         ])
@@ -2680,6 +2861,7 @@ mod tests {
         assert_eq!(opts.output, Some(PathBuf::from("src/chart.rs")));
         assert_eq!(opts.include, vec!["Chart", "ChartOptions", "Plugin"]);
         assert!(opts.use_mires_web);
+        assert!(opts.use_mires_react);
         assert!(opts.no_follow);
         assert!(opts.no_header);
 
@@ -2699,6 +2881,7 @@ mod tests {
         ])
         .is_err());
         assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--no-follow=1"]).is_err());
+        assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--react=1"]).is_err());
         assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--bogus"]).is_err());
     }
 
@@ -2821,5 +3004,81 @@ mod tests {
             serde_json::from_str::<EcmaTarget>("\"es2020\"").unwrap(),
             EcmaTarget::Es2020
         );
+    }
+
+    #[test]
+    fn parses_new_and_init_subcommands() {
+        assert_eq!(
+            parse_args(["cargo-mires", "mires", "new", "my-lib"]).unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::New,
+                path: PathBuf::from("my-lib"),
+                name: None,
+                template: ScaffoldTemplate::Lib,
+                mires_path: None,
+                force: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "cargo-mires",
+                "new",
+                "apps/web",
+                "-t",
+                "vite-react",
+                "--name",
+                "web-app",
+                "--mires-path=/opt/mires",
+                "--force",
+            ])
+            .unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::New,
+                path: PathBuf::from("apps/web"),
+                name: Some("web-app".to_owned()),
+                template: ScaffoldTemplate::ViteReact,
+                mires_path: Some(PathBuf::from("/opt/mires")),
+                force: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["cargo-mires", "init", "--template=react"]).unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::Init,
+                path: PathBuf::from("."),
+                name: None,
+                template: ScaffoldTemplate::ViteReact,
+                mires_path: None,
+                force: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["cargo-mires", "init", "ws", "-t", "fullstack"]).unwrap(),
+            Command::Scaffold(ScaffoldCliOptions {
+                mode: ScaffoldMode::Init,
+                path: PathBuf::from("ws"),
+                name: None,
+                template: ScaffoldTemplate::Fullstack,
+                mires_path: None,
+                force: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["cargo-mires", "new", "--help"]).unwrap(),
+            Command::Help(Some("new".to_owned()))
+        );
+        assert_eq!(
+            parse_args(["cargo-mires", "init", "-h"]).unwrap(),
+            Command::Help(Some("init".to_owned()))
+        );
+
+        assert!(parse_args(["cargo-mires", "new"]).is_err());
+        assert!(parse_args(["cargo-mires", "new", "a", "b"]).is_err());
+        assert!(parse_args(["cargo-mires", "new", "a", "--template", "unknown"]).is_err());
+        assert!(parse_args(["cargo-mires", "init", "--force=true"]).is_err());
     }
 }

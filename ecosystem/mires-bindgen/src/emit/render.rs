@@ -16,6 +16,7 @@ use super::ident::{
     sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
 };
 use super::index::IndexedProgram;
+use super::react::is_react_class_component;
 use super::rust_type::{RustPrimitive, RustType, TypePos};
 use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
 use super::ts_ops::{
@@ -126,12 +127,14 @@ impl<'a> EmitContext<'a> {
     ) {
         let pad = " ".repeat(indent);
 
-        // Track type-namespace names in this scope to prevent enum module collisions.
+        // Track type-namespace names in this scope to prevent enum module & component collisions.
         let mut used_type_ns = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(c) => {
-                    used_type_ns.insert(class_rust_ident(&c.name));
+                    if !(self.program.options.use_mires_react && is_react_class_component(c)) {
+                        used_type_ns.insert(class_rust_ident(&c.name));
+                    }
                 }
                 ScopedDecl::Interface(i) => {
                     used_type_ns.insert(sanitize_type_ident(&i.name));
@@ -185,14 +188,34 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        // 2. Emit `js_bindings! { ... }` block containing free consts, free functions, classes,
-        //    class impls, and any method/indexer impls attached to `#[js_interface]` types.
+        // 2. Emit `js_bindings! { ... }` block (and `mires_react::extern_components! { ... }` when
+        //    `--react` detects React components).
         let mut bindings_body = String::new();
+        let mut react_components_body = String::new();
         let inner_indent = indent + 4;
 
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Const(c) => {
+                    if self.program.options.use_mires_react {
+                        let comps = self.program.detect_const_components(c, scope_id);
+                        if !comps.is_empty() {
+                            for comp in comps {
+                                if self.emit_react_component(
+                                    &mut react_components_body,
+                                    &comp,
+                                    scope_id,
+                                    scope.module.as_deref(),
+                                    scope.js_prefix.as_deref(),
+                                    inner_indent,
+                                    &mut used_type_ns,
+                                ) {
+                                    self.stats.components += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if self.emit_const(
                         &mut bindings_body,
                         c,
@@ -206,6 +229,22 @@ impl<'a> EmitContext<'a> {
                     }
                 }
                 ScopedDecl::Function(f) => {
+                    if self.program.options.use_mires_react {
+                        if let Some(comp) = self.program.detect_fn_component(f) {
+                            if self.emit_react_component(
+                                &mut react_components_body,
+                                &comp,
+                                scope_id,
+                                scope.module.as_deref(),
+                                scope.js_prefix.as_deref(),
+                                inner_indent,
+                                &mut used_type_ns,
+                            ) {
+                                self.stats.components += 1;
+                            }
+                            continue;
+                        }
+                    }
                     if self.emit_function(
                         &mut bindings_body,
                         f,
@@ -218,6 +257,22 @@ impl<'a> EmitContext<'a> {
                     }
                 }
                 ScopedDecl::Class(cls) => {
+                    if self.program.options.use_mires_react {
+                        if let Some(comp) = self.program.detect_class_component(cls) {
+                            if self.emit_react_component(
+                                &mut react_components_body,
+                                &comp,
+                                scope_id,
+                                scope.module.as_deref(),
+                                scope.js_prefix.as_deref(),
+                                inner_indent,
+                                &mut used_type_ns,
+                            ) {
+                                self.stats.components += 1;
+                            }
+                            continue;
+                        }
+                    }
                     self.emit_class(
                         &mut bindings_body,
                         cls,
@@ -251,6 +306,19 @@ impl<'a> EmitContext<'a> {
                 let _ = writeln!(out, "{pad}    module = \"{escaped}\";\n");
             }
             out.push_str(&bindings_body);
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+
+        if !react_components_body.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{pad}mires_react::extern_components! {{");
+            if let Some(spec) = &scope.module {
+                let escaped = escape_rust_str(spec);
+                let _ = writeln!(out, "{pad}    module = \"{escaped}\";\n");
+            }
+            out.push_str(&react_components_body);
             let _ = writeln!(out, "{pad}}}\n");
         }
 

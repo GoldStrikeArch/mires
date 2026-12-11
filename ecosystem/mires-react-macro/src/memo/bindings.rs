@@ -45,12 +45,20 @@ pub(super) fn prescan_hook_roots(stmts: &[Stmt], roots: &mut BTreeSet<String>) {
             continue;
         };
         match hook_name.as_str() {
-            "use_state" => {
+            "use_state" | "use_reducer" | "use_transition" => {
                 if let Some((state_id, _)) = extract_tuple2_idents(&local.pat) {
                     roots.insert(state_id.to_string());
                 }
             }
-            "use_id" | "use_context" | "use_memo" => {
+            "use_id"
+            | "use_context"
+            | "use_context_value"
+            | "use_memo"
+            | "use_callback"
+            | "use_deferred_value"
+            | "use_sync_external_store"
+            | "use_promise"
+            | "use_js" => {
                 let mut ids = Vec::new();
                 collect_pat_idents(&local.pat, &mut ids);
                 for (id, _) in ids {
@@ -65,7 +73,7 @@ pub(super) fn prescan_hook_roots(stmts: &[Stmt], roots: &mut BTreeSet<String>) {
 pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) {
     if let Some(hook_name) = direct_hook_callee_name(expr) {
         match hook_name.as_str() {
-            "use_state" => {
+            "use_state" | "use_reducer" | "use_transition" => {
                 if let Some((state_id, setter_id)) = extract_tuple2_idents(pat) {
                     env.register_reactive_root(state_id.to_string(), false);
                     env.register_state(setter_id.to_string(), BindingState::Stable);
@@ -80,7 +88,15 @@ pub(super) fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) 
                 }
                 return;
             }
-            "use_id" | "use_context" | "use_memo" => {
+            "use_id"
+            | "use_context"
+            | "use_context_value"
+            | "use_memo"
+            | "use_callback"
+            | "use_deferred_value"
+            | "use_sync_external_store"
+            | "use_promise"
+            | "use_js" => {
                 let mut ids = Vec::new();
                 collect_pat_idents(pat, &mut ids);
                 for (id, _) in ids {
@@ -480,14 +496,18 @@ pub(super) fn rsx_node_worth_dynamic_cache(node: &RsxNode, env: &BindingEnv) -> 
         RsxNode::Component(_) => true,
         RsxNode::Fragment(f) => f.children.len() >= 2,
         RsxNode::Html(el) => {
-            if el.attrs.iter().any(|a| matches!(a, HtmlAttr::Event { .. })) {
+            if el
+                .attrs
+                .iter()
+                .any(|a| matches!(a, HtmlAttr::Event { .. } | HtmlAttr::Spread(_)))
+            {
                 return true;
             }
             if el.children.len() >= 2 {
                 return true;
             }
             match el.children.as_slice() {
-                [RsxChild::Node(_)] => true,
+                [RsxChild::Node(_) | RsxChild::If(_) | RsxChild::For(_)] => true,
                 [RsxChild::Expr(e)] => {
                     // Cache single-expr children that invoke macros/calls (e.g. `format!(...)`)
                     // or render a cached collection/element (`{todo_rows}`, `{sidebar_el}`).
@@ -643,7 +663,9 @@ pub(super) fn expr_is_use_context_get(expr: &Expr) -> bool {
     let Expr::MethodCall(mc) = unwrap_expr(expr) else {
         return false;
     };
-    mc.method == "get" && direct_hook_callee_name(&mc.receiver).is_some_and(|n| n == "use_context")
+    mc.method == "get"
+        && direct_hook_callee_name(&mc.receiver)
+            .is_some_and(|n| matches!(n.as_str(), "use_context" | "use_context_value"))
 }
 
 pub(super) fn is_callback_new_call(expr: &Expr) -> bool {

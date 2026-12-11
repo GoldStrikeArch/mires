@@ -11,6 +11,7 @@ use super::ident::{
     class_rust_ident, sanitize_snake_ident, sanitize_type_ident, sanitize_type_params_with_renames,
     strip_raw_prefix,
 };
+use super::react::is_react_class_component;
 use super::render::{EmitContext, EmitSink};
 use super::rust_type::{RustType, TypePos};
 use super::scope::{
@@ -254,6 +255,9 @@ impl IndexedProgram {
         for decl in &scope.decls {
             match decl {
                 ScopedDecl::Class(cls) => {
+                    if self.options.use_mires_react && is_react_class_component(cls) {
+                        continue;
+                    }
                     let rust_name =
                         alloc_rust_type(class_rust_ident(&cls.name), &mut used_rust_names);
                     self.record_defined_type(scope_id, &rust_name);

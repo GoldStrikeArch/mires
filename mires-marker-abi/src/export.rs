@@ -27,6 +27,11 @@ pub const EXPORT_FROM_JS_SECTION: &str = "rcgjs.export.fromjs.v1";
 /// across crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 
+/// Hidden associated constant name emitted by `#[js_opaque(ts_import = "...")]` to convey a
+/// TypeScript `import type ...;` clause (without leading `import type ` or trailing `;`) across
+/// crate boundaries to `backend/src/dts.rs`.
+pub const OPAQUE_TS_IMPORT_CONST_NAME: &str = "__MIRES_TS_IMPORT";
+
 /// Hidden associated constant name emitted by `#[js_export]` on structs and enums carrying the
 /// unified JS marshaling schema (tag key, variant renames, field renames, and field flags).
 pub const EXPORT_SCHEMA_CONST_NAME: &str = "__MIRES_EXPORT_SCHEMA";

@@ -580,6 +580,48 @@ pub fn ssr_attr_data_aria<V: SsrAttrVal>(prefix: &str, value: V) -> SsrHtml {
     value.render_ssr_data_aria(prefix)
 }
 
+#[cfg(mires)]
+#[inline(always)]
+fn style_to_css_fn() -> JsValue {
+    mires::js_once(|| {
+        mires::js!(
+            r#"((esc) => (obj) => {
+  if (obj === null || obj === undefined || typeof obj !== "object") return "";
+  let css = "";
+  for (const k in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+    const v = obj[k];
+    if (v === null || v === undefined || typeof v === "boolean" || v === "") continue;
+    const name = k.startsWith("--") ? k : k.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+    if (css.length > 0) css += ";";
+    css += name + ":" + String(v);
+  }
+  return css.length > 0 ? ' style="' + esc(css) + '"' : "";
+})(#{html_escape_fn()})"#
+        )
+    })
+}
+
+/// Renders a typed inline `style` object (`Style` / `JsObject` / `Option<...>`) into a CSS
+/// ` style="..."` HTML attribute during compiled SSR.
+#[inline(always)]
+#[must_use]
+pub fn ssr_attr_style<S: crate::style::IntoStyle>(value: S) -> SsrHtml {
+    #[cfg(mires)]
+    {
+        let raw = value.into_style();
+        if raw.is_null() || raw.is_undefined() {
+            return SsrHtml::empty();
+        }
+        SsrHtml(js_fn_call1(style_to_css_fn(), JsValue::undefined(), raw))
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = value;
+        SsrHtml::empty()
+    }
+}
+
 impl SsrAttrVal for bool {
     #[inline(always)]
     fn render_ssr_normal(self, _prefix: &str) -> SsrHtml {

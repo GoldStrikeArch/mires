@@ -1459,3 +1459,67 @@ fn fail_fast_validation_rejects_invalid_paths_editions_cfgs_and_conflicts_before
     let valid_sf = SingleFile::new("hello.rs").edition(Edition::E2024);
     assert_eq!(valid_sf.validate().unwrap().1, Some(Edition::E2024));
 }
+
+#[test]
+fn optional_mode_emits_stub_artifacts_and_rust_module_when_toolchain_missing() {
+    let dir = TempDir::new("optional-mode");
+    let client_dir = dir.path().join("client");
+    fs::create_dir_all(client_dir.join("src")).unwrap();
+    fs::write(
+        client_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo-client\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let src_rs = dir.path().join("widget.rs");
+    fs::write(&src_rs, "pub fn main() {}\n").unwrap();
+
+    let out_dir = dir.path().join("out");
+    let missing_locator = |_root: Option<&Path>| {
+        Err(BuildError::CargoMiresMissing {
+            searched: vec![PathBuf::from("cargo-mires")],
+        })
+    };
+
+    // Without `.optional(true)`, missing toolchain fails loudly.
+    let err = Crate::new(&client_dir)
+        .out_dir(&out_dir)
+        .build_with_env_and_locator(&SkipEnv::default(), missing_locator)
+        .unwrap_err();
+    assert!(matches!(err, BuildError::CargoMiresMissing { .. }), "{err}");
+
+    // With `.if_toolchain_available()`, missing toolchain emits compilable stub artifacts + module.
+    let stub = Crate::new(&client_dir)
+        .out_dir(&out_dir)
+        .if_toolchain_available()
+        .emit_rust_module("client_assets.rs")
+        .build_with_env_and_locator(&SkipEnv::default(), missing_locator)
+        .unwrap();
+    assert!(stub.is_stub);
+    assert_eq!(stub.program, out_dir.join("demo_client.mjs"));
+    assert!(stub.program.is_file());
+    let stub_mod = stub.rust_module.expect("stub rust module emitted");
+    assert!(stub_mod.is_file());
+    let mod_src = fs::read_to_string(&stub_mod).unwrap();
+    assert!(mod_src.contains("pub const ENTRY_JS: &str"), "{mod_src}");
+
+    // `MIRES_SKIP_BUILD=1` on `SingleFile` and missing toolchain with `.if_toolchain_available()` both emit stubs.
+    let sf_out = dir.path().join("sf-out");
+    let sf_stub = SingleFile::new(&src_rs)
+        .out_dir(&sf_out)
+        .if_toolchain_available()
+        .build_with_env_and_locator(&SkipEnv::default(), missing_locator)
+        .unwrap();
+    assert!(sf_stub.is_stub);
+    assert_eq!(sf_stub.program, sf_out.join("widget.mjs"));
+    assert!(sf_stub.program.is_file());
+
+    let skip_env = SkipEnv {
+        skip_build: Some(OsString::from("1")),
+        ..Default::default()
+    };
+    let sf_skipped = SingleFile::new(&src_rs)
+        .out_dir(&sf_out)
+        .build_with_env_and_locator(&skip_env, missing_locator)
+        .unwrap();
+    assert!(sf_skipped.is_stub);
+}

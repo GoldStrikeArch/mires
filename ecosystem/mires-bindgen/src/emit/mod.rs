@@ -3,6 +3,7 @@
 mod deps;
 mod ident;
 mod index;
+mod react;
 mod render;
 mod render_class;
 mod rust_type;

@@ -4,7 +4,7 @@
 //! Each exported entry point's signature is computed during codegen (where `TyCtxt` is) and
 //! serialized as a [`Dts`] inside the object file's S4 baseline section.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,9 @@ pub struct Dts {
     /// Named types this signature refers to, keyed by bare TypeScript alias name. Named rather
     /// than inlined so a type used by two entries is written once and reads as one type.
     pub types: BTreeMap<String, DtsTypeDecl>,
+    /// TypeScript `import type <clause>;` clauses required by opaque external types referenced in
+    /// this signature (e.g. `* as React from "react"`).
+    pub type_imports: BTreeSet<String>,
     /// The Rust signature, for the doc comment. What the TypeScript came from, so a surprising
     /// type can be traced back without recompiling.
     pub rust: String,

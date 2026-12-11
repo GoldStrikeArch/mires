@@ -615,7 +615,7 @@ impl NodeExpander for MemoRsxExpander<'_> {
             // Case 3A: Pure static subtree (0 reactive deps; only literals, consts, and STABLE
             // bindings like StateSetters and cached Callbacks).
             if eff.root_sources.is_empty() {
-                let mut plain = PlainExpander;
+                let mut plain = PlainExpander::default();
                 let inner = plain.expand_node(node);
                 // Zero-capture pure HTML/Fragment subtrees with no local bindings, custom
                 // components, or event handlers hoist to module-level `js_once` (0 `c(N)` slots!).

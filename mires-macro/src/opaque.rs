@@ -1,6 +1,6 @@
 //! `#[js_opaque]` expansion for framework-extensible opaque host handle wrappers.
 
-use mires_marker_abi::export::OPAQUE_TS_CONST_NAME;
+use mires_marker_abi::export::{OPAQUE_TS_CONST_NAME, OPAQUE_TS_IMPORT_CONST_NAME};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
@@ -25,6 +25,7 @@ const OPAQUE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
 /// Arguments parsed from `#[js_opaque(..)]`.
 struct OpaqueAttr {
     ts: Option<String>,
+    ts_import: Option<(Span, String)>,
     extends: Vec<TypePath>,
     crate_path: Option<Path>,
 }
@@ -32,6 +33,7 @@ struct OpaqueAttr {
 /// One entry inside `#[js_opaque(..)]`.
 enum OpaqueEntry {
     Ts(Span, String),
+    TsImport(Span, String),
     Extends(Vec<TypePath>),
     Crate(Span, Path),
 }
@@ -48,6 +50,18 @@ impl Parse for OpaqueEntry {
                 let (span, value) = parse_ts_attr(key.span(), input, "js_opaque", "JSX.Element")?;
                 Ok(Self::Ts(span, value))
             }
+            "ts_import" => {
+                if !input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`#[js_opaque(ts_import = \"..\")]` requires a TypeScript import clause, \
+                         e.g. `#[js_opaque(ts = \"React.ReactElement\", ts_import = \"* as React from \\\"react\\\"\")]`",
+                    ));
+                }
+                let _: Token![=] = input.parse()?;
+                let lit: syn::LitStr = input.parse()?;
+                Ok(Self::TsImport(lit.span(), lit.value()))
+            }
             "extends" => {
                 parse_extends_arg(key.span(), input, OPAQUE_EXTENDS_SYNTAX).map(Self::Extends)
             }
@@ -55,16 +69,49 @@ impl Parse for OpaqueEntry {
                 key.span(),
                 format!(
                     "unknown `#[js_opaque]` argument `{other}`; expected `ts = \"..\"`, \
-                     `extends = <Type>`, `extends(<Type>, ..)`, or `crate = <path>`"
+                     `ts_import = \"..\"`, `extends = <Type>`, `extends(<Type>, ..)`, or `crate = <path>`"
                 ),
             )),
         }
     }
 }
 
+fn validate_ts_import(span: Span, raw: String) -> syn::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(syn::Error::new(
+            span,
+            "`#[js_opaque(ts_import = \"..\")]` must not be empty",
+        ));
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains(';') {
+        return Err(syn::Error::new(
+            span,
+            "`#[js_opaque(ts_import = \"..\")]` must be a single clause without newlines or `;`, \
+             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
+        ));
+    }
+    if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
+        return Err(syn::Error::new(
+            span,
+            "`#[js_opaque(ts_import = \"..\")]` takes the clause after `import type`, \
+             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
+        ));
+    }
+    if !trimmed.contains(" from ") {
+        return Err(syn::Error::new(
+            span,
+            "`#[js_opaque(ts_import = \"..\")]` must contain ` from `, \
+             e.g. `ts_import = \"* as React from \\\"react\\\"\"`",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl Parse for OpaqueAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut ts = None;
+        let mut ts_import = None;
         let mut extends = Vec::new();
         let mut seen_extends = Vec::<String>::new();
         let mut crate_path = None;
@@ -80,6 +127,16 @@ impl Parse for OpaqueAttr {
                         omit_hint: "omit `ts` for a distinct branded opaque type",
                     },
                 )?,
+                OpaqueEntry::TsImport(span, value) => {
+                    let validated = validate_ts_import(span, value)?;
+                    set_once(
+                        &mut ts_import,
+                        span,
+                        (span, validated),
+                        "ts_import",
+                        "js_opaque",
+                    )?;
+                }
                 OpaqueEntry::Extends(bases) => {
                     push_extends_bases(&mut extends, &mut seen_extends, bases, "js_opaque")?;
                 }
@@ -89,8 +146,18 @@ impl Parse for OpaqueAttr {
             }
         }
 
+        if let Some((span, _)) = &ts_import {
+            if ts.is_none() {
+                return Err(syn::Error::new(
+                    *span,
+                    "`#[js_opaque(ts_import = \"..\")]` requires `ts = \"..\"`",
+                ));
+            }
+        }
+
         Ok(Self {
             ts,
+            ts_import,
             extends,
             crate_path,
         })
@@ -176,6 +243,13 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
     let (impl_generics, ty_generics, where_clause) = item_struct.generics.split_for_impl();
     let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
     let ts_literal = args.ts.as_deref().unwrap_or("");
+    let ts_import_const = args.ts_import.as_ref().map(|(_, imp)| {
+        let ts_import_const_ident = Ident::new(OPAQUE_TS_IMPORT_CONST_NAME, Span::call_site());
+        quote! {
+            #[doc(hidden)]
+            pub const #ts_import_const_ident: &'static str = #imp;
+        }
+    });
 
     let (from_value_unchecked, host_value_impl) = if all_trailing_phantom {
         let phantom_inits = (0..trailing_count).map(|_| quote! { ::core::marker::PhantomData });
@@ -223,6 +297,7 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         impl #impl_generics #ident #ty_generics #where_clause {
             #[doc(hidden)]
             pub const #ts_const_ident: &'static str = #ts_literal;
+            #ts_import_const
 
             /// Erases this opaque host handle to a [`JsValue`].
             #[must_use]
@@ -315,6 +390,27 @@ mod tests {
         assert!(
             expanded.contains(
                 "impl < T > :: core :: convert :: From < Signal < T > > for mires_js :: __export :: JsValue where T : 'static"
+            ),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn js_opaque_emits_ts_import_const() {
+        let expanded = expand_str(
+            r#"ts = "React.ReactElement", ts_import = "* as React from \"react\"""#,
+            "pub struct Element(HostHandle);",
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("ts_import expansion parses as valid Rust");
+        assert!(
+            expanded
+                .contains(r#"pub const __MIRES_TS_TYPE : & 'static str = "React.ReactElement" ;"#),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(
+                r#"pub const __MIRES_TS_IMPORT : & 'static str = "* as React from \"react\"" ;"#
             ),
             "{expanded}"
         );
@@ -530,6 +626,36 @@ mod tests {
                 "foo = \"bar\"",
                 "pub struct Node(HostHandle);",
                 "unknown `#[js_opaque]` argument `foo`",
+            ),
+            (
+                r#"ts_import = "* as React from \"react\"""#,
+                "pub struct Node(HostHandle);",
+                "requires `ts = \"..\"`",
+            ),
+            (
+                r#"ts = "React.ReactElement", ts_import = """#,
+                "pub struct Node(HostHandle);",
+                "must not be empty",
+            ),
+            (
+                r#"ts = "React.ReactElement", ts_import = "import type * as React from \"react\"""#,
+                "pub struct Node(HostHandle);",
+                "clause after `import type`",
+            ),
+            (
+                r#"ts = "React.ReactElement", ts_import = "* as React from \"react\";""#,
+                "pub struct Node(HostHandle);",
+                "without newlines or `;`",
+            ),
+            (
+                r#"ts = "React.ReactElement", ts_import = "* as React""#,
+                "pub struct Node(HostHandle);",
+                "must contain ` from `",
+            ),
+            (
+                r#"ts = "React.ReactElement", ts_import = "* as React from \"react\"", ts_import = "* as R from \"react\"""#,
+                "pub struct Node(HostHandle);",
+                "duplicate `ts_import`",
             ),
         ] {
             let err = expand_str(attr, item).unwrap_err();

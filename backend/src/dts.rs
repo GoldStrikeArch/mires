@@ -21,7 +21,7 @@
 //!
 //! [`TAG`]: crate::value::TAG
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use mires_marker_abi::export::{
@@ -56,6 +56,7 @@ enum OpaqueTs {
 struct DtsState<'tcx> {
     tcx: TyCtxt<'tcx>,
     types: BTreeMap<String, DtsTypeDecl>,
+    type_imports: BTreeSet<String>,
     name_owners: BTreeMap<String, Ty<'tcx>>,
     resolved_names: FxHashMap<Ty<'tcx>, String>,
 }
@@ -65,6 +66,7 @@ impl<'tcx> DtsState<'tcx> {
         Self {
             tcx,
             types: BTreeMap::new(),
+            type_imports: BTreeSet::new(),
             name_owners: BTreeMap::new(),
             resolved_names: FxHashMap::default(),
         }
@@ -202,7 +204,7 @@ pub(crate) fn signature<'tcx>(
         // so only extract `@throws` error metadata without emitting a duplicate `export type Self`.
         let inner_out = typed_promise_inner(tcx, sig.output()).unwrap_or(sig.output());
         if let Some((_, err_ty)) = result_type_args(tcx, inner_out) {
-            throws = Some(ts_type(&mut state, err_ty, 0, true));
+            throws = Some(dts_throws_type(&mut state, err_ty));
         }
         "void".to_owned()
     } else if is_js_export {
@@ -213,7 +215,7 @@ pub(crate) fn signature<'tcx>(
                 } else {
                     ts_type(&mut state, ok_ty, 0, true)
                 };
-                throws = Some(ts_type(&mut state, err_ty, 0, true));
+                throws = Some(dts_throws_type(&mut state, err_ty));
                 format!("Promise<{ok_ts}>")
             } else if inner_ty.is_unit() {
                 "Promise<void>".to_owned()
@@ -226,7 +228,7 @@ pub(crate) fn signature<'tcx>(
             } else {
                 ts_type(&mut state, ok_ty, 0, true)
             };
-            throws = Some(ts_type(&mut state, err_ty, 0, true));
+            throws = Some(dts_throws_type(&mut state, err_ty));
             ok_ts
         } else if sig.output().is_unit() {
             "void".to_owned()
@@ -244,10 +246,45 @@ pub(crate) fn signature<'tcx>(
         params: named,
         ret,
         types: state.types,
+        type_imports: state.type_imports,
         rust,
         throws,
         docs: extract_doc(tcx, instance),
     })
+}
+
+/// Formats the runtime JavaScript error type thrown by `emit_out::build_throw_error_expr` for an
+/// exported `Result<T, E>` error type `err_ty`.
+///
+/// String errors (`String`, `&str`, `JsString`), `mires::JsError`, `Error` handles, and `JsValue`
+/// emit `Error`; structured Rust error values emit `Error & { cause: E }`.
+fn dts_throws_type<'tcx>(state: &mut DtsState<'tcx>, err_ty: Ty<'tcx>) -> String {
+    if is_mires_js_error(state.tcx, err_ty) {
+        return "Error".to_owned();
+    }
+    let err_ts = ts_type(state, err_ty, 0, true);
+    if matches!(err_ts.as_str(), "string" | "Error" | "unknown") {
+        "Error".to_owned()
+    } else {
+        format!("Error & {{ cause: {err_ts} }}")
+    }
+}
+
+fn is_mires_js_error<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, _) = ty.kind() else {
+        return false;
+    };
+    let did = def.did();
+    if tcx.item_name(did).as_str() != "JsError" {
+        return false;
+    }
+    if tcx.crate_name(did.krate).as_str() == "mires" {
+        return true;
+    }
+    let path = tcx.def_path_str(did);
+    path == "mires::error::JsError"
+        || path == "mires::JsError"
+        || path.ends_with("::mires::error::JsError")
 }
 
 /// Extracts raw `///` doc comment lines from an exported function item, if any.
@@ -520,7 +557,7 @@ fn boundary_adt_ts<'tcx>(
                 ts_type(state, inner_ty, depth + 1, true)
             ))
         }
-        BoundaryKind::JsFn => Some(ts_fn_type(state, args, depth)),
+        BoundaryKind::JsFn | BoundaryKind::JsCallback => Some(ts_fn_type(state, args, depth)),
         BoundaryKind::StdHashMap
         | BoundaryKind::HostHashMap
         | BoundaryKind::BTreeMap
@@ -720,6 +757,15 @@ fn render_opaque_ts<'tcx>(
     is_js_export: bool,
 ) -> Option<String> {
     let opaque = opaque_handle(state.tcx, def_id)?;
+    if let Some(ts_import) = crate::naming::eval_str_const(
+        state.tcx,
+        def_id,
+        mires_marker_abi::export::OPAQUE_TS_IMPORT_CONST_NAME,
+    ) {
+        if !ts_import.is_empty() {
+            state.type_imports.insert(ts_import);
+        }
+    }
     let type_args: Vec<Ty<'tcx>> = args.types().collect();
     match opaque {
         OpaqueTs::Explicit(template) => {

@@ -72,10 +72,7 @@ pub(super) fn is_deferred_closure_call(call: &ExprCall) -> bool {
         .map(|s| s.ident.to_string())
         .collect();
     if let Some(last) = segs.last() {
-        if matches!(
-            last.as_str(),
-            "use_memo" | "use_effect" | "use_effect_with_cleanup" | "use_state" | "use_ref"
-        ) {
+        if last.starts_with("use_") {
             return true;
         }
     }
@@ -245,7 +242,7 @@ pub(super) fn expand_keyed_component_cached(
         return None;
     };
     let key = comp.key.as_ref()?;
-    let mut plain = PlainExpander;
+    let mut plain = PlainExpander::default();
     let built_props = rsx::expand_component_props(&comp, &mut plain);
     let key_expr = rsx::expand_key_val(key, &mut plain);
     let path = &comp.path;

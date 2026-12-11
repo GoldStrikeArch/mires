@@ -5,34 +5,47 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(not(mires))]
+extern crate std;
 
 pub mod dom;
 pub mod element;
 pub mod events;
 pub mod hooks;
 mod memo_cache;
+#[cfg(not(mires))]
+mod native_arena;
 pub mod prelude;
+pub mod primitives;
 pub mod server;
 mod ssr;
+pub mod style;
 
 #[doc(hidden)]
 #[path = "private.rs"]
 pub mod __private;
 
-pub use mires_react_macro::{component, rsx};
+pub use mires_react_macro::{component, extern_components, rsx};
 
-pub use dom::{create_root, hydrate_root, Root};
-pub use element::{Component, Element, IntoKey, IntoPropValue, IntoReactNode, ReactNode};
+pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
+pub use element::{
+    create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
+    Element, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
+};
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
     SyntheticEvent,
 };
 pub use hooks::{
-    create_context, use_context, use_dom_ref, use_effect, use_effect_with_cleanup, use_id,
-    use_memo, use_ref, use_state, use_typed_dom_ref, Context, DepValue, EveryRender, IntoDeps,
-    Memo, NodeRef, Ref, State, StateSetter,
+    create_context, use_callback, use_context, use_context_value, use_deferred_value, use_dom_ref,
+    use_effect, use_effect_with_cleanup, use_id, use_js, use_layout_effect,
+    use_layout_effect_with_cleanup, use_memo, use_promise, use_reducer, use_ref, use_state,
+    use_sync_external_store, use_transition, use_typed_dom_ref, Context, Deferrable, DepValue,
+    Dispatch, EveryRender, IntoDeps, Memo, NodeRef, Ref, State, StateSetter, TransitionStarter,
 };
+pub use primitives::{suspense, ErrorBoundary, IntoErrorFallback, Suspense};
 pub use server::{render_to_static_markup, render_to_string, SsrHtml};
+pub use style::{IntoStyle, Style};
 
 #[cfg(test)]
 extern crate self as mires_react;
@@ -77,8 +90,14 @@ mod tests {
         assert_eq!(size_of::<crate::__private::KeyedSlot>(), size_of::<u32>());
 
         assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
+        assert_eq!(Element::__MIRES_TS_IMPORT, "* as React from \"react\"");
         assert_eq!(ReactNode::__MIRES_TS_TYPE, "React.ReactNode");
+        assert_eq!(ReactNode::__MIRES_TS_IMPORT, "* as React from \"react\"");
         assert_eq!(Component::<()>::__MIRES_TS_TYPE, "React.ComponentType<any>");
+        assert_eq!(
+            Component::<()>::__MIRES_TS_IMPORT,
+            "* as React from \"react\""
+        );
         assert_eq!(SyntheticEvent::__MIRES_TS_TYPE, "React.SyntheticEvent");
         assert_eq!(MouseEvent::__MIRES_TS_TYPE, "React.MouseEvent");
         assert_eq!(
@@ -90,25 +109,33 @@ mod tests {
         assert_eq!(FocusEvent::__MIRES_TS_TYPE, "React.FocusEvent");
         assert_eq!(NodeRef::<JsValue>::__MIRES_TS_TYPE, "React.RefObject<any>");
         assert_eq!(Context::<i32>::__MIRES_TS_TYPE, "React.Context<any>");
+        assert_eq!(Style::__MIRES_TS_TYPE, "React.CSSProperties");
+        assert_eq!(Style::__MIRES_TS_IMPORT, "* as React from \"react\"");
         assert_eq!(Root::__MIRES_TS_TYPE, "ReactDOM.Root");
+        assert_eq!(
+            Root::__MIRES_TS_IMPORT,
+            "* as ReactDOM from \"react-dom/client\""
+        );
     }
 
     #[test]
     fn non_copy_type_params_keep_handles_copy_or_clone() {
         fn assert_copy<T: Copy>() {}
-        fn assert_clone<T: Clone>() {}
 
         struct NonCopyNonClone;
 
         assert_copy::<Component<NonCopyNonClone>>();
         assert_copy::<StateSetter<NonCopyNonClone>>();
+        assert_copy::<Dispatch<NonCopyNonClone>>();
+        assert_copy::<TransitionStarter>();
         assert_copy::<Context<NonCopyNonClone>>();
         assert_copy::<NodeRef>();
         assert_copy::<NodeRef<NonCopyNonClone>>();
-        assert_clone::<State<NonCopyNonClone>>();
-        assert_clone::<Memo<NonCopyNonClone>>();
-        assert_clone::<Ref<NonCopyNonClone>>();
-        assert_clone::<Callback<NonCopyNonClone>>();
+        assert_copy::<Style>();
+        assert_copy::<State<NonCopyNonClone>>();
+        assert_copy::<Memo<NonCopyNonClone>>();
+        assert_copy::<Ref<NonCopyNonClone>>();
+        assert_copy::<Callback<NonCopyNonClone>>();
     }
 
     #[test]
@@ -119,7 +146,7 @@ mod tests {
         let cb = Callback::new(move |delta: i32| {
             total_ref.set(total_ref.get() + delta);
         });
-        let cb2 = cb.clone();
+        let cb2 = cb;
 
         cb.emit(10);
         cb2.emit(32);
@@ -138,7 +165,7 @@ mod tests {
         let non_clone_cb = Callback::new(move |p: NonClonePayload| {
             seen_ref.set(p.0);
         });
-        let non_clone_cb2 = non_clone_cb.clone();
+        let non_clone_cb2 = non_clone_cb;
         non_clone_cb.emit(NonClonePayload(12));
         assert_eq!(seen.get(), 12);
         non_clone_cb2.emit(NonClonePayload(99));
@@ -154,26 +181,26 @@ mod tests {
     #[test]
     fn host_box_state_and_ref_support_nested_shared_borrows_and_mutation() {
         let state = State::from_box(HostBox::new(String::from("hello")));
-        let state_clone = state.clone();
+        let state_copy = state;
         assert_eq!(state.with(String::len), 5);
-        assert_eq!(state_clone.get(), "hello");
-        let combined = state.with(|a| state_clone.with(|b| a.len() + b.len()));
+        assert_eq!(state_copy.get(), "hello");
+        let combined = state.with(|a| state_copy.with(|b| a.len() + b.len()));
         assert_eq!(combined, 10);
 
         let memo = Memo::from_box(HostBox::new(vec![1_i32, 2, 3]));
-        let memo_clone = memo.clone();
+        let memo_copy = memo;
         assert_eq!(memo.with(Vec::len), 3);
-        assert_eq!(memo_clone.get(), vec![1, 2, 3]);
+        assert_eq!(memo_copy.get(), vec![1, 2, 3]);
 
         let r = Ref::from_box(HostBox::new(10_i32));
-        let r_clone = r.clone();
+        let r_copy = r;
         assert_eq!(r.get(), 10);
         r.with_mut(|n| *n += 5);
-        assert_eq!(r_clone.with_ref(|n| *n), 15);
+        assert_eq!(r_copy.with_ref(|n| *n), 15);
         r.set(42);
-        assert_eq!(r_clone.get(), 42);
+        assert_eq!(r_copy.get(), 42);
         assert_eq!(r.replace(7), 42);
-        assert_eq!(r_clone.get(), 7);
+        assert_eq!(r_copy.get(), 7);
     }
 
     #[test]
@@ -696,8 +723,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &v)| {
                     let cid = rid * 4 + (i as i32);
-                    let cb = on_pick.clone();
-                    rsx! { <LeafCell key={i as i32} cell_id={cid} val={v} active={cid == active_id} on_pick={cb} /> }
+                    rsx! { <LeafCell key={i as i32} cell_id={cid} val={v} active={cid == active_id} on_pick={on_pick} /> }
                 })
                 .collect();
             rsx! {
@@ -722,8 +748,7 @@ mod tests {
             let row_els: Vec<Element> = rows.with(|list| {
                 list.iter()
                     .map(|r| {
-                        let cb = on_pick.clone();
-                        rsx! { <NestedRow key={r.id} row={r.clone()} active_id={active_val} on_pick={cb} /> }
+                        rsx! { <NestedRow key={r.id} row={r.clone()} active_id={active_val} on_pick={on_pick} /> }
                     })
                     .collect()
             });
@@ -752,8 +777,7 @@ mod tests {
             let cells: Vec<Element> = items
                 .into_iter()
                 .map(move |v| {
-                    let cb = on_pick.clone();
-                    rsx! { <LeafCell key={v} cell_id={v} val={v} active={false} on_pick={cb} /> }
+                    rsx! { <LeafCell key={v} cell_id={v} val={v} active={false} on_pick={on_pick} /> }
                 })
                 .collect();
             rsx! { <tr>{cells}</tr> }
@@ -762,5 +786,166 @@ mod tests {
         let _keep: fn() -> Element = GridApp;
         let _keep_guarded: fn(bool) -> Element = GuardedEarlyReturn;
         let _keep_move: fn(Vec<i32>, Callback<i32>) -> Element = MoveClosureKeyedList;
+    }
+
+    #[test]
+    fn phase2_bidirectional_interop_hooks_style_spread_if_for_and_copy_handles_typecheck() {
+        // Non-Clone prop compiles cleanly on an exported component without requiring Clone.
+        pub struct NonCloneToken {
+            pub id: u32,
+        }
+
+        #[component(export)]
+        pub fn NonCloneExport(token: NonCloneToken, on_ack: Callback<String>) -> Element {
+            let label = format!("token-{}", token.id);
+            rsx! {
+                <button on_click={move |_| on_ack.emit(label.clone())}>
+                    {token.id}
+                </button>
+            }
+        }
+
+        #[component(export)]
+        pub fn ExportedCard(
+            title: String,
+            subtitle: Option<String>,
+            on_select: Option<Callback<String>>,
+            children: ReactNode,
+        ) -> Element {
+            let (count, set_count) = use_state(|| 0_u32);
+            let doubled = use_memo(move || count.get() * 2, count);
+            let clicks = use_ref(|| 0_u32);
+            let (reduced, dispatch) = use_reducer(|s: &i32, a: &i32| *s + *a, || 10_i32);
+            let (is_pending, start_transition) = use_transition();
+            let deferred = use_deferred_value(count);
+            let stable_cb = use_callback(
+                move |delta: u32| set_count.update(move |n| n + delta),
+                count,
+            );
+            use_layout_effect(
+                move || {
+                    clicks.with_mut(|n| *n += 1);
+                },
+                (
+                    count,
+                    doubled,
+                    clicks,
+                    reduced,
+                    dispatch,
+                    start_transition,
+                    deferred,
+                    stable_cb,
+                    1_i32,
+                    2_i32,
+                    3_i32,
+                    4_i32,
+                ),
+            );
+
+            // Copy handles: capture count, doubled, clicks, on_select in multiple closures with ZERO `.clone()`.
+            let style = Style::new()
+                .display("flex")
+                .gap("8px")
+                .color("#0f172a")
+                .set("--count", count.get());
+            let extra = mires::js_obj0();
+            let items = vec!["a", "b"];
+
+            rsx! {
+                <section style={style} {...extra}>
+                    <h2>{title}</h2>
+                    if let Some(sub) = subtitle {
+                        <p>{sub}</p>
+                    }
+                    if is_pending {
+                        <span>"Updating..."</span>
+                    } else {
+                        <span>{format!("{} / {} / {}", count.get(), doubled.get(), reduced.get())}</span>
+                    }
+                    <button on_click={move |_| {
+                        start_transition.start(move || dispatch.dispatch(1));
+                        stable_cb.emit(1);
+                    }}>
+                        "Inc"
+                    </button>
+                    <button on_click={move |_| {
+                        let summary = format!("{}:{}", count.get(), clicks.get());
+                        if let Some(cb) = on_select {
+                            cb.emit(summary);
+                        }
+                    }}>
+                        "Select"
+                    </button>
+                    <ul>
+                        for item in items {
+                            <li key={item}>{item}</li>
+                        }
+                    </ul>
+                    {children}
+                </section>
+            }
+        }
+
+        crate::extern_components! {
+            module = "@mui/material";
+
+            #[js(name = "Button")]
+            pub fn MuiButton(
+                variant: Option<&str>,
+                disabled: Option<bool>,
+                #[js(rename = "aria-label")]
+                aria_label: Option<&str>,
+                style: Option<Style>,
+                on_click: Option<Callback<MouseEvent>>,
+                children: ReactNode,
+            );
+
+            #[js(default, module = "@mui/material/Chip")]
+            pub fn MuiChip(label: String);
+        }
+
+        fn check_external_and_boundaries(
+            container: JsValue,
+            extra: JsObject,
+            promise: mires::TypedPromise<String>,
+        ) -> Element {
+            let click_cb = Callback::new(|_ev: MouseEvent| {});
+            let resolved = use_promise(&promise);
+            let ctx = create_context(String::from("light"));
+            let theme = use_context_value(&ctx);
+            let store = use_sync_external_store(|_notify| None, || 1_u32, Some(|| 1_u32));
+            let comp = MuiButton::as_component();
+            let raw_el = create_element(comp, extra);
+            let _direct_el = comp.render_empty();
+            let portal = create_portal(rsx! { <div>{resolved}</div> }, container);
+            let _ = (theme.get(), store.get());
+            rsx! {
+                <ErrorBoundary fallback={move |_err: JsValue| rsx! { <p>"Err"</p> }}>
+                    <Suspense fallback={rsx! { <span>"Loading"</span> }}>
+                        <MuiButton
+                            variant="contained"
+                            aria_label="Save"
+                            style={Style::new().padding("4px")}
+                            on_click={click_cb}
+                            {...extra}
+                        >
+                            "Save"
+                        </MuiButton>
+                        <MuiChip label={String::from("tag")} />
+                        <ExportedCard title={String::from("Hi")}>
+                            {raw_el}
+                            {portal}
+                        </ExportedCard>
+                    </Suspense>
+                </ErrorBoundary>
+            }
+        }
+
+        let _keep_non_clone: fn(NonCloneToken, Callback<String>) -> Element = NonCloneExport;
+        let _keep_export_wrapper: fn(NonCloneExportProps) -> Element =
+            __mires_export_NonCloneExport;
+        let _keep_card_wrapper: fn(ExportedCardProps) -> Element = __mires_export_ExportedCard;
+        let _keep_check: fn(JsValue, JsObject, mires::TypedPromise<String>) -> Element =
+            check_external_and_boundaries;
     }
 }
