@@ -5870,6 +5870,15 @@ globalThis.__rt.pod_window_slot = (p, w) => {
   if (typeof p.$o === "string") {
     return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $w: width };
   }
+  if (
+    w === undefined &&
+    Object.prototype.hasOwnProperty.call(p, "$w") &&
+    p.$w !== undefined &&
+    p.$b !== null &&
+    typeof p.$b === "object"
+  ) {
+    return { $b: [globalThis.__rt.array_ref(p, p.$w)], $o: 0, $w: 1 };
+  }
   return { $b: p.$b, $o: p.$o, $w: width };
 };
 

@@ -917,15 +917,18 @@ impl<'a> InlineCx<'a> {
                     continue;
                 }
                 let callee_interns = InternsView::Full(self.pool.interns_of(callee_meta));
-                if collector.is_protected_callee(callee, callee_func, callee_interns)
-                    || collector.is_protected_const_encode_utf8_site(
-                        func,
-                        block_id,
-                        callee.as_str(),
-                        callee_func,
-                        args,
-                    )
-                {
+                if collector.is_protected_callee(
+                    callee,
+                    callee_func,
+                    callee_interns,
+                    callee_meta.origins.is_none(),
+                ) || collector.is_protected_const_encode_utf8_site(
+                    func,
+                    block_id,
+                    callee.as_str(),
+                    callee_func,
+                    args,
+                ) {
                     continue;
                 }
                 if has_param_carrier_mismatch(func, callee_func, args) {

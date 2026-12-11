@@ -64,7 +64,7 @@ use crate::jir::semantic::{
 use crate::jir::types::{AdtKind, EnumRepr, IntWidth, TypeKind, TypeTable};
 use crate::jir::VerifyErrorKind;
 
-use super::plan::{placeholder_view_ok, NO_ORIGIN};
+use super::plan::{deferred_stmt_origin, deferred_term_origin, placeholder_view_ok, NO_ORIGIN};
 
 /// Builds the JIR-R function of `body`.
 ///
@@ -1220,20 +1220,18 @@ impl<'a> Builder<'a> {
     // -- origins ------------------------------------------------------------------------------
 
     fn statement_origin(&self, block: BlockId, index: usize) -> OriginId {
-        self.origins
-            .and_then(|origins| {
-                origins
-                    .statements
-                    .get(self.statement_base[block] + index)
-                    .copied()
-            })
-            .unwrap_or(NO_ORIGIN)
+        let flat = self.statement_base[block] + index;
+        match self.origins {
+            Some(origins) => origins.statements.get(flat).copied().unwrap_or(NO_ORIGIN),
+            None => deferred_stmt_origin(flat),
+        }
     }
 
     fn terminator_origin(&self, block: BlockId) -> OriginId {
-        self.origins
-            .and_then(|origins| origins.terminators.get(block).copied())
-            .unwrap_or(NO_ORIGIN)
+        match self.origins {
+            Some(origins) => origins.terminators.get(block).copied().unwrap_or(NO_ORIGIN),
+            None => deferred_term_origin(block),
+        }
     }
 
     fn local_origin(&self, local: LocalId) -> OriginId {
@@ -1525,10 +1523,10 @@ impl<'a> Builder<'a> {
     /// Parameters, cells, and the spread tuple: what the entry block runs before its statements.
     fn entry_prelude(&mut self) -> Result<(), Decline> {
         self.block = SsaBlockId::ENTRY;
-        self.origin = self
-            .origins
-            .and_then(|origins| origins.terminators.first().copied())
-            .unwrap_or(NO_ORIGIN);
+        self.origin = match self.origins {
+            Some(origins) => origins.terminators.first().copied().unwrap_or(NO_ORIGIN),
+            None => deferred_term_origin(BlockId(0)),
+        };
         let spread = self.fn_body.signature.abi.spread;
         let mut param_values: Vec<(LocalId, ValueId)> = Vec::new();
         for (local_id, local) in self.locals.iter_enumerated() {

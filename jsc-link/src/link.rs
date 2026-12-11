@@ -922,12 +922,10 @@ impl<'a> DedupedTable<'a> {
             prune_unreachable_table(&mut self.table, &reachable, self.test_main);
         // Source texts were already extracted during `read_all_inputs`; release S1 (`interns_section`
         // when cached) and S6 (`sources`) immediately while keeping compressed S3 (`bodies`) and
-        // any S5 (`origins`) required by `origin_policy` for rare Phase C retry.
-        release_table_object_sections(
-            &self.table,
-            true,
-            partition::origin_policy(&self.config.opts),
-        );
+        // compressed S5 (`origins`) until `run_lane` completes so cold Phase-C origin lookups
+        // (zombies, `slice::align_to` casts, untracked `caller_location`) can decode S5 lazily
+        // under `OriginPolicy::None`. Line `1069` drops both buffers right after `run_lane`.
+        release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
         DecodedProgram {
             table: self.table,
             cgu_map: self.cgu_map,
@@ -1032,13 +1030,11 @@ impl<'a> DedupedTable<'a> {
             }
         }
         // Avoid calling `may_have_workspace_sources` on non-exported `.rlib` objects here so
-        // warm cache-hit partitioned links never decompress S1 interns eagerly.
-        let keep_origins = if matches!(origin_policy, partition::OriginPolicy::None) {
-            partition::OriginPolicy::None
-        } else {
-            partition::OriginPolicy::All
-        };
-        release_table_object_sections(&self.table, true, keep_origins);
+        // warm cache-hit partitioned links never decompress S1 interns eagerly. Keep compressed
+        // S5 (`origins`) attached across `run_lane` for lazy cold Phase-C lookups (`zombie`,
+        // `slice::align_to`, untracked `caller_location`); `run_lane` drops S3+S5 immediately on
+        // completion.
+        release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
         DecodedProgram {
             table: self.table,
             cgu_map: self.cgu_map,

@@ -432,6 +432,7 @@ fn build_js_cx<'a>(
         input.summary,
         ProgramPlans {
             origins: input.origins,
+            origin_object: pass_plans.origin_object,
             items: input.items,
             drop_glue: input.drop_glue,
             vtables: input.vtables,

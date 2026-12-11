@@ -6,8 +6,9 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::num::NonZeroU64;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use mires_jsast::jsast;
 use rcgjs_object::index_vec::IndexVec;
@@ -901,10 +902,20 @@ function check(...args) {{
 "#,
         shim = crate::runtime_shim::SHIM,
     );
-    let out = Command::new("node")
-        .arg("-e")
-        .arg(&script)
-        .output()
+    let mut child = Command::new("node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("node must spawn for differential test");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin must exist")
+        .write_all(script.as_bytes())
+        .expect("must write differential test script to node stdin");
+    let out = child
+        .wait_with_output()
         .expect("node must execute differential test");
     assert!(
         out.status.success(),

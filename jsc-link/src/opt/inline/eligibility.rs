@@ -829,6 +829,91 @@ pub(super) fn is_core_slice_reverse_link_name(name: &str) -> bool {
     false
 }
 
+pub(super) fn is_core_slice_align_to_link_name(name: &str) -> bool {
+    if let Some(rest) = name
+        .strip_prefix("core$slice$align_to$h")
+        .or_else(|| name.strip_prefix("core$slice$align_to_mut$h"))
+    {
+        return has_16_hex_hash_or_clone(rest);
+    }
+    let Some(rest) = name.strip_prefix("core$slice$impl_") else {
+        return false;
+    };
+    for suffix in [
+        "align_to$h",
+        "align_to_mut$h",
+        "_align_to$h",
+        "$align_to$h",
+        "_align_to_mut$h",
+        "$align_to_mut$h",
+    ] {
+        if let Some(hash) = rest.strip_prefix(suffix) {
+            if has_16_hex_hash_or_clone(hash) {
+                return true;
+            }
+        }
+        if let Some((digits, hash)) = rest.split_once(suffix) {
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && has_16_hex_hash_or_clone(hash)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `callee_func` performs a distinct-size multi-byte `PtrToPtr` cast between
+/// non-array pointees and its interns reference `core/src/slice/mod.rs` (e.g. a helper into which
+/// `rustc` MIR-inlined `core::slice::align_to`). Under `OriginPolicy::None`, inlining such a
+/// callee into a caller would lose the callee's S5 origin mapping needed by `cast_aggregate.rs`.
+pub(super) fn has_origin_sensitive_slice_align_cast(
+    callee_func: &Func,
+    callee_interns: InternsView<'_>,
+) -> bool {
+    let base_types = callee_interns.base_types();
+    let has_cast = callee_func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            let OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                from,
+                to,
+                ..
+            } = op.kind
+            else {
+                return false;
+            };
+            let (Some(from_pt), Some(to_pt)) = (base_types.pointee(from), base_types.pointee(to))
+            else {
+                return false;
+            };
+            let (Some(from_desc), Some(to_desc)) = (base_types.get(from_pt), base_types.get(to_pt))
+            else {
+                return false;
+            };
+            let (Some(from_sz), Some(to_sz)) = (from_desc.layout.size(), to_desc.layout.size())
+            else {
+                return false;
+            };
+            from_sz > 1
+                && to_sz > 1
+                && from_sz != to_sz
+                && !matches!(from_desc.kind, TypeKind::Array { .. })
+                && !matches!(to_desc.kind, TypeKind::Array { .. })
+        })
+    });
+    if !has_cast {
+        return false;
+    }
+    let base_interns = callee_interns.base_interns();
+    base_interns.source_facts.iter().any(|fact| {
+        base_interns
+            .str(fact.file)
+            .is_some_and(|file| file.ends_with("core/src/slice/mod.rs"))
+    })
+}
+
 pub(super) fn is_core_slice_revswap_link_name(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("core$slice$reverse$revswap$h") {
         return has_16_hex_hash_or_clone(rest);

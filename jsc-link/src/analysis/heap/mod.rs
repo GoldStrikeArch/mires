@@ -467,7 +467,7 @@ impl HeapPlan {
     }
 
     /// Whether `item` is a hook or no-op drop glue bypassed under this plan's enabled modes.
-    fn skips_hook(&self, item: Option<&LinkItem>) -> bool {
+    pub(crate) fn skips_hook(&self, item: Option<&LinkItem>) -> bool {
         let policy = InterceptedOpPolicy::from_heap(self, self.fat_str);
         item_std_op(item).is_some_and(|op| policy.is_dead_hook_item(op))
             || self.skips_drop_glue(item)

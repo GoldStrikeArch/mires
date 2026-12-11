@@ -13,11 +13,12 @@ use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
     callee_has_host_boundary, callee_has_only_noop_invokes, callee_invoke_safe,
     callee_retargets_collide, count_direct_sites, count_item_refs, directly_calls_self,
-    has_non_baseline_carrier, is_const_char_arg, is_core_encode_utf8_const_link_name,
-    is_core_ptr_swap_nonoverlapping_link_name, is_core_slice_cmp_link_name,
-    is_core_slice_reverse_link_name, is_core_slice_revswap_link_name, is_direct_alloc_call,
-    is_host_boundary_op, is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver,
-    location_param_fields, unused_caller_location,
+    has_non_baseline_carrier, has_origin_sensitive_slice_align_cast, is_const_char_arg,
+    is_core_encode_utf8_const_link_name, is_core_ptr_swap_nonoverlapping_link_name,
+    is_core_slice_align_to_link_name, is_core_slice_cmp_link_name, is_core_slice_reverse_link_name,
+    is_core_slice_revswap_link_name, is_direct_alloc_call, is_host_boundary_op,
+    is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver, location_param_fields,
+    unused_caller_location,
 };
 use super::remap::{InternsView, MetaRef};
 use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
@@ -173,15 +174,18 @@ impl SiteCollector<'_> {
         if callee_func.sig.abi.inline.is_never() {
             return Some(Err(InlineDecline::Never));
         }
-        if self.is_protected_callee(&callee, callee_func, callee_interns)
-            || self.is_protected_const_encode_utf8_site(
-                cx.func,
-                block_id,
-                callee.as_str(),
-                callee_func,
-                args,
-            )
-        {
+        if self.is_protected_callee(
+            &callee,
+            callee_func,
+            callee_interns,
+            callee_metadata.origins.is_none(),
+        ) || self.is_protected_const_encode_utf8_site(
+            cx.func,
+            block_id,
+            callee.as_str(),
+            callee_func,
+            args,
+        ) {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
         let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
@@ -296,6 +300,7 @@ impl SiteCollector<'_> {
         callee: &JsName,
         callee_func: &Func,
         callee_interns: InternsView<'_>,
+        origins_omitted: bool,
     ) -> bool {
         let speed = self.is_speed();
         let is_nonempty_drop_glue = speed
@@ -324,8 +329,17 @@ impl SiteCollector<'_> {
                 });
         let is_pre_repr_map_callee = !self.config.allow_std_post_repr
             && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns.base_interns());
+        let is_origin_sensitive_align_to = origins_omitted
+            && ((self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+                && is_core_slice_align_to_link_name(callee.as_str()))
+                || has_origin_sensitive_slice_align_cast(callee_func, callee_interns));
         is_protected_drop_glue
             || is_pre_repr_map_callee
+            || is_origin_sensitive_align_to
             || self.is_static_protected_standard_callee(callee_func, callee_interns)
             || self.is_protected_core_slice_op(callee.as_str(), callee_func, callee_interns)
     }

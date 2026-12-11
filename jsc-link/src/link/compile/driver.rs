@@ -6341,18 +6341,20 @@ fn lower_one_item(
                     Ok((func, opt_stats, opt_alloc)) => {
                         stats = opt_stats;
                         alloc = opt_alloc;
+                        let skip_soa = input.heap.is_some_and(|h| h.skips_hook(Some(item)));
                         crate::lower::js::function::lower_func_with_flat_and_erased_facts(
                             &input,
                             &func,
                             crate::lower::LowerPassPlans {
                                 ascii: (!is_fat).then(|| ascii.map(|a| a.for_item(name))).flatten(),
-                                soa: Some(lcx.soa),
+                                soa: (!skip_soa).then_some(lcx.soa),
                                 pod_flat: Some(lcx.pod_flat),
                                 windowed_chunk_slice_params: Some(
                                     windowed_override.unwrap_or(lcx.windowed_chunk_slice_params),
                                 ),
                                 has_int_to_ptr: lcx.has_int_to_ptr,
                                 readonly_callees,
+                                origin_object: item.jir.object().map(Arc::as_ref),
                             },
                             Some(lcx.flat_i64_array),
                             erased_cast_facts,
@@ -6383,7 +6385,8 @@ fn lower_one_item(
             eprintln!("lane-retry: `{}` declined: {decline:?}", name.as_str());
         }
     }
-    let soa_touched = !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
+    let skip_soa = input.heap.is_some_and(|h| h.skips_hook(Some(item)));
+    let soa_touched = !skip_soa && !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
     let pod_flat_touched = !lcx.pod_flat.is_empty();
     let flat_i64_touched = !lcx.flat_i64_array.is_empty();
     let item_retry = (touched || soa_touched || pod_flat_touched || flat_i64_touched)

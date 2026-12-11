@@ -73,6 +73,51 @@ use crate::jir::types::{TypeKind, TypeTable};
 /// boundary rather than comparing against this sentinel directly.
 pub const NO_ORIGIN: OriginId = OriginId(u32::MAX);
 
+const DEFERRED_ORIGIN_MASK: u32 = 0xC000_0000;
+const DEFERRED_ORIGIN_PAYLOAD: u32 = 0x3FFF_FFFF;
+const DEFERRED_STMT_TAG: u32 = 0x4000_0000;
+const DEFERRED_TERM_TAG: u32 = 0x8000_0000;
+
+/// Encodes a flat JIR-S statement index inside an [`OriginId`] when `OriginPolicy::None` skipped
+/// eager S5 decoding, allowing cold Phase-C lookups (`zombie`, `slice::align_to`, untracked
+/// `Location::caller`) to resolve exact origins lazily without allocating per-item `OriginTable`s.
+#[must_use]
+pub const fn deferred_stmt_origin(flat_index: usize) -> OriginId {
+    if flat_index < DEFERRED_ORIGIN_PAYLOAD as usize {
+        OriginId(DEFERRED_STMT_TAG | (flat_index as u32))
+    } else {
+        NO_ORIGIN
+    }
+}
+
+/// Encodes a JIR-S block terminator index as a deferred [`OriginId`] under `OriginPolicy::None`.
+#[must_use]
+pub const fn deferred_term_origin(block: rcgjs_object::jir::semantic::BlockId) -> OriginId {
+    if block.0 < DEFERRED_ORIGIN_PAYLOAD {
+        OriginId(DEFERRED_TERM_TAG | block.0)
+    } else {
+        NO_ORIGIN
+    }
+}
+
+/// Resolves either a direct S5 [`OriginId`] or a deferred positional coordinate against `table`.
+#[must_use]
+pub fn resolve_origin(
+    table: &rcgjs_object::jir::origin::OriginTable,
+    id: OriginId,
+) -> Option<&rcgjs_object::jir::origin::Origin> {
+    if id.0 == NO_ORIGIN.0 {
+        return None;
+    }
+    let payload = id.0 & DEFERRED_ORIGIN_PAYLOAD;
+    match id.0 & DEFERRED_ORIGIN_MASK {
+        0 => table.origin(id),
+        DEFERRED_STMT_TAG => table.statement(payload as usize),
+        DEFERRED_TERM_TAG => table.terminator(rcgjs_object::jir::semantic::BlockId(payload)),
+        _ => None,
+    }
+}
+
 /// Converts a raw [`OriginId`] from JIR-R into `Option<OriginId>`, turning [`NO_ORIGIN`] into
 /// `None`.
 #[must_use]

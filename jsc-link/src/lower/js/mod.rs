@@ -447,6 +447,7 @@ pub(super) enum FlatVirtualCallShape<'a> {
 /// `strict_i32_u32` and `nested_clone` are always computed against the final `HeapPlan`.
 pub struct ProgramPlans<'a> {
     pub origins: Option<&'a OriginTable>,
+    pub origin_object: Option<&'a rcgjs_object::object::Object>,
     pub items: &'a host::ItemIndex,
     pub drop_glue: &'a host::DropGlueIndex,
     pub vtables: &'a unsize::VtableIndex,
@@ -480,6 +481,7 @@ impl Default for ProgramPlans<'_> {
     fn default() -> Self {
         Self {
             origins: None,
+            origin_object: None,
             items: host::EMPTY_ITEMS,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &unsize::EMPTY_VTABLES,
@@ -515,6 +517,8 @@ pub struct LowerEnv<'a> {
     pub opts: &'a Opts,
     pub summary: &'a ItemSummary,
     pub origins: Option<&'a OriginTable>,
+    origin_object: Option<&'a rcgjs_object::object::Object>,
+    lazy_origins: std::cell::OnceCell<Option<OriginTable>>,
     /// Every item of the program by its [`ItemId`], which is how a host lowering names the body
     /// of a closure it is handed (`host.rs`). Empty unless the driver supplied one.
     pub items: &'a host::ItemIndex,
@@ -1844,10 +1848,27 @@ impl<'a> LowerEnv<'a> {
         true
     }
 
-    /// The source fact of an origin, when it has one.
+    /// The source fact of an origin, when it has one. Falls back to decoding compressed S5
+    /// origins lazily from `origin_object` so minified builds under `OriginPolicy::None` still
+    /// resolve cold diagnostics (`zombie`), `core::slice::align_to` origins, and untracked
+    /// `Location::caller()` sites without eagerly decoding every item's S5 table.
     pub fn fact_of(&self, origin: Option<OriginId>) -> Option<&'a SourceFact> {
-        let origin = self.origins?.origin(origin?)?;
-        self.interns.source_fact(origin.source?)
+        let origin_id = origin?;
+        let source = if let Some(origins) = self.origins {
+            super::plan::resolve_origin(origins, origin_id)?.source?
+        } else {
+            super::plan::resolve_origin(self.lazy_origins()?, origin_id)?.source?
+        };
+        self.interns.source_fact(source)
+    }
+
+    fn lazy_origins(&self) -> Option<&OriginTable> {
+        self.lazy_origins
+            .get_or_init(|| {
+                self.origin_object
+                    .and_then(|obj| obj.origins(self.summary).ok().flatten())
+            })
+            .as_ref()
     }
 
     /// The `Loc` of an origin, or `None` without a fact or with source maps off.
@@ -2925,6 +2946,8 @@ impl<'a> JsCx<'a> {
                 opts,
                 summary,
                 origins: plans.origins,
+                origin_object: plans.origin_object,
+                lazy_origins: std::cell::OnceCell::new(),
                 items: plans.items,
                 drop_glue: plans.drop_glue,
                 vtables: plans.vtables,

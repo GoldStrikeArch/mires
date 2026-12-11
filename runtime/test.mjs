@@ -291,6 +291,14 @@ test("unscale returns a lazy refuse view for non-heap sentinel buffers and unwin
   // Numeric-address guards on pod_window_slot and unwindow
   assert.equal(rt.pod_window_slot(0, 9), 0);
   assert.equal(rt.pod_window_slot(null, 4), null);
+  // Wrapping an already-windowed PodFlat sub-array field (`slice::from_ref(&holder.buf)`) preserves aliasing.
+  const podBuf = new Uint8Array([11, 22, 33, 44, 4]);
+  const wrapped = rt.pod_window_slot({ $b: podBuf, $o: 0, $w: 4 });
+  const arrRef = rt.array_ref(wrapped, 1, 4);
+  assert.equal(arrRef.length, 1);
+  assert.equal(arrRef[0][2], 33);
+  arrRef[0][2] = 99;
+  assert.equal(podBuf[2], 99);
   const dangling = rt.unwindow({ $b: 16, $o: 0 }, 8);
   assert.equal(rt.addr(dangling, 1), 16);
 });
