@@ -483,14 +483,24 @@ pub struct Navigated {
 
 impl Heap {
     /// The length of the array or slice at `place`.
-    fn len_of(&self, place: &NavigatedPlace) -> Result<u64, Trap> {
+    fn len_of(&self, place: &NavigatedPlace, ty: TypeId, table: &TypeTable) -> Result<u64, Trap> {
         match place {
             NavigatedPlace::Slice { len, .. } => Ok(*len),
             NavigatedPlace::Str(s) => Ok(s.len() as u64),
-            NavigatedPlace::Loc(path) => match self.get(&path.to_location())? {
-                Value::Aggregate { fields, .. } => Ok(fields.len() as u64),
-                _ => Err(Trap::Ub("length of a non-array place")),
-            },
+            NavigatedPlace::Loc(path) => {
+                // Fixed-size arrays carry their length statically in the type, so element-wise
+                // writes and partial-move ZST drops (where MIR elides array initialization under
+                // `-Oz`) can navigate `Index`/`ConstantIndex`/`Subslice` without reading storage.
+                if let Some(TypeKind::Array { length, .. }) =
+                    table.get(table.peeled(ty)).map(|d| &d.kind)
+                {
+                    return Ok(*length);
+                }
+                match self.get(&path.to_location())? {
+                    Value::Aggregate { fields, .. } => Ok(fields.len() as u64),
+                    _ => Err(Trap::Ub("length of a non-array place")),
+                }
+            }
         }
     }
 
@@ -578,7 +588,7 @@ impl Heap {
                 PathStep::Index(index) => {
                     let element = element_type(ty, table)
                         .ok_or(Trap::Unsupported("index of a non-array type"))?;
-                    let len = self.len_of(&place)?;
+                    let len = self.len_of(&place, ty, table)?;
                     if index >= len {
                         return Err(Trap::Ub("index out of bounds"));
                     }
@@ -593,7 +603,7 @@ impl Heap {
                 } => {
                     let element = element_type(ty, table)
                         .ok_or(Trap::Unsupported("index of a non-array type"))?;
-                    let len = self.len_of(&place)?;
+                    let len = self.len_of(&place, ty, table)?;
                     if len < min_length {
                         return Err(Trap::Ub("constant index below the minimum length"));
                     }
@@ -603,7 +613,7 @@ impl Heap {
                     variant = None;
                 }
                 PathStep::Subslice { from, to, from_end } => {
-                    let len = self.len_of(&place)?;
+                    let len = self.len_of(&place, ty, table)?;
                     let end = if from_end { len - to } else { to };
                     if from > end || end > len {
                         return Err(Trap::Ub("subslice out of bounds"));
@@ -623,11 +633,19 @@ impl Heap {
                             NavigatedPlace::Str(s[from as usize..end as usize].to_owned())
                         }
                     };
-                    // The type of a subslice of an array is the slice type, which the projection
-                    // in JIR-S records as the place's final type; keep the element type reachable.
+                    let sub_len = end - from;
+                    let is_array = matches!(
+                        table.get(table.peeled(ty)).map(|d| &d.kind),
+                        Some(TypeKind::Array { .. })
+                    );
                     let element = element_type(ty, table)
                         .ok_or(Trap::Unsupported("subslice of a non-array type"))?;
-                    ty = slice_type_of(element, ty, table);
+                    ty = if is_array {
+                        array_type_of(element, sub_len, table)
+                            .unwrap_or_else(|| slice_type_of(element, ty, table))
+                    } else {
+                        slice_type_of(element, ty, table)
+                    };
                     variant = None;
                 }
             }
@@ -688,6 +706,23 @@ impl Heap {
             _ => Err(Trap::Unsupported("place of a non-pointer value")),
         }
     }
+}
+
+/// The fixed-size array type `[element; length]` if present in `table` (the MIR type of a
+/// `Subslice` projection over an array).
+fn array_type_of(element: TypeId, length: u64, table: &TypeTable) -> Option<TypeId> {
+    table
+        .iter()
+        .find(|descriptor| {
+            matches!(
+                descriptor.kind,
+                TypeKind::Array {
+                    element: e,
+                    length: l,
+                } if e == element && l == length
+            )
+        })
+        .map(|descriptor| descriptor.id)
 }
 
 /// The slice type over `element` if the table has one, else the array type itself (the interpreter

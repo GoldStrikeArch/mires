@@ -2738,3 +2738,147 @@ fn typed_widths_floats_canon_and_write_paths_uphold_invariants() {
         .set(i32_value(77));
     assert_eq!(heap.read(&write_path.to_location()).unwrap(), i32_value(77));
 }
+
+#[test]
+fn uninitialized_zst_array_partial_move_drop_agrees_between_semantic_and_repr() {
+    let mut interns = world();
+    let zst_ty = TypeId(90);
+    let zst_arr3_ty = TypeId(91);
+    let zst_arr1_ty = TypeId(92);
+    interns
+        .types
+        .insert(descriptor(zst_ty, TypeKind::Tuple(Vec::new()), 0));
+    interns.types.insert(descriptor(
+        zst_arr3_ty,
+        TypeKind::Array {
+            element: zst_ty,
+            length: 3,
+        },
+        0,
+    ));
+    interns.types.insert(descriptor(
+        zst_arr1_ty,
+        TypeKind::Array {
+            element: zst_ty,
+            length: 1,
+        },
+        0,
+    ));
+
+    // Under `-Oz` MIR inlining, rustc can elide initializing a ZST `[Z; 3]` local while still
+    // emitting `Drop` terminators for its remaining elements (`row[0..1]` subslice `[Z; 1]` and
+    // `row[2]` constant index `Z`) after a partial move (`let [_, mid, _] = row;`).
+    let drop_sub = Terminator::Drop {
+        place: place(
+            1,
+            vec![Projection::Subslice {
+                from: 0,
+                to: 1,
+                from_end: false,
+            }],
+            zst_arr1_ty,
+        ),
+        target: BlockId(1),
+        unwind: Unwind::Continue,
+        glue: DropGlue::Direct(DirectItemRef {
+            item: item(900),
+            link_name: StrId(0),
+        }),
+        replace: false,
+        async_drop: None,
+    };
+    let drop_elem = Terminator::Drop {
+        place: place(
+            1,
+            vec![Projection::ConstantIndex {
+                offset: 2,
+                min_length: 3,
+                from_end: false,
+            }],
+            zst_ty,
+        ),
+        target: BlockId(2),
+        unwind: Unwind::Continue,
+        glue: DropGlue::Direct(DirectItemRef {
+            item: item(900),
+            link_name: StrId(0),
+        }),
+        replace: false,
+        async_drop: None,
+    };
+    let sem_body = body(
+        signature(vec![], UNIT),
+        vec![
+            local(0, LocalRole::Return, UNIT),
+            local(1, LocalRole::Temporary, zst_arr3_ty),
+        ],
+        vec![
+            block(vec![], drop_sub),
+            block(vec![], drop_elem),
+            block(vec![], Terminator::Return),
+        ],
+    );
+
+    let mut b = FuncBuilder::new(item(901), signature(vec![], UNIT));
+    let entry = FuncBuilder::ENTRY;
+    let cell = b.cell(zst_arr3_ty, true, ORIGIN);
+    b.effect(entry, OpKind::CellAlloc(cell), ORIGIN);
+    b.effect(
+        entry,
+        OpKind::Drop {
+            root: Root::Cell(cell),
+            path: vec![Proj::Subslice {
+                from: 0,
+                to: 1,
+                from_end: false,
+            }],
+            glue: DropGlue::Direct(DirectItemRef {
+                item: item(900),
+                link_name: StrId(0),
+            }),
+        },
+        ORIGIN,
+    );
+    b.effect(
+        entry,
+        OpKind::Drop {
+            root: Root::Cell(cell),
+            path: vec![Proj::ConstantIndex {
+                offset: 2,
+                min_length: 3,
+                from_end: false,
+            }],
+            glue: DropGlue::Direct(DirectItemRef {
+                item: item(900),
+                link_name: StrId(0),
+            }),
+        },
+        ORIGIN,
+    );
+    b.terminate(entry, RTerm::Return(None));
+    let repr_func = b.finish();
+    repr_func.verify(&interns.types).expect("repr verifies");
+
+    let sem_out = no_calls(&interns, &sem_body, vec![]);
+    let repr_out = no_calls_func(&interns, &repr_func, vec![]);
+    assert_eq!(sem_out.ret, Ok(Value::Unit));
+    assert_eq!(repr_out.ret, Ok(Value::Unit));
+    assert_eq!(
+        sem_out.trace,
+        vec![
+            Event::Drop {
+                ty: zst_arr1_ty,
+                value: Value::Undef,
+            },
+            Event::Drop {
+                ty: zst_ty,
+                value: Value::Undef,
+            },
+        ]
+    );
+    assert_eq!(
+        Canon::new().canonical_outcome(&sem_out),
+        Canon::new().canonical_outcome(&repr_out),
+        "JIR-S and JIR-R must agree on partial-move ZST array subslice and index drops"
+    );
+}
