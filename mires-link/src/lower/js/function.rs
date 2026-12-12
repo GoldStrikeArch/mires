@@ -17,13 +17,6 @@ use super::super::plan::{BlockPayload, Plan, RScrut};
 use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem};
 use super::{decline, emit, fn_opt, value, ErasedCastInfo, JsCx, ProgramPlans};
 
-pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
-#[expect(
-    unused_imports,
-    reason = "re-exported for crate-internal and test callers"
-)]
-pub(crate) use super::fn_opt::fold_bstr_in_bytes_stmts;
-
 /// Output of function/static/vtable lowering pairing [`LoweredItem`] with whether
 /// [`super::verify_ast::verify_decl`] already passed on the final emitted AST without subsequent
 /// mutations in `finish` (Track 4 B2 Stage-7 verification elision hook).
@@ -229,7 +222,7 @@ fn lower_with_pass_plans_and_erased_info(
             std::mem::take(&mut lowered_params.unpacked_i64_params),
         )
     })?;
-    apply_local_post_passes(&cx, input, &mut lowered_body);
+    apply_local_post_passes(input, &mut lowered_body);
     crate::profile::time("js_emit.build_decl", || {
         build_function_decl(
             &mut cx,
@@ -816,7 +809,7 @@ fn lower_body_regions(
     })
 }
 
-fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
+fn apply_local_post_passes(input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
     let passes = PassConfig::from_opts(input.opts);
     if passes.fn_opt() {
         fn_opt::run_local_passes(
@@ -825,7 +818,6 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             &mut lowered_body.local_names,
             fn_opt::LocalOptConfig {
                 ast_dce: passes.ast_dce(),
-                bstr_enabled: cx.bstr_enabled() && passes.bstr_opt(),
             },
         );
     }

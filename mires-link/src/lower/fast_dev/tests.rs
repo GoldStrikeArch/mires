@@ -825,8 +825,7 @@ fn run_both_ex(
     })
     .expect("full lower_item must succeed");
     if !fat_str {
-        let empty = BTreeSet::new();
-        let _ = crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, &empty);
+        let _ = crate::lower::bstr::rewrite(&mut lowered.decl, opts);
     }
     let mut ref_prefix = String::new();
     for (const_name, expr) in &lowered.hoisted_consts {

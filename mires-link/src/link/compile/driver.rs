@@ -1333,13 +1333,7 @@ fn lower_thin_lto_batch(
         || {
             let passes = PassConfig::from_opts(opts);
             let needs_telemetry = opts.needs_lane_telemetry();
-            let run_bstr_opt = passes.bstr_opt();
             let run_post_opt = passes.post_opt();
-            let ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
-                collect_ascii_statics_for_lowered(table, &lowered)
-            } else {
-                BTreeSet::new()
-            };
 
             let is_size_mode = opts.profile == Some(crate::opts::Profile::ReleaseSize);
             let recursive_fns: Option<std::collections::HashSet<String>> =
@@ -1454,7 +1448,6 @@ fn lower_thin_lto_batch(
                     defined,
                     live,
                     opts,
-                    ascii_statics: &ascii_statics,
                     fat_str_opt: &fat_str_opt,
                     plain_box_only,
                     verify_cfg: verify_cfg.as_ref(),
@@ -1768,7 +1761,6 @@ fn lower_thin_lto_batch(
                         defined,
                         live,
                         opts,
-                        ascii_statics: &ascii_statics,
                         fat_str_opt: &fat_str_opt,
                         plain_box_only,
                         verify_cfg: retry_verify_cfg.as_ref(),
@@ -6675,26 +6667,11 @@ fn absorb_const_into_fat_str_opt(decl: &jsast::Stmt, fat_str_opt: &mut FatStrOpt
     }
 }
 
-fn absorb_const_into_ascii_statics(decl: &jsast::Stmt, ascii_statics: &mut BTreeSet<String>) {
-    if let jsast::Stmt::Const(name, init) = decl {
-        let is_ascii_const = match init {
-            jsast::Expr::Str(s) => s.is_ascii(),
-            jsast::Expr::Array(elems) if elems.len() == 1 => {
-                matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
-            }
-            _ => false,
-        };
-        if is_ascii_const {
-            ascii_statics.insert(name.clone());
-        }
-    }
-}
-
 /// Pipelined Phase C → Stage 7 streaming lowering: lowers non-`Fn` items (`Static`/`Vtable`) in a
-/// fast pre-wave so `ascii_statics` and `fat_str_opt.const_bytes` are finalized, precomputes
-/// recursive functions from JIR-R, then lowers functions in op-weighted order — running
-/// `prepare_apply` immediately inside each worker and dropping the `jsast::Stmt` AST for every
-/// function proven hoist-free by `hoist_consts::prescan_item_for_hoist_consts`.
+/// fast pre-wave so `fat_str_opt.const_bytes` is finalized, precomputes recursive functions from
+/// JIR-R, then lowers functions in op-weighted order — running `prepare_apply` immediately inside
+/// each worker and dropping the `jsast::Stmt` AST for every function proven hoist-free by
+/// `hoist_consts::prescan_item_for_hoist_consts`.
 fn lower_all_streaming(
     lcx: &LowerAllCx<'_>,
     fat_str_opt_base: &FatStrOptCtx,
@@ -6782,8 +6759,8 @@ fn lower_all_streaming(
 
     let readonly_callees = build_readonly_callees(lcx);
 
-    // Pre-wave: lower `Static` and `Vtable` items first (always `Retained`) so `ascii_statics`
-    // and `fat_str_opt.const_bytes` are populated before streaming function workers launch.
+    // Pre-wave: lower `Static` and `Vtable` items first (always `Retained`) so
+    // `fat_str_opt.const_bytes` is populated before streaming function workers launch.
     let pre_wave_results = crate::par::map_owned(non_fn_work, |item_work| {
         lower_one_item(
             lcx,
@@ -6796,11 +6773,6 @@ fn lower_all_streaming(
     });
 
     let mut stream_fat_str_opt = fat_str_opt_base.clone();
-    let mut stream_ascii_statics = if run_bstr_opt && (!fat_str || lcx.fat_region.is_enabled()) {
-        crate::link::hoist_consts::collect_ascii_const_names(lcx.table)
-    } else {
-        BTreeSet::new()
-    };
 
     let mut ordered_sparse: Vec<Option<SparseLoweredRow>> = (0..total).map(|_| None).collect();
     let mut ordered_pipe: Vec<Option<PipelinedItem>> = (0..total).map(|_| None).collect();
@@ -6811,9 +6783,6 @@ fn lower_all_streaming(
         if let Ok(item) = &entry.1 {
             if run_bstr_opt && fat_str && opts.is_optimized() {
                 absorb_const_into_fat_str_opt(&item.decl, &mut stream_fat_str_opt);
-            }
-            if run_bstr_opt && (!fat_str || lcx.fat_region.is_enabled()) {
-                absorb_const_into_ascii_statics(&item.decl, &mut stream_ascii_statics);
             }
             ordered_sparse[idx] = Some(SparseLoweredRow::Retained(Box::new(entry)));
             ordered_pipe[idx] = Some(PipelinedItem::Retained { ast_verified });
@@ -6860,7 +6829,6 @@ fn lower_all_streaming(
         defined: lcx.defined,
         live: lcx.live,
         opts,
-        ascii_statics: &stream_ascii_statics,
         fat_str_opt: &stream_fat_str_opt,
         plain_box_only,
         verify_cfg: verify_cfg.as_ref(),
@@ -7175,89 +7143,6 @@ fn collect_missing_enum_clone_refs(
         }
     }
     out
-}
-
-/// Collects module-level immutable ASCII string/slot const names relevant to `lowered` items,
-/// probing only referenced `Const`/`Static` table entries on small miss batches instead of
-/// scanning the entire link table.
-fn collect_ascii_statics_for_lowered(
-    table: &BTreeMap<JsName, LinkItem>,
-    lowered: &[Lowered],
-) -> BTreeSet<String> {
-    let any_rt_user = lowered.iter().any(|(_, res, _, _)| {
-        res.as_ref()
-            .is_ok_and(|item| item.refs.contains(crate::link::SHIM_NAMESPACE))
-    });
-    if !any_rt_user {
-        return BTreeSet::new();
-    }
-    let mut names = if lowered.len().saturating_mul(8) < table.len() {
-        let mut candidates: BTreeMap<JsName, LinkItem> = BTreeMap::new();
-        for (_, res, _, _) in lowered {
-            let Ok(item) = res else { continue };
-            if !item.refs.contains(crate::link::SHIM_NAMESPACE) {
-                continue;
-            }
-            for r in &item.refs {
-                if candidates.contains_key(r) {
-                    continue;
-                }
-                let Some(target) = table.get(r) else {
-                    continue;
-                };
-                if !matches!(target.kind, ItemKind::Const | ItemKind::Static) {
-                    continue;
-                }
-                let js = target.code().trim();
-                if !js.starts_with("const ") {
-                    continue;
-                }
-                candidates.insert(
-                    r.clone(),
-                    LinkItem {
-                        name: r.clone(),
-                        kind: target.kind,
-                        js: js.to_owned(),
-                        refs: BTreeSet::new(),
-                        zombies: Vec::new(),
-                        linkage: Linkage::internal(),
-                        debug_path: String::new(),
-                        crate_name: String::new(),
-                        synthesized: None,
-                        map: ItemMap::default(),
-                        dts: None,
-                        optimization: Default::default(),
-                        allocator_provider: Default::default(),
-                        jir: Default::default(),
-                    },
-                );
-            }
-        }
-        if candidates.is_empty() {
-            BTreeSet::new()
-        } else {
-            crate::link::hoist_consts::collect_ascii_const_names(&candidates)
-        }
-    } else {
-        crate::link::hoist_consts::collect_ascii_const_names(table)
-    };
-    for (_, res, _, _) in lowered {
-        if let Ok(item) = res {
-            if let jsast::Stmt::Const(name, init) = &item.decl {
-                let is_ascii_const = match init {
-                    jsast::Expr::Str(s) => s.is_ascii(),
-                    jsast::Expr::Array(elems) if elems.len() == 1 => {
-                        matches!(&elems[0], jsast::ArgOrElem::Value(jsast::Expr::Str(s)) if s.is_ascii())
-                    }
-                    _ => false,
-                };
-                if is_ascii_const {
-                    names.insert(name.clone());
-                }
-            }
-        }
-    }
-    names
 }
 
 const SCOPED_INDEX_MIN_TABLE: usize = 1_024;
@@ -8550,11 +8435,6 @@ fn prepare_commits(
             }
         }
     }
-    let ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
-        collect_ascii_statics_for_lowered(table, &lowered)
-    } else {
-        BTreeSet::new()
-    };
     let is_size_mode = opts.profile == Some(crate::opts::Profile::ReleaseSize);
     let needs_speed_coalesce = !is_size_mode
         && run_post_opt
@@ -8598,7 +8478,6 @@ fn prepare_commits(
         defined,
         live,
         opts,
-        ascii_statics: &ascii_statics,
         fat_str_opt: &fat_str_opt,
         plain_box_only,
         verify_cfg: verify_cfg.as_ref(),
@@ -8695,11 +8574,6 @@ fn prepare_commits_sparse(
     let needs_telemetry = opts.needs_lane_telemetry();
     let run_bstr_opt = PassConfig::from_opts(opts).bstr_opt();
     let mut fat_str_opt = fat_str_opt_base.clone();
-    let mut ascii_statics = if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
-        crate::link::hoist_consts::collect_ascii_const_names(table)
-    } else {
-        BTreeSet::new()
-    };
 
     let mut ordered: Vec<Option<PreparedCommit>> = (0..total).map(|_| None).collect();
     let mut retained_work: Vec<(usize, Lowered, bool)> = Vec::new();
@@ -8736,9 +8610,6 @@ fn prepare_commits_sparse(
                     if run_bstr_opt && fat_str && opts.is_optimized() {
                         absorb_const_into_fat_str_opt(&item.decl, &mut fat_str_opt);
                     }
-                    if run_bstr_opt && (!fat_str || fat_region.is_enabled()) {
-                        absorb_const_into_ascii_statics(&item.decl, &mut ascii_statics);
-                    }
                 }
                 retained_work.push((idx, *entry, ast_verified));
             }
@@ -8763,7 +8634,6 @@ fn prepare_commits_sparse(
             defined,
             live,
             opts,
-            ascii_statics: &ascii_statics,
             fat_str_opt: &fat_str_opt,
             plain_box_only,
             verify_cfg: verify_cfg.as_ref(),
@@ -8835,7 +8705,6 @@ struct ApplyCtx<'a> {
     defined: &'a BTreeSet<JsName>,
     live: &'a BTreeSet<JsName>,
     opts: &'a Opts,
-    ascii_statics: &'a BTreeSet<String>,
     fat_str_opt: &'a FatStrOptCtx,
     plain_box_only: bool,
     verify_cfg: Option<&'a crate::lower::js::verify_ast::VerifyConfig<'a>>,
@@ -8867,7 +8736,6 @@ fn prepare_apply(
         defined,
         live,
         opts,
-        ascii_statics,
         fat_str_opt,
         plain_box_only,
         verify_cfg,
@@ -8891,24 +8759,12 @@ fn prepare_apply(
     }
     let pass_cfg = PassConfig::from_opts(opts);
     let run_bstr_opt = pass_cfg.bstr_opt();
-    let run_fn_opt = pass_cfg.fn_opt();
     let run_post_opt = pass_cfg.post_opt();
     let has_rt = lowered.refs.contains(crate::link::SHIM_NAMESPACE);
     let mut rewrote_decl = false;
-    let mut folded_bstr_in_bytes = false;
     if !fat_str {
         if has_rt && run_bstr_opt {
-            rewrote_decl |= crate::lower::bstr::rewrite_with_ascii_statics(
-                &mut lowered.decl,
-                opts,
-                ascii_statics,
-            );
-            if run_fn_opt {
-                // `fold_bstr_in_bytes_decl` only folds `__rt.bstr_bytes(__rt.bstr_in(x))`
-                // into `__rt.bstr_utf8_bytes(x)`, keeping the free-identifier set invariant.
-                folded_bstr_in_bytes =
-                    crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
-            }
+            rewrote_decl |= crate::lower::bstr::rewrite(&mut lowered.decl, opts);
         }
     } else if run_bstr_opt && fat_str && opts.is_optimized() {
         rewrote_decl |= crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
@@ -8934,7 +8790,7 @@ fn prepare_apply(
     // Track 4 B2: skip redundant Stage 7 `verify_decl` when `finish()` already verified this
     // exact AST and neither Stage 6 hoisting nor Stage 7 post-passes mutated `lowered.decl`.
     if let Some(cfg) = verify_cfg {
-        if !ast_verified || rewrote_decl || folded_bstr_in_bytes || coalesced || hoist_touched {
+        if !ast_verified || rewrote_decl || coalesced || hoist_touched {
             if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, cfg) {
                 let message = format!(
                     "internal error: JS-AST invariant verification failed for `{}` after post-link passes: {}",
@@ -9035,7 +8891,6 @@ pub(super) fn apply(
     opts: &Opts,
     fat_str: bool,
 ) -> Result<Applied, Decline> {
-    let empty_ascii = BTreeSet::new();
     let empty_fat_opt = FatStrOptCtx::default();
     let verify_cfg =
         crate::opt::witness::enabled().then(|| crate::lower::js::verify_ast::VerifyConfig {
@@ -9048,7 +8903,6 @@ pub(super) fn apply(
         defined,
         live,
         opts,
-        ascii_statics: &empty_ascii,
         fat_str_opt: &empty_fat_opt,
         plain_box_only: false,
         verify_cfg: verify_cfg.as_ref(),

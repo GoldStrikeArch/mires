@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use mires_runtime::rt_helper::ShimHelper;
 
-use crate::jsast::{self, walk_expr_mut, walk_stmt_mut, BinOp, Expr, Stmt, VisitMut};
+use crate::jsast::{self, walk_expr_mut, BinOp, Expr, Stmt, VisitMut};
 
 use super::super::js::ast_util::{
     is_zero_num, rt_call, rt_member, visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
@@ -15,50 +15,23 @@ use super::super::js::ast_util::{
 use super::rt_member_expr;
 
 /// Applies post-lowering ByteStr AST optimizations to one declaration.
-pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) {
-    let empty = BTreeSet::new();
-    let _ = rewrite_with_ascii_statics(stmt, opts, &empty);
-}
-
-/// Like [`rewrite`], also propagating the set of module-level hoisted static identifiers known to
-/// hold all-ASCII string constants (either bare `"ASCII"` or single-element `["ASCII"]` arrays
-/// indexed at `[0]`) so `elide_ascii` and inline ASCII comparisons elide `__rt.bstr_in`.
 ///
 /// Returns `true` iff any AST node in `stmt` was rewritten.
-pub fn rewrite_with_ascii_statics(
-    stmt: &mut Stmt,
-    opts: &crate::opts::Opts,
-    ascii_statics: &BTreeSet<String>,
-) -> bool {
+pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) -> bool {
     let mut rewriter = Rewriter {
         is_optimized: opts.is_optimized(),
-        ascii_statics,
-        shadowed: BTreeSet::new(),
         changed: false,
     };
     rewriter.visit_stmt_mut(stmt);
     rewriter.changed
 }
 
-struct Rewriter<'a> {
+struct Rewriter {
     is_optimized: bool,
-    ascii_statics: &'a BTreeSet<String>,
-    shadowed: BTreeSet<String>,
     changed: bool,
 }
 
-impl VisitMut for Rewriter<'_> {
-    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-        if let Stmt::FunctionDecl { params, body, .. } = stmt {
-            let scope = FnScope::scan(params, body);
-            let prev_shadowed = std::mem::replace(&mut self.shadowed, scope.shadowed);
-            self.visit_stmts_mut(body);
-            self.shadowed = prev_shadowed;
-            return;
-        }
-        walk_stmt_mut(self, stmt);
-    }
-
+impl VisitMut for Rewriter {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         // Children first, so inner expressions are already simplified.
         walk_expr_mut(self, expr);
@@ -76,80 +49,16 @@ impl VisitMut for Rewriter<'_> {
             if let Some(folded) = fat_str::try_fold_positive_len_sfp(expr) {
                 *expr = folded;
                 self.changed = true;
-                return;
             }
         }
-        self.changed |= unwrap_inline_bstr_in(expr, self.ascii_statics, &self.shadowed);
-    }
-}
-
-/// Unwraps `__rt.bstr_in(x)` directly inside ASCII-invariant expressions:
-/// - `__rt.bstr_in(x) ===/!== <const_ascii>`
-/// - `__rt.bstr_in(x).{startsWith,endsWith,includes}(<const_ascii>)`
-/// - `__rt.bstr_in(x).charCodeAt(0) <op> K` for ASCII-invariant bounds
-/// - `__rt.bstr_in(x).length ===/!==/> 0`
-fn unwrap_inline_bstr_in(
-    expr: &mut Expr,
-    ascii_statics: &BTreeSet<String>,
-    shadowed: &BTreeSet<String>,
-) -> bool {
-    let unwrap_slot = |slot: &mut Expr| -> bool {
-        if let Some(arg) = unwrap_rt_unary(slot, ShimHelper::BstrIn).cloned() {
-            *slot = arg;
-            true
-        } else {
-            false
-        }
-    };
-
-    match expr {
-        Expr::Binary(op, l, r) => {
-            if matches!(op, BinOp::StrictEq | BinOp::StrictNe) {
-                if is_const_ascii_expr(r, ascii_statics, shadowed) && unwrap_slot(l) {
-                    return true;
-                }
-                if is_const_ascii_expr(l, ascii_statics, shadowed) && unwrap_slot(r) {
-                    return true;
-                }
-            }
-            if let Some(target_is_lhs) = ascii_charcode0_or_emptiness_side(*op, l, r) {
-                let side = if target_is_lhs {
-                    l.as_mut()
-                } else {
-                    r.as_mut()
-                };
-                match side {
-                    Expr::Call(callee, _) => {
-                        if let Expr::Member(obj, _) = callee.as_mut() {
-                            return unwrap_slot(obj);
-                        }
-                    }
-                    Expr::Member(obj, _) => {
-                        return unwrap_slot(obj);
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        Expr::Call(callee, args) if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if is_const_ascii_expr(arg, ascii_statics, shadowed)) =>
-        {
-            if let Expr::Member(obj, method) = callee.as_mut() {
-                if matches!(method.as_str(), "startsWith" | "endsWith" | "includes") {
-                    return unwrap_slot(obj);
-                }
-            }
-            false
-        }
-        _ => false,
     }
 }
 
 // =================================================================================================
-// Shared scope & AST pattern helpers for `bstr/opt/*` (built on `lower::js::ast_util`)
+// Shared AST Helpers for `bstr/opt/*`
 // =================================================================================================
 
-/// Lexical scope summary for one function body, computed once and shared across `bstr/opt/*`.
+/// Lexical scope summary for one function body, shared with `bstr/opt/fat_str`.
 pub(super) struct FnScope {
     /// All names shadowing module-level statics (params + locals + catch/inner fn bindings).
     pub shadowed: BTreeSet<String>,
@@ -192,33 +101,6 @@ pub(super) fn is_ascii_str_lit(expr: &Expr) -> bool {
     matches!(expr, Expr::Str(s) if s.bytes().all(|b| b < 128))
 }
 
-pub(super) fn is_const_ascii_expr(
-    expr: &Expr,
-    ascii_statics: &BTreeSet<String>,
-    shadowed: &BTreeSet<String>,
-) -> bool {
-    if is_ascii_str_lit(expr) {
-        return true;
-    }
-    if let Expr::Ident(name) = expr {
-        return ascii_statics.contains(name) && !shadowed.contains(name);
-    }
-    // Matches `["ASCII"][0]` (unboxed single-element `&str` slot constant) and hoisted static
-    // single-element ASCII arrays `$ms$...[0]`.
-    if let Expr::Index(arr, idx) = expr {
-        if is_zero_num(idx) {
-            return match arr.as_ref() {
-                Expr::Array(items) => {
-                    matches!(items.as_slice(), [jsast::ArgOrElem::Value(item)] if is_ascii_str_lit(item))
-                }
-                Expr::Ident(name) => ascii_statics.contains(name) && !shadowed.contains(name),
-                _ => false,
-            };
-        }
-    }
-    false
-}
-
 /// If `expr` is `__rt.<member>` for a canonical [`ShimHelper`], returns that helper.
 pub(super) fn rt_shim_member(expr: &Expr) -> Option<ShimHelper> {
     rt_member(expr).and_then(ShimHelper::from_name)
@@ -259,72 +141,6 @@ pub(super) fn strip_u32_wrap(expr: &Expr) -> &Expr {
         Expr::Binary(BinOp::UShr, l, r) if is_zero_num(r) => l.as_ref(),
         other => other,
     }
-}
-
-/// Reverses a comparison operator (`a <op> b` <=> `b <flipped> a`).
-pub(super) fn flip_cmp_op(op: BinOp) -> Option<BinOp> {
-    Some(match op {
-        BinOp::StrictEq => BinOp::StrictEq,
-        BinOp::StrictNe => BinOp::StrictNe,
-        BinOp::Lt => BinOp::Gt,
-        BinOp::Le => BinOp::Ge,
-        BinOp::Gt => BinOp::Lt,
-        BinOp::Ge => BinOp::Le,
-        _ => return None,
-    })
-}
-
-/// Whether `c <op> k` produces the same boolean on a UTF-16 `charCodeAt(0)` and a UTF-8 byte
-/// string `charCodeAt(0)` (for any JS string, including empty and non-ASCII/surrogate strings).
-pub(super) fn is_ascii_charcode_bound(op: BinOp, k: f64) -> bool {
-    if !k.is_finite() || k.fract() != 0.0 || k < 0.0 {
-        return false;
-    }
-    match op {
-        BinOp::StrictEq | BinOp::StrictNe | BinOp::Le | BinOp::Gt => k <= 127.0,
-        BinOp::Lt | BinOp::Ge => k <= 128.0,
-        _ => false,
-    }
-}
-
-fn match_charcode0_recv(expr: &Expr) -> Option<&Expr> {
-    let (recv, args) = match_method_call(expr, "charCodeAt")?;
-    match args {
-        [jsast::ArgOrElem::Value(arg)] if is_zero_num(arg) => Some(recv),
-        _ => None,
-    }
-}
-
-fn match_length_recv(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::Member(obj, prop) if prop == "length" => Some(obj.as_ref()),
-        _ => None,
-    }
-}
-
-/// Returns `Some(true)` if `l` (or `Some(false)` if `r`) is the `<recv>.charCodeAt(0)` or
-/// `<recv>.length` operand of an ASCII-invariant `charCodeAt(0)` or emptiness comparison.
-fn ascii_charcode0_or_emptiness_side(op: BinOp, l: &Expr, r: &Expr) -> Option<bool> {
-    let check = |cmp: BinOp, target: &Expr, num: &Expr| -> bool {
-        let Expr::Num(k) = num else {
-            return false;
-        };
-        if match_charcode0_recv(target).is_some() && is_ascii_charcode_bound(cmp, *k) {
-            return true;
-        }
-        match_length_recv(target).is_some()
-            && *k == 0.0
-            && matches!(cmp, BinOp::StrictEq | BinOp::StrictNe | BinOp::Gt)
-    };
-    if check(op, l, r) {
-        return Some(true);
-    }
-    if let Some(flipped) = flip_cmp_op(op) {
-        if check(flipped, r, l) {
-            return Some(false);
-        }
-    }
-    None
 }
 
 /// Matches a simple single-variable binding statement: `const n = rhs;`, `let n = rhs;`, or

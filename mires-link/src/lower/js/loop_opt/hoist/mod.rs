@@ -22,7 +22,7 @@ use crate::lower::js::loop_opt::util::{
 
 use alias::{collect_escaped_idents_stmts, collect_prop_writes_expr, count_all_ident_reads_in_fn};
 use props::{hoist_loop_props, is_guaranteed_non_null_rhs_in, UncondPropVisitor};
-use slice_sink::{simplify_clean_bstr_slice_ops, sink_speculative_loop_stmts};
+use slice_sink::sink_speculative_loop_stmts;
 use window::{expr_has_mutating_call, stmts_have_mutating_call};
 
 #[derive(Clone, Default)]
@@ -166,8 +166,7 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return false;
     }
-    let (did_split_seqs, bstr_changed) = simplify_clean_bstr_slice_ops(stmts, local_names);
-    let sink_changed = sink_speculative_loop_stmts(stmts, local_names, did_split_seqs);
+    let sink_changed = sink_speculative_loop_stmts(stmts, local_names);
     let mut escaped_locals: HashSet<String> = HashSet::new();
     collect_escaped_idents_stmts(stmts, local_names, &mut escaped_locals);
     let (fn_ident_reads, fn_has_raw) = count_all_ident_reads_in_fn(stmts);
@@ -181,7 +180,7 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
         readonly_callees,
         fn_ident_reads,
         fn_has_raw,
-        changed: bstr_changed || sink_changed,
+        changed: sink_changed,
     };
     hoist_props_in_block(stmts, &mut cx, &mut state);
     cx.changed

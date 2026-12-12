@@ -1,5 +1,4 @@
 //! General post-lowering JavaScript AST cleanup passes:
-//! - `str_bytes(bstr_in(x))` / `bstr_bytes(bstr_in(x))` folding (`fold_bstr_in_bytes_*`);
 //! - unread local write & pure bare expression elimination (`eliminate_dead_local_writes`);
 //! - ephemeral `__rt.box` deref collapse (`collapse_ephemeral_rt_box_deref`);
 //! - single-slot array cell unboxing (`unbox_single_slot_array_locals*`).
@@ -13,78 +12,7 @@ use mires_jsast::jsast::{
 use mires_jsast::ptr;
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::ast_util::{self, call_rt, rt_shim_call, rt_shim_member, TypedArrayKind};
-
-// ---------------------------------------------------------------------------
-// `__rt.str_bytes(__rt.bstr_in(x))` / `__rt.bstr_bytes(__rt.bstr_in(x))` fold
-// ---------------------------------------------------------------------------
-
-/// Folds nested `__rt.str_bytes(__rt.bstr_in(x))` and `__rt.bstr_bytes(__rt.bstr_in(x))` into
-/// `__rt.bstr_utf8_bytes(x)` under `js-str=bytes`. Returns `true` iff any expression was folded.
-pub(crate) fn fold_bstr_in_bytes_decl(decl: &mut Stmt) -> bool {
-    match decl {
-        Stmt::FunctionDecl { body, .. } | Stmt::Block(body) => fold_bstr_in_bytes_stmts(body),
-        _ => false,
-    }
-}
-
-pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) -> bool {
-    struct Folder {
-        changed: bool,
-    }
-    impl VisitMut for Folder {
-        fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            walk_expr_mut(self, expr);
-            if !matches!(
-                rt_shim_call(expr),
-                Some((
-                    ShimHelper::BstrBytes | ShimHelper::BstrBytesConst,
-                    [ArgOrElem::Value(_)]
-                ))
-            ) {
-                return;
-            }
-            let Expr::Call(_, args) = expr else { return };
-            let ArgOrElem::Value(slot) = &mut args[0] else {
-                return;
-            };
-            let inner = std::mem::replace(slot, Expr::Undefined);
-            match inner {
-                Expr::Call(ref c, ref inner_args)
-                    if matches!(inner_args.as_slice(), [ArgOrElem::Value(_)])
-                        && rt_shim_member(c) == Some(ShimHelper::BstrIn) =>
-                {
-                    let Expr::Call(_, mut a) = inner else {
-                        unreachable!()
-                    };
-                    let ArgOrElem::Value(arg) = a.swap_remove(0) else {
-                        unreachable!()
-                    };
-                    *expr = call_rt(ShimHelper::BstrUtf8Bytes, vec![arg]);
-                    self.changed = true;
-                }
-                Expr::Seq(mut items) => {
-                    if let Some(last) = items.pop() {
-                        if let Some((ShimHelper::BstrIn, [ArgOrElem::Value(arg)])) =
-                            rt_shim_call(&last)
-                        {
-                            items.push(call_rt(ShimHelper::BstrUtf8Bytes, vec![arg.clone()]));
-                            *expr = jsast::seq(items);
-                            self.changed = true;
-                            return;
-                        }
-                        items.push(last);
-                    }
-                    *slot = Expr::Seq(items);
-                }
-                other => *slot = other,
-            }
-        }
-    }
-    let mut folder = Folder { changed: false };
-    folder.visit_stmts_mut(stmts);
-    folder.changed
-}
+use super::super::ast_util::{self, rt_shim_call, TypedArrayKind};
 
 // ---------------------------------------------------------------------------
 // Unread local write & pure bare expression elimination
@@ -1007,10 +935,11 @@ pub(super) fn unbox_single_slot_array_locals_in_body(body: &mut [Stmt], params: 
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::ast_util::call_rt;
     use super::*;
 
     #[test]
-    fn dead_writes_box_collapse_unbox_and_bstr_fold() {
+    fn dead_writes_box_collapse_and_unbox() {
         let mut dead_body = vec![
             jsast::assign_stmt(
                 jsast::AssignTarget::ident("dead"),
@@ -1070,18 +999,5 @@ mod tests {
         unbox_single_slot_array_locals_in_body(&mut unbox_body, &["a1".to_owned()]);
         let ujs = jsast::stmt_to_string(&Stmt::Block(unbox_body));
         assert!(ujs.contains("m = a1;") && !ujs.contains("m[0]") && ujs.contains("esc = []"));
-
-        for helper in [ShimHelper::BstrBytes, ShimHelper::BstrBytesConst] {
-            let mut decl = Stmt::FunctionDecl {
-                name: "f".to_owned(),
-                params: vec!["x".to_owned()],
-                body: vec![Stmt::Return(Some(call_rt(
-                    helper,
-                    vec![call_rt(ShimHelper::BstrIn, vec![jsast::id("x")])],
-                )))],
-            };
-            fold_bstr_in_bytes_decl(&mut decl);
-            assert!(jsast::stmt_to_string(&decl).contains("__rt.bstr_utf8_bytes(x)"));
-        }
     }
 }

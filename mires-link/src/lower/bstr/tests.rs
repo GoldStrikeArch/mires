@@ -754,11 +754,7 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
         optimizer: crate::opts::OptimizerConfig::on(),
         ..Default::default()
     };
-    assert!(!rewrite_with_ascii_statics(
-        &mut untouched,
-        &speed_opts,
-        &std::collections::BTreeSet::new(),
-    ));
+    assert!(!rewrite(&mut untouched, &speed_opts));
     let printed = jsast::stmt_to_string(&decl);
     assert!(
         printed.contains("dst.s += src.s") && !printed.contains("as_str("),

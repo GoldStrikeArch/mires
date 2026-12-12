@@ -11,7 +11,6 @@
 //!   statements (`>= 2` occurrences) are outlined into a shared zero-argument helper function.
 
 mod bigint_props;
-mod bstr_const;
 mod exclusions;
 mod tables;
 mod tag_encode;
@@ -34,8 +33,6 @@ use crate::lower::LoweredItem;
 use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::sourcemap::item_map;
-
-pub(super) use bstr_const::collect_ascii_const_names;
 
 use self::bigint_props::{fold_readonly_bigint_tables, split_bigint_props};
 use self::exclusions::{collect_program_exclusions, ProgramExclusions};

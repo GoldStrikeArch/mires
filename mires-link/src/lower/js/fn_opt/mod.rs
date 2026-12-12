@@ -4,8 +4,8 @@
 //! - [`slot_fold`]: zero-offset simplification (`fold_zero_offset_arith`), offset-slot deref
 //!   folding (`fold_offset_slot_derefs`), and deref-only `__rt.sfp` elimination
 //!   (`fold_sfp_deref_only`).
-//! - [`misc`]: dead local write elimination, ephemeral `__rt.box` collapse, single-slot array
-//!   unboxing, and `bstr_in` round-trip folding.
+//! - [`misc`]: dead local write elimination, ephemeral `__rt.box` collapse, and single-slot array
+//!   unboxing.
 
 mod misc;
 mod slot_fold;
@@ -20,8 +20,6 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use super::ast_util;
 
-pub(crate) use misc::{fold_bstr_in_bytes_decl, fold_bstr_in_bytes_stmts};
-
 /// Zero-allocation bitflag summary of AST constructs relevant to `fn_opt` passes.
 ///
 /// Skipping a pass when its required flags are clear is guaranteed output-identical to running it.
@@ -31,7 +29,6 @@ struct FnOptPresence(u16);
 impl FnOptPresence {
     const RT_BOX: u16 = 1 << 0;
     const RT_SFP: u16 = 1 << 3;
-    const RT_BSTR_IN: u16 = 1 << 4;
     const ZERO_ADD: u16 = 1 << 5;
     const SLOT_OBJ: u16 = 1 << 6;
     const SLOT_PROP_READ: u16 = 1 << 7;
@@ -239,7 +236,6 @@ impl Visit for FusedPresenceDeadScan<'_> {
                     match helper {
                         ShimHelper::Box => self.flags.set(FnOptPresence::RT_BOX),
                         ShimHelper::Sfp => self.flags.set(FnOptPresence::RT_SFP),
-                        ShimHelper::BstrIn => self.flags.set(FnOptPresence::RT_BSTR_IN),
                         _ => {}
                     }
                 }
@@ -340,7 +336,6 @@ fn scan_fn_opt_presence(body: &[Stmt]) -> FnOptPresence {
 /// [`super::function::lower_with_ascii`].
 pub(super) struct LocalOptConfig {
     pub ast_dce: bool,
-    pub bstr_enabled: bool,
 }
 
 /// Runs the pre-`finish` local post-lowering passes on a lowered function body.
@@ -351,7 +346,7 @@ pub(super) fn run_local_passes(
     cfg: LocalOptConfig,
 ) {
     let _scope = crate::profile::scope("fn_opt.local_total");
-    if !cfg.ast_dce && !cfg.bstr_enabled {
+    if !cfg.ast_dce {
         return;
     }
     let init_counts = cfg.ast_dce.then(|| {
@@ -444,11 +439,6 @@ pub(super) fn run_local_passes(
                 misc::unbox_single_slot_array_locals(body, declarations);
             });
         }
-    }
-    if cfg.bstr_enabled && presence.has(FnOptPresence::RT_BSTR_IN) {
-        crate::profile::time("fn_opt.fold_bstr_in", || {
-            misc::fold_bstr_in_bytes_stmts(body);
-        });
     }
 }
 

@@ -10,8 +10,8 @@
 //!   of its UTF-8 bytes, printed with `\xNN` escapes for non-ASCII code units;
 //! * **host crossings** — `__rt.bstr_in`/`__rt.bstr_out` (and `__rt.bstr_utf8_bytes`/`__rt.fstr_out`
 //!   for fat slices) wrapped around every Rust↔JS crossing;
-//! * **post-lowering ByteStr/fat-str AST optimizations** — [`rewrite`] /
-//!   [`rewrite_with_ascii_statics`] and [`rewrite_fat_str_decl`].
+//! * **post-lowering ByteStr/fat-str AST optimizations** — [`rewrite`] and
+//!   [`rewrite_fat_str_decl`].
 
 mod convert;
 pub mod fat_bodies;
@@ -40,7 +40,6 @@ pub use opt::fat_str::{
     rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes, FatStrFnRole, FatStrOptCtx,
 };
 pub use opt::rewrite;
-pub use opt::rewrite_with_ascii_statics;
 
 /// Calls a canonical `__rt.<helper>(args...)` shim function from [`ShimHelper`].
 #[inline]

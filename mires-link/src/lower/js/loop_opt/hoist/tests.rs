@@ -5,12 +5,9 @@ use mires_runtime::rt_helper::ShimHelper;
 use std::collections::HashSet;
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "explicit JS AST fixture for split_at + split_first loop"
-)]
-fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
-    // Byte-slice `split_at` + `split_first` loop rooted at `__rt.bstr_bytes`.
+fn speculative_slice_alloc_sinks_into_cold_branch() {
+    // Speculative slice literal `A = { $b, $o, $l }` computed before a hot/cold branch inside a
+    // loop must sink into the cold `else` arm that consumes it.
     let mut body = vec![
         jsast::assign_stmt(jsast::AssignTarget::ident("d"), jsast::num(0.0)),
         jsast::assign_stmt(
@@ -33,213 +30,66 @@ fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
                         jsast::AssignTarget::ident("aq"),
                         jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
                     ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("ap"),
-                        jsast::member(jsast::id("e"), mires_jsast::ptr::LEN),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("h"),
-                        jsast::object_of(vec![
-                            (mires_jsast::ptr::BUF, jsast::id("ao")),
-                            (mires_jsast::ptr::OFF, jsast::id("aq")),
-                            (mires_jsast::ptr::LEN, jsast::id("ap")),
-                        ]),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("u"),
-                        call_rt(
-                            ShimHelper::SliceFromParts,
-                            vec![jsast::id("h"), jsast::id("d"), jsast::num(1.0)],
-                        ),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("ar"),
-                        jsast::member(jsast::id("u"), mires_jsast::ptr::BUF),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("at"),
-                        jsast::member(jsast::id("u"), mires_jsast::ptr::OFF),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("as"),
-                        jsast::member(jsast::id("u"), mires_jsast::ptr::LEN),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("v"),
-                        call_rt(
-                            ShimHelper::SliceFromParts,
-                            vec![
-                                jsast::cond(
-                                    jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::num(0.0)),
-                                    jsast::id("h"),
-                                    jsast::object_of(vec![
-                                        (
-                                            mires_jsast::ptr::BUF,
-                                            jsast::member(jsast::id("h"), mires_jsast::ptr::BUF),
-                                        ),
-                                        (
-                                            mires_jsast::ptr::OFF,
-                                            jsast::binary(
-                                                BinOp::Add,
-                                                jsast::member(
-                                                    jsast::id("h"),
-                                                    mires_jsast::ptr::OFF,
-                                                ),
-                                                jsast::id("d"),
-                                            ),
-                                        ),
-                                        (
-                                            mires_jsast::ptr::SCALE,
-                                            jsast::member(jsast::id("h"), mires_jsast::ptr::SCALE),
-                                        ),
-                                    ]),
-                                ),
-                                jsast::binary(
-                                    BinOp::UShr,
-                                    jsast::binary(BinOp::Sub, jsast::id("z"), jsast::id("d")),
-                                    jsast::num(0.0),
-                                ),
-                                jsast::num(1.0),
-                            ],
-                        ),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("au"),
-                        jsast::member(jsast::id("v"), mires_jsast::ptr::BUF),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("aw"),
-                        jsast::member(jsast::id("v"), mires_jsast::ptr::OFF),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("av"),
-                        jsast::member(jsast::id("v"), mires_jsast::ptr::LEN),
-                    ),
                     Stmt::ExprStmt(Expr::Seq(vec![
                         jsast::assign(
                             jsast::AssignTarget::ident("A"),
-                            call_rt(
-                                ShimHelper::ByteSliceRef,
-                                vec![jsast::object_of(vec![
-                                    (mires_jsast::ptr::BUF, jsast::id("ar")),
-                                    (mires_jsast::ptr::OFF, jsast::id("at")),
-                                    (mires_jsast::ptr::LEN, jsast::id("as")),
-                                ])],
-                            ),
+                            jsast::object_of(vec![
+                                (mires_jsast::ptr::BUF, jsast::id("ao")),
+                                (mires_jsast::ptr::OFF, jsast::id("aq")),
+                                (mires_jsast::ptr::LEN, jsast::id("d")),
+                            ]),
                         ),
                         jsast::assign(
-                            jsast::AssignTarget::ident("B"),
-                            call_rt(
-                                ShimHelper::ByteSliceRef,
-                                vec![jsast::object_of(vec![
-                                    (mires_jsast::ptr::BUF, jsast::id("au")),
-                                    (mires_jsast::ptr::OFF, jsast::id("aw")),
-                                    (mires_jsast::ptr::LEN, jsast::id("av")),
-                                ])],
+                            jsast::AssignTarget::ident("R"),
+                            Expr::Index(
+                                Box::new(jsast::id("ao")),
+                                Box::new(jsast::binary(
+                                    BinOp::Add,
+                                    jsast::id("aq"),
+                                    jsast::id("d"),
+                                )),
                             ),
                         ),
                     ])),
                     jsast::assign_stmt(
-                        jsast::AssignTarget::ident("O"),
-                        jsast::member(jsast::id("B"), mires_jsast::ptr::BUF),
+                        jsast::AssignTarget::ident("S"),
+                        Expr::Index(Box::new(jsast::id("tbl")), Box::new(jsast::id("R"))),
                     ),
                     jsast::assign_stmt(
-                        jsast::AssignTarget::ident("Q"),
-                        jsast::member(jsast::id("B"), mires_jsast::ptr::OFF),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::ident("P"),
-                        jsast::member(jsast::id("B"), mires_jsast::ptr::LEN),
+                        jsast::AssignTarget::ident("aC"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("d"), jsast::num(1.0)),
+                            jsast::num(0.0),
+                        ),
                     ),
                     Stmt::If(
-                        jsast::binary(BinOp::Ge, jsast::id("P"), jsast::num(1.0)),
-                        vec![
-                            Stmt::ExprStmt(Expr::Seq(vec![
-                                Expr::Seq(vec![
-                                    jsast::assign(jsast::AssignTarget::ident("ax"), jsast::id("O")),
-                                    jsast::assign(jsast::AssignTarget::ident("ay"), jsast::id("Q")),
-                                ]),
-                                jsast::assign(
-                                    jsast::AssignTarget::ident("C"),
-                                    call_rt(
-                                        ShimHelper::ByteSliceRef,
-                                        vec![jsast::object_of(vec![
-                                            (mires_jsast::ptr::BUF, jsast::id("O")),
-                                            (
-                                                mires_jsast::ptr::OFF,
-                                                jsast::binary(
-                                                    BinOp::Add,
-                                                    jsast::id("Q"),
-                                                    jsast::num(1.0),
-                                                ),
-                                            ),
-                                            (
-                                                mires_jsast::ptr::LEN,
-                                                jsast::binary(
-                                                    BinOp::Sub,
-                                                    jsast::id("P"),
-                                                    jsast::num(1.0),
-                                                ),
-                                            ),
-                                        ])],
+                        jsast::binary(BinOp::StrictEq, jsast::id("S"), jsast::num(0.0)),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident("d"),
+                            jsast::id("aC"),
+                        )],
+                        Some(vec![
+                            Stmt::ExprStmt(jsast::call(
+                                jsast::id("emit"),
+                                vec![jsast::id("A"), jsast::id("R")],
+                            )),
+                            jsast::assign_stmt(jsast::AssignTarget::ident("d"), jsast::num(0.0)),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("e"),
+                                jsast::object_of(vec![
+                                    (mires_jsast::ptr::BUF, jsast::id("ao")),
+                                    (
+                                        mires_jsast::ptr::OFF,
+                                        jsast::binary(BinOp::Add, jsast::id("aq"), jsast::id("aC")),
                                     ),
-                                ),
-                            ])),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("az"),
-                                jsast::member(jsast::id("C"), mires_jsast::ptr::BUF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("aB"),
-                                jsast::member(jsast::id("C"), mires_jsast::ptr::OFF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("aA"),
-                                jsast::member(jsast::id("C"), mires_jsast::ptr::LEN),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("R"),
-                                Expr::Index(Box::new(jsast::id("ax")), Box::new(jsast::id("ay"))),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("S"),
-                                Expr::Index(Box::new(jsast::id("tbl")), Box::new(jsast::id("R"))),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::ident("aC"),
-                                jsast::binary(
-                                    BinOp::UShr,
-                                    jsast::binary(BinOp::Add, jsast::id("d"), jsast::num(1.0)),
-                                    jsast::num(0.0),
-                                ),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::StrictEq, jsast::id("S"), jsast::num(0.0)),
-                                vec![jsast::assign_stmt(
-                                    jsast::AssignTarget::ident("d"),
-                                    jsast::id("aC"),
-                                )],
-                                Some(vec![
-                                    Stmt::ExprStmt(jsast::call(
-                                        jsast::id("emit"),
-                                        vec![jsast::id("A"), jsast::id("R")],
-                                    )),
-                                    jsast::assign_stmt(
-                                        jsast::AssignTarget::ident("d"),
-                                        jsast::num(0.0),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::AssignTarget::ident("e"),
-                                        jsast::object_of(vec![
-                                            (mires_jsast::ptr::BUF, jsast::id("az")),
-                                            (mires_jsast::ptr::OFF, jsast::id("aB")),
-                                            (mires_jsast::ptr::LEN, jsast::id("aA")),
-                                        ]),
+                                    (
+                                        mires_jsast::ptr::LEN,
+                                        jsast::binary(BinOp::Sub, jsast::id("z"), jsast::id("aC")),
                                     ),
                                 ]),
                             ),
-                        ],
-                        Some(vec![Stmt::Throw(jsast::num(0.0))]),
+                        ]),
                     ),
                 ],
                 Some(vec![Stmt::Break(None)]),
@@ -247,13 +97,10 @@ fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
         ]),
     ];
 
-    let mut locals: HashSet<String> = [
-        "d", "e", "z", "ao", "aq", "ap", "h", "u", "ar", "at", "as", "v", "au", "aw", "av", "A",
-        "B", "O", "Q", "P", "ax", "ay", "C", "az", "aB", "aA", "R", "S", "aC",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let mut locals: HashSet<String> = ["d", "e", "z", "ao", "aq", "A", "R", "S", "aC"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let mut extra_decls = Vec::new();
     hoist_loop_invariant_props(
         &mut body,
@@ -268,10 +115,6 @@ fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
         vec!["b".into(), "tbl".into(), "emit".into()],
         body,
     ));
-    assert!(
-        !js.contains("slice_from_parts") && !js.contains("byte_slice_ref"),
-        "clean bstr_bytes slice_from_parts and byte_slice_ref should be eliminated:\n{js}"
-    );
     // `A = { ... }` must be sunk AFTER `if (S === 0) { d = aC; } else { ... }`, NOT before it!
     let pos_hot_if = js.find("if (S === 0)").expect("if (S === 0) present");
     let pos_a_alloc = js.find("A = {").expect("A = { ... } present in cold else");
