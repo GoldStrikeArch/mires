@@ -3,7 +3,7 @@
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
 //!
 //! ```text
-//! RCGJS\0 · u16 format · u32 header len · postcard(Header)
+//! MIRES\0 · u16 format · u32 header len · postcard(Header)
 //! · u32 table len · postcard(Vec<SectionEntry>) · sections
 //! ```
 //!
@@ -52,7 +52,7 @@ use crate::jir::JIR_SCHEMA;
 pub const FORMAT_VERSION: u16 = 38;
 
 /// The marker that opens an object file.
-pub const MAGIC: [u8; 6] = *b"RCGJS\0";
+pub const MAGIC: [u8; 6] = *b"MIRES\0";
 
 // -------------------------------------------------------------------------------------------
 // Item metadata shared by the summary index and the producer

@@ -740,7 +740,7 @@ impl<'a> AsciiFuncCx<'a> {
                     return Rule::Never;
                 }
                 // Immutable whole-value borrow of an SSA `HostString` or tracked `OwnedString`
-                // value/cell preserves ASCII across `String::as_str` / `rcgjs_str_as_str`.
+                // value/cell preserves ASCII across `String::as_str` / `mires_str_as_str`.
                 StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr
                     if r_ty == AsciiType::SharedStr =>
                 {

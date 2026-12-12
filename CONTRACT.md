@@ -17,7 +17,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 | Linker phase pipeline & proofs | `mires-link/src/link/compile/driver.rs`, `mires-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `mires-link/src/lower/bstr/mod.rs`, `mires-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
 | Runtime shim registry & elision | `runtime/shim/manifest.json`, `mires-runtime/src/{rt_helper.rs, runtime_shim.rs, runtime_emit/mod.rs}` | `ShimHelper`, `SHIM_PARTS`, `ELIDABLE_TABLES`, `TableKeepRule`, 1:1 lockstep tests against `runtime/shim/*.js` & `runtime/shim.js` |
-| Host operations & macros | `mires-jsast/src/host.rs`, `mires-marker-abi/src/{descriptor.rs, block.rs}` | `HostOperation`, `rcgjs.ext.3` & `rcgjs.js.1` shared codecs |
+| Host operations & macros | `mires-jsast/src/host.rs`, `mires-marker-abi/src/{descriptor.rs, block.rs}` | `HostOperation`, `mires.ext.3` & `mires.js.1` shared codecs |
 | Public JS & ecosystem APIs | `mires/src/{promise.rs, typed_array.rs}`, `mires-config/src/sha256.rs`, `ecosystem/` | Affine handles (`Response`, `TimerHandle`, `Root`), `SsrHtml`, `Sha256Hex`, sealed `MapKey`, `compile_fail` doctests |
 
 ---
@@ -29,7 +29,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
   - **Unwind mode (`PanicMode::Unwind`):** `targets/mires32-unwind.json` with `-Cpanic=unwind`. Default for `cargo mires test` and compiler test scripts (`scripts/test.sh`, `oracle/`).
   - **Abort mode (`PanicMode::Abort`):** `wasm32-unknown-unknown` with `-Cpanic=abort`. Default for `cargo mires build`/`compile` and `mires-build` (smaller bundles, zero landing-pad overhead; pass `--panic unwind` or `.panic_mode(PanicMode::Unwind)` to opt into unwind).
 - **Reproducible paths & backend identity:** Builds pass `--remap-path-prefix "$root/="` (so `#[track_caller]` locations and source maps are repository-relative) and `-Cllvm-args=js-producer=<sha256>` (covering the backend dylib so rustc incremental caches invalidate cleanly when the backend changes; missing, stale, or duplicate digests are rejected before queries run).
-- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires sysroot`) into pure-binary `RCGJS\0` JIR-S objects (`FORMAT_VERSION = 38`, contiguous sections `S1..=S5`), then link whole-program via `mires-link` (`JSC_LINK_BIN` overrides its path).
+- **Compilation flow:** Crates compile against a keyed sysroot (`core`/`alloc`/`mires-std`, built by `cargo-mires sysroot`) into pure-binary `MIRES\0` JIR-S objects (`FORMAT_VERSION = 38`, contiguous sections `S1..=S5`), then link whole-program via `mires-link` (`JSC_LINK_BIN` overrides its path).
 
 ### Panic & Unwind Model
 
@@ -230,7 +230,7 @@ Rust `&str` is represented as a **byte string**: a JS string whose UTF-16 code u
 - **Three hash-collection tiers:**
   1. `std::collections::{HashMap, HashSet}` (`mires-std`): pure safe-Rust open-addressing tables with SipHash-1-3 for arbitrary `Hash + Eq` keys.
   2. Upstream `hashbrown` / `indexmap`: pure Rust via split-region `(typed prefix + trailing byte metadata)` `RawTable` heap allocations and POD byte views.
-  3. Host `mires::collections::{HashMap, HashSet}`: `#[repr(transparent)]` directly over JS `Map` (zero handle table, GC-reclaimed). Keys are restricted to value-compared JS classes (`i8..u32`/`isize`/`usize`, `i64..u128` BigInt, `bool`, `char`, `str`/`&str`/`String`) enforced both by the sealed `MapKey` trait and post-monomorphization lowering (`rcgjs.map.{has,set,get,getmut,del,keys}`). Values are stored wrapped in Rust's `Option<V>` object so `get`/`get_mut`/`insert`/`remove` stay in safe Rust; iteration snapshots keys via `__rt.map_keys` (`{ $b, $o: 0, $l }`).
+  3. Host `mires::collections::{HashMap, HashSet}`: `#[repr(transparent)]` directly over JS `Map` (zero handle table, GC-reclaimed). Keys are restricted to value-compared JS classes (`i8..u32`/`isize`/`usize`, `i64..u128` BigInt, `bool`, `char`, `str`/`&str`/`String`) enforced both by the sealed `MapKey` trait and post-monomorphization lowering (`mires.map.{has,set,get,getmut,del,keys}`). Values are stored wrapped in Rust's `Option<V>` object so `get`/`get_mut`/`insert`/`remove` stay in safe Rust; iteration snapshots keys via `__rt.map_keys` (`{ $b, $o: 0, $l }`).
 
 ---
 
@@ -297,7 +297,7 @@ Outside a cycle, the arrow is emitted directly.
 `mires_macro::js_bindings` expands each declared JS binding to an unreachable marker `fn` carrying a length-delimited descriptor in `link_section`:
 
 ```text
-rcgjs.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
+mires.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
 ```
 
 Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler. Calls are intercepted ahead of `is_foreign_item` so marker bodies are dead-code eliminated.
@@ -306,7 +306,7 @@ Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler.
 - **Pass-through arguments:** Numbers, `&str`, `#[repr(C)]` structs, and `#[repr(transparent)]` one-word host handles cross without padding, preserving `arguments.length`.
 - **`#[js(nullable)]`:** Evaluates the call once into a temporary and tests `$t == null` (treating both `null` and `undefined` as `None`) via `value::enum_value`.
 - **Byte buffers cross by copy (`mires::JsUint8Array`):**
-  - `from_slice` (`rcgjs.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing.
+  - `from_slice` (`mires.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing.
   - Lengths are read through captured `%TypedArray%.prototype` internal-slot getters (immune to shadowed own `length` properties); detached views report length `0`.
   - `u8array_from_bytes` raises only registered compiler aborts (`HostOperation::may_throw == false`); mistyped `JsUint8Array` views in `len`/`into_bytes` throw `TypeError` (running destructors), and mismatched slice lengths panic/abort fail-closed.
 - **`#[js_export]` FFI marshaling (`mires-link/src/lower/js/export_boundary/`):** Marshals structs, enums, sized global `Box<T>` (supporting recursive ADTs via deduplicated `$m_in_N`/`$m_out_N` helpers with no recursion depth cap), `Vec<T>`, `HashSet`/`BTreeSet` ↔ `Set<T>`, and `HashMap`/`BTreeMap` ↔ `Map`/`Object`.
@@ -316,7 +316,7 @@ Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler.
 `mires::js!` (backed by `mires-macro`) accepts a single JS expression (rejecting top-level `;`, statement keywords, unbalanced delimiters, and capture-slot collisions at compile time) without embedding a full JS parser.
 
 - **Capture analysis (`mires-macro/src/js_block/lexer.rs`):** Lexes strings, nested template literals, comments, regex vs. division, and lexical bindings (`let`/`const`/`var`, params, `catch`, `for`). Free identifiers (excluding reserved words, `globalThis`/`undefined`/`NaN`/`Infinity`, member properties, and object keys) become Rust captures; `{ x }` shorthand rewrites to `{ x: _$jsN }`. Raw string literals (`js! { r#"..."# }`) support backticks and JS comments.
-- **Descriptor & emission (`mires-marker-abi/src/block.rs`):** Encodes `rcgjs.js.<version>.<slots>.<text>` in `link_section`, intercepted and emitted as `((_$js0, ...) => <expr>)(cap0, ...)` (or bare `<expr>` when zero captures) inside `jsast::Expr::Raw`. Local minification skips functions containing `Expr::Raw`; whole-program item renaming still runs against the item table.
+- **Descriptor & emission (`mires-marker-abi/src/block.rs`):** Encodes `mires.js.<version>.<slots>.<text>` in `link_section`, intercepted and emitted as `((_$js0, ...) => <expr>)(cap0, ...)` (or bare `<expr>` when zero captures) inside `jsast::Expr::Raw`. Local minification skips functions containing `Expr::Raw`; whole-program item renaming still runs against the item table.
 
 ---
 

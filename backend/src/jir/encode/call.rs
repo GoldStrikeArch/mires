@@ -710,7 +710,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         self.core.extra_refs.insert(js_name);
     }
 
-    /// Records closure/fn bodies and drop glue referenced by `rcgjs.host.*` markers (`callback*`,
+    /// Records closure/fn bodies and drop glue referenced by `mires.host.*` markers (`callback*`,
     /// `try`, `spawn`, `futurepromise`, `task`, `settled`).
     fn record_host_marker_refs(&mut self, args: &[rustc_span::Spanned<mir::Operand<'tcx>>]) {
         let tcx = self.tcx();

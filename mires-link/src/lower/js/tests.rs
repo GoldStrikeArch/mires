@@ -4291,7 +4291,7 @@ fn fixed_host_arrays_require_private_unchanged_storage() {
             4,
         );
         interns.types.replace(element);
-        let section = interns.intern_str("rcgjs.host.invoke");
+        let section = interns.intern_str("mires.host.invoke");
         let link_name = interns.intern_str("invoke");
         let mut builder = FuncBuilder::new(item(1), signature(vec![I32], I32));
         let entry = FuncBuilder::ENTRY;
@@ -9819,9 +9819,9 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
 
     let mut interns = world();
     let f_x = interns.intern_str("x");
-    let hook_alloc = interns.intern_str("rcgjs_typed_alloc");
-    let hook_dealloc = interns.intern_str("rcgjs_typed_dealloc");
-    let hook_box = interns.intern_str("rcgjs_box_new");
+    let hook_alloc = interns.intern_str("mires_typed_alloc");
+    let hook_dealloc = interns.intern_str("mires_typed_dealloc");
+    let hook_box = interns.intern_str("mires_box_new");
     let write_via_move = interns.intern_str("write_via_move");
 
     let ptr_u32 = TypeId(500);
@@ -10030,7 +10030,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
     let js = lower_with("tier_a_allocs", &f, &pl, straight(&f), &tier_a);
     assert!(js.contains("new Uint32Array(cap)"), "{js}");
     assert!(js.contains("new Array(cap)"), "{js}");
-    assert!(!js.contains("rcgjs_typed_"), "{js}");
+    assert!(!js.contains("mires_typed_"), "{js}");
     assert!(!js.contains("t_dealloc"), "{js}");
     assert!(js.contains("{ $b: [{ x: cap }], $o: 0 }"), "{js}");
 

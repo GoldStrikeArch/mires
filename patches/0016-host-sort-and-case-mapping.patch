@@ -1,18 +1,18 @@
 rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt str cursors.
 
 1. `core::slice::sort::{stable,unstable}::sort`: replace `#[inline(always)]` with
-   `#[inline(never)]` + `rcgjs_slice_{stable,unstable}_sort` diagnostic items and a
-   tiny insertion-sort fallback calling `rcgjs_sort_cmp` so driftsort/ipnsort and
+   `#[inline(never)]` + `mires_slice_{stable,unstable}_sort` diagnostic items and a
+   tiny insertion-sort fallback calling `mires_sort_cmp` so driftsort/ipnsort and
    the 4 KiB stack scratch buffer never reach MIR, while `mires-link` lowers both
    entry points directly to `__rt.slice_sort` (spec-stable ES2018 index merge sort).
-2. `alloc::str::{to_lowercase,to_uppercase}`: tag with `rcgjs_str_to_{lowercase,uppercase}`
+2. `alloc::str::{to_lowercase,to_uppercase}`: tag with `mires_str_to_{lowercase,uppercase}`
    and delegate to `__rt.host_str_to_{lowercase,uppercase}` (native String regions
    lower directly to `str_to_{lowercase,uppercase}` / `bstr_to_{lowercase,uppercase}`),
    eliminating `core::unicode::unicode_data::conversions` tables.
 3. `core::str::iter::{Chars,Bytes}`: replace `slice::Iter<u8>` backing with
    `{ s: &str, start: usize, end: usize }` cursors reading bytes via
-   `rcgjs_str_byte_at` (`s.charCodeAt(i)` under `js-str=bytes`) and slicing via
-   `rcgjs_str_slice_unchecked` (`s.slice(start, end)` under `js-str=bytes`).
+   `mires_str_byte_at` (`s.charCodeAt(i)` under `js-str=bytes`) and slicing via
+   `mires_str_slice_unchecked` (`s.slice(start, end)` under `js-str=bytes`).
 
 diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
 --- a/library/alloc/src/str.rs	2026-11-22 22:01:59
@@ -29,7 +29,7 @@ diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
      #[must_use = "this returns the lowercase string as a new String, \
                    without modifying the original"]
      #[stable(feature = "unicode_case_mapping", since = "1.2.0")]
-+    #[rustc_diagnostic_item = "rcgjs_str_to_lowercase"]
++    #[rustc_diagnostic_item = "mires_str_to_lowercase"]
      pub fn to_lowercase(&self) -> String {
 -        // SAFETY: `to_ascii_lowercase` preserves ASCII bytes, so the converted
 -        // prefix remains valid UTF-8.
@@ -75,7 +75,7 @@ diff -ru a/library/alloc/src/str.rs b/library/alloc/src/str.rs
      #[must_use = "this returns the uppercase string as a new String, \
                    without modifying the original"]
      #[stable(feature = "unicode_case_mapping", since = "1.2.0")]
-+    #[rustc_diagnostic_item = "rcgjs_str_to_uppercase"]
++    #[rustc_diagnostic_item = "mires_str_to_uppercase"]
      pub fn to_uppercase(&self) -> String {
 -        // SAFETY: `to_ascii_uppercase` preserves ASCII bytes, so the converted
 -        // prefix remains valid UTF-8.
@@ -117,8 +117,8 @@ diff -ru a/library/core/src/slice/sort/shared/mod.rs b/library/core/src/slice/so
 +/// so JIR lowering can pass a plain 3-argument JS function to `__rt.slice_sort`
 +/// without `RustCall` tuple spreading or MIR inlining removing the callee.
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_slice_sort_cmp"]
-+pub(crate) fn rcgjs_sort_cmp<T, F: FnMut(&T, &T) -> bool>(
++#[rustc_diagnostic_item = "mires_slice_sort_cmp"]
++pub(crate) fn mires_sort_cmp<T, F: FnMut(&T, &T) -> bool>(
 +    is_less: &mut F,
 +    a: &T,
 +    b: &T,
@@ -139,7 +139,7 @@ diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/so
  /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
 -#[inline(always)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_slice_stable_sort"]
++#[rustc_diagnostic_item = "mires_slice_stable_sort"]
  pub fn sort<T, F: FnMut(&T, &T) -> bool, BufT: BufGuard<T>>(v: &mut [T], is_less: &mut F) {
 -    // Arrays of zero-sized types are always all-equal, and thus sorted.
 -    if T::IS_ZST {
@@ -182,12 +182,12 @@ diff -ru a/library/core/src/slice/sort/stable/mod.rs b/library/core/src/slice/so
 -
 -            tiny::mergesort(v, scratch, is_less);
 +    // Fallback for non-JIR lowering; JIR replaces this body with `__rt.slice_sort`
-+    // using the monomorphized `rcgjs_sort_cmp::<T, F>` referenced below.
++    // using the monomorphized `mires_sort_cmp::<T, F>` referenced below.
 +    let mut i = 1;
 +    while i < v.len() {
 +        let mut j = i;
 +        while j > 0
-+            && crate::slice::sort::shared::rcgjs_sort_cmp(
++            && crate::slice::sort::shared::mires_sort_cmp(
 +                is_less,
 +                // SAFETY: `0 < j < v.len()`.
 +                unsafe { v.get_unchecked(j) },
@@ -230,7 +230,7 @@ diff -ru a/library/core/src/slice/sort/unstable/mod.rs b/library/core/src/slice/
  /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
 -#[inline(always)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_slice_unstable_sort"]
++#[rustc_diagnostic_item = "mires_slice_unstable_sort"]
  pub fn sort<T, F>(v: &mut [T], is_less: &mut F)
  where
      F: FnMut(&T, &T) -> bool,
@@ -252,12 +252,12 @@ diff -ru a/library/core/src/slice/sort/unstable/mod.rs b/library/core/src/slice/
 -        any(feature = "optimize_for_size", target_pointer_width = "16") => {
 -            heapsort::heapsort(v, is_less);
 +    // Fallback for non-JIR lowering; JIR replaces this body with `__rt.slice_sort`
-+    // using the monomorphized `rcgjs_sort_cmp::<T, F>` referenced below.
++    // using the monomorphized `mires_sort_cmp::<T, F>` referenced below.
 +    let mut i = 1;
 +    while i < v.len() {
 +        let mut j = i;
 +        while j > 0
-+            && crate::slice::sort::shared::rcgjs_sort_cmp(
++            && crate::slice::sort::shared::mires_sort_cmp(
 +                is_less,
 +                // SAFETY: `0 < j < v.len()`.
 +                unsafe { v.get_unchecked(j) },
@@ -319,8 +319,8 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +/// Reads byte `i` of `s` without bounds checks. Under `js-str=bytes`, `mires-link`
 +/// lowers calls to this diagnostic item directly to `s.charCodeAt(i)`.
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_byte_at"]
-+pub(crate) fn rcgjs_str_byte_at(s: &str, i: usize) -> u8 {
++#[rustc_diagnostic_item = "mires_str_byte_at"]
++pub(crate) fn mires_str_byte_at(s: &str, i: usize) -> u8 {
 +    // SAFETY: callers only pass indices `< s.len()`.
 +    unsafe { *s.as_bytes().get_unchecked(i) }
 +}
@@ -328,8 +328,8 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +/// Slices `s[start..end]` without char-boundary or bounds checks. Under `js-str=bytes`,
 +/// `mires-link` lowers calls to this diagnostic item directly to `s.slice(start, end)`.
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_str_slice_unchecked"]
-+pub(crate) fn rcgjs_str_slice_unchecked(s: &str, start: usize, end: usize) -> &str {
++#[rustc_diagnostic_item = "mires_str_slice_unchecked"]
++pub(crate) fn mires_str_slice_unchecked(s: &str, start: usize, end: usize) -> &str {
 +    // SAFETY: callers maintain UTF-8 char-boundary invariants `0 <= start <= end <= s.len()`.
 +    unsafe { from_utf8_unchecked(s.as_bytes().get_unchecked(start..end)) }
 +}
@@ -337,18 +337,18 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +#[inline(never)]
 +fn next_non_ascii_code_point(s: &str, start: &mut usize, b0: u8) -> char {
 +    let i = *start;
-+    let b1 = (rcgjs_str_byte_at(s, i + 1) & 0x3f) as u32;
++    let b1 = (mires_str_byte_at(s, i + 1) & 0x3f) as u32;
 +    if b0 < 0xe0 {
 +        *start = i + 2;
 +        // SAFETY: `s` is valid UTF-8.
 +        return unsafe { char::from_u32_unchecked((((b0 & 0x1f) as u32) << 6) | b1) };
 +    }
-+    let b2 = (rcgjs_str_byte_at(s, i + 2) & 0x3f) as u32;
++    let b2 = (mires_str_byte_at(s, i + 2) & 0x3f) as u32;
 +    if b0 < 0xf0 {
 +        *start = i + 3;
 +        return unsafe { char::from_u32_unchecked((((b0 & 0x0f) as u32) << 12) | (b1 << 6) | b2) };
 +    }
-+    let b3 = (rcgjs_str_byte_at(s, i + 3) & 0x3f) as u32;
++    let b3 = (mires_str_byte_at(s, i + 3) & 0x3f) as u32;
 +    *start = i + 4;
 +    unsafe {
 +        char::from_u32_unchecked((((b0 & 0x07) as u32) << 18) | (b1 << 12) | (b2 << 6) | b3)
@@ -361,7 +361,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +    let mut shift = 6u32;
 +    loop {
 +        *end -= 1;
-+        let b = rcgjs_str_byte_at(s, *end);
++        let b = mires_str_byte_at(s, *end);
 +        if (b & 0xc0) != 0x80 {
 +            let mask = if shift == 6 {
 +                0x1f
@@ -400,7 +400,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +        if self.start >= self.end {
 +            return None;
 +        }
-+        let b0 = rcgjs_str_byte_at(self.s, self.start);
++        let b0 = mires_str_byte_at(self.s, self.start);
 +        if b0 < 0x80 {
 +            self.start += 1;
 +            return Some(b0 as char);
@@ -414,7 +414,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +        let mut n = 0;
 +        let mut i = self.start;
 +        while i < self.end {
-+            if (rcgjs_str_byte_at(self.s, i) & 0xc0) != 0x80 {
++            if (mires_str_byte_at(self.s, i) & 0xc0) != 0x80 {
 +                n += 1;
 +            }
 +            i += 1;
@@ -461,7 +461,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 -
 -        while (remainder > 0) && (self.iter.len() > 0) {
 +        while remainder > 0 && self.start < self.end {
-+            let b = rcgjs_str_byte_at(self.s, self.start);
++            let b = mires_str_byte_at(self.s, self.start);
 +            self.start += super::validations::utf8_char_width(b);
              remainder -= 1;
 -            let b = self.iter.as_slice()[0];
@@ -498,7 +498,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +            return None;
 +        }
 +        self.end -= 1;
-+        let b = rcgjs_str_byte_at(self.s, self.end);
++        let b = mires_str_byte_at(self.s, self.end);
 +        if b < 0x80 {
 +            return Some(b as char);
 +        }
@@ -533,7 +533,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
      pub fn as_str(&self) -> &'a str {
 -        // SAFETY: `Chars` is only made from a str, which guarantees the iter is valid UTF-8.
 -        unsafe { from_utf8_unchecked(self.iter.as_slice()) }
-+        rcgjs_str_slice_unchecked(self.s, self.start, self.end)
++        mires_str_slice_unchecked(self.s, self.start, self.end)
      }
  }
  
@@ -582,7 +582,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +        if self.start >= self.end {
 +            return None;
 +        }
-+        let b = rcgjs_str_byte_at(self.s, self.start);
++        let b = mires_str_byte_at(self.s, self.start);
 +        self.start += 1;
 +        Some(b)
      }
@@ -616,7 +616,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +        }
 +        let i = self.start + n;
 +        self.start = i + 1;
-+        Some(rcgjs_str_byte_at(self.s, i))
++        Some(mires_str_byte_at(self.s, i))
      }
  
      #[inline]
@@ -664,7 +664,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 -        // SAFETY: the caller must uphold the safety contract
 -        // for `Iterator::__iterator_get_unchecked`.
 -        unsafe { self.0.__iterator_get_unchecked(idx) }
-+        rcgjs_str_byte_at(self.s, self.start + idx)
++        mires_str_byte_at(self.s, self.start + idx)
      }
  }
  
@@ -677,7 +677,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +            return None;
 +        }
 +        self.end -= 1;
-+        Some(rcgjs_str_byte_at(self.s, self.end))
++        Some(mires_str_byte_at(self.s, self.end))
      }
  
      #[inline]
@@ -688,7 +688,7 @@ diff -ru a/library/core/src/str/iter.rs b/library/core/src/str/iter.rs
 +            return None;
 +        }
 +        self.end -= n + 1;
-+        Some(rcgjs_str_byte_at(self.s, self.end))
++        Some(mires_str_byte_at(self.s, self.end))
      }
 -
 -    #[inline]

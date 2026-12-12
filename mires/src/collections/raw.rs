@@ -1,7 +1,7 @@
 //! The host `Map`, and the marker calls that reach it.
 //!
 //! Every operation here is a marker function: an ordinary Rust `fn` with an unreachable body,
-//! recognized by its `rcgjs.map.*` `link_section` and lowered directly to JavaScript `Map`
+//! recognized by its `mires.map.*` `link_section` and lowered directly to JavaScript `Map`
 //! operations by `mires-link/src/lower/js/host.rs`.
 //!
 //! # Storage model
@@ -41,7 +41,7 @@ pub(crate) struct RawMap {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.new"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.new"))]
 #[inline(never)]
 pub(crate) fn map_new() -> RawMap {
     unreachable!("mires-js collection markers are only meaningful to rustc_codegen_js")
@@ -55,7 +55,7 @@ pub(crate) fn map_new() -> RawMap {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.len"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.len"))]
 #[inline(never)]
 pub(crate) fn map_len(map: RawMap) -> usize {
     let _ = map;
@@ -70,7 +70,7 @@ pub(crate) fn map_len(map: RawMap) -> usize {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.clear"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.clear"))]
 #[inline(never)]
 pub(crate) fn map_clear(map: RawMap) {
     let _ = map;
@@ -90,7 +90,7 @@ pub(crate) fn map_clear(map: RawMap) {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.has"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.has"))]
 #[inline(never)]
 pub(crate) fn map_has<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
     let _ = (map, key);
@@ -105,7 +105,7 @@ pub(crate) fn map_has<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.set"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.set"))]
 #[inline(never)]
 pub(crate) fn map_set<Q: ?Sized, V>(map: RawMap, key: &Q, value: V) {
     let _ = (map, key, value);
@@ -120,7 +120,7 @@ pub(crate) fn map_set<Q: ?Sized, V>(map: RawMap, key: &Q, value: V) {
         reason = "host Map marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.del"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.del"))]
 #[inline(never)]
 pub(crate) fn map_del<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
     let _ = (map, key);
@@ -138,7 +138,7 @@ pub(crate) fn map_del<Q: ?Sized>(map: RawMap, key: &Q) -> bool {
     unsafe_code,
     reason = "declares unsafe host JS Map FFI marker whose contract is enforced by safe wrappers"
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.try_get"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.try_get"))]
 #[inline(never)]
 pub(crate) unsafe fn map_try_get<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Option<&'a V> {
     let _ = (map, key);
@@ -157,7 +157,7 @@ pub(crate) unsafe fn map_try_get<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Opti
     unsafe_code,
     reason = "declares unsafe host JS Map FFI marker whose contract is enforced by safe wrappers"
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.try_getmut"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.try_getmut"))]
 #[inline(never)]
 pub(crate) unsafe fn map_try_get_mut<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> Option<&'a mut V> {
     let _ = (map, key);
@@ -180,7 +180,7 @@ pub(crate) unsafe fn map_try_get_mut<'a, Q: ?Sized, V>(map: RawMap, key: &Q) -> 
     unsafe_code,
     reason = "declares unsafe host JS Map FFI marker whose contract is enforced by safe wrappers"
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.keys"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.keys"))]
 #[inline(never)]
 pub(crate) unsafe fn map_keys<'a, S>(map: RawMap) -> &'a [S] {
     let _ = map;
@@ -198,7 +198,7 @@ pub(crate) unsafe fn map_keys<'a, S>(map: RawMap) -> &'a [S] {
     unsafe_code,
     reason = "declares unsafe host JS Map FFI marker whose contract is enforced by safe wrappers"
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.map.values"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.map.values"))]
 #[inline(never)]
 pub(crate) unsafe fn map_values<'a, V>(map: RawMap) -> &'a [&'a V] {
     let _ = map;

@@ -380,23 +380,23 @@ pub enum BodySemantic {
     },
     /// The crate graph's `#[panic_handler]` (`LangItem::PanicImpl`).
     PanicImpl,
-    /// A function exported with `#[js_export]` (`link_section = "rcgjs.export.v1"`), eligible for
+    /// A function exported with `#[js_export]` (`link_section = "mires.export.v1"`), eligible for
     /// automatic JS↔Rust boundary marshaling.
     JsExport,
     /// An internal return-marshaling helper emitted for `#[js_export] async fn`
-    /// (`link_section = "rcgjs.export.out.v1"`), lowered directly to Rust→JS value conversion.
+    /// (`link_section = "mires.export.out.v1"`), lowered directly to Rust→JS value conversion.
     JsExportOut,
     /// Compiler-driven `Rust -> JsValue` marshaling intrinsic
-    /// (`link_section = "rcgjs.export.tojs.v1"`), lowered through `MarshalPool` without
+    /// (`link_section = "mires.export.tojs.v1"`), lowered through `MarshalPool` without
     /// unwrapping `Result<T, E>` to a JS throw.
     JsMarshalToJs,
     /// Compiler-driven `JsValue -> Rust` marshaling intrinsic
-    /// (`link_section = "rcgjs.export.fromjs.v1"`), lowered through `MarshalPool`.
+    /// (`link_section = "mires.export.fromjs.v1"`), lowered through `MarshalPool`.
     JsMarshalFromJs,
-    /// Compiler-driven `#[derive(ToJs)]` codec intrinsic (`link_section = "rcgjs.codec.tojs.v1"`),
+    /// Compiler-driven `#[derive(ToJs)]` codec intrinsic (`link_section = "mires.codec.tojs.v1"`),
     /// lowered through `MarshalPool` using JSON/serde-compatible wire conventions.
     JsCodecToJs,
-    /// Compiler-driven `#[derive(FromJs)]` codec intrinsic (`link_section = "rcgjs.codec.fromjs.v1"`),
+    /// Compiler-driven `#[derive(FromJs)]` codec intrinsic (`link_section = "mires.codec.fromjs.v1"`),
     /// lowered through `MarshalPool` using JSON/serde-compatible wire conventions.
     JsCodecFromJs,
     /// A standard-library `Drop::drop` implementation inside `alloc::vec` or `alloc::raw_vec`
@@ -533,17 +533,17 @@ pub enum StandardOperation {
     F64FromStr,
     /// `<f32 as core::str::FromStr>::from_str`.
     F32FromStr,
-    /// `core::slice::sort::{stable,unstable}::sort` (`rcgjs_slice_{stable,unstable}_sort`).
+    /// `core::slice::sort::{stable,unstable}::sort` (`mires_slice_{stable,unstable}_sort`).
     SliceSort,
-    /// `core::slice::sort::shared::rcgjs_sort_cmp` (`rcgjs_slice_sort_cmp`).
+    /// `core::slice::sort::shared::mires_sort_cmp` (`mires_slice_sort_cmp`).
     SliceSortCmp,
-    /// `alloc::str::to_lowercase` (`rcgjs_str_to_lowercase`).
+    /// `alloc::str::to_lowercase` (`mires_str_to_lowercase`).
     StrToLowercase,
-    /// `alloc::str::to_uppercase` (`rcgjs_str_to_uppercase`).
+    /// `alloc::str::to_uppercase` (`mires_str_to_uppercase`).
     StrToUppercase,
-    /// `core::str::iter::rcgjs_str_byte_at` (`js-str=bytes` direct `charCodeAt` read).
+    /// `core::str::iter::mires_str_byte_at` (`js-str=bytes` direct `charCodeAt` read).
     StrByteAt,
-    /// `core::str::iter::rcgjs_str_slice_unchecked` (`js-str=bytes` direct `slice` subslice).
+    /// `core::str::iter::mires_str_slice_unchecked` (`js-str=bytes` direct `slice` subslice).
     StrSliceUnchecked,
     /// `Vec::push_mut(&mut self, value: T) -> &mut T`.
     VecPushMut,
@@ -599,119 +599,119 @@ pub enum StandardOperation {
     BTreeMapRemove,
     /// `<BTreeMap<K, V> as Drop>::drop(&mut self)`.
     BTreeMapDrop,
-    /// `alloc::alloc::rcgjs_typed_alloc<T>(cap: usize, zeroed: bool) -> *mut T`.
+    /// `alloc::alloc::mires_typed_alloc<T>(cap: usize, zeroed: bool) -> *mut T`.
     TypedAlloc,
-    /// `alloc::alloc::rcgjs_typed_realloc<T>(ptr: *mut T, old_cap: usize, new_cap: usize) -> *mut T`.
+    /// `alloc::alloc::mires_typed_realloc<T>(ptr: *mut T, old_cap: usize, new_cap: usize) -> *mut T`.
     TypedRealloc,
-    /// `alloc::alloc::rcgjs_typed_dealloc<T>(ptr: *mut T, cap: usize)`.
+    /// `alloc::alloc::mires_typed_dealloc<T>(ptr: *mut T, cap: usize)`.
     TypedDealloc,
-    /// `alloc::alloc::rcgjs_box_new<T>(x: T) -> *mut T`.
+    /// `alloc::alloc::mires_box_new<T>(x: T) -> *mut T`.
     BoxNew,
-    /// `alloc::alloc::rcgjs_typed_dealloc_raw(ptr: *mut u8, layout: Layout)`.
+    /// `alloc::alloc::mires_typed_dealloc_raw(ptr: *mut u8, layout: Layout)`.
     TypedDeallocRaw,
-    /// `alloc::string::rcgjs_str_new() -> String`.
+    /// `alloc::string::mires_str_new() -> String`.
     NativeStrNew,
-    /// `alloc::string::rcgjs_str_with_capacity(cap: usize) -> String`.
+    /// `alloc::string::mires_str_with_capacity(cap: usize) -> String`.
     NativeStrWithCapacity,
-    /// `alloc::string::rcgjs_str_from_str(s: &str) -> String`.
+    /// `alloc::string::mires_str_from_str(s: &str) -> String`.
     NativeStrFromStr,
-    /// `alloc::string::rcgjs_str_as_str(s: &String) -> &str`.
+    /// `alloc::string::mires_str_as_str(s: &String) -> &str`.
     NativeStrAsStr,
-    /// `alloc::string::rcgjs_str_len(s: &String) -> usize`.
+    /// `alloc::string::mires_str_len(s: &String) -> usize`.
     NativeStrLen,
-    /// `alloc::string::rcgjs_str_capacity(s: &String) -> usize`.
+    /// `alloc::string::mires_str_capacity(s: &String) -> usize`.
     NativeStrCapacity,
-    /// `alloc::string::rcgjs_str_push_str(s: &mut String, rhs: &str)`.
+    /// `alloc::string::mires_str_push_str(s: &mut String, rhs: &str)`.
     NativeStrPushStr,
-    /// `alloc::string::rcgjs_str_push(s: &mut String, ch: char)`.
+    /// `alloc::string::mires_str_push(s: &mut String, ch: char)`.
     NativeStrPush,
-    /// `alloc::string::rcgjs_str_clear(s: &mut String)`.
+    /// `alloc::string::mires_str_clear(s: &mut String)`.
     NativeStrClear,
-    /// `alloc::string::rcgjs_str_truncate_unchecked(s: &mut String, new_len: usize)`.
+    /// `alloc::string::mires_str_truncate_unchecked(s: &mut String, new_len: usize)`.
     NativeStrTruncate,
-    /// `alloc::string::rcgjs_str_reserve(s: &mut String, additional: usize)`.
+    /// `alloc::string::mires_str_reserve(s: &mut String, additional: usize)`.
     NativeStrReserve,
-    /// `alloc::string::rcgjs_str_shrink_to(s: &mut String, min_capacity: usize)`.
+    /// `alloc::string::mires_str_shrink_to(s: &mut String, min_capacity: usize)`.
     NativeStrShrinkTo,
-    /// `alloc::string::rcgjs_str_from_vec_unchecked(bytes: Vec<u8>) -> String`.
+    /// `alloc::string::mires_str_from_vec_unchecked(bytes: Vec<u8>) -> String`.
     NativeStrFromVec,
-    /// `alloc::string::rcgjs_str_into_bytes(s: String) -> Vec<u8>`.
+    /// `alloc::string::mires_str_into_bytes(s: String) -> Vec<u8>`.
     NativeStrIntoBytes,
-    /// `alloc::string::rcgjs_str_replace_slice(s: &mut String, start: usize, end: usize, rep: &str)`.
+    /// `alloc::string::mires_str_replace_slice(s: &mut String, start: usize, end: usize, rep: &str)`.
     NativeStrReplaceSlice,
-    /// `alloc::string::rcgjs_str_extend_within(s: &mut String, start: usize, end: usize)`.
+    /// `alloc::string::mires_str_extend_within(s: &mut String, start: usize, end: usize)`.
     NativeStrExtendWithin,
-    /// `alloc::string::rcgjs_str_clone_from(dst: &mut String, src: &String)`.
+    /// `alloc::string::mires_str_clone_from(dst: &mut String, src: &String)`.
     NativeStrCloneFrom,
-    /// `alloc::string::rcgjs_str_to_ascii_lowercase(s: &str) -> String`.
+    /// `alloc::string::mires_str_to_ascii_lowercase(s: &str) -> String`.
     NativeStrToAsciiLowercase,
-    /// `alloc::string::rcgjs_str_to_ascii_uppercase(s: &str) -> String`.
+    /// `alloc::string::mires_str_to_ascii_uppercase(s: &str) -> String`.
     NativeStrToAsciiUppercase,
-    /// `alloc::string::rcgjs_str_repeat(s: &str, n: usize) -> String`.
+    /// `alloc::string::mires_str_repeat(s: &str, n: usize) -> String`.
     NativeStrRepeat,
-    /// `core::str::traits::rcgjs_str_eq(a: &str, b: &str) -> bool`.
+    /// `core::str::traits::mires_str_eq(a: &str, b: &str) -> bool`.
     BstrEq,
-    /// `core::str::traits::rcgjs_str_cmp(a: &str, b: &str) -> Ordering`.
+    /// `core::str::traits::mires_str_cmp(a: &str, b: &str) -> Ordering`.
     BstrCmp,
-    /// `core::str::pattern::rcgjs_str_starts_with(haystack: &str, needle: &str) -> bool`.
+    /// `core::str::pattern::mires_str_starts_with(haystack: &str, needle: &str) -> bool`.
     BstrStartsWith,
-    /// `core::str::pattern::rcgjs_str_ends_with(haystack: &str, needle: &str) -> bool`.
+    /// `core::str::pattern::mires_str_ends_with(haystack: &str, needle: &str) -> bool`.
     BstrEndsWith,
-    /// `core::str::pattern::rcgjs_str_contains(haystack: &str, needle: &str) -> bool`.
+    /// `core::str::pattern::mires_str_contains(haystack: &str, needle: &str) -> bool`.
     BstrContains,
-    /// `core::str::pattern::rcgjs_str_find_char(haystack: &str, start: usize, end: usize, needle: char) -> usize`.
+    /// `core::str::pattern::mires_str_find_char(haystack: &str, start: usize, end: usize, needle: char) -> usize`.
     BstrFindChar,
-    /// `core::str::pattern::rcgjs_str_rfind_char(haystack: &str, start: usize, end: usize, needle: char) -> usize`.
+    /// `core::str::pattern::mires_str_rfind_char(haystack: &str, start: usize, end: usize, needle: char) -> usize`.
     BstrRfindChar,
-    /// `core::str::pattern::rcgjs_str_find_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize`.
+    /// `core::str::pattern::mires_str_find_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize`.
     BstrFindStr,
-    /// `core::str::pattern::rcgjs_str_rfind_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize`.
+    /// `core::str::pattern::mires_str_rfind_str(haystack: &str, start: usize, end: usize, needle: &str) -> usize`.
     BstrRfindStr,
-    /// `alloc::rc::rcgjs_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]>`.
+    /// `alloc::rc::mires_rc_alloc_slice<T>(len: usize) -> *mut RcInner<[T]>`.
     RcAllocSlice,
-    /// `alloc::sync::rcgjs_arc_alloc_slice<T>(len: usize) -> *mut ArcInner<[T]>`.
+    /// `alloc::sync::mires_arc_alloc_slice<T>(len: usize) -> *mut ArcInner<[T]>`.
     ArcAllocSlice,
-    /// `alloc::vec::rcgjs_vec_new<T>() -> Vec<T>`.
+    /// `alloc::vec::mires_vec_new<T>() -> Vec<T>`.
     NativeVecNew,
-    /// `alloc::vec::rcgjs_vec_with_capacity<T>(cap: usize) -> Vec<T>`.
+    /// `alloc::vec::mires_vec_with_capacity<T>(cap: usize) -> Vec<T>`.
     NativeVecWithCapacity,
-    /// `alloc::vec::rcgjs_vec_from_elem_zeroed<T>(n: usize) -> Vec<T>`.
+    /// `alloc::vec::mires_vec_from_elem_zeroed<T>(n: usize) -> Vec<T>`.
     NativeVecFromElemZeroed,
-    /// `alloc::vec::rcgjs_vec_from_array<T, const N: usize>(arr: [T; N]) -> Vec<T>`.
+    /// `alloc::vec::mires_vec_from_array<T, const N: usize>(arr: [T; N]) -> Vec<T>`.
     NativeVecFromArray,
-    /// `alloc::vec::rcgjs_vec_from_raw_parts<T>(ptr: *mut T, len: usize, cap: usize) -> Vec<T>`.
+    /// `alloc::vec::mires_vec_from_raw_parts<T>(ptr: *mut T, len: usize, cap: usize) -> Vec<T>`.
     NativeVecFromRawParts,
-    /// `alloc::vec::rcgjs_vec_capacity<T>(v: &Vec<T>) -> usize`.
+    /// `alloc::vec::mires_vec_capacity<T>(v: &Vec<T>) -> usize`.
     NativeVecCapacity,
-    /// `alloc::vec::rcgjs_vec_as_ptr<T>(v: &Vec<T>) -> *const T`.
+    /// `alloc::vec::mires_vec_as_ptr<T>(v: &Vec<T>) -> *const T`.
     NativeVecAsPtr,
-    /// `alloc::vec::rcgjs_vec_as_mut_ptr<T>(v: &mut Vec<T>) -> *mut T`.
+    /// `alloc::vec::mires_vec_as_mut_ptr<T>(v: &mut Vec<T>) -> *mut T`.
     NativeVecAsMutPtr,
-    /// `alloc::vec::rcgjs_vec_as_slice<T>(v: &Vec<T>) -> &[T]`.
+    /// `alloc::vec::mires_vec_as_slice<T>(v: &Vec<T>) -> &[T]`.
     NativeVecAsSlice,
-    /// `alloc::vec::rcgjs_vec_as_mut_slice<T>(v: &mut Vec<T>) -> &mut [T]`.
+    /// `alloc::vec::mires_vec_as_mut_slice<T>(v: &mut Vec<T>) -> &mut [T]`.
     NativeVecAsMutSlice,
-    /// `alloc::vec::rcgjs_vec_reserve<T>(v: &mut Vec<T>, used_len: usize, add: usize)`.
+    /// `alloc::vec::mires_vec_reserve<T>(v: &mut Vec<T>, used_len: usize, add: usize)`.
     NativeVecReserve,
-    /// `alloc::vec::rcgjs_vec_reserve_exact<T>(v: &mut Vec<T>, used_len: usize, add: usize)`.
+    /// `alloc::vec::mires_vec_reserve_exact<T>(v: &mut Vec<T>, used_len: usize, add: usize)`.
     NativeVecReserveExact,
-    /// `alloc::vec::rcgjs_vec_try_reserve<T>(v: &mut Vec<T>, used_len: usize, add: usize) -> bool`.
+    /// `alloc::vec::mires_vec_try_reserve<T>(v: &mut Vec<T>, used_len: usize, add: usize) -> bool`.
     NativeVecTryReserve,
-    /// `alloc::vec::rcgjs_vec_try_reserve_exact<T>(v: &mut Vec<T>, used_len: usize, add: usize) -> bool`.
+    /// `alloc::vec::mires_vec_try_reserve_exact<T>(v: &mut Vec<T>, used_len: usize, add: usize) -> bool`.
     NativeVecTryReserveExact,
-    /// `alloc::vec::rcgjs_vec_shrink_to<T>(v: &mut Vec<T>, target_cap: usize)`.
+    /// `alloc::vec::mires_vec_shrink_to<T>(v: &mut Vec<T>, target_cap: usize)`.
     NativeVecShrinkTo,
-    /// `alloc::vec::rcgjs_vec_try_shrink_to<T>(v: &mut Vec<T>, target_cap: usize) -> bool`.
+    /// `alloc::vec::mires_vec_try_shrink_to<T>(v: &mut Vec<T>, target_cap: usize) -> bool`.
     NativeVecTryShrinkTo,
-    /// `alloc::vec::rcgjs_vec_grow_one<T>(v: &mut Vec<T>)`.
+    /// `alloc::vec::mires_vec_grow_one<T>(v: &mut Vec<T>)`.
     NativeVecGrowOne,
-    /// `alloc::vec::rcgjs_vec_push<T>(v: &mut Vec<T>, val: T)`.
+    /// `alloc::vec::mires_vec_push<T>(v: &mut Vec<T>, val: T)`.
     NativeVecPush,
-    /// `alloc::vec::rcgjs_vec_push_mut<T>(v: &mut Vec<T>, val: T) -> &mut T`.
+    /// `alloc::vec::mires_vec_push_mut<T>(v: &mut Vec<T>, val: T) -> &mut T`.
     NativeVecPushMut,
-    /// `alloc::vec::rcgjs_vec_pop<T>(v: &mut Vec<T>) -> Option<T>`.
+    /// `alloc::vec::mires_vec_pop<T>(v: &mut Vec<T>) -> Option<T>`.
     NativeVecPop,
-    /// `alloc::vec::rcgjs_vec_into_boxed_slice<T>(v: Vec<T>) -> Box<[T]>`.
+    /// `alloc::vec::mires_vec_into_boxed_slice<T>(v: Vec<T>) -> Box<[T]>`.
     NativeVecIntoBoxedSlice,
     /// `BTreeMap::iter(&self) -> btree_map::Iter<'_, K, V>` or
     /// `<&BTreeMap<K, V, A> as IntoIterator>::into_iter(&self) -> btree_map::Iter<'_, K, V>`.
@@ -1614,7 +1614,7 @@ pub enum CallSemantic {
     GlobalAllocator,
     RawParts,
     /// A host-intercepted call carrying its decoded marker/extern/block payload (`#[js_extern]`,
-    /// `js!{}`, `rcgjs.host.*`, `rcgjs.map.*`).
+    /// `js!{}`, `mires.host.*`, `mires.map.*`).
     Host(HostPayload),
     Standard(StandardOperation),
 }
@@ -1668,8 +1668,8 @@ impl CallSemantic {
 /// encode time so the consumer never needs rustc attributes.
 ///
 /// The encoder maps `#[js_extern]` declarations to `Extern` (the descriptor bytes after the
-/// macro's `PREFIX`), `js!{}` markers to `Block`, `rcgjs.map.*` markers to `Map { marker }`, and
-/// `rcgjs.host.*` markers to `Marker { section: "rcgjs.host.<name>", .. }` (including async
+/// macro's `PREFIX`), `js!{}` markers to `Block`, `mires.map.*` markers to `Map { marker }`, and
+/// `mires.host.*` markers to `Marker { section: "mires.host.<name>", .. }` (including async
 /// markers `spawn`/`futurepromise`/`futurenativepromise`, whose interception is decided at link
 /// time). The `callee` of such a call is still the resolved marker instance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1681,7 +1681,7 @@ pub enum HostPayload {
     Extern(BytesId),
     /// A `js!{}` block: the block section bytes (`js-macro` `Block`, after its `PREFIX`).
     Block(BytesId),
-    /// A `link_section` marker function: `section` is the full section name (`rcgjs.host.*`),
+    /// A `link_section` marker function: `section` is the full section name (`mires.host.*`),
     /// `def` the marker's definition, and `helpers` the marker's sibling instances (see
     /// [`HostPayload::helpers`]).
     Marker {
@@ -1689,7 +1689,7 @@ pub enum HostPayload {
         def: DefinitionId,
         helpers: Vec<(StrId, DirectItemRef)>,
     },
-    /// A `mires-js` collection marker by its short name (the part after `rcgjs.map.`).
+    /// A `mires-js` collection marker by its short name (the part after `mires.map.`).
     Map { marker: StrId },
 }
 
@@ -1697,8 +1697,8 @@ impl HostPayload {
     /// The **sibling instances** a marker's lowering calls, by the helper's Rust name.
     ///
     /// A marker declares its helpers beside itself in `mires-js` and the lowering resolves one of
-    /// them at the marker's own generic argument: `rcgjs.host.spawn` calls `poll_once::<F>` and
-    /// `rcgjs.host.futurepromise` calls `poll_result::<F>`. Only rustc can resolve those, so the
+    /// them at the marker's own generic argument: `mires.host.spawn` calls `poll_once::<F>` and
+    /// `mires.host.futurepromise` calls `poll_result::<F>`. Only rustc can resolve those, so the
     /// producer records them.
     pub fn helpers(&self) -> &[(StrId, DirectItemRef)] {
         match self {

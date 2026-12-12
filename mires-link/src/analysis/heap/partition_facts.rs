@@ -1678,28 +1678,28 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
             flags |= FLAG_FB_BYTE_RETYPE;
         }
         if item.js.contains("__rt.nstr_into_vec(")
-            || item.js.contains("rcgjs_str_into_bytes")
+            || item.js.contains("mires_str_into_bytes")
             || item
                 .refs
                 .iter()
-                .any(|r| r.as_str().contains("rcgjs_str_into_bytes"))
+                .any(|r| r.as_str().contains("mires_str_into_bytes"))
         {
             flags |= FLAG_NATIVE_STR_INTO_BYTES;
         }
-        if item.js.contains("rcgjs_str_from_vec_unchecked")
+        if item.js.contains("mires_str_from_vec_unchecked")
             || item
                 .refs
                 .iter()
-                .any(|r| r.as_str().contains("rcgjs_str_from_vec_unchecked"))
+                .any(|r| r.as_str().contains("mires_str_from_vec_unchecked"))
         {
             flags |= FLAG_NATIVE_STR_FROM_VEC;
         }
         if item.js.contains("__rt.nv_from_raw_parts(")
-            || item.js.contains("rcgjs_vec_from_raw_parts")
+            || item.js.contains("mires_vec_from_raw_parts")
             || item
                 .refs
                 .iter()
-                .any(|r| r.as_str().contains("rcgjs_vec_from_raw_parts"))
+                .any(|r| r.as_str().contains("mires_vec_from_raw_parts"))
         {
             flags |= FLAG_NATIVE_VEC_FROM_RAW_PARTS;
         }
@@ -4104,7 +4104,7 @@ mod tests {
         let s_helper = pool.intern_str("helper_fn");
         let s_vt_a = pool.intern_str("vtable$A");
         let s_dead_swap = pool.intern_str("dead_swap");
-        let s_typed_alloc = pool.intern_str("rcgjs_typed_alloc");
+        let s_typed_alloc = pool.intern_str("mires_typed_alloc");
         let s_vec_resize = pool.intern_str("vec_resize");
         let s_drop_vec = pool.intern_str("drop_vec");
         let s_zst_all = pool.intern_str("zst_all_fn");
@@ -4325,9 +4325,9 @@ mod tests {
         let s_vec = interns.intern_str("Vec");
         let f_vec = interns.intern_str("vec");
         let f_buf = interns.intern_str("buf");
-        let hook_alloc = interns.intern_str("alloc$alloc$rcgjs_typed_alloc");
-        let hook_str = interns.intern_str("alloc$string$rcgjs_str_new");
-        let hook_vec = interns.intern_str("alloc$vec$rcgjs_vec_new");
+        let hook_alloc = interns.intern_str("alloc$alloc$mires_typed_alloc");
+        let hook_str = interns.intern_str("alloc$string$mires_str_new");
+        let hook_vec = interns.intern_str("alloc$vec$mires_vec_new");
         let rc_alloc = interns.intern_str("alloc$rc$Rc$alloc_slice");
         let raw_alloc = interns.intern_str("__rustc$__rust_alloc");
 
@@ -4547,9 +4547,9 @@ mod tests {
                 interns.clone(),
                 BodySemantic::Ordinary,
                 &[
-                    "alloc$alloc$rcgjs_typed_alloc",
-                    "alloc$string$rcgjs_str_new",
-                    "alloc$vec$rcgjs_vec_new",
+                    "alloc$alloc$mires_typed_alloc",
+                    "alloc$string$mires_str_new",
+                    "alloc$vec$mires_vec_new",
                 ],
                 10,
                 1,
@@ -4571,11 +4571,11 @@ mod tests {
             ),
         );
         table.insert(
-            JsName::from("alloc$alloc$rcgjs_typed_alloc"),
+            JsName::from("alloc$alloc$mires_typed_alloc"),
             mk_fn_item(
-                "alloc$alloc$rcgjs_typed_alloc",
+                "alloc$alloc$mires_typed_alloc",
                 "alloc",
-                "alloc::alloc::rcgjs_typed_alloc",
+                "alloc::alloc::mires_typed_alloc",
                 false,
                 AllocatorProvider::Default,
                 interns.clone(),
@@ -4586,11 +4586,11 @@ mod tests {
             ),
         );
         table.insert(
-            JsName::from("alloc$string$rcgjs_str_new"),
+            JsName::from("alloc$string$mires_str_new"),
             mk_fn_item(
-                "alloc$string$rcgjs_str_new",
+                "alloc$string$mires_str_new",
                 "alloc",
-                "alloc::string::rcgjs_str_new",
+                "alloc::string::mires_str_new",
                 false,
                 AllocatorProvider::Default,
                 interns.clone(),
@@ -4601,11 +4601,11 @@ mod tests {
             ),
         );
         table.insert(
-            JsName::from("alloc$vec$rcgjs_vec_new"),
+            JsName::from("alloc$vec$mires_vec_new"),
             mk_fn_item(
-                "alloc$vec$rcgjs_vec_new",
+                "alloc$vec$mires_vec_new",
                 "alloc",
-                "alloc::vec::rcgjs_vec_new",
+                "alloc::vec::mires_vec_new",
                 false,
                 AllocatorProvider::Default,
                 interns,
@@ -4624,22 +4624,22 @@ mod tests {
         funcs.insert(JsName::from("entry"), Ok(entry_clean_func));
         funcs.insert(JsName::from("alloc$rc$Rc$alloc_slice"), Ok(rc_func));
         funcs.insert(
-            JsName::from("alloc$alloc$rcgjs_typed_alloc"),
+            JsName::from("alloc$alloc$mires_typed_alloc"),
             Ok(hook_alloc_func),
         );
         funcs.insert(
-            JsName::from("alloc$string$rcgjs_str_new"),
+            JsName::from("alloc$string$mires_str_new"),
             Ok(hook_str_func),
         );
-        funcs.insert(JsName::from("alloc$vec$rcgjs_vec_new"), Ok(hook_vec_func));
+        funcs.insert(JsName::from("alloc$vec$mires_vec_new"), Ok(hook_vec_func));
 
         let partitions = vec![
             vec![JsName::from("entry")],
             vec![JsName::from("alloc$rc$Rc$alloc_slice")],
             vec![
-                JsName::from("alloc$alloc$rcgjs_typed_alloc"),
-                JsName::from("alloc$string$rcgjs_str_new"),
-                JsName::from("alloc$vec$rcgjs_vec_new"),
+                JsName::from("alloc$alloc$mires_typed_alloc"),
+                JsName::from("alloc$string$mires_str_new"),
+                JsName::from("alloc$vec$mires_vec_new"),
                 JsName::from("__rustc$__rust_alloc"),
             ],
         ];

@@ -2480,7 +2480,7 @@ mod tests {
             StandardOperation::StrSliceUnchecked,
         ] {
             let mut prog = Prog::new();
-            let callee = prog.intern("rcgjs_str_helper");
+            let callee = prog.intern("mires_str_helper");
             let mut b = FuncBuilder::new(id(1), sig(1));
             let p = b.param(TY, O);
             let res = b.op(

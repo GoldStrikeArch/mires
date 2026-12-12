@@ -911,7 +911,7 @@ fn map_key_call_idx(
         None => match callee {
             RCallee::Direct { link_name, .. } => interns
                 .str(*link_name)
-                .and_then(|s| s.strip_prefix("rcgjs.map.")),
+                .and_then(|s| s.strip_prefix("mires.map.")),
             _ => None,
         },
         _ => None,

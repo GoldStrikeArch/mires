@@ -3262,7 +3262,7 @@ mod tests {
         let build_case = |retype_into_bool: bool| {
             let (mut interns, unit_ty, p_u8, p_enum1, p_slice_bool, p_dyn, p_bool) =
                 build_box_drop_interns();
-            let dealloc_str = interns.intern_str("rcgjs_typed_dealloc_raw");
+            let dealloc_str = interns.intern_str("mires_typed_dealloc_raw");
             let dealloc_item = ItemId {
                 definition: DefinitionId {
                     crate_id: 2,

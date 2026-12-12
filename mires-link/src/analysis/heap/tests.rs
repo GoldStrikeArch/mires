@@ -138,7 +138,7 @@ fn empty_func(item_id: u64, ops: Vec<Op>, values: Vec<ValueDef>) -> Func {
 #[test]
 fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
     let mut interns = Interns::new();
-    let hook_sym = interns.intern_str("alloc$alloc$rcgjs_typed_alloc$h1");
+    let hook_sym = interns.intern_str("alloc$alloc$mires_typed_alloc$h1");
     let rc_sym = interns.intern_str("alloc$rc$allocate_for_layout$h2");
     let raw_alloc_sym = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
 
@@ -241,7 +241,7 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
     let mut table = BTreeMap::new();
     let root_name = JsName::new("entry".to_owned());
     let rc_name = JsName::new("alloc$rc$allocate_for_layout$h2".to_owned());
-    let hook_name = JsName::new("alloc$alloc$rcgjs_typed_alloc$h1".to_owned());
+    let hook_name = JsName::new("alloc$alloc$mires_typed_alloc$h1".to_owned());
     let alloc_name = JsName::new("_RNvCs1_7___rustc12___rust_alloc".to_owned());
 
     table.insert(
@@ -271,8 +271,8 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
     table.insert(
         hook_name.clone(),
         make_item(
-            "alloc$alloc$rcgjs_typed_alloc$h1",
-            "alloc::alloc::rcgjs_typed_alloc",
+            "alloc$alloc$mires_typed_alloc$h1",
+            "alloc::alloc::mires_typed_alloc",
             ItemKind::Fn,
             false,
             AllocatorProvider::Default,
@@ -709,7 +709,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
     let mut interns = Interns::new();
     let len_key = interns.intern_str("len");
     let x_key = interns.intern_str("x");
-    let hook_sym = interns.intern_str("alloc$vec$rcgjs_vec_hook$h1");
+    let hook_sym = interns.intern_str("alloc$vec$mires_vec_hook$h1");
 
     let unit_ty = TypeId(1);
     let u32_ty = TypeId(2);
@@ -1001,7 +1001,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
 #[test]
 fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     let mut interns = Interns::new();
-    let hook_sym = interns.intern_str("alloc$alloc$rcgjs_typed_alloc$h1");
+    let hook_sym = interns.intern_str("alloc$alloc$mires_typed_alloc$h1");
     let user_sym = interns.intern_str("app$manual_dealloc$h2");
     let raw_dealloc_sym = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
 
@@ -1083,7 +1083,7 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     let mut table = BTreeMap::new();
     let root_name = JsName::new("entry".to_owned());
     let user_name = JsName::new("app$manual_dealloc$h2".to_owned());
-    let hook_name = JsName::new("alloc$alloc$rcgjs_typed_alloc$h1".to_owned());
+    let hook_name = JsName::new("alloc$alloc$mires_typed_alloc$h1".to_owned());
     let dealloc_name = JsName::new("_RNvCs1_7___rustc14___rust_dealloc".to_owned());
     table.insert(
         root_name.clone(),
@@ -1112,8 +1112,8 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     table.insert(
         hook_name.clone(),
         make_item(
-            "alloc$alloc$rcgjs_typed_alloc$h1",
-            "alloc::alloc::rcgjs_typed_alloc",
+            "alloc$alloc$mires_typed_alloc$h1",
+            "alloc::alloc::mires_typed_alloc",
             ItemKind::Fn,
             false,
             AllocatorProvider::Default,
@@ -1764,7 +1764,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
     let alloc_sym = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
     let dealloc_sym = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
     let do_alloc_sym = interns.intern_str("app$do_alloc$h2");
-    let from_raw_sym = interns.intern_str("alloc$vec$rcgjs_vec_from_raw_parts$h3");
+    let from_raw_sym = interns.intern_str("alloc$vec$mires_vec_from_raw_parts$h3");
 
     interns.types.insert(make_desc(
         1,
@@ -6915,7 +6915,7 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
         let sym_box_drop = interns.intern_str("alloc$boxed$impl_10_drop$node");
         let sym_nn_from = interns.intern_str("core$ptr$non_null$from_ptr");
         let sym_dealloc_managed = interns.intern_str("alloc$alloc$deallocate_managed");
-        let sym_typed_dealloc_raw = interns.intern_str("alloc$alloc$rcgjs_typed_dealloc_raw");
+        let sym_typed_dealloc_raw = interns.intern_str("alloc$alloc$mires_typed_dealloc_raw");
         let sym_evil_dealloc = interns.intern_str("user$evil_dealloc");
         let sym_typed_swap_intr = interns.intern_str("typed_swap_nonoverlapping");
         let sym_core_typed_swap =
@@ -7600,9 +7600,9 @@ fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
             dealloc_managed_fn,
         );
         insert_fn(
-            "alloc$alloc$rcgjs_typed_dealloc_raw",
+            "alloc$alloc$mires_typed_dealloc_raw",
             "alloc",
-            "alloc::alloc::rcgjs_typed_dealloc_raw",
+            "alloc::alloc::mires_typed_dealloc_raw",
             BodySemantic::Standard(StandardOperation::TypedDeallocRaw),
             empty_func(5, Vec::new(), vec![vd(ptr_u8_ty)]),
         );

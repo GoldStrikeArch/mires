@@ -12,8 +12,8 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +/// non-`ReleaseSpeed` profiles preserve exact standard semantics.
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_typed_alloc"]
-+pub(crate) unsafe fn rcgjs_typed_alloc<T>(cap: usize, zeroed: bool) -> *mut T {
++#[rustc_diagnostic_item = "mires_typed_alloc"]
++pub(crate) unsafe fn mires_typed_alloc<T>(cap: usize, zeroed: bool) -> *mut T {
 +    let Ok(layout) = Layout::array::<T>(cap) else {
 +        return core::ptr::null_mut();
 +    };
@@ -26,8 +26,8 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_typed_realloc"]
-+pub(crate) unsafe fn rcgjs_typed_realloc<T>(
++#[rustc_diagnostic_item = "mires_typed_realloc"]
++pub(crate) unsafe fn mires_typed_realloc<T>(
 +    ptr: *mut T,
 +    old_cap: usize,
 +    new_cap: usize,
@@ -56,8 +56,8 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_typed_dealloc"]
-+pub(crate) unsafe fn rcgjs_typed_dealloc<T>(ptr: *mut T, cap: usize) {
++#[rustc_diagnostic_item = "mires_typed_dealloc"]
++pub(crate) unsafe fn mires_typed_dealloc<T>(ptr: *mut T, cap: usize) {
 +    if cap == 0 || core::mem::size_of::<T>() == 0 {
 +        return;
 +    }
@@ -69,8 +69,8 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +#[cfg(not(no_global_oom_handling))]
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_box_new"]
-+pub(crate) unsafe fn rcgjs_box_new<T>(x: T) -> *mut T {
++#[rustc_diagnostic_item = "mires_box_new"]
++pub(crate) unsafe fn mires_box_new<T>(x: T) -> *mut T {
 +    let layout = Layout::new::<T>();
 +    let ptr = match Global.allocate(layout) {
 +        Ok(ptr) => ptr.as_mut_ptr().cast::<T>(),
@@ -82,8 +82,8 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +
 +#[doc(hidden)]
 +#[inline(never)]
-+#[rustc_diagnostic_item = "rcgjs_typed_dealloc_raw"]
-+pub(crate) unsafe fn rcgjs_typed_dealloc_raw(ptr: *mut u8, layout: Layout) {
++#[rustc_diagnostic_item = "mires_typed_dealloc_raw"]
++pub(crate) unsafe fn mires_typed_dealloc_raw(ptr: *mut u8, layout: Layout) {
 +    if layout.size() == 0 {
 +        return;
 +    }
@@ -179,7 +179,7 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +        }
 +        #[inline]
 +        fn rt<T>(cap: usize, zeroed: bool, _layout: Layout) -> Result<NonNull<T>, AllocError> {
-+            let ptr = unsafe { rcgjs_typed_alloc::<T>(cap, zeroed) };
++            let ptr = unsafe { mires_typed_alloc::<T>(cap, zeroed) };
 +            NonNull::new(ptr).ok_or(AllocError)
 +        }
 +        core::intrinsics::const_eval_select((cap, zeroed, layout), ct::<T>, rt::<T>)
@@ -217,7 +217,7 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +            _old_layout: Layout,
 +            _new_layout: Layout,
 +        ) -> Result<NonNull<T>, AllocError> {
-+            let next = unsafe { rcgjs_typed_realloc::<T>(ptr.as_ptr(), old_cap, new_cap) };
++            let next = unsafe { mires_typed_realloc::<T>(ptr.as_ptr(), old_cap, new_cap) };
 +            NonNull::new(next).ok_or(AllocError)
 +        }
 +        core::intrinsics::const_eval_select(
@@ -235,7 +235,7 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +        }
 +        #[inline]
 +        fn rt<T>(ptr: NonNull<T>, cap: usize, _layout: Layout) {
-+            unsafe { rcgjs_typed_dealloc::<T>(ptr.as_ptr(), cap) }
++            unsafe { mires_typed_dealloc::<T>(ptr.as_ptr(), cap) }
 +        }
 +        core::intrinsics::const_eval_select((ptr, cap, layout), ct::<T>, rt::<T>)
 +    }
@@ -289,14 +289,14 @@ diff -ruN a/library/alloc/src/alloc.rs b/library/alloc/src/alloc.rs
 +impl ManagedDealloc for Global {
 +    #[inline]
 +    unsafe fn deallocate_managed(&self, ptr: NonNull<u8>, layout: Layout) {
-+        unsafe { rcgjs_typed_dealloc_raw(ptr.as_ptr(), layout) }
++        unsafe { mires_typed_dealloc_raw(ptr.as_ptr(), layout) }
 +    }
 +}
 +
 +impl ManagedDealloc for &Global {
 +    #[inline]
 +    unsafe fn deallocate_managed(&self, ptr: NonNull<u8>, layout: Layout) {
-+        unsafe { rcgjs_typed_dealloc_raw(ptr.as_ptr(), layout) }
++        unsafe { mires_typed_dealloc_raw(ptr.as_ptr(), layout) }
 +    }
 +}
 diff -ruN a/library/alloc/src/boxed/convert.rs b/library/alloc/src/boxed/convert.rs
@@ -338,7 +338,7 @@ diff -ruN a/library/alloc/src/boxed.rs b/library/alloc/src/boxed.rs
 +            unsafe { core::intrinsics::write_via_move(ptr, x) };
 +            return unsafe { mem::transmute(ptr) };
 +        }
-+        let ptr = unsafe { crate::alloc::rcgjs_box_new(x) };
++        let ptr = unsafe { crate::alloc::mires_box_new(x) };
          unsafe { mem::transmute(ptr) }
      }
  
@@ -361,7 +361,7 @@ diff -ruN a/library/alloc/src/boxed.rs b/library/alloc/src/boxed.rs
 +            if T::IS_ZST {
 +                NonNull::<mem::MaybeUninit<T>>::dangling().as_ptr()
 +            } else {
-+                let ptr = unsafe { crate::alloc::rcgjs_typed_alloc::<mem::MaybeUninit<T>>(1, false) };
++                let ptr = unsafe { crate::alloc::mires_typed_alloc::<mem::MaybeUninit<T>>(1, false) };
 +                if ptr.is_null() {
 +                    handle_alloc_error(<T as SizedTypeProperties>::LAYOUT);
 +                }

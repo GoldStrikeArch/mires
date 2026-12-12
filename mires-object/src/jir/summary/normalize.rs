@@ -112,7 +112,7 @@ impl NormalizedBody {
 }
 
 /// Domain separation, so a normalized body hash can never collide with a blob hash by accident.
-const HASH_DOMAIN: &[u8] = b"rcgjs.jir.body.normalized\0";
+const HASH_DOMAIN: &[u8] = b"mires.jir.body.normalized\0";
 
 trait RawId: Copy + Eq {
     fn raw(self) -> u32;

@@ -258,7 +258,7 @@ Compilation splits cleanly across two executables so `rustc` handles front-end a
   |   * Encodes each item's MIR + type/origin tables into JIR-S       |
   +-------------------------------------------------------------------+
                          |
-                         |  .o / .rlib files  (RCGJS\0 binary format)
+                         |  .o / .rlib files  (MIRES\0 binary format)
                          |  + link manifest
                          v
   +-------------------------------------------------------------------+

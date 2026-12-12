@@ -11,8 +11,8 @@
 //!      (e.g. `swap_nonoverlapping`), and self-contained raw-alloc ADTs (e.g. `hashbrown`'s
 //!      `RawTableInner`) do NOT disable Tier A or `native_vec`/`native_string`.
 //!    - When `typed_heap_enabled` holds, calls to the 5 typed-heap `Global` hooks
-//!      (`rcgjs_typed_alloc`, `rcgjs_typed_realloc`, `rcgjs_typed_dealloc`, `rcgjs_box_new`,
-//!      `rcgjs_typed_dealloc_raw`) are lowered directly at call sites without entering their
+//!      (`mires_typed_alloc`, `mires_typed_realloc`, `mires_typed_dealloc`, `mires_box_new`,
+//!      `mires_typed_dealloc_raw`) are lowered directly at call sites without entering their
 //!      fallback bodies. Reachability therefore excludes edges into those fallback bodies when
 //!      determining whether any remaining live code calls raw `__rust_alloc`/`__rust_dealloc`
 //!      (e.g. `Rc<[T]>` or direct user `alloc::alloc::alloc`).
@@ -547,7 +547,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
 }
 
 /// Filters `live` down to items reachable when intercepted Tier A typed-heap / native-`String` /
-/// fast-`str` fallback hooks are excluded, so dead hook bodies (e.g. `rcgjs_str_push` calling
+/// fast-`str` fallback hooks are excluded, so dead hook bodies (e.g. `mires_str_push` calling
 /// `Vec<u8>::push`) do not pin `RawVec` alive in the representation planner's dependency graph.
 pub fn filter_live_for_repr<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
@@ -1227,28 +1227,28 @@ impl<'a, F> HeapReachState<'a, F> {
                     self.has_fallback_byte_retype = true;
                 }
                 if item.js.contains("__rt.nstr_into_vec(")
-                    || item.js.contains("rcgjs_str_into_bytes")
+                    || item.js.contains("mires_str_into_bytes")
                     || item
                         .refs
                         .iter()
-                        .any(|r| r.as_str().contains("rcgjs_str_into_bytes"))
+                        .any(|r| r.as_str().contains("mires_str_into_bytes"))
                 {
                     self.native_str_into_bytes_reachable = true;
                 }
-                if item.js.contains("rcgjs_str_from_vec_unchecked")
+                if item.js.contains("mires_str_from_vec_unchecked")
                     || item
                         .refs
                         .iter()
-                        .any(|r| r.as_str().contains("rcgjs_str_from_vec_unchecked"))
+                        .any(|r| r.as_str().contains("mires_str_from_vec_unchecked"))
                 {
                     self.native_str_from_vec_reachable = true;
                 }
                 if item.js.contains("__rt.nv_from_raw_parts(")
-                    || item.js.contains("rcgjs_vec_from_raw_parts")
+                    || item.js.contains("mires_vec_from_raw_parts")
                     || item
                         .refs
                         .iter()
-                        .any(|r| r.as_str().contains("rcgjs_vec_from_raw_parts"))
+                        .any(|r| r.as_str().contains("mires_vec_from_raw_parts"))
                 {
                     self.native_vec_from_raw_parts_reachable = true;
                 }

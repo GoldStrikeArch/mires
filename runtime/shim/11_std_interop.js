@@ -298,8 +298,8 @@ globalThis.__rt.js_getrandom_bytes = (ptr, len) => {
   return 0;
 };
 
-// Fast closure-free HostBox value read (`rcgjs.host.boxval`) and zero-copy NativeVec -> JS Array
-// (`rcgjs.host.vecarr`). Append below, do not reorder.
+// Fast closure-free HostBox value read (`mires.host.boxval`) and zero-copy NativeVec -> JS Array
+// (`mires.host.vecarr`). Append below, do not reorder.
 globalThis.__rt.box_val = (cell) => {
   if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");

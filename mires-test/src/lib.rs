@@ -698,20 +698,20 @@ fn read_harness_args() -> Vec<String> {
         .collect()
 }
 
-#[unsafe(link_section = r#"rcgjs.js.1.0.(typeof globalThis.__mires_test_args === "string" ? globalThis.__mires_test_args : (typeof process !== "undefined" && Array.isArray(process.argv) ? process.argv.slice(2).join(String.fromCharCode(31)) : ""))"#)]
+#[unsafe(link_section = r#"mires.js.1.0.(typeof globalThis.__mires_test_args === "string" ? globalThis.__mires_test_args : (typeof process !== "undefined" && Array.isArray(process.argv) ? process.argv.slice(2).join(String.fromCharCode(31)) : ""))"#)]
 #[inline(never)]
 fn host_test_args_raw() -> &'static str {
     ""
 }
 
-#[unsafe(link_section = r#"rcgjs.js.1.1.(typeof process !== "undefined" ? (process.exitCode = _$js0, true) : false)"#)]
+#[unsafe(link_section = r#"mires.js.1.1.(typeof process !== "undefined" ? (process.exitCode = _$js0, true) : false)"#)]
 #[inline(never)]
 fn host_set_exit_code(code: i32) -> bool {
     let _ = code;
     false
 }
 
-#[unsafe(link_section = r#"rcgjs.js.1.2.((fn, arg) => { try { fn(arg); return ""; } catch (e) { return String(e && typeof e === "object" && "message" in e ? e.message : e); } })(_$js0, _$js1)"#)]
+#[unsafe(link_section = r#"mires.js.1.2.((fn, arg) => { try { fn(arg); return ""; } catch (e) { return String(e && typeof e === "object" && "message" in e ? e.message : e); } })(_$js0, _$js1)"#)]
 #[inline(never)]
 fn host_try_catch_all(f: fn(*mut u8), arg: *mut u8) -> &'static str {
     f(arg);

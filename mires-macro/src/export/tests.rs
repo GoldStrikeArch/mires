@@ -20,7 +20,7 @@ fn async_fn_emits_typed_promise_and_out_section() {
     .unwrap();
     assert!(expanded.contains("pub async fn fetch_count"), "{expanded}");
     assert!(
-        expanded.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
+        expanded.contains(r#"unsafe (link_section = "mires.export.out.v1")"#),
         "{expanded}"
     );
     assert!(
@@ -28,7 +28,7 @@ fn async_fn_emits_typed_promise_and_out_section() {
         "{expanded}"
     );
     assert!(
-        expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+        expanded.contains(r#"unsafe (link_section = "mires.export.v1")"#),
         "{expanded}"
     );
     assert!(
@@ -452,7 +452,7 @@ fn impl_export_rejects_invalid_forms() {
 fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
     let basic = expand_str(r#"chunk = "counter""#, "pub fn render() {}").unwrap();
     assert!(
-        basic.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.counter")"#),
+        basic.contains(r#"unsafe (link_section = "mires.export.v1.chunk.counter")"#),
         "{basic}"
     );
 
@@ -466,16 +466,16 @@ fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
         "{renamed}"
     );
     assert!(
-        renamed.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.counter-1")"#),
+        renamed.contains(r#"unsafe (link_section = "mires.export.v1.chunk.counter-1")"#),
         "{renamed}"
     );
 
     let raw_chunk = expand_str(r#"raw, chunk = "worker_a""#, "pub fn handle_msg() {}").unwrap();
     assert!(
-        raw_chunk.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker_a")"#),
+        raw_chunk.contains(r#"unsafe (link_section = "mires.chunk.v1.worker_a")"#),
         "{raw_chunk}"
     );
-    assert!(!raw_chunk.contains("rcgjs.export.v1"), "{raw_chunk}");
+    assert!(!raw_chunk.contains("mires.export.v1"), "{raw_chunk}");
 
     let async_chunk = expand_str(
         r#"chunk = "rpc$1", rename_all = "camelCase""#,
@@ -483,7 +483,7 @@ fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
     )
     .unwrap();
     assert!(
-        async_chunk.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
+        async_chunk.contains(r#"unsafe (link_section = "mires.export.out.v1")"#),
         "{async_chunk}"
     );
     assert!(
@@ -491,7 +491,7 @@ fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
         "{async_chunk}"
     );
     assert!(
-        async_chunk.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.rpc$1")"#),
+        async_chunk.contains(r#"unsafe (link_section = "mires.export.v1.chunk.rpc$1")"#),
         "{async_chunk}"
     );
 
@@ -505,7 +505,7 @@ fn chunk_encodes_sections_on_sync_async_map_and_raw_fns() {
         "{map_chunk}"
     );
     assert!(
-        map_chunk.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.scores")"#),
+        map_chunk.contains(r#"unsafe (link_section = "mires.export.v1.chunk.scores")"#),
         "{map_chunk}"
     );
 }
@@ -619,7 +619,7 @@ fn impl_export_supports_rename_all_skip_and_safe_async_methods() {
         "{expanded}"
     );
     assert!(
-        expanded.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
+        expanded.contains(r#"unsafe (link_section = "mires.export.out.v1")"#),
         "{expanded}"
     );
     assert!(
@@ -716,11 +716,11 @@ fn struct_and_enum_rename_all_and_field_rename_emit_export_schema_const() {
     )
     .unwrap();
     assert!(
-        chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.widget")"#),
+        chunked_cls.contains(r#"unsafe (link_section = "mires.export.v1.chunk.widget")"#),
         "{chunked_cls}"
     );
     assert!(
-        !chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+        !chunked_cls.contains(r#"unsafe (link_section = "mires.export.v1")"#),
         "every class helper must inherit the chunk section:\n{chunked_cls}"
     );
 }
@@ -835,7 +835,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{sync_fn}"
     );
     assert!(
-        sync_fn.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+        sync_fn.contains(r#"unsafe (link_section = "mires.export.v1")"#),
         "{sync_fn}"
     );
 
@@ -849,7 +849,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{renamed_fn}"
     );
     assert!(
-        renamed_fn.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.entry")"#),
+        renamed_fn.contains(r#"unsafe (link_section = "mires.export.v1.chunk.entry")"#),
         "{renamed_fn}"
     );
 
@@ -863,7 +863,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{camel_fn}"
     );
     assert!(
-        camel_fn.contains(r#"unsafe (link_section = "rcgjs.chunk.v1.worker")"#),
+        camel_fn.contains(r#"unsafe (link_section = "mires.chunk.v1.worker")"#),
         "{camel_fn}"
     );
 
@@ -877,7 +877,7 @@ fn default_export_supports_sync_fn_async_fn_and_combinable_flags() {
         "{async_fn}"
     );
     assert!(
-        async_fn.contains(r#"unsafe (link_section = "rcgjs.export.out.v1")"#),
+        async_fn.contains(r#"unsafe (link_section = "mires.export.out.v1")"#),
         "{async_fn}"
     );
     assert!(
@@ -905,7 +905,7 @@ fn default_export_supports_impl_classes_and_round_trips_wire_symbols() {
     .unwrap();
 
     assert!(
-        expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.app")"#),
+        expanded.contains(r#"unsafe (link_section = "mires.export.v1.chunk.app")"#),
         "{expanded}"
     );
     for (sym, expected_op) in [

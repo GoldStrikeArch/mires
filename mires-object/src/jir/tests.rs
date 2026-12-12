@@ -1462,7 +1462,7 @@ fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
     let super_vtable_name = interns.intern_str("super_vt$h1");
     let static_name = interns.intern_str("MY_STATIC$h1");
     let field_name = interns.intern_str("inner");
-    let marker_section = interns.intern_str("rcgjs.host.test");
+    let marker_section = interns.intern_str("mires.host.test");
     let helper_key = interns.intern_str("poll");
     let helper_name = interns.intern_str("poll_helper$h1");
     let block_bytes = interns.intern_bytes(b"return 1;");

@@ -701,7 +701,7 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         definition: def_of(30),
         instantiation: 1,
     };
-    let host_section = interns.intern_str("rcgjs.host.callback0");
+    let host_section = interns.intern_str("mires.host.callback0");
     let caller_body = Body::Function(FnBody {
         item: caller_item_id,
         locals: IndexVec::from(vec![Local {

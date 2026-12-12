@@ -585,8 +585,8 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
     let s_write_bytes = interns.intern_str("write_bytes");
     let s_nv_grow_u8 = interns.intern_str("nv_grow_u8");
     let s_bstr_boundary = interns.intern_str("bstr_boundary");
-    let s_host_try = interns.intern_str("rcgjs.host.try");
-    let s_host_fp = interns.intern_str("rcgjs.host.futurepromise");
+    let s_host_try = interns.intern_str("mires.host.try");
+    let s_host_fp = interns.intern_str("mires.host.futurepromise");
     let s_poll_result_key = interns.intern_str("poll_result");
     let s_poll_result_name = interns.intern_str("poll_result_fn");
     let s_panic_sym = interns.intern_str("rust_begin_unwind");
@@ -704,8 +704,8 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
     // bb2: opaque sysroot Runtime `t_alloc_arr(Entry)`
     // bb3: opaque sysroot Runtime `write_bytes(Option<u32>)`
     // bb4: opaque sysroot Runtime `nv_grow_u8(Entry)`
-    // bb5: `rcgjs.host.try(closure_capturing_Entry_and_Option)` -> Result<u32, JsValue>
-    // bb6: `rcgjs.host.futurepromise(coro_saving_Entry)` with `poll_result` -> JsValue
+    // bb5: `mires.host.try(closure_capturing_Entry_and_Option)` -> Result<u32, JsValue>
+    // bb6: `mires.host.futurepromise(coro_saving_Entry)` with `poll_result` -> JsValue
     // bb7: internal offered `Callee::Foreign(rust_begin_unwind)` with `Option<u32>`
     // bb8: non-opaque sysroot `bstr_boundary(BoundaryEnum)` -> MUST protect BoundaryEnum
     // bb9: unresolved `Callee::Foreign(external_c_fn)` with `ForeignEnum` -> MUST protect ForeignEnum
@@ -986,7 +986,7 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
         "enum crossing unresolved Callee::Foreign must keep EnumRepr::Tag"
     );
 
-    // Negative check: if the closure body is NOT offered (fallback), `rcgjs.host.try`
+    // Negative check: if the closure body is NOT offered (fallback), `mires.host.try`
     // must conservatively exclude the closure's captured enums (`Entry` and `Option<u32>`).
     let offered_without_closure = vec![f_main, f_closure_drop, f_poll, f_panic];
     let fallback_plan = specialize_table(
@@ -1555,10 +1555,10 @@ fn unified_closure_markers_preserve_internal_enum_specialization_and_protect_uno
     let s_none = interns.intern_str("None");
     let s_some = interns.intern_str("Some");
     let s_f0 = interns.intern_str("_0");
-    let s_cb_once = interns.intern_str("rcgjs.host.callbackonce");
-    let s_cb_mut = interns.intern_str("rcgjs.host.callbackmut");
-    let s_cb_disp = interns.intern_str("rcgjs.host.callbackdisposable");
-    let s_cb_scoped = interns.intern_str("rcgjs.host.callbackscopedmut");
+    let s_cb_once = interns.intern_str("mires.host.callbackonce");
+    let s_cb_mut = interns.intern_str("mires.host.callbackmut");
+    let s_cb_disp = interns.intern_str("mires.host.callbackdisposable");
+    let s_cb_scoped = interns.intern_str("mires.host.callbackscopedmut");
 
     let t_u32 = TypeId(10);
     let t_js = TypeId(11);
@@ -1829,9 +1829,9 @@ fn module_ops_markers_preserve_internal_enums_and_protect_unoffered_inits() {
     let s_none = interns.intern_str("None");
     let s_some = interns.intern_str("Some");
     let s_f0 = interns.intern_str("_0");
-    let s_init = interns.intern_str("rcgjs.host.init");
-    let s_once = interns.intern_str("rcgjs.host.once");
-    let s_import_chunk = interns.intern_str("rcgjs.host.importchunk");
+    let s_init = interns.intern_str("mires.host.init");
+    let s_once = interns.intern_str("mires.host.once");
+    let s_import_chunk = interns.intern_str("mires.host.importchunk");
     let s_fn_link = interns.intern_str("fn_once_offered");
 
     let (t_u32, t_js, t_str, t_ref_str) = (TypeId(10), TypeId(11), TypeId(12), TypeId(13));

@@ -1365,7 +1365,7 @@ impl Intrinsic<'_, '_> {
                 let pointer = self.arg(0)?;
                 let value = self.arg(1)?;
                 // `MaybeUninit<Indirect>` has `is_indirect == false` (`crosses_transparent_union`),
-                // so a raw store into a heap slot (such as `rcgjs_box_new::<MaybeUninit<T>>`)
+                // so a raw store into a heap slot (such as `mires_box_new::<MaybeUninit<T>>`)
                 // would otherwise bypass `__rt._put` and omit `_boxes` registration for an
                 // initialized indirect payload. Route slot stores through the peeled indirect
                 // type while avoiding `unwrap_rt_box` in-place overwrites on uninit values.

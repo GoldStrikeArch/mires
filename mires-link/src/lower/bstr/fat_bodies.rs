@@ -180,9 +180,9 @@ fn expr_has_free_idents(expr: &Expr) -> bool {
 }
 
 /// Synthesizes a fast zero-WeakMap `Uint8Array` fat-slice `NativeBody` for one `is_fast_str_op()`
-/// item (`rcgjs_str_eq`, `rcgjs_str_cmp`, `rcgjs_str_starts_with`, `rcgjs_str_ends_with`,
-/// `rcgjs_str_contains`, `rcgjs_str_find_char`, `rcgjs_str_rfind_char`, `rcgjs_str_find_str`,
-/// `rcgjs_str_rfind_str`).
+/// item (`mires_str_eq`, `mires_str_cmp`, `mires_str_starts_with`, `mires_str_ends_with`,
+/// `mires_str_contains`, `mires_str_find_char`, `mires_str_rfind_char`, `mires_str_find_str`,
+/// `mires_str_rfind_str`).
 pub fn build_fat_str_fast_op_body(
     op: StandardOperation,
     item: &LinkItem,

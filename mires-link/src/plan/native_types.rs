@@ -1855,7 +1855,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     audit
 }
 
-fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
+fn mires_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
     let OpKind::Call {
         callee, semantic, ..
     } = &op.kind
@@ -1866,7 +1866,7 @@ fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
         Some(HostPayload::Map { marker }) => interns.str(*marker),
         None => match callee {
             RCallee::Direct { link_name, .. } => {
-                interns.str(*link_name)?.strip_prefix("rcgjs.map.")
+                interns.str(*link_name)?.strip_prefix("mires.map.")
             }
             _ => None,
         },
@@ -1988,7 +1988,7 @@ impl<'a> FuncUses<'a> {
 }
 
 /// True when `raw_val` (the `RawMap` extracted from a `HostHashMap`) ONLY flows into
-/// `rcgjs.map.len` or `rcgjs.map.has` (which are representation-identical on unboxed JS `Map`).
+/// `mires.map.len` or `mires.map.has` (which are representation-identical on unboxed JS `Map`).
 fn raw_map_field_only_feeds_len_or_has(
     func: &Func,
     interns: &Interns,
@@ -1997,7 +1997,7 @@ fn raw_map_field_only_feeds_len_or_has(
 ) -> bool {
     uses.walk_value_uses(func, root_val, false, |v, op| match &op.kind {
         OpKind::Call { args, .. }
-            if matches!(rcgjs_map_marker(op, interns), Some("len" | "has"))
+            if matches!(mires_map_marker(op, interns), Some("len" | "has"))
                 && args.first() == Some(&v)
                 && !args.iter().skip(1).any(|&a| a == v) =>
         {
@@ -2616,7 +2616,7 @@ fn audit_func(
                                         None => matches!(
                                             callee,
                                             RCallee::Direct { link_name, .. }
-                                                if interns.str(*link_name) == Some("rcgjs.map.new")
+                                                if interns.str(*link_name) == Some("mires.map.new")
                                         ),
                                         _ => false,
                                     }

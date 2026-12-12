@@ -472,7 +472,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.ends_with("::deallocate")
                             || dp.ends_with("::deallocate_managed")
                             || dp.ends_with("::dealloc_elems")
-                            || dp.contains("rcgjs_typed_dealloc")))
+                            || dp.contains("mires_typed_dealloc")))
                     || matches!(
                         target.jir.semantic(),
                         Some(mires_object::jir::semantic::BodySemantic::Standard(
@@ -494,7 +494,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.starts_with("std::alloc::Global::grow_impl")
                             || dp.starts_with("std::alloc::Global::shrink_impl")
                             || dp.ends_with("::realloc_elems")
-                            || dp.contains("rcgjs_typed_realloc")))
+                            || dp.contains("mires_typed_realloc")))
                     || matches!(
                         target.jir.semantic(),
                         Some(mires_object::jir::semantic::BodySemantic::Standard(

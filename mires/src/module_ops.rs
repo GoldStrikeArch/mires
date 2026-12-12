@@ -34,7 +34,7 @@
         reason = "module_ops marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.init"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.init"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_init<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
     const {
@@ -68,7 +68,7 @@ pub fn js_init<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
         reason = "module_ops marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.once"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.once"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_once<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
     const {
@@ -97,7 +97,7 @@ pub fn js_once<T: Copy, F: Fn() -> T + 'static>(init: F) -> T {
         reason = "module_ops marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.importchunk"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.importchunk"))]
 #[cfg_attr(mires, inline(never))]
 pub fn import_chunk(chunk_name: &'static str) -> crate::Promise {
     let _ = chunk_name;
@@ -118,7 +118,7 @@ pub fn import_chunk(chunk_name: &'static str) -> crate::Promise {
         reason = "module_ops marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.importchunk"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.importchunk"))]
 #[cfg_attr(mires, inline(never))]
 pub fn import_chunk_typed<T: crate::HostValue>(chunk_name: &'static str) -> crate::TypedPromise<T> {
     crate::TypedPromise::from_promise(import_chunk(chunk_name))

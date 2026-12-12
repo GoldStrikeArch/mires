@@ -111,7 +111,7 @@ impl<'tcx> DtsState<'tcx> {
 
 /// The signature of `instance`, whose emitted parameters are `params`.
 ///
-/// When `is_js_export` is `true` (`#[js_export]` / `link_section = "rcgjs.export.v1"`), the
+/// When `is_js_export` is `true` (`#[js_export]` / `link_section = "mires.export.v1"`), the
 /// generated TypeScript describes the marshaled JavaScript boundary surface (`string` for
 /// `String`, `T[]` for `Vec<T>`/`&[T]`, `T | undefined` / `field?: T` for `Option<T>`, unwrapped
 /// `T` with `@throws` for top-level `Result<T, E>`, and native types for `JsValue`/`JsString`/

@@ -210,7 +210,7 @@ pub fn ssr_html_from_str(static_html: &str) -> SsrHtml {
     SsrHtml(JsValue::erase(static_html))
 }
 
-/// Concatenates two [`SsrHtml`] fragments via pure JS `+` (`rcgjs.host.add`).
+/// Concatenates two [`SsrHtml`] fragments via pure JS `+` (`mires.host.add`).
 #[inline(always)]
 #[must_use]
 pub fn ssr_add(a: SsrHtml, b: SsrHtml) -> SsrHtml {

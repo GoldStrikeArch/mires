@@ -199,7 +199,7 @@ fn prunes_non_throwing_direct_invoke_and_sweeps_cleanup() {
 fn preserves_invoke_reaching_throwing_host_op_and_foreign_import() {
     let mut host_callee_interns = Interns::new();
     let unit_h = unit_types(&mut host_callee_interns);
-    let section_id = host_callee_interns.intern_str("rcgjs.host.invoke");
+    let section_id = host_callee_interns.intern_str("mires.host.invoke");
     let host_sig = Signature {
         arguments: Vec::new(),
         result: unit_h,
@@ -443,7 +443,7 @@ fn preserves_standard_op_invoke_when_direct_callee_throws() {
 
     let mut fmt_interns = Interns::new();
     let unit_fmt = unit_types(&mut fmt_interns);
-    let section_id = fmt_interns.intern_str("rcgjs.host.invoke");
+    let section_id = fmt_interns.intern_str("mires.host.invoke");
     let mut fb = FuncBuilder::new(
         item_id(20),
         Signature {
@@ -598,7 +598,7 @@ fn prunes_v0_mangled_alloc_shim_and_passthrough_rethrow_invoke() {
     // yet a caller Invoke targeting a pure pass-through `Throw(None)` unwind block IS pruned.
     let mut throw_interns = Interns::new();
     let unit_throw = unit_types(&mut throw_interns);
-    let section_id = throw_interns.intern_str("rcgjs.host.invoke");
+    let section_id = throw_interns.intern_str("mires.host.invoke");
     let mut tb = FuncBuilder::new(
         item_id(32),
         Signature {
@@ -721,7 +721,7 @@ fn prunes_v0_mangled_alloc_shim_and_passthrough_rethrow_invoke() {
 fn preserves_invoke_to_throwing_custom_global_allocator_and_rust_prefixed_import() {
     let mut alloc_interns = Interns::new();
     let unit_alloc = unit_types(&mut alloc_interns);
-    let section_id = alloc_interns.intern_str("rcgjs.host.invoke");
+    let section_id = alloc_interns.intern_str("mires.host.invoke");
     let mut ab = FuncBuilder::new(
         item_id(40),
         Signature {
@@ -803,7 +803,7 @@ fn preserves_invoke_to_throwing_custom_global_allocator_and_rust_prefixed_import
         b_unw,
         OpKind::Host {
             payload: HostPayload::Marker {
-                section: caller_interns.intern_str("rcgjs.host.isnull"),
+                section: caller_interns.intern_str("mires.host.isnull"),
                 def: DefinitionId {
                     crate_id: 0,
                     local_hash: 43,
@@ -866,7 +866,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
 
     let mut non_noop_interns = Interns::new();
     let unit_non_noop = unit_types(&mut non_noop_interns);
-    let host_sec = non_noop_interns.intern_str("rcgjs.host.isnull");
+    let host_sec = non_noop_interns.intern_str("mires.host.isnull");
     let mut non_noop_b = FuncBuilder::new(item_id(11), sig(unit_non_noop));
     non_noop_b.effect(
         FuncBuilder::ENTRY,
@@ -914,7 +914,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     let noop_str = interns.intern_str("noop_drop");
     let non_noop_str = interns.intern_str("side_effect");
     let throwing_host = HostPayload::Marker {
-        section: interns.intern_str("rcgjs.host.invoke"),
+        section: interns.intern_str("mires.host.invoke"),
         def: DefinitionId {
             crate_id: 0,
             local_hash: 50,
@@ -2188,7 +2188,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
         });
         let catch_name = caller_interns.intern_str("catch_unwind");
         let ces_name = caller_interns.intern_str("const_eval_select");
-        let marker_name = caller_interns.intern_str("rcgjs.host.invoke");
+        let marker_name = caller_interns.intern_str("mires.host.invoke");
         let drop_str = caller_interns.intern_str("real_drop");
 
         let mut cb = FuncBuilder::new(
@@ -2313,7 +2313,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
     {
         let mut sw_interns = Interns::new();
         let unit_sw = unit_types(&mut sw_interns);
-        let sec_id = sw_interns.intern_str("rcgjs.host.invoke");
+        let sec_id = sw_interns.intern_str("mires.host.invoke");
         let mut sb = FuncBuilder::new(
             item_id(170),
             Signature {
@@ -2561,7 +2561,7 @@ fn prunes_invoke_calling_semantic_panic_impl_even_when_it_throws_host_value() {
     // `prune_invoke` and the independent witness treat callers as non-host-throwing.
     let mut panic_interns = Interns::new();
     let unit_p = unit_types(&mut panic_interns);
-    let host_throw = panic_interns.intern_str("rcgjs.host.throw");
+    let host_throw = panic_interns.intern_str("mires.host.throw");
     let mut pb = FuncBuilder::new(
         item_id(200),
         Signature {
@@ -2983,7 +2983,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
 
     let noop_str = interns.intern_str("noop_drop");
     let throwing_host = HostPayload::Marker {
-        section: interns.intern_str("rcgjs.host.invoke"),
+        section: interns.intern_str("mires.host.invoke"),
         def: DefinitionId {
             crate_id: 0,
             local_hash: 51,
@@ -3265,7 +3265,7 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
 
         let real_drop_str = interns.intern_str("real_drop");
         let throwing_host = HostPayload::Marker {
-            section: interns.intern_str("rcgjs.host.invoke"),
+            section: interns.intern_str("mires.host.invoke"),
             def: DefinitionId {
                 crate_id: 0,
                 local_hash: 52,
@@ -3658,7 +3658,7 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
         },
     });
     let throwing_host = HostPayload::Marker {
-        section: interns.intern_str("rcgjs.host.invoke"),
+        section: interns.intern_str("mires.host.invoke"),
         def: DefinitionId {
             crate_id: 0,
             local_hash: 53,
@@ -3793,7 +3793,7 @@ fn unwind_chain_ending_only_in_unreachable_never_prunes() {
     let mut interns = Interns::new();
     let unit_ty = unit_types(&mut interns);
     let throwing_host = HostPayload::Marker {
-        section: interns.intern_str("rcgjs.host.invoke"),
+        section: interns.intern_str("mires.host.invoke"),
         def: DefinitionId {
             crate_id: 0,
             local_hash: 54,

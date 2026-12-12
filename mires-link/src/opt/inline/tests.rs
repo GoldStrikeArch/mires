@@ -459,10 +459,10 @@ fn a_host_calling_callee_is_refused() {
 fn dynamic_host_import_refuses_item_owned_state() {
     let mut interns = Interns::new();
     for (marker, supported) in [
-        ("rcgjs.host.isnull", true),
-        ("rcgjs.host.invoke", true),
-        ("rcgjs.host.futurepromise", false),
-        ("rcgjs.host.unknown", false),
+        ("mires.host.isnull", true),
+        ("mires.host.invoke", true),
+        ("mires.host.futurepromise", false),
+        ("mires.host.unknown", false),
     ] {
         let section = interns.intern_str(marker);
         let payload = HostPayload::Marker {
@@ -1368,7 +1368,7 @@ fn sole_caller_inlines_host_boundary_while_multi_caller_declines() {
 fn sole_caller_calling_host_boundary_twice_declines() {
     let mut prog = Prog::new();
     let h_str = prog.strid("h");
-    let section = prog.strid("rcgjs.host.custom");
+    let section = prog.strid("mires.host.custom");
 
     let mut h_b = FuncBuilder::new(item(2), sig(1));
     let hx = h_b.param(I32, O);
@@ -3275,7 +3275,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
     });
     let vec_index_s = prog.strid("vec_index");
     let vec_resize_s = prog.strid("vec_resize");
-    let native_as_slice_s = prog.strid("rcgjs_vec_as_slice");
+    let native_as_slice_s = prog.strid("mires_vec_as_slice");
 
     // `Vec::index` (`#[track_caller]`, uses `&Location` with `NonNull<str>` and calls `NativeVecAsSlice`).
     let idx_sig = Signature {
@@ -3399,7 +3399,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
     items.insert(
         item(9),
         crate::lower::js::host::ItemEntry {
-            name: "rcgjs_vec_as_slice".to_owned(),
+            name: "mires_vec_as_slice".to_owned(),
             params: Some(1),
             result: Some(u32_ty),
             arguments: vec![ref_vec_u8_ty],
@@ -3503,7 +3503,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         "Vec::index with NonNull<str> Location should inline, Vec::resize must stay outline (declined={:?})",
         stats.declined
     );
-    // 1 semantic-boundary decline for `rcgjs_vec_as_slice` inside `vec_index`, plus 1 for
+    // 1 semantic-boundary decline for `mires_vec_as_slice` inside `vec_index`, plus 1 for
     // TA-eligible `Vec::resize` inside `caller`.
     assert_eq!(
         stats

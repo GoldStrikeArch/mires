@@ -1022,7 +1022,7 @@ mod tests {
         marker(spec.as_ref(), &function.attrs, &function.vis, &function.sig)
             .map(|tokens| {
                 let text = tokens.to_string();
-                let start = text.find("rcgjs.ext.").expect("the section is written");
+                let start = text.find("mires.ext.").expect("the section is written");
                 let end = text[start..].find('"').expect("the section is a literal") + start;
                 text[start..end].to_owned()
             })
@@ -1048,7 +1048,7 @@ mod tests {
                 format!(r#"unsafe extern "C" {{ #[js({attr})] fn f({parameters}) -> u32; }}"#);
             let encoded = descriptor("m.js", &source).expect("it expands");
             assert!(
-                encoded.starts_with(&format!("rcgjs.ext.3.{letter}")),
+                encoded.starts_with(&format!("mires.ext.3.{letter}")),
                 "{encoded}"
             );
         }
@@ -1058,7 +1058,7 @@ mod tests {
                 format!(r#"unsafe extern "C" {{ #[js({attr})] fn f(a: u32, b: u32) -> u32; }}"#);
             let encoded = descriptor("", &source).expect("it expands");
             assert!(
-                encoded.starts_with(&format!("rcgjs.ext.3.{letter}")),
+                encoded.starts_with(&format!("mires.ext.3.{letter}")),
                 "{encoded}"
             );
         }
@@ -1072,7 +1072,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(new)] fn Chart(); }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.n-.-.8,5.chart.jsChart",
+            "mires.ext.3.n-.-.8,5.chart.jsChart",
         );
         assert_eq!(
             descriptor(
@@ -1080,7 +1080,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(new = "Chart")] fn make(); }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.n-.-.8,5.chart.jsChart",
+            "mires.ext.3.n-.-.8,5.chart.jsChart",
         );
     }
 
@@ -1092,7 +1092,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(get = "w", nullable)] fn w(a: u32) -> u32; }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.gn.-.0,1.w",
+            "mires.ext.3.gn.-.0,1.w",
         );
         let error = descriptor(
             "",
@@ -1113,7 +1113,7 @@ mod tests {
                 }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.cf.-.0,10.JSON.parse",
+            "mires.ext.3.cf.-.0,10.JSON.parse",
         );
         for result in ["u32", "Result<u32, u32>"] {
             let source = format!(
@@ -1178,7 +1178,7 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+            expanded.contains(r#"unsafe (link_section = "mires.export.v1")"#),
             "{expanded}"
         );
         assert!(expanded.contains("pub fn add"), "{expanded}");
@@ -1196,7 +1196,7 @@ mod tests {
                 "{expanded}"
             );
             assert!(
-                expanded.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+                expanded.contains(r#"unsafe (link_section = "mires.export.v1")"#),
                 "{expanded}"
             );
             assert!(!expanded.contains("no_mangle"), "{expanded}");
@@ -1212,7 +1212,7 @@ mod tests {
             expanded.contains(r#"unsafe (export_name = "fast_entry")"#),
             "{expanded}"
         );
-        assert!(!expanded.contains("rcgjs.export.v1"), "{expanded}");
+        assert!(!expanded.contains("mires.export.v1"), "{expanded}");
         assert!(!expanded.contains("link_section"), "{expanded}");
     }
 
@@ -1235,7 +1235,7 @@ mod tests {
                 "`{attr_src}` -> {expanded}"
             );
             assert!(
-                !expanded.contains("rcgjs.export.v1"),
+                !expanded.contains("mires.export.v1"),
                 "`{attr_src}` -> {expanded}"
             );
         }
@@ -1299,7 +1299,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(has)] fn has(a: u32, key: &str) -> bool; }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.h-.-.0,0.",
+            "mires.ext.3.h-.-.0,0.",
         );
         for arity in 0..=2 {
             let args = (0..arity)
@@ -1345,7 +1345,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(get = "Chart.version")] fn v() -> u32; }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.g-.-.8,13.chart.jsChart.version",
+            "mires.ext.3.g-.-.8,13.chart.jsChart.version",
         );
         // The same shape with no module needs the receiver it acts on.
         let error = descriptor(
@@ -1365,7 +1365,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(index)] fn at(a: u32, k: u32) -> u32; }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.i-.-.0,0.",
+            "mires.ext.3.i-.-.0,0.",
         );
         // Or after a walk: `a.data.datasets[k]`, which is one declaration and three operations.
         assert_eq!(
@@ -1374,7 +1374,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(index = "data.datasets")] fn at(a: u32, k: u32) -> u32; }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.i-.-.0,13.data.datasets",
+            "mires.ext.3.i-.-.0,13.data.datasets",
         );
     }
 
@@ -1411,7 +1411,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(new, module = "")] fn EventSource(u: u32); }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.n-.-.0,11.EventSource",
+            "mires.ext.3.n-.-.0,11.EventSource",
         );
     }
 
@@ -1425,7 +1425,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(global, get = "location.href")] fn href() -> u32; }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.gg.-.0,13.location.href",
+            "mires.ext.3.gg.-.0,13.location.href",
         );
         // The same declaration without it needs the receiver it would have acted on.
         let error = descriptor(
@@ -1445,7 +1445,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(global, new = "EventSource")] fn source(u: &str) -> u32; }"#,
             )
             .unwrap(),
-            "rcgjs.ext.3.ng.-.0,11.EventSource",
+            "mires.ext.3.ng.-.0,11.EventSource",
         );
         let error = descriptor(
             "",
@@ -1464,7 +1464,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(new)] fn EventSource(u: &str) -> u32; }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.n-.-.0,11.EventSource",
+            "mires.ext.3.n-.-.0,11.EventSource",
         );
         assert_eq!(
             descriptor(
@@ -1472,7 +1472,7 @@ mod tests {
                 r#"unsafe extern "C" { #[js(call = "Math.max")] fn max(a: u32) -> u32; }"#
             )
             .unwrap(),
-            "rcgjs.ext.3.c-.-.0,8.Math.max",
+            "mires.ext.3.c-.-.0,8.Math.max",
         );
     }
 
@@ -1534,7 +1534,7 @@ mod tests {
             text.contains("pub fn max (a : f64 , b : f64) -> f64"),
             "{text}"
         );
-        assert!(text.contains("rcgjs.ext.3.c-.-.0,8.Math.max"), "{text}");
+        assert!(text.contains("mires.ext.3.c-.-.0,8.Math.max"), "{text}");
     }
 
     #[test]
@@ -1549,7 +1549,7 @@ mod tests {
         .unwrap();
         let text = expand_bindings(&bindings).unwrap().to_string();
         assert!(
-            text.contains("rcgjs.ext.3.n-.-.8,5.chart.jsChart"),
+            text.contains("mires.ext.3.n-.-.8,5.chart.jsChart"),
             "{text}"
         );
     }
@@ -1567,7 +1567,7 @@ mod tests {
         )
         .unwrap();
         let text = expand_bindings(&bindings).unwrap().to_string();
-        assert!(text.contains("rcgjs.ext.3.s-.1x.0,5.write"), "{text}");
+        assert!(text.contains("mires.ext.3.s-.1x.0,5.write"), "{text}");
         // `#[js(..)]` is not an attribute rustc knows, so nothing of it survives the expansion.
         assert!(!text.contains("# [js"), "{text}");
         assert!(text.contains("text : & str"), "{text}");
@@ -1595,62 +1595,62 @@ mod tests {
             (
                 "",
                 r#"unsafe extern "C" { #[js(call = "console.log", variadic)] fn log(args: &[JsValue]); }"#,
-                "rcgjs.ext.3.cv.-.0,11.console.log",
+                "mires.ext.3.cv.-.0,11.console.log",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(module = "react", call = "createElement", variadic)] fn create_element(tag: &str, props: JsValue, children: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.cv.-.5,13.reactcreateElement",
+                "mires.ext.3.cv.-.5,13.reactcreateElement",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(method = "push", variadic)] fn array_push(arr: JsValue, items: JsArray<JsValue>) -> usize; }"#,
-                "rcgjs.ext.3.sv.-.0,4.push",
+                "mires.ext.3.sv.-.0,4.push",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(method = "splice", variadic)] fn splice(arr: JsValue, start: usize, delete: usize, items: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.sv.-.0,6.splice",
+                "mires.ext.3.sv.-.0,6.splice",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(new = "Array", variadic)] fn new_array(items: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.nv.-.0,5.Array",
+                "mires.ext.3.nv.-.0,5.Array",
             ),
             (
                 "pkg",
                 r#"unsafe extern "C" { #[js(new = "Widget", variadic)] fn new_widget(name: &str, opts: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.nv.-.3,6.pkgWidget",
+                "mires.ext.3.nv.-.3,6.pkgWidget",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(computed_method, variadic)] fn invoke(obj: JsValue, key: &str, rest: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.mv.-.0,0.",
+                "mires.ext.3.mv.-.0,0.",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(computed_method, variadic)] fn invoke_many(obj: JsValue, key: &str, a: u32, b: u32, rest: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.mv.-.0,0.",
+                "mires.ext.3.mv.-.0,0.",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(call = "find", nullable, variadic)] fn find(args: &[JsValue]) -> Option<JsValue>; }"#,
-                "rcgjs.ext.3.cnv.-.0,4.find",
+                "mires.ext.3.cnv.-.0,4.find",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(call = "run", fallible, variadic)] fn run(args: &[JsValue]) -> Result<JsValue, JsValue>; }"#,
-                "rcgjs.ext.3.cfv.-.0,3.run",
+                "mires.ext.3.cfv.-.0,3.run",
             ),
             (
                 "pkg",
                 r#"unsafe extern "C" { #[js(global, method = "console.log", variadic)] fn glog(args: &[JsValue]); }"#,
-                "rcgjs.ext.3.sgv.-.0,11.console.log",
+                "mires.ext.3.sgv.-.0,11.console.log",
             ),
             (
                 "",
                 r#"unsafe extern "C" { #[js(global, computed_method = "window", variadic)] fn ginvoke(key: &str, args: &[JsValue]) -> JsValue; }"#,
-                "rcgjs.ext.3.mgv.-.0,6.window",
+                "mires.ext.3.mgv.-.0,6.window",
             ),
         ] {
             let encoded = descriptor(module, source).expect("valid variadic declaration");
@@ -1680,13 +1680,13 @@ mod tests {
         )
         .unwrap();
         let text = expand_bindings(&bindings).unwrap().to_string();
-        assert!(text.contains("rcgjs.ext.3.cv.-.0,11.console.log"), "{text}");
+        assert!(text.contains("mires.ext.3.cv.-.0,11.console.log"), "{text}");
         assert!(
-            text.contains("rcgjs.ext.3.cv.-.5,13.reactcreateElement"),
+            text.contains("mires.ext.3.cv.-.5,13.reactcreateElement"),
             "{text}"
         );
-        assert!(text.contains("rcgjs.ext.3.sv.-.0,4.push"), "{text}");
-        assert!(text.contains("rcgjs.ext.3.nv.-.0,5.Array"), "{text}");
+        assert!(text.contains("mires.ext.3.sv.-.0,4.push"), "{text}");
+        assert!(text.contains("mires.ext.3.nv.-.0,5.Array"), "{text}");
     }
 
     #[test]

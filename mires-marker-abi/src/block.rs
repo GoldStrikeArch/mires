@@ -10,10 +10,10 @@
 //! # The encoding
 //!
 //! ```text
-//! rcgjs.js.<version>.<slots>.<text>
+//! mires.js.<version>.<slots>.<text>
 //! ```
 //!
-//! for example `rcgjs.js.1.2.fetch(_$js0,{body:_$js1})`, which is a block with two captures.
+//! for example `mires.js.1.2.fetch(_$js0,{body:_$js1})`, which is a block with two captures.
 //!
 //! * `<version>` is [`VERSION`], and it is the first thing decoded, so a block written by a
 //!   different version is named as such rather than mis-read.
@@ -42,9 +42,9 @@ use std::fmt;
 
 /// The `link_section` prefix a `js!{}` block carries.
 ///
-/// Distinct from `#[js_extern]`'s `rcgjs.ext.`, so the markers are told apart by their prefix
+/// Distinct from `#[js_extern]`'s `mires.ext.`, so the markers are told apart by their prefix
 /// alone.
-pub const PREFIX: &str = "rcgjs.js.";
+pub const PREFIX: &str = "mires.js.";
 
 /// The block format version. A change to the grammar above bumps this.
 pub const VERSION: u32 = 1;
@@ -262,7 +262,7 @@ mod tests {
                 text: "fetch(_$js0,{body:_$js1})".to_owned()
             }
             .encode(),
-            "rcgjs.js.1.2.fetch(_$js0,{body:_$js1})",
+            "mires.js.1.2.fetch(_$js0,{body:_$js1})",
         );
         assert_eq!(
             Block {
@@ -270,7 +270,7 @@ mod tests {
                 text: "1 + 1".to_owned()
             }
             .encode(),
-            "rcgjs.js.1.0.1 + 1"
+            "mires.js.1.0.1 + 1"
         );
     }
 

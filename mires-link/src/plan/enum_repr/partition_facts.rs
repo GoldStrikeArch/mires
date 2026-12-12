@@ -169,7 +169,7 @@ pub struct DeferredSigQuery {
     pub flags_bits: u32,
 }
 
-/// Deferred resolution of an opaque `rcgjs.host.*` closure / async-driver / module-init marker
+/// Deferred resolution of an opaque `mires.host.*` closure / async-driver / module-init marker
 /// whose target closure or poll helper lived in an undecoded sibling partition.
 ///
 /// Fails closed to marking all `fallback_types` (and `fallback_helper_hashes`) as `HOST_BOUNDARY`
@@ -231,8 +231,8 @@ pub struct PartitionReprFacts {
     /// `(val_ty, option_ty)` pairs from `PinnedBoundary::Host` `MapEntry<V>` structs in this
     /// partition's `Interns`.
     pub map_entry_options: Vec<(TypeId, TypeId)>,
-    /// Destination `TypeId`s of `rcgjs.map.{try_get,try_get_mut}` (`is_values = false`) and
-    /// `rcgjs.map.values` (`is_values = true`) calls in this partition.
+    /// Destination `TypeId`s of `mires.map.{try_get,try_get_mut}` (`is_values = false`) and
+    /// `mires.map.values` (`is_values = true`) calls in this partition.
     pub map_stored_dest_tys: Vec<(bool, TypeId)>,
     /// Resolved `StaticField` / `StaticSlice` paths for cross-partition newtype pinning and
     /// `PodFlat` disqualification.
@@ -245,7 +245,7 @@ pub struct PartitionReprFacts {
     pub item_signatures: Vec<ItemSigFact>,
     /// Deferred cross-partition signature closures when a target item wasn't decoded locally.
     pub deferred_sig_queries: Vec<DeferredSigQuery>,
-    /// Deferred opaque `rcgjs.host.*` marker checks when a target closure/helper wasn't decoded
+    /// Deferred opaque `mires.host.*` marker checks when a target closure/helper wasn't decoded
     /// locally.
     pub deferred_opaque_markers: Vec<DeferredOpaqueMarker>,
     /// Fail-closed flag for [`PodFlatPlan`]: set if any live non-synthesized item lacked decoded
@@ -4740,7 +4740,7 @@ pub fn solve_repr_plans_from_partition_facts(
             audit.mark_direct(&graph, ty, wire_bits_to_u16(bits));
         }
 
-        // Resolve deferred `rcgjs.map.{try_get,try_get_mut,values}` stored-enum exclusions.
+        // Resolve deferred `mires.map.{try_get,try_get_mut,values}` stored-enum exclusions.
         for (is_values, dest_ty) in map_stored_dest_tys {
             let stored_ty = if is_values {
                 slice_of_ref_pointee_dense(&graph, dest_ty)
@@ -7790,7 +7790,7 @@ mod tests {
             let s_none = interns.intern_str("None");
             let s_some = interns.intern_str("Some");
             let s_f0 = interns.intern_str("_0");
-            let s_sec = interns.intern_str("rcgjs.host.callback1");
+            let s_sec = interns.intern_str("mires.host.callback1");
             for d in [
                 unit_desc(t_unit),
                 int_desc(t_u32, false, IntWidth::W32),

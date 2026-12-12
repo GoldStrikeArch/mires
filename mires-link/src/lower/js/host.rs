@@ -1,5 +1,5 @@
-//! Host calls: `#[js_extern]` declarations, `js!{}` blocks, and the `rcgjs.host.*`/
-//! `rcgjs.map.*` marker functions.
+//! Host calls: `#[js_extern]` declarations, `js!{}` blocks, and the `mires.host.*`/
+//! `mires.map.*` marker functions.
 //!
 //! # Dispatch boundary
 //!
@@ -7,7 +7,7 @@
 //! it looks at the callee, so this module sees the call exactly as the encoder recorded it:
 //!
 //! - every `OpKind::Call` whose `host` is `Some(payload)`, and
-//! - every `OpKind::Call` whose `Callee::Direct` link name is a `rcgjs.host.*`/`rcgjs.map.*`
+//! - every `OpKind::Call` whose `Callee::Direct` link name is a `mires.host.*`/`mires.map.*`
 //!   marker that arrived without a payload,
 //!
 //! through [`lower_call`]; and the payload-only op `OpKind::Host` through [`lower_host`].
@@ -116,7 +116,7 @@ pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
     }
 }
 
-/// Whether `rcgjs.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
+/// Whether `mires.host.vecarr` can lower directly to `__rt.nv_to_arr` on a JS-Array-backed
 /// `NativeVec<T, Global>` whose elements need no string boundary conversion.
 fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
     if !cx.heap().native_vec_enabled {
@@ -237,7 +237,7 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `rcgjs.host.*`
+// `mires.host.*`
 // ---------------------------------------------------------------------------------------------
 
 /// Lowers one `mires-js` host marker.
@@ -433,13 +433,13 @@ fn throw_expr(value: Expr) -> Expr {
     )
 }
 
-/// Lowers `rcgjs.host.objlit(k0, v0, ...)` to a pure-AST JS object literal when all keys are
+/// Lowers `mires.host.objlit(k0, v0, ...)` to a pure-AST JS object literal when all keys are
 /// compile-time constant strings, or a temp-initialized comma sequence for dynamic keys.
 fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     if !args.len().is_multiple_of(2) {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.objlit` takes an even number of key/value arguments",
+            "`mires.host.objlit` takes an even number of key/value arguments",
         ));
     }
     if args.is_empty() {
@@ -509,7 +509,7 @@ fn lower_obj_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     Ok(jsast::seq(seq))
 }
 
-/// Lowers `rcgjs.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
+/// Lowers `mires.host.arrlit(v0, v1, ...)` to a pure-AST JS array literal `[v0, v1, ...]`.
 fn lower_arr_lit(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let elems = args
         .iter()
@@ -527,12 +527,12 @@ fn lower_host_arg(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Expr> {
     host_argument(cx, arg, expr)
 }
 
-/// Lowers `rcgjs.host.slotget(arr, idx)` to `arr[idx]`.
+/// Lowers `mires.host.slotget(arr, idx)` to `arr[idx]`.
 fn lower_slot_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.slotget` takes an array and an index",
+            "`mires.host.slotget` takes an array and an index",
         ));
     };
     let arr_expr = lower_host_arg(cx, *arr)?;
@@ -540,12 +540,12 @@ fn lower_slot_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     Ok(Expr::Index(Box::new(arr_expr), Box::new(idx_expr)))
 }
 
-/// Lowers `rcgjs.host.slotset(arr, idx, val)` to `arr[idx] = val`.
+/// Lowers `mires.host.slotset(arr, idx, val)` to `arr[idx] = val`.
 fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [arr, idx, val] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.slotset` takes an array, an index, and a value",
+            "`mires.host.slotset` takes an array, an index, and a value",
         ));
     };
     let arr_expr = lower_host_arg(cx, *arr)?;
@@ -557,14 +557,14 @@ fn lower_slot_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     ))
 }
 
-/// Lowers `rcgjs.host.propget(obj, key)` to `obj.key` (plain ident) or `obj[key]`.
+/// Lowers `mires.host.propget(obj, key)` to `obj.key` (plain ident) or `obj[key]`.
 ///
 /// Uses `jsast::member` so reads out of inline object literals may fold.
 fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [obj, key] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.propget` takes an object and a property key",
+            "`mires.host.propget` takes an object and a property key",
         ));
     };
     let obj_expr = lower_host_arg(cx, *obj)?;
@@ -584,12 +584,12 @@ fn lower_prop_get(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     Ok(Expr::Index(Box::new(obj_expr), Box::new(key_expr)))
 }
 
-/// Lowers `rcgjs.host.propset(obj, key, val)` to `obj.key = val` (plain ident) or `obj[key] = val`.
+/// Lowers `mires.host.propset(obj, key, val)` to `obj.key = val` (plain ident) or `obj[key] = val`.
 fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [obj, key, val] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.propset` takes an object, a property key, and a value",
+            "`mires.host.propset` takes an object, a property key, and a value",
         ));
     };
     let obj_expr = lower_host_arg(cx, *obj)?;
@@ -1524,7 +1524,7 @@ fn fallible_error_is_host_value(cx: &JsCx<'_>, result_ty: TypeId) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `rcgjs.map.*`
+// `mires.map.*`
 // ---------------------------------------------------------------------------------------------
 
 /// Expected arity of each `mires-js` collection marker.
@@ -1677,7 +1677,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
                 .ok_or_else(|| {
                     decline(
                         OpClass::Host,
-                        "missing `None` value for `rcgjs.map.try_get`",
+                        "missing `None` value for `mires.map.try_get`",
                     )
                 })?;
             let some_val = value::enum_value(
@@ -1690,7 +1690,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
             .ok_or_else(|| {
                 decline(
                     OpClass::Host,
-                    "missing `Some` value for `rcgjs.map.try_get`",
+                    "missing `Some` value for `mires.map.try_get`",
                 )
             })?;
             jsast::seq(vec![
@@ -1705,7 +1705,7 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[Value
     })
 }
 
-/// Directly unboxes a read-only `rcgjs.map.*` slot key when the slot traces to an immutable
+/// Directly unboxes a read-only `mires.map.*` slot key when the slot traces to an immutable
 /// `BorrowView` of a constant or a uniquely named entry-block scalar value, avoiding both the
 /// `{ $b: [k], $o: 0 }` slot wrapper and any `slot.$b[slot.$o]` dereference.
 fn direct_unboxed_slot_key(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Option<Expr>> {
@@ -1774,7 +1774,7 @@ fn direct_unboxed_slot_key(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Option<Expr>>
     Ok(None)
 }
 
-/// Lowers a read-only `rcgjs.map.*` slot key by collapsing `__rt.box(x)` and `{ $b: [x], $o: 0 }`
+/// Lowers a read-only `mires.map.*` slot key by collapsing `__rt.box(x)` and `{ $b: [x], $o: 0 }`
 /// literals directly to `x` (and `{ $b: buf, $o: off }` to `buf[off]`) without allocating a
 /// 1-element box array or duplicating side-effecting slot expressions.
 fn unbox_slot_key(cx: &mut JsCx<'_>, value: Expr) -> Expr {
@@ -1809,7 +1809,7 @@ fn map_key_class(cx: &JsCx<'_>, key_ty: TypeId) -> Res<()> {
     else {
         return Err(decline(
             OpClass::Host,
-            "a `rcgjs.map.` marker takes its key by reference, and this argument is not one",
+            "a `mires.map.` marker takes its key by reference, and this argument is not one",
         ));
     };
     let class = cx.table.peeled(*pointee);
@@ -1963,7 +1963,7 @@ mod tests {
             false,
         ));
 
-        let section = interns.intern_str("rcgjs.host.spawn");
+        let section = interns.intern_str("mires.host.spawn");
         let marker_link = interns.intern_str("host_spawn");
         let poll_key = interns.intern_str("poll_once");
         let poll_link = interns.intern_str("poll_once_f");
@@ -2075,7 +2075,7 @@ mod tests {
             false,
             false,
         ));
-        let section = interns.intern_str("rcgjs.host.spawn");
+        let section = interns.intern_str("mires.host.spawn");
         let marker_link = interns.intern_str("host_spawn");
         let poll_key = interns.intern_str("poll_once");
         let poll_link = interns.intern_str("poll_once_f");
@@ -2209,49 +2209,49 @@ mod tests {
 
         let cases = [
             (
-                "rcgjs.host.callbackonce",
+                "mires.host.callbackonce",
                 CL_NO_DROP,
                 false,
                 "__rt.cb_once(($a0) => cl_no_drop(cl, $a0))",
             ),
             (
-                "rcgjs.host.callbackonce",
+                "mires.host.callbackonce",
                 CL_DROP,
                 false,
                 "__rt.cb_once(($a0) => cl_drop(cl, $a0), () => drop_cl(cl))",
             ),
             (
-                "rcgjs.host.callbackonce",
+                "mires.host.callbackonce",
                 CL_DROP,
                 true,
                 "__rt.cb_once((($c) => ($a0) => cl_drop($c, $a0))(cl), (($c) => () => drop_cl($c))(cl))",
             ),
             (
-                "rcgjs.host.callbackmut",
+                "mires.host.callbackmut",
                 CL_NO_DROP,
                 false,
                 "__rt.cb_mut(($a0) => cl_no_drop(cl, $a0))",
             ),
             (
-                "rcgjs.host.callbackmut",
+                "mires.host.callbackmut",
                 CL_DROP,
                 true,
                 "__rt.cb_mut((($c) => ($a0) => cl_drop($c, $a0))(cl))",
             ),
             (
-                "rcgjs.host.callbackdisposable",
+                "mires.host.callbackdisposable",
                 CL_NO_DROP,
                 false,
                 "__rt.cb_disposable(($a0) => cl_no_drop(cl, $a0))",
             ),
             (
-                "rcgjs.host.callbackdisposable",
+                "mires.host.callbackdisposable",
                 CL_DROP,
                 false,
                 "__rt.cb_disposable(($a0) => cl_drop(cl, $a0), () => drop_cl(cl))",
             ),
             (
-                "rcgjs.host.callbackdisposable",
+                "mires.host.callbackdisposable",
                 CL_DROP,
                 true,
                 "__rt.cb_disposable((($c) => ($a0) => cl_drop($c, $a0))(cl), (($c) => () => drop_cl($c))(cl))",
@@ -2400,15 +2400,15 @@ mod tests {
 
         let cases = [
             (
-                "rcgjs.host.callbackscoped",
+                "mires.host.callbackscoped",
                 "__rt.cb_scoped(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
             ),
             (
-                "rcgjs.host.callbackscopedmut",
+                "mires.host.callbackscopedmut",
                 "__rt.cb_scoped_mut(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
             ),
             (
-                "rcgjs.host.callbackscopedonce",
+                "mires.host.callbackscopedonce",
                 "__rt.cb_scoped_once(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
             ),
         ];
@@ -2494,21 +2494,21 @@ mod tests {
         let opts = Opts::default();
 
         for (section_name, arg_count, needle) in [
-            ("rcgjs.host.callbackonce", 0usize, "takes one closure"),
-            ("rcgjs.host.callbackmut", 2usize, "takes one closure"),
-            ("rcgjs.host.callbackdisposable", 0usize, "takes one closure"),
+            ("mires.host.callbackonce", 0usize, "takes one closure"),
+            ("mires.host.callbackmut", 2usize, "takes one closure"),
+            ("mires.host.callbackdisposable", 0usize, "takes one closure"),
             (
-                "rcgjs.host.callbackscoped",
+                "mires.host.callbackscoped",
                 1usize,
                 "takes a closure and a scope closure",
             ),
             (
-                "rcgjs.host.callbackscopedmut",
+                "mires.host.callbackscopedmut",
                 1usize,
                 "takes a closure and a scope closure",
             ),
             (
-                "rcgjs.host.callbackscopedonce",
+                "mires.host.callbackscopedonce",
                 0usize,
                 "takes a closure and a scope closure",
             ),
@@ -3551,12 +3551,12 @@ console.log("HOST_MAP_UNBOX_OK");
         let k_current = interns.intern_str("current");
         let k_dunder_p = interns.intern_str("__p");
 
-        let s_objlit = interns.intern_str("rcgjs.host.objlit");
-        let s_arrlit = interns.intern_str("rcgjs.host.arrlit");
-        let s_slotget = interns.intern_str("rcgjs.host.slotget");
-        let s_slotset = interns.intern_str("rcgjs.host.slotset");
-        let s_propget = interns.intern_str("rcgjs.host.propget");
-        let s_propset = interns.intern_str("rcgjs.host.propset");
+        let s_objlit = interns.intern_str("mires.host.objlit");
+        let s_arrlit = interns.intern_str("mires.host.arrlit");
+        let s_slotget = interns.intern_str("mires.host.slotget");
+        let s_slotset = interns.intern_str("mires.host.slotset");
+        let s_propget = interns.intern_str("mires.host.propget");
+        let s_propset = interns.intern_str("mires.host.propset");
         let link = interns.intern_str("fast_marker");
 
         let sig = Signature {
@@ -3959,7 +3959,7 @@ console.log("FAST_AST_MARKERS_OK");
         vec_u32_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.intern_type(vec_u32_desc);
 
-        let s_vecarr = interns.intern_str("rcgjs.host.vecarr");
+        let s_vecarr = interns.intern_str("mires.host.vecarr");
         let s_fn = interns.intern_str("dummy");
 
         let sig = Signature {

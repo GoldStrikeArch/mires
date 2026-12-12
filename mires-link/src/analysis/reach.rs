@@ -16,12 +16,12 @@ enum OpInterception {
     HostDelegatedFloatParse,
     /// Tier-A typed-heap `Global` / `Rc` / `Arc` allocator hooks.
     TypedHeapHook,
-    /// Universal native `{ s, cap }` `String` hooks (`rcgjs_str_*`).
+    /// Universal native `{ s, cap }` `String` hooks (`mires_str_*`).
     NativeStringHook,
     /// High-level `String` / `str` operations lowered at call sites only when `native_string` is
     /// active, whose Rust bodies are not dead hook items themselves.
     NativeStringCallSite,
-    /// Universal flat `Vec<T, Global>` hooks (`rcgjs_vec_*`).
+    /// Universal flat `Vec<T, Global>` hooks (`mires_vec_*`).
     NativeVecHook,
     /// High-level `Vec` operations lowered at call sites when `native_vec` is active.
     NativeVecCallSite,

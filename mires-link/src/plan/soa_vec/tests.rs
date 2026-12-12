@@ -481,9 +481,9 @@ fn make_link_item(name: &str, interns: Interns, exported: bool) -> LinkItem {
 }
 
 fn build_clean_func(f: &mut Fixture) -> Func {
-    let s_vec_new = f.interns.intern_str("rcgjs_vec_new");
-    let s_vec_push = f.interns.intern_str("rcgjs_vec_push");
-    let s_vec_slice = f.interns.intern_str("rcgjs_vec_as_mut_slice");
+    let s_vec_new = f.interns.intern_str("mires_vec_new");
+    let s_vec_push = f.interns.intern_str("mires_vec_push");
+    let s_vec_slice = f.interns.intern_str("mires_vec_as_mut_slice");
 
     let mut b = FuncBuilder::new(
         ItemId {
@@ -957,12 +957,12 @@ fn end_to_end_soa_lowering_executes_in_node_with_zero_node_allocs() {
     use crate::lower::js::JsCx;
 
     let mut f = build_node_fixture();
-    let s_vec_new = f.interns.intern_str("rcgjs_vec_new");
-    let s_vec_push = f.interns.intern_str("rcgjs_vec_push");
-    let s_vec_slice = f.interns.intern_str("rcgjs_vec_as_mut_slice");
-    let s_vec_pop = f.interns.intern_str("rcgjs_vec_pop");
-    let s_vec_cap = f.interns.intern_str("rcgjs_vec_capacity");
-    let s_vec_as_mut_ptr = f.interns.intern_str("rcgjs_vec_as_mut_ptr");
+    let s_vec_new = f.interns.intern_str("mires_vec_new");
+    let s_vec_push = f.interns.intern_str("mires_vec_push");
+    let s_vec_slice = f.interns.intern_str("mires_vec_as_mut_slice");
+    let s_vec_pop = f.interns.intern_str("mires_vec_pop");
+    let s_vec_cap = f.interns.intern_str("mires_vec_capacity");
+    let s_vec_as_mut_ptr = f.interns.intern_str("mires_vec_as_mut_ptr");
     let s_swap = f.interns.intern_str("typed_swap_nonoverlapping");
 
     let mut b = FuncBuilder::new(
@@ -3298,8 +3298,8 @@ fn nested_flat_struct_fails_closed_on_escaping_sub_borrow_depth_and_column_limit
 fn non_intercepted_standard_vec_call_delegates_to_audited_callee_body() {
     let mut f = build_node_fixture();
     let s_with_cap = f.interns.intern_str("alloc$vec$with_capacity");
-    let s_native_with_cap = f.interns.intern_str("rcgjs_vec_with_capacity");
-    let s_typed_alloc = f.interns.intern_str("rcgjs_typed_alloc");
+    let s_native_with_cap = f.interns.intern_str("mires_vec_with_capacity");
+    let s_typed_alloc = f.interns.intern_str("mires_typed_alloc");
 
     // Caller invokes `alloc$vec$with_capacity` tagged `Standard(VecWithCapacity)` (not intercepted).
     let mut b_caller = FuncBuilder::new(

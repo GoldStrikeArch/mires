@@ -1,4 +1,4 @@
-//! Direct GC'd JS object box lowering (`rcgjs.host.box*` markers for `mires::HostBox<T>`).
+//! Direct GC'd JS object box lowering (`mires.host.box*` markers for `mires::HostBox<T>`).
 
 use std::fmt;
 
@@ -16,7 +16,7 @@ use super::{decline, value, JsCx, Res};
 /// Maximum transparent wrapper depth inspected when checking for custom `Drop` impls.
 const MAX_TRANSPARENT_DEPTH: usize = 16;
 
-/// Mutability of a `HostBox` borrow marker (`rcgjs.host.boxref` vs `rcgjs.host.boxmut`).
+/// Mutability of a `HostBox` borrow marker (`mires.host.boxref` vs `mires.host.boxmut`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BoxBorrowKind {
     Shared,
@@ -96,13 +96,13 @@ impl TryFrom<HostIntrinsic> for HostBoxOp {
     }
 }
 
-/// Whether `marker` (stripped of `rcgjs.host.`) is handled by this module.
+/// Whether `marker` (stripped of `mires.host.`) is handled by this module.
 #[cfg(test)]
 fn is_marker(marker: &str) -> bool {
     HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_host_box)
 }
 
-/// Fast-path classification for `rcgjs.host.boxval(cell)`.
+/// Fast-path classification for `mires.host.boxval(cell)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BoxValMode {
     /// Zero-sized type: check liveness/borrows, yield `undefined`.
@@ -145,12 +145,12 @@ fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
     }
 }
 
-/// Whether `rcgjs.host.boxval` can lower directly without running the Rust `Clone::clone` fallback.
+/// Whether `mires.host.boxval` can lower directly without running the Rust `Clone::clone` fallback.
 pub(super) fn can_intercept_boxval(cx: &JsCx<'_>, op: &Op) -> bool {
     classify_box_val(cx, op).is_some()
 }
 
-/// Lowers one `rcgjs.host.box*` or `rcgjs.host.raw*` marker call.
+/// Lowers one `mires.host.box*` or `mires.host.raw*` marker call.
 pub(super) fn lower_marker(
     cx: &mut JsCx<'_>,
     op: &Op,
@@ -175,18 +175,18 @@ fn lower_op(cx: &mut JsCx<'_>, op: &Op, box_op: HostBoxOp, args: &[ValueId]) -> 
     }
 }
 
-/// Lowers `rcgjs.host.boxval(cell)` to a closure-free `__rt.box_val(cell)` / `__rt.box_val_nstr(cell)`.
+/// Lowers `mires.host.boxval(cell)` to a closure-free `__rt.box_val(cell)` / `__rt.box_val_nstr(cell)`.
 fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [cell] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxval` takes one box handle argument",
+            "`mires.host.boxval` takes one box handle argument",
         ));
     };
     let Some(mode) = classify_box_val(cx, op) else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxval` result type is not eligible for direct value read",
+            "`mires.host.boxval` result type is not eligible for direct value read",
         ));
     };
     let cell_expr = cx.expr_of(*cell)?;
@@ -203,12 +203,12 @@ fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     }
 }
 
-/// Lowers `rcgjs.host.boxnew(val)` to `__rt.box_new(val[, drop])`.
+/// Lowers `mires.host.boxnew(val)` to `__rt.box_new(val[, drop])`.
 fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [val] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxnew` takes one value argument",
+            "`mires.host.boxnew` takes one value argument",
         ));
     };
     let val_ty = cx.ty_of(*val)?;
@@ -241,7 +241,7 @@ fn transparent_chain_has_own_drop(table: &TypeTable, ty: TypeId) -> bool {
     true
 }
 
-/// Builds the optional `($v) => drop_glue(ref_of_v)` callback for `rcgjs.host.boxnew`, returning
+/// Builds the optional `($v) => drop_glue(ref_of_v)` callback for `mires.host.boxnew`, returning
 /// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec` with
 /// no-op drop under the active `HeapPlan`).
 fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
@@ -277,7 +277,7 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxnew` value needs dropping, and this program has no drop glue item \
+            "`mires.host.boxnew` value needs dropping, and this program has no drop glue item \
              for its type",
         ));
     };
@@ -298,7 +298,7 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     )))
 }
 
-/// Lowers `rcgjs.host.boxref(cell, closure)` and `rcgjs.host.boxmut(cell, closure)` to
+/// Lowers `mires.host.boxref(cell, closure)` and `mires.host.boxmut(cell, closure)` to
 /// `__rt.box_ref(cell, ($c) => body(env, ref_of_c))` / `__rt.box_mut(...)`.
 fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) -> Res<Expr> {
     let [cell, closure] = args else {
@@ -433,14 +433,14 @@ fn inner_ty_from_closure(cx: &JsCx<'_>, closure_ty: TypeId) -> Option<TypeId> {
     }
 }
 
-/// Lowers `rcgjs.host.boxtake(cell)` to
+/// Lowers `mires.host.boxtake(cell)` to
 /// `($tN = __rt.box_take(cell), $tN.ok ? <Some($tN.value)> : <None>)`, respecting the exact
 /// `Option<T>` representation (`Tag`, `IntTag`, `NullNiche`, `SentinelNiche`, `Number`, and ZST).
 fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [cell] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxtake` takes one box handle argument",
+            "`mires.host.boxtake` takes one box handle argument",
         ));
     };
     let cell_expr = cx.expr_of(*cell)?;
@@ -459,7 +459,7 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let (Some(some_idx), Some(none_idx)) = (variant_index("Some"), variant_index("None")) else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxtake` result must be an `Option<T>`",
+            "`mires.host.boxtake` result must be an `Option<T>`",
         ));
     };
 
@@ -489,14 +489,14 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
         .ok_or_else(|| {
             decline(
                 OpClass::Host,
-                "`rcgjs.host.boxtake` `Option` result has no enum representation",
+                "`mires.host.boxtake` `Option` result has no enum representation",
             )
         })?;
     let none_val = value::enum_value(cx.table, cx.interns, peeled, none_idx, Vec::new())
         .ok_or_else(|| {
             decline(
                 OpClass::Host,
-                "`rcgjs.host.boxtake` `Option` result has no enum representation",
+                "`mires.host.boxtake` `Option` result has no enum representation",
             )
         })?;
     let setup = Some(jsast::assign(
@@ -507,12 +507,12 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     Ok(super::ptr::sequenced(setup, chosen))
 }
 
-/// Lowers `rcgjs.host.boxdrop(cell)` to `__rt.box_drop(cell)`.
+/// Lowers `mires.host.boxdrop(cell)` to `__rt.box_drop(cell)`.
 fn lower_box_drop(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [cell] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxdrop` takes one box handle argument",
+            "`mires.host.boxdrop` takes one box handle argument",
         ));
     };
     Ok(jsast::rt_call(
@@ -521,12 +521,12 @@ fn lower_box_drop(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     ))
 }
 
-/// Lowers `rcgjs.host.boxalive(cell)` to `__rt.box_alive(cell)`.
+/// Lowers `mires.host.boxalive(cell)` to `__rt.box_alive(cell)`.
 fn lower_box_alive(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [cell] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.boxalive` takes one box handle argument",
+            "`mires.host.boxalive` takes one box handle argument",
         ));
     };
     Ok(jsast::rt_call(
@@ -535,15 +535,15 @@ fn lower_box_alive(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     ))
 }
 
-/// Lowers `rcgjs.host.rawtojs(val)` directly to `val`, or `undefined` when `T` is a ZST.
+/// Lowers `mires.host.rawtojs(val)` directly to `val`, or `undefined` when `T` is a ZST.
 ///
 /// Leaves `val` untouched without `host_argument` boundary conversion so any Rust value can be
-/// carried inside an opaque `JsValue` and later recovered by `rcgjs.host.rawfromjs`.
+/// carried inside an opaque `JsValue` and later recovered by `mires.host.rawfromjs`.
 fn lower_raw_to_js(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [val] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.rawtojs` takes one value argument",
+            "`mires.host.rawtojs` takes one value argument",
         ));
     };
     let val_ty = cx.ty_of(*val)?;
@@ -553,12 +553,12 @@ fn lower_raw_to_js(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     cx.expr_of(*val)
 }
 
-/// Lowers `rcgjs.host.rawfromjs(raw)` directly to `raw`, or `undefined` when `T` is a ZST.
+/// Lowers `mires.host.rawfromjs(raw)` directly to `raw`, or `undefined` when `T` is a ZST.
 fn lower_raw_from_js(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let [raw] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.rawfromjs` takes one JsValue argument",
+            "`mires.host.rawfromjs` takes one JsValue argument",
         ));
     };
     if let Some(res) = op.result {
@@ -1060,7 +1060,7 @@ mod tests {
         drop_glue: &DropGlueIndex,
         heap: Option<&HeapPlan>,
     ) -> Res<String> {
-        let section = interns.intern_str(&format!("rcgjs.host.{marker}"));
+        let section = interns.intern_str(&format!("mires.host.{marker}"));
         let link_name = interns.intern_str(&format!("host_{marker}"));
         let sig = Signature {
             abi: AbiSignature {

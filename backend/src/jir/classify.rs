@@ -58,67 +58,67 @@ fn diagnostic_item_op(name: &str) -> Option<StandardOperation> {
 /// (`patches/0016-host-sort-and-case-mapping.patch` and native `String`/`Vec` sysroot hooks).
 fn jir_diagnostic_item_op(name: &str) -> Option<StandardOperation> {
     Some(match name {
-        "rcgjs_slice_stable_sort" | "rcgjs_slice_unstable_sort" => StandardOperation::SliceSort,
-        "rcgjs_slice_sort_cmp" => StandardOperation::SliceSortCmp,
-        "rcgjs_str_to_lowercase" => StandardOperation::StrToLowercase,
-        "rcgjs_str_to_uppercase" => StandardOperation::StrToUppercase,
-        "rcgjs_typed_alloc" => StandardOperation::TypedAlloc,
-        "rcgjs_typed_realloc" => StandardOperation::TypedRealloc,
-        "rcgjs_typed_dealloc" => StandardOperation::TypedDealloc,
-        "rcgjs_box_new" => StandardOperation::BoxNew,
-        "rcgjs_typed_dealloc_raw" => StandardOperation::TypedDeallocRaw,
-        "rcgjs_rc_alloc_slice" => StandardOperation::RcAllocSlice,
-        "rcgjs_arc_alloc_slice" => StandardOperation::ArcAllocSlice,
-        "rcgjs_str_new" => StandardOperation::NativeStrNew,
-        "rcgjs_str_with_capacity" => StandardOperation::NativeStrWithCapacity,
-        "rcgjs_str_from_str" => StandardOperation::NativeStrFromStr,
-        "rcgjs_str_as_str" => StandardOperation::NativeStrAsStr,
-        "rcgjs_str_len" => StandardOperation::NativeStrLen,
-        "rcgjs_str_capacity" => StandardOperation::NativeStrCapacity,
-        "rcgjs_str_push_str" => StandardOperation::NativeStrPushStr,
-        "rcgjs_str_push" => StandardOperation::NativeStrPush,
-        "rcgjs_str_clear" => StandardOperation::NativeStrClear,
-        "rcgjs_str_truncate_unchecked" => StandardOperation::NativeStrTruncate,
-        "rcgjs_str_reserve" => StandardOperation::NativeStrReserve,
-        "rcgjs_str_shrink_to" => StandardOperation::NativeStrShrinkTo,
-        "rcgjs_str_from_vec_unchecked" => StandardOperation::NativeStrFromVec,
-        "rcgjs_str_into_bytes" => StandardOperation::NativeStrIntoBytes,
-        "rcgjs_str_replace_slice" => StandardOperation::NativeStrReplaceSlice,
-        "rcgjs_str_extend_within" => StandardOperation::NativeStrExtendWithin,
-        "rcgjs_str_clone_from" => StandardOperation::NativeStrCloneFrom,
-        "rcgjs_str_to_ascii_lowercase" => StandardOperation::NativeStrToAsciiLowercase,
-        "rcgjs_str_to_ascii_uppercase" => StandardOperation::NativeStrToAsciiUppercase,
-        "rcgjs_str_repeat" => StandardOperation::NativeStrRepeat,
-        "rcgjs_str_eq" => StandardOperation::BstrEq,
-        "rcgjs_str_cmp" => StandardOperation::BstrCmp,
-        "rcgjs_str_starts_with" => StandardOperation::BstrStartsWith,
-        "rcgjs_str_ends_with" => StandardOperation::BstrEndsWith,
-        "rcgjs_str_contains" => StandardOperation::BstrContains,
-        "rcgjs_str_find_char" => StandardOperation::BstrFindChar,
-        "rcgjs_str_rfind_char" => StandardOperation::BstrRfindChar,
-        "rcgjs_str_find_str" => StandardOperation::BstrFindStr,
-        "rcgjs_str_rfind_str" => StandardOperation::BstrRfindStr,
-        "rcgjs_vec_new" => StandardOperation::NativeVecNew,
-        "rcgjs_vec_with_capacity" => StandardOperation::NativeVecWithCapacity,
-        "rcgjs_vec_from_elem_zeroed" => StandardOperation::NativeVecFromElemZeroed,
-        "rcgjs_vec_from_array" => StandardOperation::NativeVecFromArray,
-        "rcgjs_vec_from_raw_parts" => StandardOperation::NativeVecFromRawParts,
-        "rcgjs_vec_capacity" => StandardOperation::NativeVecCapacity,
-        "rcgjs_vec_as_ptr" => StandardOperation::NativeVecAsPtr,
-        "rcgjs_vec_as_mut_ptr" => StandardOperation::NativeVecAsMutPtr,
-        "rcgjs_vec_as_slice" => StandardOperation::NativeVecAsSlice,
-        "rcgjs_vec_as_mut_slice" => StandardOperation::NativeVecAsMutSlice,
-        "rcgjs_vec_reserve" => StandardOperation::NativeVecReserve,
-        "rcgjs_vec_reserve_exact" => StandardOperation::NativeVecReserveExact,
-        "rcgjs_vec_try_reserve" => StandardOperation::NativeVecTryReserve,
-        "rcgjs_vec_try_reserve_exact" => StandardOperation::NativeVecTryReserveExact,
-        "rcgjs_vec_shrink_to" => StandardOperation::NativeVecShrinkTo,
-        "rcgjs_vec_try_shrink_to" => StandardOperation::NativeVecTryShrinkTo,
-        "rcgjs_vec_grow_one" => StandardOperation::NativeVecGrowOne,
-        "rcgjs_vec_push" => StandardOperation::NativeVecPush,
-        "rcgjs_vec_push_mut" => StandardOperation::NativeVecPushMut,
-        "rcgjs_vec_pop" => StandardOperation::NativeVecPop,
-        "rcgjs_vec_into_boxed_slice" => StandardOperation::NativeVecIntoBoxedSlice,
+        "mires_slice_stable_sort" | "mires_slice_unstable_sort" => StandardOperation::SliceSort,
+        "mires_slice_sort_cmp" => StandardOperation::SliceSortCmp,
+        "mires_str_to_lowercase" => StandardOperation::StrToLowercase,
+        "mires_str_to_uppercase" => StandardOperation::StrToUppercase,
+        "mires_typed_alloc" => StandardOperation::TypedAlloc,
+        "mires_typed_realloc" => StandardOperation::TypedRealloc,
+        "mires_typed_dealloc" => StandardOperation::TypedDealloc,
+        "mires_box_new" => StandardOperation::BoxNew,
+        "mires_typed_dealloc_raw" => StandardOperation::TypedDeallocRaw,
+        "mires_rc_alloc_slice" => StandardOperation::RcAllocSlice,
+        "mires_arc_alloc_slice" => StandardOperation::ArcAllocSlice,
+        "mires_str_new" => StandardOperation::NativeStrNew,
+        "mires_str_with_capacity" => StandardOperation::NativeStrWithCapacity,
+        "mires_str_from_str" => StandardOperation::NativeStrFromStr,
+        "mires_str_as_str" => StandardOperation::NativeStrAsStr,
+        "mires_str_len" => StandardOperation::NativeStrLen,
+        "mires_str_capacity" => StandardOperation::NativeStrCapacity,
+        "mires_str_push_str" => StandardOperation::NativeStrPushStr,
+        "mires_str_push" => StandardOperation::NativeStrPush,
+        "mires_str_clear" => StandardOperation::NativeStrClear,
+        "mires_str_truncate_unchecked" => StandardOperation::NativeStrTruncate,
+        "mires_str_reserve" => StandardOperation::NativeStrReserve,
+        "mires_str_shrink_to" => StandardOperation::NativeStrShrinkTo,
+        "mires_str_from_vec_unchecked" => StandardOperation::NativeStrFromVec,
+        "mires_str_into_bytes" => StandardOperation::NativeStrIntoBytes,
+        "mires_str_replace_slice" => StandardOperation::NativeStrReplaceSlice,
+        "mires_str_extend_within" => StandardOperation::NativeStrExtendWithin,
+        "mires_str_clone_from" => StandardOperation::NativeStrCloneFrom,
+        "mires_str_to_ascii_lowercase" => StandardOperation::NativeStrToAsciiLowercase,
+        "mires_str_to_ascii_uppercase" => StandardOperation::NativeStrToAsciiUppercase,
+        "mires_str_repeat" => StandardOperation::NativeStrRepeat,
+        "mires_str_eq" => StandardOperation::BstrEq,
+        "mires_str_cmp" => StandardOperation::BstrCmp,
+        "mires_str_starts_with" => StandardOperation::BstrStartsWith,
+        "mires_str_ends_with" => StandardOperation::BstrEndsWith,
+        "mires_str_contains" => StandardOperation::BstrContains,
+        "mires_str_find_char" => StandardOperation::BstrFindChar,
+        "mires_str_rfind_char" => StandardOperation::BstrRfindChar,
+        "mires_str_find_str" => StandardOperation::BstrFindStr,
+        "mires_str_rfind_str" => StandardOperation::BstrRfindStr,
+        "mires_vec_new" => StandardOperation::NativeVecNew,
+        "mires_vec_with_capacity" => StandardOperation::NativeVecWithCapacity,
+        "mires_vec_from_elem_zeroed" => StandardOperation::NativeVecFromElemZeroed,
+        "mires_vec_from_array" => StandardOperation::NativeVecFromArray,
+        "mires_vec_from_raw_parts" => StandardOperation::NativeVecFromRawParts,
+        "mires_vec_capacity" => StandardOperation::NativeVecCapacity,
+        "mires_vec_as_ptr" => StandardOperation::NativeVecAsPtr,
+        "mires_vec_as_mut_ptr" => StandardOperation::NativeVecAsMutPtr,
+        "mires_vec_as_slice" => StandardOperation::NativeVecAsSlice,
+        "mires_vec_as_mut_slice" => StandardOperation::NativeVecAsMutSlice,
+        "mires_vec_reserve" => StandardOperation::NativeVecReserve,
+        "mires_vec_reserve_exact" => StandardOperation::NativeVecReserveExact,
+        "mires_vec_try_reserve" => StandardOperation::NativeVecTryReserve,
+        "mires_vec_try_reserve_exact" => StandardOperation::NativeVecTryReserveExact,
+        "mires_vec_shrink_to" => StandardOperation::NativeVecShrinkTo,
+        "mires_vec_try_shrink_to" => StandardOperation::NativeVecTryShrinkTo,
+        "mires_vec_grow_one" => StandardOperation::NativeVecGrowOne,
+        "mires_vec_push" => StandardOperation::NativeVecPush,
+        "mires_vec_push_mut" => StandardOperation::NativeVecPushMut,
+        "mires_vec_pop" => StandardOperation::NativeVecPop,
+        "mires_vec_into_boxed_slice" => StandardOperation::NativeVecIntoBoxedSlice,
         _ => return None,
     })
 }
@@ -468,7 +468,7 @@ pub(crate) fn drop_glue_loop_bound<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Dro
 /// Formatting, `Display`/`ToString`, and float `FromStr` operations.
 fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     let tcx = call.tcx;
-    if call.has_trait_diag("rcgjs_from_str")
+    if call.has_trait_diag("mires_from_str")
         && name == "from_str"
         && call.is_trait_impl()
         && matches!(call.signature.inputs(), [input] if is_shared_str_ref(*input))
@@ -489,7 +489,7 @@ fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         |string| matches!(call.signature.output().kind(), ty::Adt(def, _) if def.did() == string),
     );
     if global_string_result {
-        if call.has_diag("rcgjs_spec_to_string")
+        if call.has_diag("mires_spec_to_string")
             && matches!(
                 call.signature.inputs(),
                 [input]
@@ -514,7 +514,7 @@ fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
     }
 
     if call.receiver == Some(RepresentationCandidate::String) {
-        if call.has_diag("rcgjs_fmt_write_fmt") {
+        if call.has_diag("mires_fmt_write_fmt") {
             return Some(StandardOperation::StringFmtWriteFmt);
         }
         if call.has_trait_diag("FmtWrite") {
@@ -881,8 +881,8 @@ pub(crate) fn str_op<'tcx>(
 ) -> Option<StandardOperation> {
     if let Some(diag) = tcx.get_diagnostic_name(definition) {
         match diag.as_str() {
-            "rcgjs_str_byte_at" => return Some(StandardOperation::StrByteAt),
-            "rcgjs_str_slice_unchecked" => return Some(StandardOperation::StrSliceUnchecked),
+            "mires_str_byte_at" => return Some(StandardOperation::StrByteAt),
+            "mires_str_slice_unchecked" => return Some(StandardOperation::StrSliceUnchecked),
             _ => {}
         }
     }

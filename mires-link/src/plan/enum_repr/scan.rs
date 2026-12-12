@@ -1042,7 +1042,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
-    /// Handles closure-taking and async-driver `rcgjs.host.*` markers whose JS host wrappers store
+    /// Handles closure-taking and async-driver `mires.host.*` markers whose JS host wrappers store
     /// a Rust closure environment or coroutine future opaquely without inspecting its captured
     /// fields or saved locals.
     fn handle_opaque_host_marker(

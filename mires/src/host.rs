@@ -189,7 +189,7 @@ impl core::ops::Add for JsValue {
             reason = "host marker link_section lowered by rustc_codegen_js"
         )
     )]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.add"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.add"))]
     #[inline(never)]
     fn add(self, other: Self) -> Self {
         host_add(self, other)
@@ -206,7 +206,7 @@ impl core::ops::Add for JsValue {
 impl JsValue {
     /// JavaScript `undefined`.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.undefined"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.undefined"))]
     #[inline(never)]
     pub fn undefined() -> Self {
         host_undefined()
@@ -214,7 +214,7 @@ impl JsValue {
 
     /// JavaScript `null`.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.null"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.null"))]
     #[inline(never)]
     pub fn null() -> Self {
         host_null()
@@ -222,7 +222,7 @@ impl JsValue {
 
     /// Whether this value is `undefined`.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isundefined"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isundefined"))]
     #[inline(never)]
     pub fn is_undefined(self) -> bool {
         host_is_undefined(self)
@@ -230,7 +230,7 @@ impl JsValue {
 
     /// Whether this value is `null`.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isnull"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isnull"))]
     #[inline(never)]
     pub fn is_null(self) -> bool {
         host_is_null(self)
@@ -238,7 +238,7 @@ impl JsValue {
 
     /// Whether JavaScript considers this value truthy.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.truthy"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.truthy"))]
     #[inline(never)]
     pub fn is_truthy(self) -> bool {
         host_is_truthy(self)
@@ -246,7 +246,7 @@ impl JsValue {
 
     /// Whether this value and `other` are strictly equal.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.stricteq"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.stricteq"))]
     #[inline(never)]
     pub fn strictly_equals(self, other: Self) -> bool {
         host_strictly_equals(self, other)
@@ -254,7 +254,7 @@ impl JsValue {
 
     /// JavaScript's `typeof` predicate for booleans.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isboolean"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isboolean"))]
     #[inline(never)]
     pub fn is_boolean(self) -> bool {
         host_is_boolean(self)
@@ -262,7 +262,7 @@ impl JsValue {
 
     /// JavaScript's `typeof` predicate for numbers.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isnumber"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isnumber"))]
     #[inline(never)]
     pub fn is_number(self) -> bool {
         host_is_number(self)
@@ -270,7 +270,7 @@ impl JsValue {
 
     /// JavaScript's `typeof` predicate for big integers.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isbigint"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isbigint"))]
     #[inline(never)]
     pub fn is_bigint(self) -> bool {
         host_is_bigint(self)
@@ -278,7 +278,7 @@ impl JsValue {
 
     /// JavaScript's `typeof` predicate for strings.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isstring"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isstring"))]
     #[inline(never)]
     pub fn is_string(self) -> bool {
         host_is_string(self)
@@ -286,7 +286,7 @@ impl JsValue {
 
     /// JavaScript's `typeof` predicate for functions.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isfunction"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isfunction"))]
     #[inline(never)]
     pub fn is_function(self) -> bool {
         host_is_function(self)
@@ -294,7 +294,7 @@ impl JsValue {
 
     /// Whether the value is a non-null object.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.isobject"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.isobject"))]
     #[inline(never)]
     pub fn is_object(self) -> bool {
         host_is_object(self)
@@ -302,7 +302,7 @@ impl JsValue {
 
     /// Whether the value is an `Error` in the current realm.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.iserror"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.iserror"))]
     #[inline(never)]
     pub fn is_error(self) -> bool {
         host_is_error(self)
@@ -310,7 +310,7 @@ impl JsValue {
 
     /// Erases the Rust view of a host-compatible value.
     #[must_use]
-    #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.erase"))]
+    #[cfg_attr(mires, unsafe(link_section = "mires.host.erase"))]
     #[inline(never)]
     pub fn erase<T: HostValue>(value: T) -> Self {
         host_erase(value)
@@ -1249,7 +1249,7 @@ where
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.invoke"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.invoke"))]
 #[inline(never)]
 pub fn invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValue {
     host_invoke(function, this, arguments)
@@ -1264,7 +1264,7 @@ pub fn invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValu
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.construct"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.construct"))]
 #[inline(never)]
 pub fn construct(constructor: JsValue, arguments: &[JsValue]) -> JsValue {
     host_construct(constructor, arguments)
@@ -1294,7 +1294,7 @@ pub fn throw_value(value: JsValue) -> ! {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.abort"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.abort"))]
 #[inline(never)]
 pub fn abort(message: &str) -> ! {
     host_abort(message)
@@ -1312,7 +1312,7 @@ macro_rules! js_obj_marker {
     };
     ($(#[$meta:meta])* $name:ident $(, $k:ident, $v:ident)* $(,)?) => {
         #[doc = concat!(
-            "Constructs a plain JavaScript object literal via `rcgjs.host.objlit`."
+            "Constructs a plain JavaScript object literal via `mires.host.objlit`."
         )]
         #[must_use]
         $(#[$meta])*
@@ -1323,7 +1323,7 @@ macro_rules! js_obj_marker {
                 reason = "host marker link_section lowered by rustc_codegen_js"
             )
         )]
-        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.objlit"))]
+        #[cfg_attr(mires, unsafe(link_section = "mires.host.objlit"))]
         #[cfg_attr(mires, inline(never))]
         pub fn $name($($k: &str, $v: JsValue),*) -> crate::JsObject {
             $(let _ = ($k, $v);)*
@@ -1370,7 +1370,7 @@ macro_rules! js_arr_marker {
     };
     ($(#[$meta:meta])* $name:ident $(, $v:ident)* $(,)?) => {
         #[doc = concat!(
-            "Constructs a JavaScript array literal via `rcgjs.host.arrlit`."
+            "Constructs a JavaScript array literal via `mires.host.arrlit`."
         )]
         #[must_use]
         $(#[$meta])*
@@ -1381,7 +1381,7 @@ macro_rules! js_arr_marker {
                 reason = "host marker link_section lowered by rustc_codegen_js"
             )
         )]
-        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.arrlit"))]
+        #[cfg_attr(mires, unsafe(link_section = "mires.host.arrlit"))]
         #[cfg_attr(mires, inline(never))]
         pub fn $name($($v: JsValue),*) -> JsValue {
             $(let _ = $v;)*
@@ -1412,7 +1412,7 @@ js_arr_marker!(wide js_arr14, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, 
 js_arr_marker!(wide js_arr15, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14);
 js_arr_marker!(wide js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
 
-/// Reads `arr[idx]` directly via `rcgjs.host.slotget`.
+/// Reads `arr[idx]` directly via `mires.host.slotget`.
 #[must_use]
 #[cfg_attr(
     mires,
@@ -1421,14 +1421,14 @@ js_arr_marker!(wide js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, 
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.slotget"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.slotget"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_slot_get(arr: JsValue, idx: u32) -> JsValue {
     let _ = (arr, idx);
     panic!("mires::js_slot_get is only available on the mires JS target")
 }
 
-/// Writes `arr[idx] = val` directly via `rcgjs.host.slotset`.
+/// Writes `arr[idx] = val` directly via `mires.host.slotset`.
 #[cfg_attr(
     mires,
     allow(
@@ -1436,14 +1436,14 @@ pub fn js_slot_get(arr: JsValue, idx: u32) -> JsValue {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.slotset"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.slotset"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_slot_set(arr: JsValue, idx: u32, val: JsValue) {
     let _ = (arr, idx, val);
     panic!("mires::js_slot_set is only available on the mires JS target")
 }
 
-/// Reads `obj.key` (or `obj[key]`) directly via `rcgjs.host.propget`.
+/// Reads `obj.key` (or `obj[key]`) directly via `mires.host.propget`.
 #[must_use]
 #[cfg_attr(
     mires,
@@ -1452,14 +1452,14 @@ pub fn js_slot_set(arr: JsValue, idx: u32, val: JsValue) {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.propget"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.propget"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_prop_get(obj: JsValue, key: &str) -> JsValue {
     let _ = (obj, key);
     panic!("mires::js_prop_get is only available on the mires JS target")
 }
 
-/// Writes `obj.key = val` (or `obj[key] = val`) directly via `rcgjs.host.propset`.
+/// Writes `obj.key = val` (or `obj[key] = val`) directly via `mires.host.propset`.
 #[cfg_attr(
     mires,
     allow(
@@ -1467,7 +1467,7 @@ pub fn js_prop_get(obj: JsValue, key: &str) -> JsValue {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.propset"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.propset"))]
 #[cfg_attr(mires, inline(never))]
 pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
     let _ = (obj, key, val);
@@ -1475,7 +1475,7 @@ pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
 }
 
 /// Converts an owned `Vec<T>` of opaque host handles into a JavaScript array with zero element
-/// copying in `NativeVec` speed mode via `rcgjs.host.vecarr` (falling back to a safe loop when
+/// copying in `NativeVec` speed mode via `mires.host.vecarr` (falling back to a safe loop when
 /// `NativeVec` is disabled).
 #[must_use]
 #[cfg_attr(
@@ -1485,7 +1485,7 @@ pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.vecarr"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.vecarr"))]
 #[cfg_attr(mires, inline(never))]
 pub fn vec_into_js_array<T: HostValue + Copy>(vec: alloc::vec::Vec<T>) -> JsValue {
     let mut arr = crate::JsArray::<JsValue>::new();
@@ -1513,38 +1513,38 @@ macro_rules! marker {
     };
 }
 
-marker!(host_undefined() -> JsValue, "rcgjs.host.undefined");
-marker!(host_null() -> JsValue, "rcgjs.host.null");
+marker!(host_undefined() -> JsValue, "mires.host.undefined");
+marker!(host_null() -> JsValue, "mires.host.null");
 marker!(
     pub(crate) host_u8array_from_bytes(bytes: &[u8]) -> crate::JsUint8Array,
-    "rcgjs.host.u8arrayfrombytes"
+    "mires.host.u8arrayfrombytes"
 );
 marker!(
     pub(crate) host_u8array_length(value: crate::JsUint8Array) -> usize,
-    "rcgjs.host.u8arraylength"
+    "mires.host.u8arraylength"
 );
 marker!(
     pub(crate) host_u8array_into_bytes(source: crate::JsUint8Array, destination: &mut [u8]),
-    "rcgjs.host.u8arrayintobytes"
+    "mires.host.u8arrayintobytes"
 );
-marker!(host_is_undefined(value: JsValue) -> bool, "rcgjs.host.isundefined");
-marker!(host_is_null(value: JsValue) -> bool, "rcgjs.host.isnull");
-marker!(host_is_truthy(value: JsValue) -> bool, "rcgjs.host.truthy");
-marker!(host_add(value: JsValue, other: JsValue) -> JsValue, "rcgjs.host.add");
-marker!(host_strictly_equals(value: JsValue, other: JsValue) -> bool, "rcgjs.host.stricteq");
-marker!(host_is_boolean(value: JsValue) -> bool, "rcgjs.host.isboolean");
-marker!(host_is_number(value: JsValue) -> bool, "rcgjs.host.isnumber");
-marker!(host_is_string(value: JsValue) -> bool, "rcgjs.host.isstring");
-marker!(host_is_function(value: JsValue) -> bool, "rcgjs.host.isfunction");
-marker!(host_is_object(value: JsValue) -> bool, "rcgjs.host.isobject");
-marker!(host_is_error(value: JsValue) -> bool, "rcgjs.host.iserror");
-marker!(host_is_bigint(value: JsValue) -> bool, "rcgjs.host.isbigint");
-marker!(host_is_integer(value: JsValue) -> bool, "rcgjs.host.isinteger");
+marker!(host_is_undefined(value: JsValue) -> bool, "mires.host.isundefined");
+marker!(host_is_null(value: JsValue) -> bool, "mires.host.isnull");
+marker!(host_is_truthy(value: JsValue) -> bool, "mires.host.truthy");
+marker!(host_add(value: JsValue, other: JsValue) -> JsValue, "mires.host.add");
+marker!(host_strictly_equals(value: JsValue, other: JsValue) -> bool, "mires.host.stricteq");
+marker!(host_is_boolean(value: JsValue) -> bool, "mires.host.isboolean");
+marker!(host_is_number(value: JsValue) -> bool, "mires.host.isnumber");
+marker!(host_is_string(value: JsValue) -> bool, "mires.host.isstring");
+marker!(host_is_function(value: JsValue) -> bool, "mires.host.isfunction");
+marker!(host_is_object(value: JsValue) -> bool, "mires.host.isobject");
+marker!(host_is_error(value: JsValue) -> bool, "mires.host.iserror");
+marker!(host_is_bigint(value: JsValue) -> bool, "mires.host.isbigint");
+marker!(host_is_integer(value: JsValue) -> bool, "mires.host.isinteger");
 marker!(
     host_bigint_range(value: JsValue, min: JsValue, max: JsValue) -> bool,
-    "rcgjs.host.bigintrange"
+    "mires.host.bigintrange"
 );
-marker!(host_bad_read() -> !, "rcgjs.host.badread");
+marker!(host_bad_read() -> !, "mires.host.badread");
 
 #[cfg_attr(
     mires,
@@ -1553,7 +1553,7 @@ marker!(host_bad_read() -> !, "rcgjs.host.badread");
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.erase"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.erase"))]
 #[inline(never)]
 fn host_erase<T: HostValue>(value: T) -> JsValue {
     let _ = value;
@@ -1567,7 +1567,7 @@ fn host_erase<T: HostValue>(value: T) -> JsValue {
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.read"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.read"))]
 #[inline(never)]
 fn host_read<T: HostValue>(value: JsValue) -> T {
     let _ = value;
@@ -1596,24 +1596,24 @@ macro_rules! host_callback_marker {
     };
 }
 
-host_callback_marker!(host_callback0, "rcgjs.host.callback0");
-host_callback_marker!(host_callback1, "rcgjs.host.callback1", JsValue => JsValue::undefined());
+host_callback_marker!(host_callback0, "mires.host.callback0");
+host_callback_marker!(host_callback1, "mires.host.callback1", JsValue => JsValue::undefined());
 host_callback_marker!(
     host_callback2,
-    "rcgjs.host.callback2",
+    "mires.host.callback2",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_marker!(
     host_callback3,
-    "rcgjs.host.callback3",
+    "mires.host.callback3",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_marker!(
     host_callback4,
-    "rcgjs.host.callback4",
+    "mires.host.callback4",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
@@ -1629,7 +1629,7 @@ macro_rules! host_callback_mut_marker {
                 reason = "host marker link_section lowered by rustc_codegen_js"
             )
         )]
-        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callbackmut"))]
+        #[cfg_attr(mires, unsafe(link_section = "mires.host.callbackmut"))]
         #[inline(never)]
         fn $name<F>(mut f: F) -> JsValue
         where
@@ -1701,56 +1701,56 @@ macro_rules! host_callback_drop_marker {
     };
 }
 
-host_callback_drop_marker!(host_callback_once0, "rcgjs.host.callbackonce");
+host_callback_drop_marker!(host_callback_once0, "mires.host.callbackonce");
 host_callback_drop_marker!(
     host_callback_once1,
-    "rcgjs.host.callbackonce",
+    "mires.host.callbackonce",
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_once2,
-    "rcgjs.host.callbackonce",
+    "mires.host.callbackonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_once3,
-    "rcgjs.host.callbackonce",
+    "mires.host.callbackonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_once4,
-    "rcgjs.host.callbackonce",
+    "mires.host.callbackonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 
-host_callback_drop_marker!(host_callback_disposable0, "rcgjs.host.callbackdisposable");
+host_callback_drop_marker!(host_callback_disposable0, "mires.host.callbackdisposable");
 host_callback_drop_marker!(
     host_callback_disposable1,
-    "rcgjs.host.callbackdisposable",
+    "mires.host.callbackdisposable",
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_disposable2,
-    "rcgjs.host.callbackdisposable",
+    "mires.host.callbackdisposable",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_disposable3,
-    "rcgjs.host.callbackdisposable",
+    "mires.host.callbackdisposable",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_drop_marker!(
     host_callback_disposable4,
-    "rcgjs.host.callbackdisposable",
+    "mires.host.callbackdisposable",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
@@ -1766,7 +1766,7 @@ macro_rules! host_callback_scoped_fn_marker {
                 reason = "host marker link_section lowered by rustc_codegen_js"
             )
         )]
-        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callbackscoped"))]
+        #[cfg_attr(mires, unsafe(link_section = "mires.host.callbackscoped"))]
         #[inline(never)]
         fn $name<F, S, Out>(f: F, mut scope: S) -> Out
         where
@@ -1838,56 +1838,56 @@ macro_rules! host_callback_scoped_mut_marker {
     };
 }
 
-host_callback_scoped_mut_marker!(host_callback_scoped_mut0, "rcgjs.host.callbackscopedmut");
+host_callback_scoped_mut_marker!(host_callback_scoped_mut0, "mires.host.callbackscopedmut");
 host_callback_scoped_mut_marker!(
     host_callback_scoped_mut1,
-    "rcgjs.host.callbackscopedmut",
+    "mires.host.callbackscopedmut",
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_mut2,
-    "rcgjs.host.callbackscopedmut",
+    "mires.host.callbackscopedmut",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_mut3,
-    "rcgjs.host.callbackscopedmut",
+    "mires.host.callbackscopedmut",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_mut4,
-    "rcgjs.host.callbackscopedmut",
+    "mires.host.callbackscopedmut",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 
-host_callback_scoped_mut_marker!(host_callback_scoped_once0, "rcgjs.host.callbackscopedonce");
+host_callback_scoped_mut_marker!(host_callback_scoped_once0, "mires.host.callbackscopedonce");
 host_callback_scoped_mut_marker!(
     host_callback_scoped_once1,
-    "rcgjs.host.callbackscopedonce",
+    "mires.host.callbackscopedonce",
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_once2,
-    "rcgjs.host.callbackscopedonce",
+    "mires.host.callbackscopedonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_once3,
-    "rcgjs.host.callbackscopedonce",
+    "mires.host.callbackscopedonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined()
 );
 host_callback_scoped_mut_marker!(
     host_callback_scoped_once4,
-    "rcgjs.host.callbackscopedonce",
+    "mires.host.callbackscopedonce",
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
     JsValue => JsValue::undefined(),
@@ -1896,11 +1896,11 @@ host_callback_scoped_mut_marker!(
 
 marker!(
     host_invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValue,
-    "rcgjs.host.invoke"
+    "mires.host.invoke"
 );
 marker!(
     host_construct(constructor: JsValue, arguments: &[JsValue]) -> JsValue,
-    "rcgjs.host.construct"
+    "mires.host.construct"
 );
 
 #[cfg_attr(
@@ -1910,7 +1910,7 @@ marker!(
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.try"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.try"))]
 #[inline(never)]
 fn host_try<F>(f: F) -> Result<JsValue, JsValue>
 where
@@ -1919,8 +1919,8 @@ where
     Ok(f())
 }
 
-marker!(host_throw(value: JsValue) -> !, "rcgjs.host.throw");
-marker!(host_abort(message: &str) -> !, "rcgjs.host.abort");
+marker!(host_throw(value: JsValue) -> !, "mires.host.throw");
+marker!(host_abort(message: &str) -> !, "mires.host.abort");
 
 /// Calls `f` with a Promise's value and success flag.
 pub(crate) fn on_settled<F>(value: JsValue, f: F)
@@ -1937,7 +1937,7 @@ where
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.settled"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.settled"))]
 #[inline(never)]
 fn host_on_settled<F>(value: JsValue, f: F)
 where
@@ -1961,7 +1961,7 @@ where
         reason = "host marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.task"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.task"))]
 #[inline(never)]
 fn host_task<F>(f: F)
 where

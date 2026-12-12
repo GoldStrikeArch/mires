@@ -185,7 +185,7 @@ pub fn marshal_from_json<T>(json: &str) -> Result<T, JsDecodeError> {
     unsafe_code,
     reason = "marshal marker link_section lowered by mires-link"
 )]
-#[unsafe(link_section = "rcgjs.export.tojs.v1")]
+#[unsafe(link_section = "mires.export.tojs.v1")]
 #[inline(never)]
 fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue {
     let _ = value;
@@ -197,7 +197,7 @@ fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue {
     unsafe_code,
     reason = "marshal marker link_section lowered by mires-link"
 )]
-#[unsafe(link_section = "rcgjs.export.fromjs.v1")]
+#[unsafe(link_section = "mires.export.fromjs.v1")]
 #[inline(never)]
 fn __mires_marshal_from_js<T>(value: JsValue) -> T {
     let _ = value;

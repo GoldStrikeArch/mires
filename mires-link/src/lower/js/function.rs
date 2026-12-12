@@ -309,7 +309,7 @@ fn lower_boundary_helper(
 }
 
 /// Directly lowers an internal `BodySemantic::JsExportOut` helper (`link_section =
-/// "rcgjs.export.out.v1"`) emitted by `#[js_export] async fn`, replacing its dummy MIR body with
+/// "mires.export.out.v1"`) emitted by `#[js_export] async fn`, replacing its dummy MIR body with
 /// Rust→JS return marshaling (and `Result` unwrap/throw) before any MIR lowering runs.
 fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
@@ -324,7 +324,7 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOut
 }
 
 /// Directly lowers an internal `BodySemantic::JsMarshalToJs` intrinsic (`link_section =
-/// "rcgjs.export.tojs.v1"`) backing `mires::marshal_to_js`, replacing its dummy MIR body with
+/// "mires.export.tojs.v1"`) backing `mires::marshal_to_js`, replacing its dummy MIR body with
 /// Rust→JS value marshaling via [`super::export_boundary::MarshalRecorder`] /
 /// [`super::export_boundary::FinalizedMarshalPool`] (preserving `Result<T, E>` as a tagged value).
 fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
@@ -340,7 +340,7 @@ fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
 }
 
 /// Directly lowers an internal `BodySemantic::JsMarshalFromJs` intrinsic (`link_section =
-/// "rcgjs.export.fromjs.v1"`) backing `mires::marshal_from_js`, replacing its dummy MIR body with
+/// "mires.export.fromjs.v1"`) backing `mires::marshal_from_js`, replacing its dummy MIR body with
 /// JS→Rust value marshaling via [`super::export_boundary::MarshalRecorder`] /
 /// [`super::export_boundary::FinalizedMarshalPool`].
 fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOutput, Decline> {
@@ -2014,7 +2014,7 @@ mod tests {
          -> String {
             let mut interns = Interns::new();
             let cmp_str = interns.intern_str(cmp_link);
-            let sort_cmp_str = interns.intern_str("rcgjs_sort_cmp$h0123456789abcdef");
+            let sort_cmp_str = interns.intern_str("mires_sort_cmp$h0123456789abcdef");
 
             interns.intern_type(TypeDescriptor {
                 id: UNIT,
@@ -2438,7 +2438,7 @@ mod tests {
                 "core$cmp$PartialOrd$lt$h0123456789abcdef"
             };
             let cmp_str = interns.intern_str(cmp_link);
-            let sort_cmp_str = interns.intern_str("rcgjs_sort_cmp$h0123456789abcdef");
+            let sort_cmp_str = interns.intern_str("mires_sort_cmp$h0123456789abcdef");
 
             interns.intern_type(TypeDescriptor {
                 id: UNIT,
@@ -2840,7 +2840,7 @@ mod tests {
 
         let run_case = |is_indirect: bool, optimizer: OptimizerMode| -> String {
             let mut interns = Interns::new();
-            let sort_cmp_str = interns.intern_str("rcgjs_sort_cmp");
+            let sort_cmp_str = interns.intern_str("mires_sort_cmp");
 
             const UNIT: TypeId = TypeId(1);
             const ELEM: TypeId = TypeId(2);
@@ -3020,7 +3020,7 @@ mod tests {
         // Positive: non-indirect element with OptimizerMode::On emits monomorphized direct sort.
         let opt_direct = run_case(false, OptimizerMode::On);
         assert!(
-            opt_direct.contains("rcgjs_sort_cmp(_is_less,")
+            opt_direct.contains("mires_sort_cmp(_is_less,")
                 && !opt_direct.contains("__rt.slice_sort(")
                 && opt_direct.contains("new Int32Array("),
             "expected monomorphized direct slice sort, got:\n{opt_direct}"

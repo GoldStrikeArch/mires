@@ -1834,7 +1834,7 @@ pub(super) fn independent_host<'a>(
         } if helpers.is_empty() => {
             let Some(marker) = interns
                 .str(*section)
-                .and_then(|section| section.strip_prefix("rcgjs.host."))
+                .and_then(|section| section.strip_prefix("mires.host."))
             else {
                 return false;
             };

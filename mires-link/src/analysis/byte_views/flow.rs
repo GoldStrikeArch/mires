@@ -249,7 +249,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.ends_with("::deallocate")
                             || dp.ends_with("::deallocate_managed")
                             || dp.ends_with("::dealloc_elems")
-                            || dp.contains("rcgjs_typed_dealloc")))
+                            || dp.contains("mires_typed_dealloc")))
                 {
                     return Ok(CallEffect::Sink);
                 }

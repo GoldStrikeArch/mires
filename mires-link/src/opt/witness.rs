@@ -2584,7 +2584,7 @@ mod tests {
             instantiation: 0,
         };
         let host = HostPayload::Marker {
-            section: interns.intern_str("rcgjs.host.invoke"),
+            section: interns.intern_str("mires.host.invoke"),
             def: item.definition,
             helpers: Vec::new(),
         };

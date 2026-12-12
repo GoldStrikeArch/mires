@@ -1,5 +1,5 @@
-//! Lowering for module-level JS constant hoisting (`rcgjs.host.init`, `rcgjs.host.once`)
-//! and typed dynamic chunk loading (`rcgjs.host.importchunk`).
+//! Lowering for module-level JS constant hoisting (`mires.host.init`, `mires.host.once`)
+//! and typed dynamic chunk loading (`mires.host.importchunk`).
 
 use std::fmt;
 
@@ -20,9 +20,9 @@ const MAX_CONST_STR_HOPS: usize = 8;
 /// Initialization mode for module-level zero-capture constant hoisting (`init` vs `once`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InitMode {
-    /// Eager module-load initialization (`rcgjs.host.init`).
+    /// Eager module-load initialization (`mires.host.init`).
     Eager,
-    /// Lazy one-shot initialization (`rcgjs.host.once`).
+    /// Lazy one-shot initialization (`mires.host.once`).
     LazyOnce,
 }
 
@@ -74,13 +74,13 @@ impl TryFrom<HostIntrinsic> for ModuleOp {
     }
 }
 
-/// Whether `marker` (stripped of `rcgjs.host.`) is handled by this module.
+/// Whether `marker` (stripped of `mires.host.`) is handled by this module.
 #[cfg(test)]
 fn is_marker(marker: &str) -> bool {
     HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_module_op)
 }
 
-/// Lowers one `rcgjs.host.{init,once,importchunk}` marker call.
+/// Lowers one `mires.host.{init,once,importchunk}` marker call.
 pub(super) fn lower_marker(
     cx: &mut JsCx<'_>,
     _op: &Op,
@@ -104,7 +104,7 @@ fn lower_op(cx: &mut JsCx<'_>, module_op: ModuleOp, args: &[ValueId]) -> Res<Exp
     }
 }
 
-/// Resolves the zero-capture closure or `FnDef` initializer passed to `rcgjs.host.{init,once}`,
+/// Resolves the zero-capture closure or `FnDef` initializer passed to `mires.host.{init,once}`,
 /// returning `(callee_js_name, call_expr)`.
 fn resolve_zero_capture_init(
     cx: &JsCx<'_>,
@@ -205,7 +205,7 @@ fn resolve_zero_capture_init(
     }
 }
 
-/// Lowers `rcgjs.host.init(init)` to a hoisted top-level `const $mires_init_<hash> = init_fn(...);`
+/// Lowers `mires.host.init(init)` to a hoisted top-level `const $mires_init_<hash> = init_fn(...);`
 /// and returns `$mires_init_<hash>` at the call site with zero runtime check.
 fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let (fn_name, init_call) = resolve_zero_capture_init(cx, InitMode::Eager, args)?;
@@ -217,7 +217,7 @@ fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     Ok(jsast::id(const_name.as_str()))
 }
 
-/// Lowers `rcgjs.host.once(init)` to a hoisted `{ i: 0, v: undefined }` cell and returns
+/// Lowers `mires.host.once(init)` to a hoisted `{ i: 0, v: undefined }` cell and returns
 /// `cell.i ? cell.v : (cell.v = init_fn(...), cell.i = 1, cell.v)`.
 fn lower_once(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let (fn_name, init_call) = resolve_zero_capture_init(cx, InitMode::LazyOnce, args)?;
@@ -310,13 +310,13 @@ fn host_str_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
     })
 }
 
-/// Lowers `rcgjs.host.importchunk(chunk_name)` to `import("./<chunk>.<ext>")` for constant chunk
+/// Lowers `mires.host.importchunk(chunk_name)` to `import("./<chunk>.<ext>")` for constant chunk
 /// names or `import("./" + name + ".<ext>")` for dynamic chunk names.
 fn lower_import_chunk(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     let [name_arg] = args else {
         return Err(decline(
             OpClass::Host,
-            "`rcgjs.host.importchunk` takes one chunk name argument",
+            "`mires.host.importchunk` takes one chunk name argument",
         ));
     };
     let ext = cx.opts.chunk_ext().js_ext();
@@ -324,7 +324,7 @@ fn lower_import_chunk(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
         if chunk_name.is_empty() {
             return Err(decline(
                 OpClass::Host,
-                "`rcgjs.host.importchunk` chunk name must not be empty",
+                "`mires.host.importchunk` chunk name must not be empty",
             ));
         }
         let specifier = normalize_chunk_specifier(chunk_name, ext);
@@ -560,7 +560,7 @@ mod tests {
         opts: &Opts,
         fat_str: bool,
     ) -> Res<(String, BTreeMap<JsName, String>)> {
-        let section = interns.intern_str(&format!("rcgjs.host.{marker}"));
+        let section = interns.intern_str(&format!("mires.host.{marker}"));
         let link = interns.intern_str("module_ops_marker");
         let sig = Signature {
             abi: AbiSignature {
@@ -629,7 +629,7 @@ mod tests {
         via_copy_move: bool,
         opts: &Opts,
     ) -> Res<String> {
-        let section = interns.intern_str("rcgjs.host.importchunk");
+        let section = interns.intern_str("mires.host.importchunk");
         let link = interns.intern_str("host_import_chunk");
         let str_id = interns.intern_str(chunk_name);
         let sig = Signature {

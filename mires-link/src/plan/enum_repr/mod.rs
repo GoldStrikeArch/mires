@@ -10,7 +10,7 @@
 //! - Every enum type crossing a JS/host/FFI/export/import/DTS/C-ABI boundary, an unlowered
 //!   `static`, a non-offered (fallback) item, or an explicit retry exclusion keeps its baseline
 //!   `EnumRepr::Tag` representation (per-`TypeId`, never string-name poisoning).
-//! - `rcgjs.map.*` (`mires-js` `HashMap` / `HashSet`) markers are exempted from boundary
+//! - `mires.map.*` (`mires-js` `HashMap` / `HashSet`) markers are exempted from boundary
 //!   exclusion because `mires-link/src/lower/js/host.rs` emits them through `value::enum_value`
 //!   and `mires-js::HashMap` stores indirect `MapEntry<V>` cells. If a legacy prebuilt crate
 //!   ever stores an enum directly inside a host `Map` (without `MapEntry`), that inner stored

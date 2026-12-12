@@ -75,7 +75,7 @@ where
     unsafe_code,
     reason = "host executor marker link_section lowered by rustc_codegen_mires"
 )]
-#[unsafe(link_section = "rcgjs.host.spawn")]
+#[unsafe(link_section = "mires.host.spawn")]
 #[inline(never)]
 fn host_spawn<F>(future: F)
 where
@@ -101,7 +101,7 @@ where
     unsafe_code,
     reason = "host executor marker link_section lowered by rustc_codegen_mires"
 )]
-#[unsafe(link_section = "rcgjs.host.futurepromise")]
+#[unsafe(link_section = "mires.host.futurepromise")]
 #[inline(never)]
 fn host_promise_future<F>(future: F) -> JsValue
 where

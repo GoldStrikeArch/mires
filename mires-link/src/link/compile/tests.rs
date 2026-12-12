@@ -1215,7 +1215,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     let caller_str = interns.intern_str("caller$h1");
     let wrapper_str = interns.intern_str("wrapper$h2");
     let empty_str = interns.intern_str("empty_drop$h3");
-    let host_sec = interns.intern_str("rcgjs.host.isnull");
+    let host_sec = interns.intern_str("mires.host.isnull");
 
     let empty_js_facts = |peeled: TypeId| JsFacts {
         int: None,

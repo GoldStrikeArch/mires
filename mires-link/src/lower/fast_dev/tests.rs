@@ -2857,7 +2857,7 @@ fn fail_closed_fallbacks() {
     );
 
     // 6. HostPayload call
-    let sec_id = interns.intern_str("rcgjs.host.eval");
+    let sec_id = interns.intern_str("mires.host.eval");
     let host_call = make_fn(
         vec![],
         UNIT,

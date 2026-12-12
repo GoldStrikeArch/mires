@@ -462,7 +462,7 @@ impl<T> From<HostBox<T>> for JsValue {
         reason = "host box marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawtojs"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.rawtojs"))]
 #[cfg_attr(mires, inline(never))]
 pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
     #[cfg(mires)]
@@ -492,7 +492,7 @@ pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
         reason = "host box marker link_section lowered by rustc_codegen_js"
     )
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.rawfromjs"))]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.rawfromjs"))]
 #[cfg_attr(mires, inline(never))]
 pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     #[cfg(mires)]
@@ -516,7 +516,7 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxval")]
+#[unsafe(link_section = "mires.host.boxval")]
 #[inline(never)]
 fn host_box_val<T: Clone>(cell: HostBox<T>) -> T {
     cell.with_ref_fn(Clone::clone)
@@ -527,7 +527,7 @@ fn host_box_val<T: Clone>(cell: HostBox<T>) -> T {
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxnew")]
+#[unsafe(link_section = "mires.host.boxnew")]
 #[inline(never)]
 fn host_box_new<T>(value: T) -> HostBox<T> {
     // Calling `drop(value)` before `unreachable!` forces rustc's monomorphization collector to
@@ -553,7 +553,7 @@ fn dummy_mut<'a, T: 'a>(_witness: &'a mut ()) -> &'a mut T {
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxref")]
+#[unsafe(link_section = "mires.host.boxref")]
 #[inline(never)]
 fn host_box_ref<T, R, F>(cell: HostBox<T>, mut f: F) -> R
 where
@@ -569,7 +569,7 @@ where
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxmut")]
+#[unsafe(link_section = "mires.host.boxmut")]
 #[inline(never)]
 fn host_box_mut<T, R, F>(cell: HostBox<T>, mut f: F) -> R
 where
@@ -585,7 +585,7 @@ where
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxtake")]
+#[unsafe(link_section = "mires.host.boxtake")]
 #[inline(never)]
 fn host_box_take<T>(cell: HostBox<T>) -> Option<T> {
     let _ = cell;
@@ -597,7 +597,7 @@ fn host_box_take<T>(cell: HostBox<T>) -> Option<T> {
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxdrop")]
+#[unsafe(link_section = "mires.host.boxdrop")]
 #[inline(never)]
 fn host_box_drop<T>(cell: HostBox<T>) {
     let _ = cell;
@@ -608,7 +608,7 @@ fn host_box_drop<T>(cell: HostBox<T>) {
     unsafe_code,
     reason = "host box marker link_section lowered by rustc_codegen_js"
 )]
-#[unsafe(link_section = "rcgjs.host.boxalive")]
+#[unsafe(link_section = "mires.host.boxalive")]
 #[inline(never)]
 fn host_box_alive<T>(cell: HostBox<T>) -> bool {
     let _ = cell;

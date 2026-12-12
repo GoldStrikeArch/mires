@@ -1602,7 +1602,7 @@ fn has_mangled_method(name: &str, method: &str) -> bool {
 /// Core/alloc raw-pointer constructors, offsets, null checks, and typed memory accesses that
 /// cannot observe pointer address provenance on their own.
 fn is_benign_raw_ptr_stdlib_op(name: &str) -> bool {
-    if name.starts_with("core$ptr$drop_in_place") || name.starts_with("alloc$alloc$rcgjs_typed_") {
+    if name.starts_with("core$ptr$drop_in_place") || name.starts_with("alloc$alloc$mires_typed_") {
         return true;
     }
     let is_core_ptr_or_slice = name.starts_with("core$ptr$") || name.starts_with("core$slice$");
@@ -3773,7 +3773,7 @@ mod tests {
     #[test]
     fn js_export_host_box_dangling_and_const_type_id() {
         let mut interns = test_interns();
-        let box_new_sec = interns.intern_str("rcgjs.host.boxnew");
+        let box_new_sec = interns.intern_str("mires.host.boxnew");
         let helper_link = interns.intern_str("box_marker$h1");
 
         // Small dangling constant (< 4096) does not set HAS_INT_TO_PTR.

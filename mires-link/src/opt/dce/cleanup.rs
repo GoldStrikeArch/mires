@@ -14,7 +14,7 @@ use super::{is_rematerializable_const_ty, reset_index_vec, substitute, DceScratc
 fn is_deletable_value_op(kind: &OpKind, pure_call: Option<&dyn Fn(&RCallee) -> bool>) -> bool {
     match kind {
         // Only a plain call is the oracle's to vouch for. A call the lowering intercepts — a host
-        // payload, a `rcgjs.host.*`/`rcgjs.map.*` marker, raw JavaScript — is summarized by its
+        // payload, a `mires.host.*`/`mires.map.*` marker, raw JavaScript — is summarized by its
         // Rust stub body, which is NOT what runs at lowering time. The inliner's `collect_sites`
         // spells the same refusal.
         OpKind::Call {

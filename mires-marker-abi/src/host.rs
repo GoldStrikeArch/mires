@@ -1,9 +1,9 @@
-//! Canonical typed vocabulary for `rcgjs.host.*` and `rcgjs.map.*` marker `link_section`s.
+//! Canonical typed vocabulary for `mires.host.*` and `mires.map.*` marker `link_section`s.
 //!
 //! This module is the single source of truth for the marker section names shared across
 //! `mires-js`, the rustc backend (`backend`), `mires-object`, and `mires-link`. Defining every
 //! recognized host and collection intrinsic in one zero-dependency enum eliminates scattered
-//! stringly-typed `strip_prefix("rcgjs.host.")` / `strip_prefix("rcgjs.map.")` dispatch tables
+//! stringly-typed `strip_prefix("mires.host.")` / `strip_prefix("mires.map.")` dispatch tables
 //! and lets downstream compiler passes match exhaustively.
 //!
 //! Framework-specific markers (such as React SSR or component props markers) are intentionally
@@ -13,14 +13,14 @@
 use std::fmt;
 
 /// The `link_section` prefix carried by every core host intrinsic marker.
-pub const HOST_PREFIX: &str = "rcgjs.host.";
+pub const HOST_PREFIX: &str = "mires.host.";
 
 /// The `link_section` prefix carried by every `mires-js` host `Map` collection marker.
-pub const MAP_PREFIX: &str = "rcgjs.map.";
+pub const MAP_PREFIX: &str = "mires.map.";
 
 macro_rules! define_map_intrinsics {
     ($( $(#[$meta:meta])* $variant:ident => $suffix:literal ),* $(,)?) => {
-        /// Canonical identity of a `rcgjs.map.*` host JavaScript `Map` collection intrinsic.
+        /// Canonical identity of a `mires.map.*` host JavaScript `Map` collection intrinsic.
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub enum MapIntrinsic {
             $( $(#[$meta])* $variant, )*
@@ -34,7 +34,7 @@ macro_rules! define_map_intrinsics {
             #[must_use]
             pub const fn section_name(self) -> &'static str {
                 match self {
-                    $( Self::$variant => concat!("rcgjs.map.", $suffix), )*
+                    $( Self::$variant => concat!("mires.map.", $suffix), )*
                 }
             }
 
@@ -55,7 +55,7 @@ macro_rules! define_map_intrinsics {
                 })
             }
 
-            /// Decodes a full `rcgjs.map.*` `link_section` name.
+            /// Decodes a full `mires.map.*` `link_section` name.
             #[must_use]
             pub fn from_section(section: &str) -> Option<Self> {
                 section.strip_prefix(MAP_PREFIX).and_then(Self::from_marker)
@@ -65,25 +65,25 @@ macro_rules! define_map_intrinsics {
 }
 
 define_map_intrinsics! {
-    /// `rcgjs.map.new`: allocate a fresh host `new Map()`.
+    /// `mires.map.new`: allocate a fresh host `new Map()`.
     New => "new",
-    /// `rcgjs.map.len`: read `map.size`.
+    /// `mires.map.len`: read `map.size`.
     Len => "len",
-    /// `rcgjs.map.clear`: clear all entries (`map.clear()`).
+    /// `mires.map.clear`: clear all entries (`map.clear()`).
     Clear => "clear",
-    /// `rcgjs.map.has`: test key membership (`map.has(key)`).
+    /// `mires.map.has`: test key membership (`map.has(key)`).
     Has => "has",
-    /// `rcgjs.map.set`: insert or overwrite an entry (`map.set(key, value)`).
+    /// `mires.map.set`: insert or overwrite an entry (`map.set(key, value)`).
     Set => "set",
-    /// `rcgjs.map.del`: delete a key (`map.delete(key)`).
+    /// `mires.map.del`: delete a key (`map.delete(key)`).
     Del => "del",
-    /// `rcgjs.map.try_get`: checked shared entry lookup returning `Option<&V>`.
+    /// `mires.map.try_get`: checked shared entry lookup returning `Option<&V>`.
     TryGet => "try_get",
-    /// `rcgjs.map.try_getmut`: checked mutable entry lookup returning `Option<&mut V>`.
+    /// `mires.map.try_getmut`: checked mutable entry lookup returning `Option<&mut V>`.
     TryGetMut => "try_getmut",
-    /// `rcgjs.map.keys`: snapshot `[...map.keys()]`.
+    /// `mires.map.keys`: snapshot `[...map.keys()]`.
     Keys => "keys",
-    /// `rcgjs.map.values`: snapshot `[...map.values()]`.
+    /// `mires.map.values`: snapshot `[...map.values()]`.
     Values => "values",
 }
 
@@ -100,12 +100,12 @@ macro_rules! define_host_intrinsics {
         },
         map: [ $( $map_variant:ident ),* $(,)? ] $(,)?
     ) => {
-        /// Canonical identity of a `rcgjs.host.*` or `rcgjs.map.*` compiler-lowered intrinsic
+        /// Canonical identity of a `mires.host.*` or `mires.map.*` compiler-lowered intrinsic
         /// marker.
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub enum HostIntrinsic {
             $( $(#[$meta])* $variant, )*
-            /// A `rcgjs.map.*` host JavaScript `Map` collection intrinsic.
+            /// A `mires.map.*` host JavaScript `Map` collection intrinsic.
             Map(MapIntrinsic),
         }
 
@@ -121,7 +121,7 @@ macro_rules! define_host_intrinsics {
             #[must_use]
             pub const fn section_name(self) -> &'static str {
                 match self {
-                    $( Self::$variant => concat!("rcgjs.host.", $suffix), )*
+                    $( Self::$variant => concat!("mires.host.", $suffix), )*
                     Self::Map(map) => map.section_name(),
                 }
             }
@@ -135,7 +135,7 @@ macro_rules! define_host_intrinsics {
                 }
             }
 
-            /// Decodes a short `rcgjs.host.*` marker suffix (with [`HOST_PREFIX`] already
+            /// Decodes a short `mires.host.*` marker suffix (with [`HOST_PREFIX`] already
             /// stripped).
             #[must_use]
             pub fn from_host_marker(marker: &str) -> Option<Self> {
@@ -151,148 +151,148 @@ macro_rules! define_host_intrinsics {
 define_host_intrinsics! {
     host: {
         // Host value primitives and type predicates
-        /// `rcgjs.host.undefined`: JavaScript `undefined`.
+        /// `mires.host.undefined`: JavaScript `undefined`.
         Undefined => "undefined",
-        /// `rcgjs.host.null`: JavaScript `null`.
+        /// `mires.host.null`: JavaScript `null`.
         Null => "null",
-        /// `rcgjs.host.isundefined`: `x === undefined`.
+        /// `mires.host.isundefined`: `x === undefined`.
         IsUndefined => "isundefined",
-        /// `rcgjs.host.isnull`: `x === null`.
+        /// `mires.host.isnull`: `x === null`.
         IsNull => "isnull",
-        /// `rcgjs.host.truthy`: `!!x`.
+        /// `mires.host.truthy`: `!!x`.
         Truthy => "truthy",
-        /// `rcgjs.host.stricteq`: `a === b`.
+        /// `mires.host.stricteq`: `a === b`.
         StrictEq => "stricteq",
-        /// `rcgjs.host.add`: JavaScript `+` operator (`__rt.host_add(a, b)`).
+        /// `mires.host.add`: JavaScript `+` operator (`__rt.host_add(a, b)`).
         Add => "add",
-        /// `rcgjs.host.isboolean`: `typeof x === "boolean"`.
+        /// `mires.host.isboolean`: `typeof x === "boolean"`.
         IsBoolean => "isboolean",
-        /// `rcgjs.host.isnumber`: `typeof x === "number"`.
+        /// `mires.host.isnumber`: `typeof x === "number"`.
         IsNumber => "isnumber",
-        /// `rcgjs.host.isbigint`: `typeof x === "bigint"`.
+        /// `mires.host.isbigint`: `typeof x === "bigint"`.
         IsBigInt => "isbigint",
-        /// `rcgjs.host.isstring`: `typeof x === "string"`.
+        /// `mires.host.isstring`: `typeof x === "string"`.
         IsString => "isstring",
-        /// `rcgjs.host.isfunction`: `typeof x === "function"`.
+        /// `mires.host.isfunction`: `typeof x === "function"`.
         IsFunction => "isfunction",
-        /// `rcgjs.host.isobject`: `x !== null && typeof x === "object"`.
+        /// `mires.host.isobject`: `x !== null && typeof x === "object"`.
         IsObject => "isobject",
-        /// `rcgjs.host.iserror`: host `Error` predicate (`__rt.host_is_error(x)`).
+        /// `mires.host.iserror`: host `Error` predicate (`__rt.host_is_error(x)`).
         IsError => "iserror",
-        /// `rcgjs.host.isinteger`: `Number.isInteger(x)`.
+        /// `mires.host.isinteger`: `Number.isInteger(x)`.
         IsInteger => "isinteger",
-        /// `rcgjs.host.bigintrange`: inclusive `BigInt` range test `x >= lo && x <= hi`.
+        /// `mires.host.bigintrange`: inclusive `BigInt` range test `x >= lo && x <= hi`.
         BigIntRange => "bigintrange",
-        /// `rcgjs.host.erase`: zero-cost type erasure to `JsValue`.
+        /// `mires.host.erase`: zero-cost type erasure to `JsValue`.
         Erase => "erase",
 
         // Boundary reads, dynamic calls, exceptions, and aborts
-        /// `rcgjs.host.read`: typed boundary read (including `f32` rounding).
+        /// `mires.host.read`: typed boundary read (including `f32` rounding).
         Read => "read",
-        /// `rcgjs.host.badread`: throw a `TypeError` for a mismatched host representation.
+        /// `mires.host.badread`: throw a `TypeError` for a mismatched host representation.
         BadRead => "badread",
-        /// `rcgjs.host.invoke`: `Reflect.apply(fn, receiver, args)`.
+        /// `mires.host.invoke`: `Reflect.apply(fn, receiver, args)`.
         Invoke => "invoke",
-        /// `rcgjs.host.construct`: `Reflect.construct(ctor, args)`.
+        /// `mires.host.construct`: `Reflect.construct(ctor, args)`.
         Construct => "construct",
-        /// `rcgjs.host.try`: run a Rust closure inside a JavaScript `try`/`catch`.
+        /// `mires.host.try`: run a Rust closure inside a JavaScript `try`/`catch`.
         Try => "try",
-        /// `rcgjs.host.throw`: throw a `JsValue` as a JavaScript exception.
+        /// `mires.host.throw`: throw a `JsValue` as a JavaScript exception.
         Throw => "throw",
-        /// `rcgjs.host.abort`: terminate execution with a registered compiler abort.
+        /// `mires.host.abort`: terminate execution with a registered compiler abort.
         Abort => "abort",
 
         // Byte array crossings
-        /// `rcgjs.host.u8arrayfrombytes`: copy a Rust byte slice into a fresh `Uint8Array`.
+        /// `mires.host.u8arrayfrombytes`: copy a Rust byte slice into a fresh `Uint8Array`.
         Uint8ArrayFromBytes => "u8arrayfrombytes",
-        /// `rcgjs.host.u8arraylength`: read a `Uint8Array`'s internal byte length.
+        /// `mires.host.u8arraylength`: read a `Uint8Array`'s internal byte length.
         Uint8ArrayLength => "u8arraylength",
-        /// `rcgjs.host.u8arrayintobytes`: copy a `Uint8Array`'s bytes into a Rust byte slice.
+        /// `mires.host.u8arrayintobytes`: copy a `Uint8Array`'s bytes into a Rust byte slice.
         Uint8ArrayIntoBytes => "u8arrayintobytes",
 
         // Object, array, property, and Vec-to-Array structural operations
-        /// `rcgjs.host.objlit`: construct a plain JavaScript object literal `{ k: v, ... }`.
+        /// `mires.host.objlit`: construct a plain JavaScript object literal `{ k: v, ... }`.
         ObjLit => "objlit",
-        /// `rcgjs.host.arrlit`: construct a JavaScript array literal `[v0, v1, ...]`.
+        /// `mires.host.arrlit`: construct a JavaScript array literal `[v0, v1, ...]`.
         ArrLit => "arrlit",
-        /// `rcgjs.host.slotget`: read `arr[idx]`.
+        /// `mires.host.slotget`: read `arr[idx]`.
         SlotGet => "slotget",
-        /// `rcgjs.host.slotset`: write `arr[idx] = val`.
+        /// `mires.host.slotset`: write `arr[idx] = val`.
         SlotSet => "slotset",
-        /// `rcgjs.host.propget`: read `obj.key` or `obj[key]`.
+        /// `mires.host.propget`: read `obj.key` or `obj[key]`.
         PropGet => "propget",
-        /// `rcgjs.host.propset`: write `obj.key = val` or `obj[key] = val`.
+        /// `mires.host.propset`: write `obj.key = val` or `obj[key] = val`.
         PropSet => "propset",
-        /// `rcgjs.host.vecarr`: zero-copy `NativeVec<T>`-to-JS-Array conversion.
+        /// `mires.host.vecarr`: zero-copy `NativeVec<T>`-to-JS-Array conversion.
         VecArr => "vecarr",
 
         // Rust-to-JS callbacks
-        /// `rcgjs.host.callback0`: wrap a 0-arg `Fn` closure as a JS function.
+        /// `mires.host.callback0`: wrap a 0-arg `Fn` closure as a JS function.
         Callback0 => "callback0",
-        /// `rcgjs.host.callback1`: wrap a 1-arg `Fn` closure as a JS function.
+        /// `mires.host.callback1`: wrap a 1-arg `Fn` closure as a JS function.
         Callback1 => "callback1",
-        /// `rcgjs.host.callback2`: wrap a 2-arg `Fn` closure as a JS function.
+        /// `mires.host.callback2`: wrap a 2-arg `Fn` closure as a JS function.
         Callback2 => "callback2",
-        /// `rcgjs.host.callback3`: wrap a 3-arg `Fn` closure as a JS function.
+        /// `mires.host.callback3`: wrap a 3-arg `Fn` closure as a JS function.
         Callback3 => "callback3",
-        /// `rcgjs.host.callback4`: wrap a 4-arg `Fn` closure as a JS function.
+        /// `mires.host.callback4`: wrap a 4-arg `Fn` closure as a JS function.
         Callback4 => "callback4",
-        /// `rcgjs.host.callbackmut`: wrap an `FnMut` closure with re-entrancy guard.
+        /// `mires.host.callbackmut`: wrap an `FnMut` closure with re-entrancy guard.
         CallbackMut => "callbackmut",
-        /// `rcgjs.host.callbackonce`: wrap an `FnOnce` closure with drop-on-call/GC semantics.
+        /// `mires.host.callbackonce`: wrap an `FnOnce` closure with drop-on-call/GC semantics.
         CallbackOnce => "callbackonce",
-        /// `rcgjs.host.callbackdisposable`: wrap a closure returning a disposable JS handle.
+        /// `mires.host.callbackdisposable`: wrap a closure returning a disposable JS handle.
         CallbackDisposable => "callbackdisposable",
-        /// `rcgjs.host.callbackscoped`: scoped borrowed `Fn` callback.
+        /// `mires.host.callbackscoped`: scoped borrowed `Fn` callback.
         CallbackScoped => "callbackscoped",
-        /// `rcgjs.host.callbackscopedmut`: scoped borrowed `FnMut` callback.
+        /// `mires.host.callbackscopedmut`: scoped borrowed `FnMut` callback.
         CallbackScopedMut => "callbackscopedmut",
-        /// `rcgjs.host.callbackscopedonce`: scoped borrowed `FnOnce` callback.
+        /// `mires.host.callbackscopedonce`: scoped borrowed `FnOnce` callback.
         CallbackScopedOnce => "callbackscopedonce",
 
         // Async runtime, promises, and future drivers
-        /// `rcgjs.host.settled`: attach a settlement handler to a promise/thenable.
+        /// `mires.host.settled`: attach a settlement handler to a promise/thenable.
         Settled => "settled",
-        /// `rcgjs.host.task`: schedule a browser task via `MessageChannel`.
+        /// `mires.host.task`: schedule a browser task via `MessageChannel`.
         Task => "task",
-        /// `rcgjs.host.spawn`: spawn a Rust `Future` onto the host microtask queue.
+        /// `mires.host.spawn`: spawn a Rust `Future` onto the host microtask queue.
         Spawn => "spawn",
-        /// `rcgjs.host.futurepromise`: drive a Rust `Future` into a `JsPromise`.
+        /// `mires.host.futurepromise`: drive a Rust `Future` into a `JsPromise`.
         FuturePromise => "futurepromise",
 
         // GC-managed `HostBox<T>` cells
-        /// `rcgjs.host.boxnew`: allocate a GC-managed `HostBox<T>` cell.
+        /// `mires.host.boxnew`: allocate a GC-managed `HostBox<T>` cell.
         BoxNew => "boxnew",
-        /// `rcgjs.host.boxref`: borrow `&T` inside a `HostBox<T>` cell.
+        /// `mires.host.boxref`: borrow `&T` inside a `HostBox<T>` cell.
         BoxRef => "boxref",
-        /// `rcgjs.host.boxmut`: mutably borrow `&mut T` inside a `HostBox<T>` cell.
+        /// `mires.host.boxmut`: mutably borrow `&mut T` inside a `HostBox<T>` cell.
         BoxMut => "boxmut",
-        /// `rcgjs.host.boxval`: directly read a copyable/native-string `HostBox<T>` value.
+        /// `mires.host.boxval`: directly read a copyable/native-string `HostBox<T>` value.
         BoxVal => "boxval",
-        /// `rcgjs.host.boxtake`: move the value out of a `HostBox<T>` cell as `Option<T>`.
+        /// `mires.host.boxtake`: move the value out of a `HostBox<T>` cell as `Option<T>`.
         BoxTake => "boxtake",
-        /// `rcgjs.host.boxdrop`: eagerly drop the value inside a `HostBox<T>` cell.
+        /// `mires.host.boxdrop`: eagerly drop the value inside a `HostBox<T>` cell.
         BoxDrop => "boxdrop",
-        /// `rcgjs.host.boxalive`: test whether a `HostBox<T>` cell still holds a live value.
+        /// `mires.host.boxalive`: test whether a `HostBox<T>` cell still holds a live value.
         BoxAlive => "boxalive",
-        /// `rcgjs.host.rawtojs`: zero-overhead opaque Rust-value-to-`JsValue` identity carrier.
+        /// `mires.host.rawtojs`: zero-overhead opaque Rust-value-to-`JsValue` identity carrier.
         RawToJs => "rawtojs",
-        /// `rcgjs.host.rawfromjs`: zero-overhead `JsValue`-to-`ManuallyDrop<T>` opaque carrier.
+        /// `mires.host.rawfromjs`: zero-overhead `JsValue`-to-`ManuallyDrop<T>` opaque carrier.
         RawFromJs => "rawfromjs",
 
         // Module-level initialization and dynamic chunk loading
-        /// `rcgjs.host.init`: hoist a zero-capture initializer to an eager module-level `const`.
+        /// `mires.host.init`: hoist a zero-capture initializer to an eager module-level `const`.
         Init => "init",
-        /// `rcgjs.host.once`: hoist a zero-capture initializer to a lazy module-level cell.
+        /// `mires.host.once`: hoist a zero-capture initializer to a lazy module-level cell.
         Once => "once",
-        /// `rcgjs.host.importchunk`: emit a typed dynamic `import("./<chunk>.<ext>")`.
+        /// `mires.host.importchunk`: emit a typed dynamic `import("./<chunk>.<ext>")`.
         ImportChunk => "importchunk",
     },
     map: [New, Len, Clear, Has, Set, Del, TryGet, TryGetMut, Keys, Values],
 }
 
 impl HostIntrinsic {
-    /// Decodes a full `rcgjs.host.*` or `rcgjs.map.*` `link_section` name.
+    /// Decodes a full `mires.host.*` or `mires.map.*` `link_section` name.
     #[must_use]
     pub fn from_section(section: &str) -> Option<Self> {
         if let Some(marker) = section.strip_prefix(HOST_PREFIX) {
@@ -332,7 +332,7 @@ impl HostIntrinsic {
         matches!(self, Self::Init | Self::Once | Self::ImportChunk)
     }
 
-    /// Returns `true` for `rcgjs.map.*` collection markers.
+    /// Returns `true` for `mires.map.*` collection markers.
     #[must_use]
     pub const fn is_map(self) -> bool {
         matches!(self, Self::Map(_))
@@ -421,24 +421,24 @@ mod tests {
     fn rejects_unknown_malformed_and_framework_specific_sections() {
         for rejected in [
             "",
-            "rcgjs.host.",
-            "rcgjs.map.",
-            "rcgjs.host.unknown",
-            "rcgjs.host.custom",
-            "rcgjs.map.unknown",
-            "rcgjs.ext.3.gng.-.0",
-            "rcgjs.js.1.0.1",
-            "rcgjs.export.v1",
+            "mires.host.",
+            "mires.map.",
+            "mires.host.unknown",
+            "mires.host.custom",
+            "mires.map.unknown",
+            "mires.ext.3.gng.-.0",
+            "mires.js.1.0.1",
+            "mires.export.v1",
             "undefined",
             "new",
             // Framework-specific markers are intentionally excluded from core HostIntrinsic.
-            "rcgjs.host.ssresc",
-            "rcgjs.host.ssrjoin",
-            "rcgjs.host.rawpack",
-            "rcgjs.host.rawunpack",
+            "mires.host.ssresc",
+            "mires.host.ssrjoin",
+            "mires.host.rawpack",
+            "mires.host.rawunpack",
             // Wrong prefix for a valid suffix.
-            "rcgjs.map.undefined",
-            "rcgjs.host.try_get",
+            "mires.map.undefined",
+            "mires.host.try_get",
         ] {
             assert_eq!(
                 HostIntrinsic::from_section(rejected),

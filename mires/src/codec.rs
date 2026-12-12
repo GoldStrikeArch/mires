@@ -151,7 +151,7 @@ impl JsObject {
                 unsafe_code,
                 reason = "host marker link_section lowered by rustc_codegen_js"
             )]
-            #[unsafe(link_section = "rcgjs.host.erase")]
+            #[unsafe(link_section = "mires.host.erase")]
             #[inline(never)]
             fn host_erase_array<T>(value: JsArray<T>) -> JsValue {
                 let _ = value;

@@ -1647,8 +1647,8 @@ fn blk_registered_typed_heap_emits_blk_helpers_and_rejects_unregistered_rc_slice
     interns.types.insert(ptr_desc);
     interns.types.insert(mk_desc(5, TypeKind::Bool, 1, false));
 
-    let alloc_sym = interns.intern_str("rcgjs_typed_alloc");
-    let rc_slice_sym = interns.intern_str("rcgjs_rc_alloc_slice");
+    let alloc_sym = interns.intern_str("mires_typed_alloc");
+    let rc_slice_sym = interns.intern_str("mires_rc_alloc_slice");
     let mk_hook_fn = |local_hash: u64, semantic: CallSemantic, link_name| Func {
         item: ItemId {
             definition: DefinitionId {

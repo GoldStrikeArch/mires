@@ -386,8 +386,8 @@ fn es2018_logical_assignment_snapshots_member_references() {
             AssignTarget::member(call(id("object"), vec![]), "value"),
             call(id("make"), vec![]),
         )),
-        "((__rcgjs_es2018_object_0) => __rcgjs_es2018_object_0.value || \
-         (__rcgjs_es2018_object_0.value = make()))(object())"
+        "((__mires_es2018_object_0) => __mires_es2018_object_0.value || \
+         (__mires_es2018_object_0.value = make()))(object())"
     );
     assert_eq!(
         render(compound_assign(
@@ -395,9 +395,9 @@ fn es2018_logical_assignment_snapshots_member_references() {
             AssignTarget::index(call(id("object"), vec![]), call(id("key"), vec![])),
             call(id("make"), vec![]),
         )),
-        "((__rcgjs_es2018_object_0, __rcgjs_es2018_key_0) => \
-         __rcgjs_es2018_object_0[__rcgjs_es2018_key_0] && \
-         (__rcgjs_es2018_object_0[__rcgjs_es2018_key_0] = make()))(object(), key())"
+        "((__mires_es2018_object_0, __mires_es2018_key_0) => \
+         __mires_es2018_object_0[__mires_es2018_key_0] && \
+         (__mires_es2018_object_0[__mires_es2018_key_0] = make()))(object(), key())"
     );
 }
 

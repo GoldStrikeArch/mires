@@ -1,5 +1,5 @@
 //! Zero-macro JS↔Rust boundary marshaling for `#[js_export]` functions
-//! (`BodySemantic::JsExport`, tagged by `link_section = "rcgjs.export.v1"`).
+//! (`BodySemantic::JsExport`, tagged by `link_section = "mires.export.v1"`).
 //!
 //! Plain `#[unsafe(no_mangle)]` and `#[js_export(raw)]` functions remain `BodySemantic::Ordinary`
 //! and never pass through this module. For `BodySemantic::JsExport` functions, identity types
@@ -30,10 +30,10 @@
 //!   Rust set → JS `Set<T>` (both top-level and nested inside structs/enums/collections).
 //! - Plain Rust `struct`s, `enum`s, tuples, fixed arrays, and shared `Thin` references (`&T`):
 //!   recursive field/element marshaling when any constituent requires conversion.
-//! - `BodySemantic::JsExportOut` (`link_section = "rcgjs.export.out.v1"`): direct Rust→JS return
+//! - `BodySemantic::JsExportOut` (`link_section = "mires.export.out.v1"`): direct Rust→JS return
 //!   marshaling helper for `#[js_export] async fn`.
-//! - `BodySemantic::JsMarshalToJs` (`link_section = "rcgjs.export.tojs.v1"`) and
-//!   `BodySemantic::JsMarshalFromJs` (`link_section = "rcgjs.export.fromjs.v1"`): compiler-driven
+//! - `BodySemantic::JsMarshalToJs` (`link_section = "mires.export.tojs.v1"`) and
+//!   `BodySemantic::JsMarshalFromJs` (`link_section = "mires.export.fromjs.v1"`): compiler-driven
 //!   2-phase [`MarshalRecorder`] / [`FinalizedMarshalPool`] intrinsics backing
 //!   `mires::marshal_to_js` / `marshal_from_js`.
 
@@ -259,7 +259,7 @@ pub fn lower_export_out_body(cx: &BoundaryCx<'_>, param_name: &str, value_ty: Ty
 }
 
 /// Lowers the complete body of an internal `BodySemantic::JsMarshalToJs` intrinsic
-/// (`link_section = "rcgjs.export.tojs.v1"`, `fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue`).
+/// (`link_section = "mires.export.tojs.v1"`, `fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue`).
 ///
 /// Unlike [`lower_export_out_body`], top-level `Result<T, E>` is marshaled directly as a tagged
 /// value (`{ TAG: "Ok", _0: ... } | { TAG: "Err", _0: ... }`) rather than throwing on `Err`.
@@ -293,7 +293,7 @@ pub fn lower_marshal_to_js_body(
 }
 
 /// Lowers the complete body of an internal `BodySemantic::JsMarshalFromJs` intrinsic
-/// (`link_section = "rcgjs.export.fromjs.v1"`, `fn __mires_marshal_from_js<T>(value: JsValue) -> T`).
+/// (`link_section = "mires.export.fromjs.v1"`, `fn __mires_marshal_from_js<T>(value: JsValue) -> T`).
 ///
 /// - ZST return types (`()`) emit `return undefined;`.
 /// - Identity types emit bare `return $p0;`.
